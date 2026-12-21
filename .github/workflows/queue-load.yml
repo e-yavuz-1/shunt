@@ -1,0 +1,33 @@
+name: Queue load
+on:
+  push:
+    branches: [perf/queue-labels]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Compile once
+        run: go test -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
+      - name: Compare isolated queue runs
+        run: |
+          for profile in normal dense slow fault limited; do
+            for sample in 1 2 3 4 5; do
+              modes="off on"
+              if ((sample % 2 == 0)); then modes="on off"; fi
+              for mode in $modes; do
+                LOAD_PROFILE=$profile LOAD_LABELS=$mode "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 75s
+              done
+            done
+          done
