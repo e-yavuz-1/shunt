@@ -2995,6 +2995,30 @@ func TestActiveBatchDiscardsDismissedApproval(t *testing.T) {
 	}
 }
 
+func TestTerminalGateReadsHeadsOnceAfterBothLookups(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.runStatus = "failure"
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage"}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var reads []int
+	m.beforeRunStatus = func(string) {
+		m.beforeGetPR = func(n int) { reads = append(reads, n) }
+	}
+	m.beforeRunURL = func(string) {
+		if len(reads) != 0 {
+			t.Errorf("redundant PR reads between gate lookups: %v", reads)
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(reads); got != "[1 2]" {
+		t.Fatalf("head checks after gate result = %s, want [1 2]", got)
+	}
+}
+
 func TestTerminalFailureRestacksIfHeadChangesWhileReadingStatus(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatus = "failure"
