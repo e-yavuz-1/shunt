@@ -107,7 +107,7 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 	if merged && (!pr.Merged || sha == "" || pr.Head.Sha != sha) {
 		return errors.New("merge not confirmed for label update")
 	}
-	if !merged && len(want) > 0 && (pr.Merged || pr.State != "open" || (sha != "" && pr.Head.Sha != sha)) {
+	if !merged && ((sha != "" && pr.Head.Sha != sha) || (len(want) > 0 && (pr.Merged || pr.State != "open"))) {
 		return nil
 	}
 	path := fmt.Sprintf("%s/issues/%d/labels", root, num)

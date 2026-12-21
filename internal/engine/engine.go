@@ -1115,6 +1115,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		q.mu.Lock()
 		for _, pr := range a.prs {
 			q.supersede(pr.Number)
+			if target, ok := q.previous[pr.Number]; ok {
+				target.landing = true
+				q.previous[pr.Number] = target
+			}
 		}
 		q.mu.Unlock()
 	}

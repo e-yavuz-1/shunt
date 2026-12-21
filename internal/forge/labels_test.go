@@ -76,6 +76,7 @@ func TestSyncPRLabels(t *testing.T) {
 		{"partial", "head", false, []string{"shared", "missing", "new"}, "DELETE /1 POST [5]", true},
 		{"exclusive", "head", false, []string{"shared", "team/new"}, "DELETE /1", true},
 		{"wrong head", "other", true, []string{"new"}, "", true},
+		{"cleanup after push", "other", false, nil, "", false},
 		{"cancelled", "head", false, nil, "DELETE /1 DELETE /2", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

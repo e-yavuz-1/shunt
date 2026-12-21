@@ -16,9 +16,10 @@ type labelAPI interface {
 }
 
 type labelTarget struct {
-	sha    string
-	merged bool
-	names  []string
+	sha     string
+	merged  bool
+	landing bool
+	names   []string
 }
 
 type labelQueue struct {
@@ -91,7 +92,7 @@ func (e *Engine) syncLabels() {
 		}
 		testing := func(a *activeBatch) {
 			for _, pr := range a.prs {
-				next[pr.Number] = labelTarget{sha: pr.Head.Sha, names: labels.Testing}
+				next[pr.Number] = labelTarget{sha: pr.Head.Sha, names: labels.Testing, landing: a.outcome == "success"}
 			}
 		}
 		for _, a := range e.active {
@@ -118,7 +119,9 @@ func (e *Engine) syncLabels() {
 	for n, target := range next {
 		delete(q.waiting, n)
 		prev, ok := q.previous[n]
-		if !ok || prev.sha != target.sha || !slices.Equal(prev.names, target.names) {
+		if target.landing {
+			q.supersede(n)
+		} else if !ok || prev.landing || prev.sha != target.sha || !slices.Equal(prev.names, target.names) {
 			q.supersede(n)
 			q.pending[n] = target
 		}
@@ -131,7 +134,7 @@ func (e *Engine) syncLabels() {
 	}
 	// Coalesce bursts of reconciles without delaying known PR transitions.
 	now := e.now()
-	busy := len(q.waiting) > 0 || len(labels.Queued) > 0 && len(next) > 0
+	busy := len(q.waiting) > 0 || len(next) > 0
 	scan := len(labels.Queued)+len(labels.Testing) > 0 && (q.nextScan.IsZero() || busy && !now.Before(q.nextScan))
 	if !q.running && (len(q.pending) > 0 || scan) {
 		if scan {
@@ -216,8 +219,16 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger) 
 		}
 		open[n] = true
 		q.mu.Lock()
-		_, tracked := q.previous[n]
+		target, tracked := q.previous[n]
 		_, pending := q.pending[n]
+		// Reuse the list response to detect drift. SyncPRLabels reads the
+		// current head and labels again before making any change.
+		if tracked && !pending && !target.landing && (target.sha == "" || target.sha == pr.Head.Sha) &&
+			pr.NeedsLabels(q.managed, target.names) {
+			target.sha = pr.Head.Sha
+			q.pending[n] = target
+			q.drain(cfg, logger)
+		}
 		q.mu.Unlock()
 		if tracked || pending {
 			continue
