@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Queue comments reuse admission results while the queue is idle or
+  waiting for a batch. Monitor `queue_comment_sync_failed` for acknowledgement
+  errors previously logged as `queue_ack_failed`.
 - Structured logs identify events and staging attempts. Webhook consumers
   should read the incoming event type from `webhook_event` instead of `event`,
   which now identifies the Shunt event (`webhook_received`).
@@ -40,6 +43,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Check PR heads once after both gate lookups. Defer failed label
+  updates on tracked PRs to the next reconcile. Reuse the catalog for
+  up to 30 seconds when a configured label is missing.
 - Give waiting and testing labels priority under sustained load while
   reserving capacity for confirmed merges. Ignore obsolete scan results
   after a merge and recheck withdrawals before retrying waiting labels.
