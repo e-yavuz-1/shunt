@@ -255,7 +255,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		target, tracked := q.previous[n]
 		_, pending := q.pending[n]
 		_, landed := q.landed[n]
-		pending = pending || landed || q.changed[n]
+		_, failed := q.failed[n]
+		pending = pending || landed || failed || q.changed[n]
 		// Reuse the list response to detect drift. SyncPRLabels reads the
 		// current head and labels again before making any change.
 		if tracked && !pending && !target.landing && (target.sha == "" || target.sha == pr.Head.Sha) &&

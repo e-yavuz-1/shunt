@@ -178,6 +178,7 @@ type Engine struct {
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
 	bisectOrigins map[int]bool
 
+	commentReady          []int // non-nil after an idle or lingering admission this tick
 	queueComments         map[int]string
 	terminalQueueComments map[int]string
 	requeueStates         map[int]string
@@ -251,6 +252,7 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
 	e.transitions = nil
+	e.commentReady = nil
 	parent := ctx
 	renewer, renewable := e.cfg.Lease.(leaseRenewer)
 	if e.durableLease {
@@ -652,13 +654,11 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		ready := numbersOf(prs)
 		e.observeReady(ready)
-		if len(ready) == 0 {
-			e.lingerSince = time.Time{}
-			return false, nil
-		}
-		lingering := e.linger(ready)
-		if lingering {
-			e.acknowledgeQueued(ctx, ready)
+		if len(ready) == 0 || e.linger(ready) {
+			if len(ready) == 0 {
+				e.lingerSince = time.Time{}
+			}
+			e.commentReady = ready
 			return false, nil
 		}
 		e.enqueue(ready)
@@ -2566,12 +2566,15 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 	}
 	if len(states) == 0 && len(e.trees) == 0 {
-		ready, err := e.readyPRs(ctx, slog.New(slog.DiscardHandler))
-		if err != nil {
-			return nil, err
+		ready := e.commentReady
+		if ready == nil {
+			prs, err := e.readyPRs(ctx, slog.New(slog.DiscardHandler))
+			if err != nil {
+				return nil, err
+			}
+			ready = numbersOf(prs)
 		}
-		for _, pr := range ready {
-			num := pr.Number
+		for _, num := range ready {
 			state := e.queuedState(num)
 			if e.cfg.BatchLinger > 0 && !e.lingerSince.IsZero() {
 				state += "; waiting for batch linger window"
@@ -2677,30 +2680,6 @@ func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title,
 				e.logger.Warn("update durable PR comment failed", "event", "outcome_comment_failed", "pr", num, "error", logging.Error(err))
 			}
 		}
-	}
-}
-
-func (e *Engine) acknowledgeQueued(ctx context.Context, nums []int) {
-	if !e.cfg.QueueComments {
-		return
-	}
-	for i, num := range nums {
-		body := e.queueCommentBody(queueCommentStatus{
-			number:   num,
-			position: i + 1,
-			total:    len(nums),
-			state:    "queued; acknowledged by shunt; waiting for batch linger window",
-		})
-		if e.queueComments[num] == body {
-			continue
-		}
-		if err := e.fc.UpsertComment(ctx, e.cfg.Owner, e.cfg.Repo, num, queueCommentMarker, e.cfg.BotUser, body); err != nil {
-			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("queue acknowledgement failed", "event", "queue_ack_failed", "pr", num, "error", logging.Error(err))
-			}
-			continue
-		}
-		e.queueComments[num] = body
 	}
 }
 
