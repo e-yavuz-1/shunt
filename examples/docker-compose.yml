@@ -6,6 +6,7 @@ services:
     environment:
       SHUNT_INSTANCE: https://forge.example.com
       SHUNT_TOPIC: merge-queue
+      SHUNT_LOG_LEVEL: ${SHUNT_LOG_LEVEL:-info}
       SHUNT_TOKEN: ${SHUNT_TOKEN:?set SHUNT_TOKEN in your environment or .env}
     ports:
       - "8080:8080" # /healthz and /metrics

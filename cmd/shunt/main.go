@@ -130,7 +130,21 @@ func newLeaseHolderID() (string, error) {
 }
 
 func newLogger(w io.Writer) (*slog.Logger, error) {
-	return slog.New(slog.NewJSONHandler(w, nil)), nil
+	level := slog.LevelInfo
+	var err error
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SHUNT_LOG_LEVEL"))) {
+	case "", "info":
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		err = errors.New("SHUNT_LOG_LEVEL must be debug, info, warn, or error")
+	}
+	// Keep a working JSON logger for startup errors.
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), err
 }
 
 func main() {

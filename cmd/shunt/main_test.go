@@ -56,7 +56,11 @@ func TestInvalidLogLevel(t *testing.T) {
 
 func TestIgnoredWebhookDoesNotLogInput(t *testing.T) {
 	var logs strings.Builder
-	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	t.Setenv("SHUNT_LOG_LEVEL", "debug")
+	logger, err := newLogger(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger})
 	req := httptest.NewRequest("POST", "/webhook", strings.NewReader("private-body"))
 	req.Header.Set("X-Forgejo-Event", "private-event")

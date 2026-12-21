@@ -25,6 +25,7 @@ config:
   bisectFanout: "1"
   queueComments: "false"
   statePath: ""
+  logLevel: "info"
   pollInterval: "10s"
   listen: ":8080"
   webhookUrl: ""
