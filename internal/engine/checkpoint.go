@@ -280,7 +280,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		}
 	}
 	if current == nil {
-		e.logger.Warn("discarding stale or legacy checkpoint work", "format_version", snapshot.FormatVersion)
+		e.logger.Warn("discarding stale or legacy checkpoint work", "event", "checkpoint_discarded", "format_version", snapshot.FormatVersion)
 		e.discardSnapshotBranches(ctx, snapshot)
 		// Terminal events describe completed work, independent of the frontier.
 		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key, TransitionOutbox: snapshot.TransitionOutbox}
