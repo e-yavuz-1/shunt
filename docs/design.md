@@ -140,7 +140,7 @@ per repository with `.shunt.yml`.
 
 `SHUNT_BISECT_FANOUT` caps concurrent bisection staging runs per queue. A value
 of `1` preserves serial bisection. Every staging attempt uses a fresh immutable
-branch such as `mq/main/staging-<timestamp>-<sequence>`, so the gate workflow must
+branch such as `mq/main/staging-<run>-<attempt>-<path>`, so the gate workflow must
 keep matching `mq/**`.
 
 `land` releases only the first remaining PR. Once the forge reports it merged,
