@@ -92,8 +92,8 @@ func newManagedEngine(eng reconciler, cfg engine.Config) *managedEngine {
 // a prompt exit signal) and then waits for the call to return.
 // Must be called before replacing or removing this engine from the map.
 func (me *managedEngine) drain() {
-	me.stop()      // signal Reconcile to exit at its next ctx.Err() check
-	me.mu.Lock()   // block until any in-flight Reconcile has returned
+	me.stop()    // signal Reconcile to exit at its next ctx.Err() check
+	me.mu.Lock() // block until any in-flight Reconcile has returned
 	if eng, ok := me.engine.(*engine.Engine); ok {
 		eng.StopLabels()
 	}
