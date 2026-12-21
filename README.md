@@ -248,6 +248,12 @@ Each staging attempt has its own `staging_branch` and reports `staging_sha`.
 Use `pr` for individual decisions and `prs` for groups. For `webhook_received`,
 `webhook_event` identifies the incoming event, such as `push`.
 
+With durable state enabled, `checkpoint_restored` reports active and
+pending batch counts, bisection trees and undelivered events after a
+restart or ownership change. `checkpoint_discarded` identifies stale or
+legacy work. `checkpoint_failed` names the failed operation. Debug logs
+also show missing, saved and deleted checkpoints.
+
 Metrics are process-local and
 restart when the process restarts; queue-age and time-in-queue observations
 start when the current process first sees a PR, and persisted history remains
