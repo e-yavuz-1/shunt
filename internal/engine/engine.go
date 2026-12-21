@@ -751,7 +751,7 @@ func (e *Engine) stagingInputs(runID, anchor string, prs []forge.PullRequest) ([
 	}
 	refs := make([]gitops.MergedRef, len(stagedPRs))
 	for i, p := range stagedPRs {
-		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+		refs[i] = gitops.MergedRef{PR: p.Number, ExpectedSHA: p.Head.Sha, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
 	}
 	return refs, e.exactKey(anchor, stagedPRs), speculative
 }
