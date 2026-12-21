@@ -40,6 +40,90 @@ func (m *labelMock) expect(t *testing.T, want string) {
 	}
 }
 
+func waitForScan(t *testing.T, q *labelQueue) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		q.mu.Lock()
+		running := q.running
+		q.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("label scan did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestShortLivedLabelsGetTimeBeforeMergeBacklog(t *testing.T) {
+	m := &labelMock{newMock(-1), make(chan string, 40)}
+	e := New(Config{QueueLabels: &QueueLabels{Testing: []string{"testing"}, Merged: []string{"done"}}}, m, m)
+	defer e.StopLabels()
+	q := e.labels
+	q.running = true // collect a complete batch before starting the worker
+	for i := 1; i <= 32; i++ {
+		q.landed[i] = "merged"
+	}
+	for i := 33; i <= 40; i++ {
+		pr := forge.PullRequest{Number: i}
+		pr.Head.Sha = "testing"
+		e.active = append(e.active, &activeBatch{prs: []forge.PullRequest{pr}})
+	}
+	e.syncLabels()
+	q.run(e.cfg, e.logger, false)
+	if len(m.updates) != 40 || len(q.landed) != 0 {
+		t.Fatal("worker did not finish both kinds of update")
+	}
+	for range 2 {
+		var testingCount int
+		for range 4 {
+			var n int
+			fmt.Sscan(<-m.updates, &n)
+			if n > 32 {
+				testingCount++
+			}
+		}
+		if testingCount != 3 {
+			t.Fatalf("first four updates included %d testing labels, want 3", testingCount)
+		}
+	}
+}
+
+func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
+	var timelines atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
+		case "/api/v1/repos/o/r/branch_protections":
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/issues/1/timeline":
+			timelines.Add(1)
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	e := New(cfg, forge.New(server.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	q := e.labels
+	waitForScan(t, q)
+	if got := timelines.Load(); got != 1 {
+		t.Errorf("read the same timeline %d times in one reconcile", got)
+	}
+	q.run(cfg, e.logger, true)
+	if got := timelines.Load(); got != 2 {
+		t.Errorf("independent scan: got %d timeline reads in total, want 2", got)
+	}
+}
+
 func TestQueueLabelLifecycle(t *testing.T) {
 	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
 	cfg := Config{
@@ -301,19 +385,7 @@ func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 			now = now.Add(30 * time.Second)
 		}
 		e.syncLabels()
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			q.mu.Lock()
-			running := q.running
-			q.mu.Unlock()
-			if !running {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("label scan did not finish")
-			}
-			time.Sleep(time.Millisecond)
-		}
+		waitForScan(t, q)
 		if got := scans.Load(); got != want {
 			t.Fatalf("reconcile %d: got %d scans, want %d", i, got, want)
 		}
