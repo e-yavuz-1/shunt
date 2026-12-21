@@ -124,3 +124,18 @@ func TestCheckpointResumesAfterFirstLeaf(t *testing.T) {
 		t.Fatalf("merged %v, staged %v", m.merged, m.staged)
 	}
 }
+
+func TestRetargetedPRCannotUseOldGate(t *testing.T) {
+	e, m := readyPrefix()
+	m.prs[1].Base.Ref = "other"
+	prs, err := e.resolve(t.Context(), []int{1})
+	if err != nil || len(prs) != 0 {
+		t.Errorf("resolved %d retargeted PRs: %v", len(prs), err)
+	}
+	if _, err := e.finalizeReadyTree(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.merged) != 0 || len(m.statuses) != 0 {
+		t.Fatalf("merged %v, statuses %v", m.merged, m.statuses)
+	}
+}

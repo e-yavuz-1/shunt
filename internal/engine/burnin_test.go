@@ -333,3 +333,17 @@ func TestStagingConflictRequiresUnmergedFiles(t *testing.T) {
 		t.Fatalf("missing ref: PR %d, error %v", pr, err)
 	}
 }
+
+func TestStagingRejectsMovedRef(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	b := newBurnInForge(t, dir, 1)
+	b.addPRRef(t, 1, map[string]string{"file": "first"})
+	st := gitops.NewStager(dir, "bot", "", "bot", "bot@example.invalid")
+	e := New(Config{Base: "main"}, b, st)
+	refs, _, _ := e.stagingInputs("run", "", []forge.PullRequest{*b.prs[1]})
+	b.addPRRef(t, 1, map[string]string{"file": "second"})
+	if _, conflict, err := st.BuildStaging(t.Context(), "main", "", "stage", refs); err == nil || conflict != 0 {
+		t.Fatalf("moved ref: conflict %d, error %v", conflict, err)
+	}
+}
