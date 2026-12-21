@@ -1935,6 +1935,24 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	}
 }
 
+func TestCompletedRootReleasesAnchor(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage"}, m, m)
+	drive(e, 4)
+	if !m.prs[1].Merged || len(e.rootAnchor) != 0 {
+		t.Fatalf("merged %v, anchors %v", m.merged, e.rootAnchor)
+	}
+}
+
+func TestFailedLeafCleanedOnce(t *testing.T) {
+	m := newMock(1, 1, 2)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage"}, m, m)
+	drive(e, 4)
+	if got := strings.Count(fmt.Sprint(m.calls), "delete:"+m.stagingBranches[1]); got != 1 {
+		t.Fatalf("failed leaf cleanup count = %d", got)
+	}
+}
+
 func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	m := newMock(-1, 1)
 	m.protection = forge.BranchProtection{RuleName: "mq/main/staging*"}

@@ -1656,12 +1656,11 @@ func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tre
 
 func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status string) (bool, error) {
 	nums := numbersOf(a.prs)
-	e.cleanupBatch(ctx, a)
-
 	if len(nums) == 1 {
 		if e.holdTreeLeaf(ctx, a, status) {
 			return true, nil
 		}
+		e.cleanupBatch(ctx, a)
 		bounced := e.bounceFrom(ctx, a.runID, a.stagingBranch, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
 		return bounced, nil
 	}
@@ -1674,6 +1673,7 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 			gateSHAs: map[string]string{a.exactKey: a.stagingSHA},
 		}
 	}
+	e.cleanupBatch(ctx, a)
 	e.markBisectOrigins(first[0], second[0])
 	e.markLineage(a.runID, a.lineagePath, first, second)
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
@@ -2310,6 +2310,9 @@ func (e *Engine) removeActive(a *activeBatch) {
 // cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.removeActive(a)
+	if e.trees[a.runID] == nil {
+		delete(e.rootAnchor, a.runID)
+	}
 	e.deleteStagingBranch(ctx, a.stagingBranch)
 }
 
