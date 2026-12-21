@@ -920,7 +920,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if e.holdTreeLeaf(ctx, a, "success") {
 				return true, nil
 			}
-			resolved, merged, err := e.land(ctx, a)
+			resolved, merged, err := e.land(ctx, a.runID, a)
 			if merged > 0 {
 				e.baseGen++
 				if !resolved {
@@ -1025,7 +1025,9 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 // complete the merge, so the whole queue can land within one tick; if the
 // merge has not completed by the deadline it returns unresolved and the next
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
-func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merged int, err error) {
+// rootID owns the current base. Inherited leaves keep their original run ID
+// for events even after their old root has been retired.
+func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resolved bool, merged int, err error) {
 	var gate admissionGate
 	if len(a.prs) > 0 {
 		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
@@ -1041,7 +1043,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if current.Merged {
-			ok, err := e.confirmMerge(ctx, a, current)
+			ok, err := e.confirmMerge(ctx, rootID, a, current)
 			if err != nil || !ok {
 				return err == nil, merged, err
 			}
@@ -1258,7 +1260,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return true, merged, nil
 		}
 		// Recheck the base before each release, even within a single tick.
-		if expected := e.rootAnchor[a.runID]; expected != "" {
+		if expected := e.rootAnchor[rootID]; expected != "" {
 			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 			if err != nil {
 				return false, merged, err
@@ -1302,7 +1304,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, nil
 			}
 			if current.Merged {
-				ok, err := e.confirmMerge(ctx, a, current)
+				ok, err := e.confirmMerge(ctx, rootID, a, current)
 				if err != nil || !ok {
 					return err == nil, merged, err
 				}
@@ -1334,7 +1336,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 // confirmMerge consumes one PR only if the forge merged the staged head
 // directly onto the expected base. A different parent means the remaining
 // PRs were tested against a different history.
-func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge.PullRequest) (bool, error) {
+func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch, current forge.PullRequest) (bool, error) {
 	staged := a.prs[0]
 	released, err := e.releasedByShunt(ctx, a, staged)
 	if err != nil {
@@ -1346,14 +1348,14 @@ func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge
 	} else {
 		e.observeQueueExit(staged.Number, "dropped")
 	}
-	expected := e.rootAnchor[a.runID]
+	expected := e.rootAnchor[rootID]
 	if !released || !sameHead || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
 		e.requeueActiveRemainder("requeued after an unexpected merge", a.prs[1:])
 		e.markBatchSuperseded(a, "merge did not match the tested prefix")
 		e.cleanupBatch(ctx, a)
 		return false, nil
 	}
-	e.rootAnchor[a.runID] = current.MergeCommitSHA
+	e.rootAnchor[rootID] = current.MergeCommitSHA
 	a.prs = a.prs[1:]
 	a.releasedPR = 0
 	a.releasedAt = time.Time{}
@@ -1562,7 +1564,7 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 		}
 		if leaf.outcome == "success" {
 			remaining := len(leaf.batch.prs)
-			resolved, merged, err := e.land(ctx, leaf.batch)
+			resolved, merged, err := e.land(ctx, runID, leaf.batch)
 			if err != nil {
 				return false, err
 			}
