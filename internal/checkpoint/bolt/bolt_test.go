@@ -60,7 +60,8 @@ func TestStoreSavesLoadsAndDeletesQueue(t *testing.T) {
 				Outcome: "failure",
 			}},
 		}},
-		TransitionOutbox: []checkpoint.OutboxTransitionSnapshot{{Kind: "replaced", PRs: []int{4}, EventID: "event-4"}},
+		TransitionOutbox:   []checkpoint.OutboxTransitionSnapshot{{Kind: "replaced", PRs: []int{4}, EventID: "event-4"}},
+		PendingMergeLabels: map[int]string{5: "head-5"},
 	}
 
 	if err := store.SaveQueue(context.Background(), snapshot); err != nil {
