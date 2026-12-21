@@ -41,6 +41,7 @@ type labelQueue struct {
 	running   bool
 	nextScan  time.Time
 	waiting   map[int]bool
+	changed   map[int]bool // PRs superseded during the current discovery scan
 
 	// One worker serves this queue. Only transient updates can be superseded.
 	activePR int
@@ -81,6 +82,9 @@ func (e *Engine) StopLabels() {
 
 // supersede drops outstanding work for a PR. The caller holds q.mu.
 func (q *labelQueue) supersede(n int) {
+	if q.changed != nil {
+		q.changed[n] = true
+	}
 	delete(q.pending, n)
 	delete(q.failed, n)
 	if q.activePR == n && q.cancel != nil {
@@ -117,7 +121,11 @@ func (e *Engine) syncLabels() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for n, target := range q.failed {
-		q.pending[n] = target
+		// Discovery owns waiting PRs. A retry must recheck scheduling
+		// because a withdrawal does not change the head SHA.
+		if !q.waiting[n] {
+			q.pending[n] = target
+		}
 		delete(q.failed, n)
 	}
 	for n := range q.previous {
@@ -157,16 +165,18 @@ func (e *Engine) syncLabels() {
 }
 
 // Coalesce updates per PR. Never hold the lock during a forge request.
-// Retry failures on the next reconcile, unless a newer state superseded them.
+// Retry tracked failures on reconcile and discovered ones on the next scan.
 func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, unscheduled map[int]string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer func() { q.running = false }()
 	q.drain(cfg, logger)
 	if c, ok := q.client.(*forge.Client); scan && ok && q.ctx.Err() == nil {
+		q.changed = make(map[int]bool)
 		q.mu.Unlock()
 		err := q.discover(c, cfg, logger, unscheduled)
 		q.mu.Lock()
+		q.changed = nil
 		if err != nil {
 			q.nextScan = time.Time{}
 			if q.ctx.Err() == nil {
@@ -245,7 +255,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		target, tracked := q.previous[n]
 		_, pending := q.pending[n]
 		_, landed := q.landed[n]
-		pending = pending || landed
+		pending = pending || landed || q.changed[n]
 		// Reuse the list response to detect drift. SyncPRLabels reads the
 		// current head and labels again before making any change.
 		if tracked && !pending && !target.landing && (target.sha == "" || target.sha == pr.Head.Sha) &&
@@ -290,7 +300,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		_, tracked = q.previous[n]
 		_, pending = q.pending[n]
 		_, landed = q.landed[n]
-		if !tracked && !pending && !landed {
+		if !tracked && !pending && !landed && !q.changed[n] {
 			if len(want) > 0 {
 				q.waiting[n] = true
 			} else {
