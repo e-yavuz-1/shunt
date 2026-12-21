@@ -230,6 +230,11 @@ pattern and `missing`. An empty state is `unknown`. Debug logging adds
 during admission scans.
 
 Follow a batch by `run_id` and its position in a split by `lineage_path`.
+For a failed gate, `bisected` pairs `first` and `second` with their child
+paths `first_path` and `second_path`. A `staging_conflict` identifies
+`conflict_pr` and the resulting `prefix` and `suffix` when split.
+For a retry without a split, `batch_requeued` lists the returning `prs`
+and the `reason`.
 Each staging attempt has its own `staging_branch` and reports `staging_sha`.
 Use `pr` for individual decisions and `prs` for groups. For `webhook_received`,
 `webhook_event` identifies the incoming event, such as `push`.

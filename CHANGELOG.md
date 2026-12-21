@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format is based on
   `config.logLevel` value. The default remains `info`.
 - Log PR admission decisions with the head SHA and any blocking CI check.
   Unscheduled PRs found during admission scans now log at debug level.
+- Log retry reasons and affected PRs. Add `first_path`, `second_path` and
+  `conflict_pr` alongside existing batch split fields.
 
 ## [0.13.0] - 2026-08-12
 

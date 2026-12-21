@@ -1065,7 +1065,7 @@ func (e *Engine) discardIneligibleActive(ctx context.Context, a *activeBatch, pr
 	remaining := removeNum(numbersOf(a.prs), pr)
 	e.markBatchSuperseded(a, "a candidate became ineligible")
 	e.cleanupBatch(ctx, a)
-	e.enqueueWithState("requeued after another PR became ineligible", remaining)
+	e.requeue(e.batchLogger(a), "requeued after another PR became ineligible", remaining)
 	e.observeQueueExit(pr, "ineligible")
 	e.batchLogger(a).Info("active batch discarded after PR became ineligible", "event", "batch_discarded",
 		"pr", pr, "reason", reason, "prs", numbersOf(a.prs), "requeued", remaining)
@@ -1118,7 +1118,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		}
 		if current.State != "open" || current.Base.Ref != e.cfg.Base {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
-			e.requeueActiveRemainder("requeued after an earlier PR left the batch", a.prs[1:])
+			e.requeue(e.batchLogger(a), "requeued after an earlier PR left the batch", numbersOf(a.prs[1:]))
 			e.markBatchSuperseded(a, "a PR left the batch before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
@@ -1136,7 +1136,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				a.debugURL,
 				true,
 			)
-			e.requeueActiveRemainder("requeued after PR head changed", a.prs)
+			e.requeue(e.batchLogger(a), "requeued after PR head changed", numbersOf(a.prs))
 			e.markBatchSuperseded(a, "a PR head changed before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
@@ -1149,13 +1149,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if !queued {
 			if e.strikeMergeFailure(staged) {
 				e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+				e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 				e.cleanupBatch(ctx, a)
 				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 				return true, merged, nil
 			}
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.requeue(e.batchLogger(a), "requeued after auto-merge was cancelled", numbersOf(a.prs))
 			e.markBatchSuperseded(a, "auto-merge was cancelled before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
@@ -1169,7 +1169,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			return false, merged, err
 		} else if blocked {
 			e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder("requeued after an earlier PR was blocked before landing", a.prs[1:])
+			e.requeue(e.batchLogger(a), "requeued after an earlier PR was blocked before landing", numbersOf(a.prs[1:]))
 			e.markBatchSuperseded(a, "branch protection changed before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
@@ -1200,13 +1200,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			if !state.Scheduled {
 				if e.strikeMergeFailure(staged) {
 					e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-					e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+					e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 					e.cleanupBatch(ctx, a)
 					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 					return true, merged, nil
 				}
 				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-				e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+				e.requeue(e.batchLogger(a), "requeued after auto-merge was cancelled", numbersOf(a.prs))
 				e.markBatchSuperseded(a, "auto-merge was cancelled during recovery")
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
@@ -1230,7 +1230,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			if !state.Scheduled {
 				if e.strikeMergeFailure(staged) {
 					e.batchLogger(a).Warn("auto-merge repeatedly cancelled during recovery", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-					e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+					e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 					e.cleanupBatch(ctx, a)
 					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 					return true, merged, nil
@@ -1247,7 +1247,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 					true,
 					false,
 				)
-				e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+				e.requeue(e.batchLogger(a), "requeued after auto-merge was cancelled", numbersOf(a.prs))
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
 			}
@@ -1259,13 +1259,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			// re-queueing it forever.
 			if e.strikeMergeFailure(staged) {
 				e.batchLogger(a).Warn("native merge repeatedly did not complete", "event", "merge_timeout", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+				e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 				e.cleanupBatch(ctx, a)
 				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha,
 					"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL)
 				return true, merged, nil
 			}
-			e.requeueActiveRemainder("retrying after forge merge recovery", a.prs)
+			e.requeue(e.batchLogger(a), "retrying after forge merge recovery", numbersOf(a.prs))
 			e.markBatchSuperseded(a, "native auto-merge timed out")
 			e.cleanupBatch(ctx, a)
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
@@ -1314,13 +1314,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if !state.Scheduled {
 			if e.strikeMergeFailure(staged) {
 				e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+				e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 				e.cleanupBatch(ctx, a)
 				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 				return true, merged, nil
 			}
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.requeue(e.batchLogger(a), "requeued after auto-merge was cancelled", numbersOf(a.prs))
 			e.markBatchSuperseded(a, "auto-merge was cancelled before release")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
@@ -1332,7 +1332,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				return false, merged, err
 			}
 			if head != expected {
-				e.requeueActiveRemainder("requeued after base branch advanced", a.prs)
+				e.requeue(e.batchLogger(a), "requeued after base branch advanced", numbersOf(a.prs))
 				e.markBatchSuperseded(a, "base branch advanced before release")
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
@@ -1416,7 +1416,7 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	}
 	expected := e.rootAnchor[rootID]
 	if !released || !sameHead || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
-		e.requeueActiveRemainder("requeued after an unexpected merge", a.prs[1:])
+		e.requeue(e.batchLogger(a), "requeued after an unexpected merge", numbersOf(a.prs[1:]))
 		e.markBatchSuperseded(a, "merge did not match the tested prefix")
 		e.cleanupBatch(ctx, a)
 		return false, nil
@@ -1510,10 +1510,10 @@ func (e *Engine) releasedByShunt(ctx context.Context, a *activeBatch, staged for
 	return ok && status.Status == "success" && status.Description == landingSuccessDescription, nil
 }
 
-func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {
-	nums := numbersOf(prs)
+func (e *Engine) requeue(logger *slog.Logger, state string, nums []int) {
 	if len(nums) > 0 {
 		e.enqueueWithState(state, nums)
+		logger.Info("batch requeued", "event", "batch_requeued", "prs", nums, "reason", state)
 	}
 }
 
@@ -1530,9 +1530,10 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 		e.bounce(ctx, runID, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
-			e.enqueueWithState("retrying after staging conflict; testing a smaller batch", rest)
-			e.logger.Info("batch conflict on first PR", "event", "staging_conflict", "run_id", runID, "lineage_path", path, "prs", nums, "conflictPR", conflictPR, "requeued", rest)
+			e.requeue(e.logger.With("run_id", runID, "lineage_path", path), "retrying after staging conflict; testing a smaller batch", rest)
 		}
+		e.logger.Info("batch conflict on first PR", "event", "staging_conflict", "run_id", runID, "lineage_path", path,
+			"prs", nums, "conflictPR", conflictPR, "conflict_pr", conflictPR, "requeued", nums[1:])
 		return nil
 	}
 
@@ -1542,7 +1543,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 		e.markLineage(runID, path, prefix, suffix)
 	}
 	e.enqueueWithState("retrying after staging conflict; testing a smaller batch", prefix, suffix)
-	e.logger.Info("batch conflict split", "event", "staging_conflict", "run_id", runID, "lineage_path", path, "prs", nums, "conflictPR", conflictPR, "prefix", prefix, "suffix", suffix)
+	e.logger.Info("batch conflict split", "event", "staging_conflict", "run_id", runID, "lineage_path", path, "prs", nums, "conflict_pr", conflictPR, "conflictPR", conflictPR, "prefix", prefix, "suffix", suffix)
 	return nil
 }
 
@@ -1687,7 +1688,7 @@ func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tre
 	e.logger.Warn("re-queuing finalization suffix", "event", "root_invalidated", "reason", reason,
 		"run_id", runID, "runID", runID, "suffix", nums)
 	if len(nums) > 0 {
-		e.enqueueWithState("re-queued: "+reason, nums)
+		e.requeue(e.logger.With("run_id", runID), "re-queued: "+reason, nums)
 	}
 }
 
@@ -1715,6 +1716,7 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 	e.markLineage(a.runID, a.lineagePath, first, second)
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
 	e.batchLogger(a).Info("batch failed; bisecting", "event", "bisected", "prs", nums, "status", status, "first", first, "second", second,
+		"first_path", e.lineage[first[0]], "second_path", e.lineage[second[0]],
 		"stagingBranch", a.stagingBranch, "firstPath", e.lineage[first[0]], "secondPath", e.lineage[second[0]])
 	e.recordTransition(Transition{
 		Kind: "bisected", PRs: nums, StagingBranch: a.stagingBranch,
@@ -1756,7 +1758,7 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 			return false
 		}
 		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
-			e.enqueueWithState("requeued after PR head changed", []int{num})
+			e.requeue(e.logger.With("run_id", runID, "staging_branch", stagingBranch), "requeued after PR head changed", []int{num})
 			return false
 		}
 		var removed bool
@@ -1768,7 +1770,7 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 	}
 	if err != nil {
 		e.logger.Warn("could not confirm queue removal", "event", "queue_removal_failed", "pr", num, "run_id", runID, "staging_branch", stagingBranch, "head_sha", expectedHeadSHA, "error", logging.Error(err))
-		e.enqueueWithState("rechecking queue membership after a forge error", []int{num})
+		e.requeue(e.logger.With("run_id", runID, "staging_branch", stagingBranch), "rechecking queue membership after a forge error", []int{num})
 		return false
 	}
 	e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
@@ -1983,8 +1985,7 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	a := e.active[idx]
 	e.markBatchSuperseded(a, "an earlier queue entry took the staging slot")
 	e.cleanupBatch(ctx, a)
-	e.enqueueWithState("requeued; waiting for an earlier queue entry", numbersOf(a.prs))
-	e.batchLogger(a).Info("speculative batch requeued for earlier candidate", "event", "batch_requeued", "prs", numbersOf(a.prs), "earlier", e.pending[0])
+	e.requeue(e.batchLogger(a).With("earlier", e.pending[0]), "requeued; waiting for an earlier queue entry", numbersOf(a.prs))
 }
 
 func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
@@ -1993,8 +1994,7 @@ func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
 	}
 	e.markBatchSuperseded(a, "base branch advanced")
 	e.cleanupBatch(ctx, a)
-	e.enqueueWithState("requeued after base branch advanced", numbersOf(a.prs))
-	e.batchLogger(a).Info("stale speculative batch requeued after base advanced", "event", "batch_requeued", "prs", numbersOf(a.prs))
+	e.requeue(e.batchLogger(a), "requeued after base branch advanced", numbersOf(a.prs))
 }
 
 func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
@@ -2003,8 +2003,7 @@ func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
 	}
 	e.markBatchSuperseded(a, "a PR head changed")
 	e.cleanupBatch(ctx, a)
-	e.enqueueWithState("requeued after PR head changed", numbersOf(a.prs))
-	e.batchLogger(a).Info("active batch requeued after PR head changed", "event", "batch_requeued", "prs", numbersOf(a.prs))
+	e.requeue(e.batchLogger(a), "requeued after PR head changed", numbersOf(a.prs))
 }
 
 // markBatchSuperseded records that a staging attempt ended without a source
@@ -2044,7 +2043,7 @@ func (e *Engine) supersedeSpeculative(ctx context.Context, a *activeBatch) {
 	}
 	e.lineage[first] = a.lineagePath
 	e.lineageRunID[first] = a.runID
-	e.enqueueWithState("re-staged on the resolved frontier baseline", numbersOf(a.prs))
+	e.requeue(e.batchLogger(a), "re-staged on the resolved frontier baseline", numbersOf(a.prs))
 	e.batchLogger(a).Info("speculative batch superseded; re-staging on resolved baseline", "event", "node_superseded",
 		"prs", numbersOf(a.prs), "path", a.lineagePath)
 	if e.cfg.Metrics != nil {
@@ -2264,7 +2263,7 @@ func (e *Engine) reRootPreservingPrefix(ctx context.Context, oldRunID string, ch
 	if len(suffixNums) > 0 {
 		e.lineage[suffixNums[0]] = "r"
 		e.lineageRunID[suffixNums[0]] = newRunID
-		e.enqueueWithState("re-resolved suffix after a pinned candidate changed", suffixNums)
+		e.requeue(e.logger.With("run_id", newRunID, "lineage_path", "r"), "re-resolved suffix after a pinned candidate changed", suffixNums)
 	}
 	// With no suffix the successor has no unresolved node, so
 	// treeHasUnresolvedNode reports it ready and finalizeReadyTree runs it out
@@ -2339,7 +2338,7 @@ func (e *Engine) tearDownAndRequeueRoot(ctx context.Context, runID, reason, requ
 		EventID: terminalEventID(runID, "root_invalidated", nums),
 	})
 	if len(nums) > 0 {
-		e.enqueueWithState(requeueState, nums)
+		e.requeue(e.logger.With("run_id", runID), requeueState, nums)
 	}
 }
 
