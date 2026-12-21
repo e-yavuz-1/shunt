@@ -74,6 +74,16 @@ func (pr LabelPR) NeedsLabels(managed, want []string) bool {
 // full set: another user may have edited it since the read.
 func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num int, sha string, merged bool, managed, want []string) error {
 	root := "/repos/" + repoPath(owner, repo)
+	// Resolve names before reading the PR so a slow catalog lookup cannot
+	// invalidate the state or exclusive labels used for the write.
+	var available map[string]label
+	if len(want) > 0 {
+		var err error
+		available, err = c.repoLabels(ctx, root)
+		if err != nil {
+			return err
+		}
+	}
 	var pr LabelPR
 	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", root, num), nil, &pr); err != nil {
 		return err
@@ -84,8 +94,8 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 	if merged && (!pr.Merged || sha == "" || pr.Head.Sha != sha) {
 		return errors.New("merge not confirmed for label update")
 	}
-	if !merged && (pr.Merged || pr.State != "open" || (sha != "" && pr.Head.Sha != sha)) {
-		want = nil
+	if !merged && len(want) > 0 && (pr.Merged || pr.State != "open" || (sha != "" && pr.Head.Sha != sha)) {
+		return nil
 	}
 	path := fmt.Sprintf("%s/issues/%d/labels", root, num)
 	var keep []label
@@ -101,17 +111,9 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 		keep = append(keep, l)
 	}
 	var add []int64
-	var available map[string]label
 	for _, name := range want {
 		if slices.ContainsFunc(keep, func(l label) bool { return l.Name == name }) {
 			continue
-		}
-		if available == nil {
-			var err error
-			available, err = c.repoLabels(ctx, root)
-			if err != nil {
-				return err
-			}
 		}
 		l, ok := available[name]
 		if !ok || conflicts(l, keep) {

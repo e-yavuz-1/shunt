@@ -1363,6 +1363,12 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				return true, merged, nil
 			}
 		}
+		// Do not let a delayed testing update race native auto-merge.
+		if e.labels != nil {
+			e.labels.mu.Lock()
+			e.labels.supersede(staged.Number)
+			e.labels.mu.Unlock()
+		}
 		if err := e.fc.SetCommitStatus(
 			ctx,
 			e.cfg.Owner,
