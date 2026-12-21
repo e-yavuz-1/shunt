@@ -7,8 +7,31 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestNoTestingLabelAfterMergeDuringLookup(t *testing.T) {
+	var merged atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls/7":
+			fmt.Fprintf(w, `{"state":"open","merged":%t,"head":{"sha":"head"},"base":{"ref":"main"}}`, merged.Load())
+		case "/api/v1/repos/o/r/labels":
+			merged.Store(true)
+			fmt.Fprint(w, `[{"id":1,"name":"testing"}]`)
+		default:
+			t.Errorf("obsolete write: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	c := New(server.URL, "")
+	c.limiter = newTokenBucket(100, 100)
+	names := []string{"testing"}
+	if err := c.SyncPRLabels(t.Context(), "o", "r", "main", 7, "head", false, names, names); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestSyncPRLabels(t *testing.T) {
 	for _, tc := range []struct {

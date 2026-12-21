@@ -130,6 +130,49 @@ func TestRestartRetriesUnacknowledgedMergedLabels(t *testing.T) {
 	restarted.expect(t, "1 head-1 [done]")
 }
 
+type delayedLabelMock struct {
+	*mock
+	started chan context.Context
+}
+
+func (m *delayedLabelMock) SyncPRLabels(ctx context.Context, _, _, _ string, _ int, _ string, _ bool, _, _ []string) error {
+	select {
+	case m.started <- ctx:
+	case <-ctx.Done():
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestObsoleteLabelRequestIsCancelled(t *testing.T) {
+	for _, change := range []string{"release", "push", "withdraw"} {
+		t.Run(change, func(t *testing.T) {
+			m := &delayedLabelMock{newMock(-1, 1), make(chan context.Context, 1)}
+			cfg := Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}
+			e := New(cfg, m, m)
+			defer e.StopLabels()
+			drive(e, 1)
+			var request context.Context
+			select {
+			case request = <-m.started:
+			case <-time.After(time.Second):
+				t.Fatal("testing update did not start")
+			}
+			switch change {
+			case "push":
+				m.prs[1].Head.Sha = "replacement"
+			case "withdraw":
+				m.automerge[1] = false
+				m.runStatus = "running"
+			}
+			drive(e, 1)
+			if request.Err() == nil {
+				t.Fatal("obsolete testing update still in flight")
+			}
+		})
+	}
+}
+
 func TestLabelWorkerDoesNotHoldMerge(t *testing.T) {
 	m := &labelMock{newMock(-1, 1), make(chan string)}
 	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", QueueLabels: &QueueLabels{}}
