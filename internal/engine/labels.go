@@ -148,24 +148,24 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer func() { q.running = false }()
-	for q.ctx.Err() == nil {
-		if len(q.pending) == 0 {
-			c, ok := q.client.(*forge.Client)
-			if !scan || !ok {
-				return
-			}
-			scan = false
-			q.mu.Unlock()
-			err := q.discover(c, cfg)
-			q.mu.Lock()
-			if err != nil {
-				q.nextScan = time.Time{}
-			}
-			if err != nil && q.ctx.Err() == nil {
+	q.drain(cfg, logger)
+	if c, ok := q.client.(*forge.Client); scan && ok && q.ctx.Err() == nil {
+		q.mu.Unlock()
+		err := q.discover(c, cfg, logger)
+		q.mu.Lock()
+		if err != nil {
+			q.nextScan = time.Time{}
+			if q.ctx.Err() == nil {
 				logger.Warn("queue label scan failed", "event", "label_scan_failed", "error", logging.Error(err))
 			}
-			continue
 		}
+		q.drain(cfg, logger)
+	}
+}
+
+// The single worker holds q.mu except during forge requests.
+func (q *labelQueue) drain(cfg Config, logger *slog.Logger) {
+	for len(q.pending) > 0 && q.ctx.Err() == nil {
 		for n, target := range q.pending {
 			delete(q.pending, n)
 			ctx := q.ctx
@@ -201,7 +201,7 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
 
 // A busy queue may not run admission again until the active batch finishes.
 // Check the other open PRs against the same policy without changing admission.
-func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
+func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger) error {
 	prs, err := c.OpenLabelPRs(q.ctx, cfg.Owner, cfg.Repo)
 	if err != nil {
 		return err
@@ -260,6 +260,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
 				q.pending[n] = labelTarget{sha: pr.Head.Sha, names: want}
 			}
 		}
+		// Apply known transitions before spending more tokens on discovery.
+		q.drain(cfg, logger)
 		q.mu.Unlock()
 	}
 	q.mu.Lock()

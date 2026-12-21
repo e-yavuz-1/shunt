@@ -43,6 +43,40 @@ func TestLabelProgressUnderContinuousQueueTraffic(t *testing.T) {
 	}
 }
 
+func TestQueueBudgetUnderSustainedLabelTraffic(t *testing.T) {
+	for _, burst := range []int{1, 4} {
+		t.Run(fmt.Sprintf("burst=%d", burst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTokenBucket(1, burst)
+				b.tokens = 0
+				start := time.Now()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for range 20 {
+						if err := b.wait(t.Context(), true); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}()
+				synctest.Wait()
+				for range 80 {
+					if err := b.wait(t.Context(), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Allow roughly one label per eight queue requests, including
+				// a turn for the first label while the queue warms up.
+				if elapsed := time.Since(start); elapsed < 89*time.Second || elapsed > 91*time.Second {
+					t.Errorf("80 queue requests at 1/s took %s with labels pending", elapsed)
+				}
+				<-done
+			})
+		})
+	}
+}
+
 func TestReadRetriesRetryableServerFailure(t *testing.T) {
 	resetProcessLimiter(t)
 	var requests int
