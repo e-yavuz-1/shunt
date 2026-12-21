@@ -3829,7 +3829,11 @@ func TestStagingBranchNamesEncodeBisectionLineage(t *testing.T) {
 		if cut < 0 {
 			t.Fatalf("branch %q has no lineage path segment", branch)
 		}
-		run, path := rest[:cut], rest[cut+1:]
+		attempt := strings.LastIndex(rest[:cut], "-")
+		if attempt < 0 {
+			t.Fatalf("branch %q has no attempt number", branch)
+		}
+		run, path := rest[:attempt], rest[cut+1:]
 		runs[run] = true
 		if !strings.HasPrefix(path, "r") {
 			t.Fatalf("branch %q path %q does not start at a root", branch, path)

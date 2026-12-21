@@ -852,7 +852,6 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				// The old ref may be protected. Keep the attempt live until its
 				// replacement exists, and keep the same logical run and path.
 				branch := e.stagingBranchFor(a.runID, a.lineagePath)
-				branch += "-retry" + strconv.Itoa(e.stagingSeq)
 				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)
 				if err != nil && conflictPR == 0 {
 					return false, err
@@ -1795,7 +1794,7 @@ func (e *Engine) unresolvedEarlier(runID string, beforePR int) []forge.PullReque
 
 func (e *Engine) stagingBranchFor(runID, path string) string {
 	e.stagingSeq++
-	return fmt.Sprintf("%s-%s-%s", e.cfg.StagingBranch, runID, path)
+	return fmt.Sprintf("%s-%s-%d-%s", e.cfg.StagingBranch, runID, e.stagingSeq, path)
 }
 
 // Keep pending work and its lineage intact until staging has a decision.
