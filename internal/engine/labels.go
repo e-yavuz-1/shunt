@@ -26,9 +26,8 @@ type labelQueue struct {
 	ctx     context.Context
 	stop    context.CancelFunc
 
-	// Reconcile owns previous and landed. The worker only sees copied targets.
 	previous map[int]labelTarget
-	landed   map[int]string
+	landed   map[int]string // confirmed heads awaiting label delivery, protected by mu
 
 	mu      sync.Mutex
 	pending map[int]labelTarget
@@ -112,7 +111,6 @@ func (e *Engine) syncLabels() {
 	for n, sha := range q.landed {
 		delete(q.waiting, n)
 		q.pending[n] = labelTarget{sha: sha, merged: true, names: labels.Merged}
-		delete(q.landed, n)
 	}
 	scan := len(labels.Queued)+len(labels.Testing) > 0 && (!q.scanned || len(q.waiting) > 0 ||
 		(len(labels.Queued) > 0 && len(next) > 0))
@@ -152,6 +150,10 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
 				logger.Warn("PR label update failed", "event", "label_update_failed", "pr", n, "error", logging.Error(err))
 			}
 			q.mu.Lock()
+			if target.merged && err == nil && q.landed[n] == target.sha {
+				delete(q.landed, n)
+				delete(q.pending, n)
+			}
 			if _, newer := q.pending[n]; !newer && err != nil {
 				q.failed[n] = target
 			}

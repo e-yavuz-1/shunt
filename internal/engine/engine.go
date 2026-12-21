@@ -1498,7 +1498,9 @@ func (e *Engine) strikeMergeFailure(staged forge.PullRequest) bool {
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
 	if e.labels != nil && staged.Head.Sha != "" {
+		e.labels.mu.Lock()
 		e.labels.landed[staged.Number] = staged.Head.Sha
+		e.labels.mu.Unlock()
 	}
 	logger := e.batchLogger(a)
 	if !a.releasedAt.IsZero() {

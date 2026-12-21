@@ -40,6 +40,8 @@ type QueueSnapshot struct {
 	// certain a dropped reconcile response did not lose them. Redelivery is
 	// safe: the consumer de-dups by EventID.
 	TransitionOutbox []OutboxTransitionSnapshot `json:"TransitionOutbox,omitempty"`
+	// PendingMergeLabels maps confirmed PRs to their tested heads until label delivery.
+	PendingMergeLabels map[int]string `json:"PendingMergeLabels,omitempty"`
 }
 
 // OutboxTransitionSnapshot is one pending terminal lifecycle record plus how
@@ -215,6 +217,11 @@ func (s QueueSnapshot) Validate() error {
 			}
 		}
 	}
+	for n, sha := range s.PendingMergeLabels {
+		if n <= 0 || sha == "" {
+			return fmt.Errorf("invalid pending merge label target")
+		}
+	}
 	for i, ob := range s.TransitionOutbox {
 		if ob.Kind == "" || ob.EventID == "" || ob.Attempts < 0 {
 			return fmt.Errorf("queue checkpoint transition outbox entry %d is invalid", i)
@@ -274,6 +281,7 @@ func (s QueueSnapshot) Clone() QueueSnapshot {
 			out.Trees[i].Held[j].Batch.PRs = append([]PullRequestSnapshot(nil), tree.Held[j].Batch.PRs...)
 		}
 	}
+	out.PendingMergeLabels = maps.Clone(s.PendingMergeLabels)
 	out.TransitionOutbox = make([]OutboxTransitionSnapshot, len(s.TransitionOutbox))
 	for i, ob := range s.TransitionOutbox {
 		out.TransitionOutbox[i] = ob
