@@ -2,9 +2,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 type labelMock struct {
@@ -68,4 +73,66 @@ func TestMergedLabelsAfterRestart(t *testing.T) {
 	m.advanceNative()
 	drive(New(cfg, m, m), 1)
 	m.expect(t, "1 head-1 [done release]")
+}
+
+func TestLabelWorkerDoesNotHoldMerge(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string)}
+	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", QueueLabels: &QueueLabels{}}
+	if New(cfg, m, m).labels != nil {
+		t.Fatal("empty settings started label processing")
+	}
+	cfg.QueueLabels.Testing = []string{"testing"}
+	e := New(cfg, m, m)
+	defer e.StopLabels()
+	// An unbuffered channel holds the label request until cancellation.
+	done := make(chan struct{})
+	go func() {
+		drive(e, 2)
+		m.advanceNative()
+		drive(e, 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+		if len(m.merged) != 1 || len(e.active) != 0 {
+			t.Fatal("merge did not finish")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("label request held the queue")
+	}
+}
+
+func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			if r.URL.Query().Get("page") == "1" {
+				_ = json.NewEncoder(w).Encode(make([]forge.PullRequest, 50))
+				return
+			}
+			fmt.Fprint(w, `[{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}}]`)
+		case "/api/v1/repos/o/r/issues/51/timeline":
+			if r.URL.Query().Get("page") == "1" {
+				fmt.Fprint(w, `[{"type":"pull_scheduled_merge","id":1}]`)
+				return
+			}
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/branch_protections":
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", MaxBatch: 1, QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	c := forge.New(server.URL, "")
+	q := newLabelQueue(cfg.QueueLabels, c)
+	defer q.stop()
+	if err := q.discover(c, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.pending[51]; got.sha != "next" || fmt.Sprint(got.names) != "[waiting]" {
+		t.Fatalf("last page target = %v", got)
+	}
 }

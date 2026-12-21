@@ -44,18 +44,23 @@ func newTokenBucket(rate float64, burst int) *tokenBucket {
 	}
 }
 
-func (b *tokenBucket) wait(ctx context.Context) error {
+func (b *tokenBucket) wait(ctx context.Context, background bool) error {
+	// Leave a token for queue operations when the configured burst permits it.
+	threshold := 1.0
+	if background && b.burst > 1 {
+		threshold = 2
+	}
 	for {
 		b.mu.Lock()
 		now := time.Now()
 		b.tokens = min(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
 		b.last = now
-		if b.tokens >= 1 {
+		if b.tokens >= threshold {
 			b.tokens--
 			b.mu.Unlock()
 			return nil
 		}
-		wait := time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
+		wait := time.Duration((threshold - b.tokens) / b.rate * float64(time.Second))
 		b.mu.Unlock()
 
 		timer := time.NewTimer(wait)
@@ -95,7 +100,7 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 		if err := c.allow(ctx); err != nil {
 			return nil, 0, err
 		}
-		if err := c.limiter.wait(ctx); err != nil {
+		if err := c.limiter.wait(ctx, c.background); err != nil {
 			return nil, 0, err
 		}
 		if err := c.allow(ctx); err != nil {
@@ -241,7 +246,7 @@ func (c *Client) allow(ctx context.Context) error {
 }
 
 func (c *Client) probe(ctx context.Context) error {
-	if err := c.limiter.wait(ctx); err != nil {
+	if err := c.limiter.wait(ctx, c.background); err != nil {
 		return err
 	}
 	data, status, header, err := c.send(ctx, http.MethodGet, c.instanceBase+"/api/healthz", nil, false)
@@ -259,7 +264,7 @@ func (c *Client) probe(ctx context.Context) error {
 		return &httpStatusError{method: http.MethodGet, path: "/api/healthz", status: status, body: data}
 	}
 
-	if err := c.limiter.wait(ctx); err != nil {
+	if err := c.limiter.wait(ctx, c.background); err != nil {
 		return err
 	}
 	data, status, header, err = c.send(ctx, http.MethodGet, c.apiBase+"/version", nil, true)

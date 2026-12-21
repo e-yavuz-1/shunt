@@ -53,7 +53,7 @@ func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
 	return &labelQueue{
 		client: client, managed: slices.Concat(labels.Queued, labels.Testing, labels.Merged),
 		ctx: ctx, stop: stop, landed: make(map[int]string),
-		pending: make(map[int]labelTarget), failed: make(map[int]labelTarget),
+		pending: make(map[int]labelTarget), failed: make(map[int]labelTarget), waiting: make(map[int]bool),
 	}
 }
 
@@ -102,13 +102,11 @@ func (e *Engine) syncLabels() {
 		}
 	}
 	for n, target := range next {
+		delete(q.waiting, n)
 		prev, ok := q.previous[n]
 		if !ok || prev.sha != target.sha || !slices.Equal(prev.names, target.names) {
 			q.pending[n] = target
 		}
-	}
-	for n := range next {
-		delete(q.waiting, n)
 	}
 	q.previous = next
 	for n, sha := range q.landed {
@@ -170,6 +168,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
 		return err
 	}
 	var gate *admissionGate
+	var scanErr error
 	open := make(map[int]bool)
 	for _, pr := range prs {
 		n := pr.Number
@@ -188,7 +187,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
 		if len(cfg.QueueLabels.Queued) > 0 {
 			state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, n)
 			if err != nil {
-				return err
+				scanErr = err
+				continue
 			}
 			if state.Scheduled {
 				if gate == nil {
@@ -200,7 +200,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
 				}
 				blocked, _, err := gate.blocks(q.ctx, c, cfg.Owner, cfg.Repo, n, pr.Head.Sha)
 				if err != nil {
-					return err
+					scanErr = err
+					continue
 				}
 				if !blocked {
 					want = cfg.QueueLabels.Queued
@@ -211,9 +212,6 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
 		_, tracked = q.previous[n]
 		_, pending = q.pending[n]
 		if !tracked && !pending {
-			if q.waiting == nil {
-				q.waiting = make(map[int]bool)
-			}
 			if len(want) > 0 {
 				q.waiting[n] = true
 			} else {
@@ -233,5 +231,5 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
 			delete(q.waiting, n)
 		}
 	}
-	return nil
+	return scanErr
 }

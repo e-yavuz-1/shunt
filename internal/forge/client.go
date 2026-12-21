@@ -93,6 +93,7 @@ type Client struct {
 	http         *http.Client
 	cfg          Config
 	limiter      *tokenBucket
+	background   bool
 	outage       outageCircuit
 }
 

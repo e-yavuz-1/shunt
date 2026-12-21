@@ -18,7 +18,9 @@ type label struct {
 // LabelClient shares the process rate limit but keeps label failures out of
 // the merge client's outage circuit.
 func (c *Client) LabelClient() *Client {
-	return newClient(c.instanceBase, c.token, c.cfg)
+	client := newClient(c.instanceBase, c.token, c.cfg)
+	client.background = true
+	return client
 }
 
 func (c *Client) repoLabels(ctx context.Context, repo string) (map[string]label, error) {
