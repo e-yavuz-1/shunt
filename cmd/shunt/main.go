@@ -256,10 +256,11 @@ func main() {
 		fatal(logger, "bad SHUNT_MAX_CONCURRENT_RECONCILES: must be a positive integer")
 	}
 
+	queueLabels := queueLabelsFromEnv()
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
 			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments,
-			QueueLabels: queueLabelsFromEnv(),
+			QueueLabels: &queueLabels,
 			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
@@ -315,7 +316,7 @@ func main() {
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
-		QueueLabels:   queueLabelsFromEnv(),
+		QueueLabels:   &queueLabels,
 		GateTimeout:   gateTimeout,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,

@@ -42,7 +42,7 @@ type Config struct {
 	BatchTarget   int
 	BisectFanout  int // max concurrent bisection staging runs (0 = 1)
 	QueueComments bool
-	QueueLabels   QueueLabels
+	QueueLabels   *QueueLabels // immutable, shared across queues
 	BotUser       string
 	// ConfigSource describes whether this queue's settings came from a repo-level
 	// .shunt.yml file ("repo") or from process-global defaults ("default").

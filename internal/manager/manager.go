@@ -37,7 +37,7 @@ type Config struct {
 	BatchTarget   int
 	BisectFanout  int
 	QueueComments bool
-	QueueLabels   engine.QueueLabels
+	QueueLabels   *engine.QueueLabels
 	WebhookURL    string
 	WebhookSecret string
 	InstanceURL   string
