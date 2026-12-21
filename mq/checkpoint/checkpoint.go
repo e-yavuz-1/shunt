@@ -9,6 +9,7 @@ package checkpoint
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 )
 
@@ -71,6 +72,7 @@ type BisectionTreeSnapshot struct {
 	Cursor   int                   `json:"Cursor"`
 	Accepted []PullRequestSnapshot `json:"Accepted"`
 	Results  map[string]string     `json:"Results"`
+	GateSHAs map[string]string     `json:"GateSHAs,omitempty"`
 	Held     []HeldLeafSnapshot    `json:"Held"`
 }
 
@@ -263,10 +265,8 @@ func (s QueueSnapshot) Clone() QueueSnapshot {
 	for i, tree := range s.Trees {
 		out.Trees[i] = tree
 		out.Trees[i].Accepted = append([]PullRequestSnapshot(nil), tree.Accepted...)
-		out.Trees[i].Results = make(map[string]string, len(tree.Results))
-		for key, outcome := range tree.Results {
-			out.Trees[i].Results[key] = outcome
-		}
+		out.Trees[i].Results = maps.Clone(tree.Results)
+		out.Trees[i].GateSHAs = maps.Clone(tree.GateSHAs)
 		out.Trees[i].Held = append([]HeldLeafSnapshot(nil), tree.Held...)
 		for j := range out.Trees[i].Held {
 			out.Trees[i].Held[j].Batch.PRs = append([]PullRequestSnapshot(nil), tree.Held[j].Batch.PRs...)

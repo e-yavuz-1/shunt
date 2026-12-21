@@ -56,6 +56,7 @@ type heldLeaf struct {
 type bisectionTree struct {
 	accepted []forge.PullRequest
 	results  map[string]string
+	gateSHAs map[string]string
 	held     []heldLeaf
 	cursor   int
 }
@@ -655,8 +656,12 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	}
 	refs, exactKey, speculative := e.stagingInputs(runID, anchor, prs)
 	if tree, ok := e.trees[runID]; ok {
-		if outcome, cached := tree.results[exactKey]; cached {
-			e.active = append(e.active, &activeBatch{prs: prs, stagingBranch: e.stagingBranchFor(runID, lineagePath), outcome: outcome, phase: phaseForOutcome(outcome), phaseSince: e.now(), runID: runID, lineagePath: lineagePath, exactKey: exactKey, speculative: speculative})
+		if outcome, cached := tree.results[exactKey]; cached && tree.gateSHAs[exactKey] != "" {
+			e.active = append(e.active, &activeBatch{
+				prs: prs, stagingBranch: e.stagingBranchFor(runID, lineagePath), stagingSHA: tree.gateSHAs[exactKey],
+				outcome: outcome, phase: phaseForOutcome(outcome), phaseSince: e.now(), baseGen: e.baseGen,
+				runID: runID, lineagePath: lineagePath, exactKey: exactKey, speculative: speculative,
+			})
 			return true, nil
 		}
 	}
@@ -870,6 +875,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				a.debugURL = debugURL
 				if tree, ok := e.trees[a.runID]; ok {
 					tree.results[a.exactKey] = status
+					tree.gateSHAs[a.exactKey] = a.stagingSHA
 				}
 				if e.cfg.Metrics != nil {
 					e.cfg.Metrics.IncGateOutcome(e.metricLabels(), status)
@@ -1634,7 +1640,10 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 	first := append([]int(nil), nums[:mid]...)
 	second := append([]int(nil), nums[mid:]...)
 	if _, ok := e.trees[a.runID]; !ok {
-		e.trees[a.runID] = &bisectionTree{results: map[string]string{a.exactKey: status}}
+		e.trees[a.runID] = &bisectionTree{
+			results:  map[string]string{a.exactKey: status},
+			gateSHAs: map[string]string{a.exactKey: a.stagingSHA},
+		}
 	}
 	e.markBisectOrigins(first[0], second[0])
 	e.markLineage(a.runID, a.lineagePath, first, second)
@@ -2160,6 +2169,7 @@ func (e *Engine) reRootPreservingPrefix(ctx context.Context, oldRunID string, ch
 		accepted: preservedAccepted,
 		held:     preserved,
 		results:  map[string]string{},
+		gateSHAs: map[string]string{},
 	}
 	e.rootAnchor[newRunID] = anchor
 
