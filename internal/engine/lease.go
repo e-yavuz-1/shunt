@@ -22,6 +22,7 @@ func (e *Engine) keepLease(parent context.Context, lease leaseRenewer) (context.
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	ttl := e.cfg.LeaseTTL
+	var renewalFailed bool
 	go func() {
 		defer close(done)
 		for {
@@ -33,7 +34,9 @@ func (e *Engine) keepLease(parent context.Context, lease leaseRenewer) (context.
 			req, stop := context.WithTimeout(ctx, ttl/4)
 			ok, err := lease.RenewLease(req, e.queueKey(), e.cfg.LeaseHolderID, ttl)
 			stop()
-			if err != nil || !ok {
+			if (err != nil || !ok) && ctx.Err() == nil {
+				renewalFailed = true
+				e.StopLabels()
 				cancel()
 				return
 			}
@@ -43,7 +46,8 @@ func (e *Engine) keepLease(parent context.Context, lease leaseRenewer) (context.
 		lost := ctx.Err() != nil
 		cancel()
 		<-done
-		if lost {
+		if lost || renewalFailed {
+			e.StopLabels()
 			e.leaseHeld = false
 		}
 	}
