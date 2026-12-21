@@ -69,6 +69,8 @@ type mock struct {
 	listCalls            int
 	listErr              error
 	runStatusErr         error
+	cancelErr            error
+	stageErr             error
 	upsertErr            error
 	branchHead           string            // base-branch head SHA the mock reports (default "anchor-<branch>")
 	branchHeads          map[string]string // per-branch override, checked before branchHead
@@ -260,6 +262,9 @@ func (m *mock) ScheduleAutomerge(_ context.Context, _, _ string, n int, _, _ str
 }
 
 func (m *mock) CancelAutomerge(_ context.Context, _, _ string, n int) (bool, error) {
+	if m.cancelErr != nil {
+		return false, m.cancelErr
+	}
 	m.calls = append(m.calls, fmt.Sprintf("cancel:%d", n))
 	if !m.scheduleLive[n] {
 		return false, nil
@@ -314,6 +319,9 @@ func (m *mock) advanceNative() {
 }
 
 func (m *mock) BuildStaging(_ context.Context, _, baseAnchor, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+	if m.stageErr != nil {
+		return "", 0, m.stageErr
+	}
 	var nums []int
 	for _, r := range refs {
 		nums = append(nums, r.PR)
@@ -3101,6 +3109,47 @@ func TestStagingConflictOnFirstPRRestacksIfHeadChangesDuringBounce(t *testing.T)
 	}
 	if got := fmt.Sprint(e.pending); got != "[[1] [2]]" {
 		t.Fatalf("pending = %s, want changed PR before suffix", got)
+	}
+}
+
+func TestFailedBounceRechecksMembership(t *testing.T) {
+	for _, failRead := range []bool{true, false} {
+		m := newMock(-1, 1)
+		if failRead {
+			m.getPRErrors[1] = 1
+		} else {
+			m.cancelErr = forge.ErrUnavailable
+		}
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage"}, m, m)
+		e.bounce(t.Context(), "run", 1, "head-1", "conflict", "error", "")
+		if !m.automerge[1] || len(e.Transitions()) != 0 || len(m.statuses) != 0 || len(e.pending) != 1 {
+			t.Fatalf("failed read %v: calls %v, pending %v", failRead, m.calls, e.pending)
+		}
+		m.cancelErr = nil
+		drive(e, 5)
+		if !m.prs[1].Merged {
+			t.Fatal("PR did not recover after forge error")
+		}
+	}
+}
+
+func TestCheckpointRetainsCandidateOnStagingError(t *testing.T) {
+	m := newMock(1, 1, 2)
+	store := &memoryCheckpointStore{}
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage", Checkpoint: store}
+	e := New(cfg, m, m)
+	drive(e, 2)
+	m.stageErr = errors.New("push failed")
+	if err := e.Reconcile(t.Context()); !errors.Is(err, m.stageErr) {
+		t.Fatalf("staging error = %v", err)
+	}
+	if len(store.saved.PendingNodes) != 2 || store.saved.PendingNodes[0].Path != "r0" {
+		t.Fatalf("pending nodes = %+v", store.saved.PendingNodes)
+	}
+	m.stageErr = nil
+	drive(New(cfg, m, m), 12)
+	if !m.bounced[1] || !m.prs[2].Merged {
+		t.Fatalf("merged %v, bounced %v", m.merged, m.bounced)
 	}
 }
 
