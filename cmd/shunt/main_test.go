@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -228,13 +229,22 @@ func TestWebhookWakesForRelevantEvents(t *testing.T) {
 	for _, event := range []string{"push", "pull_request", "pull_request_sync"} {
 		t.Run(event, func(t *testing.T) {
 			wakes := 0
-			mux := newHTTPMux(metrics.New(), webhookConfig{Wake: func() { wakes++ }})
+			var logs strings.Builder
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger, Wake: func() { wakes++ }})
 
 			resp := httptest.NewRecorder()
 			req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{"ref":"refs/heads/main"}`))
 			req.Header.Set("X-Gitea-Event", event)
 			mux.ServeHTTP(resp, req)
 
+			var record map[string]any
+			if err := json.Unmarshal([]byte(logs.String()), &record); err != nil {
+				t.Fatal(err)
+			}
+			if record["event"] != "webhook_received" || record["webhook_event"] != event {
+				t.Error("expected separate log and webhook event names")
+			}
 			if resp.Code != 202 {
 				t.Fatalf("/webhook status = %d, want 202", resp.Code)
 			}
