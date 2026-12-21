@@ -164,8 +164,11 @@ Updates run in the background and may skip short-lived states. They share
 the forge API rate limit with queue operations. Under sustained load, a
 waiting label request gets a turn after four queue requests. This can slow
 the queue when the API budget is exhausted. Failed updates are retried on
-later reconciles. Waiting PR discovery can add timeline and branch protection
-reads. Leave all three lists empty to disable this work.
+later reconciles. Shunt reuses the repository label catalog for up to 30
+seconds and schedules waiting PR scans at most once every 30 seconds.
+A failed scan is retried on the next reconcile. Known queue transitions
+do not wait for a scan interval. Leave all three lists empty to disable
+this work.
 
 With only merged labels enabled, a durable checkpoint can resume a released
 PR after restart and confirm its merge. Shunt does not backfill closed PRs

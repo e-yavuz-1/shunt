@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -95,6 +96,7 @@ type Client struct {
 	limiter      *tokenBucket
 	background   bool
 	outage       outageCircuit
+	catalog      atomic.Pointer[labelCatalog]
 }
 
 func New(instanceURL, token string) *Client {
