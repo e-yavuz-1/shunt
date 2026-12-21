@@ -165,8 +165,9 @@ the forge API rate limit with queue operations. Under sustained load, the
 first label request gets a turn after four queue requests, then one per
 nine queue requests. Labels can use spare capacity sooner. When both
 kinds of update are waiting, the worker handles three short-lived updates
-per confirmed merge. It reuses the label catalog for up to 30 seconds
-and schedules waiting PR scans at most once every 30 seconds.
+per confirmed merge. It reuses the label catalog for up to 30 seconds,
+even when a configured name is missing. A failed addition invalidates the
+catalog. Shunt scans waiting PRs at most once every 30 seconds.
 
 The next reconcile retries failed scans and tracked updates. For PRs
 found only by discovery, Shunt checks eligibility again on the next scan
