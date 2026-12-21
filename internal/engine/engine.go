@@ -802,12 +802,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	}
 	for _, a := range e.active {
 		if a.outcome == "" {
-			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
-			if err != nil {
-				return false, err
-			}
-			if changed {
-				return false, nil
+			// The root sweep above already checked every active tree node.
+			// Keep the fresh read after RunStatus, which can race a push.
+			if e.trees[a.runID] == nil {
+				if changed, err := e.requeueActiveIfHeadChanged(ctx, a); err != nil || changed {
+					return false, err
+				}
 			}
 			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 			if err != nil {
