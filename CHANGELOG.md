@@ -20,6 +20,8 @@ All notable changes to this project are documented here. The format is based on
   Unscheduled PRs found during admission scans now log at debug level.
 - Log retry reasons and affected PRs. Add `first_path`, `second_path` and
   `conflict_pr` alongside existing batch split fields.
+- Report native merge duration when available. Log timeouts at warning level
+  before recovery and distinguish restoration, failure and retry exhaustion.
 
 ## [0.13.0] - 2026-08-12
 

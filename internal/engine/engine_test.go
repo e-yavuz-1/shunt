@@ -2421,6 +2421,7 @@ func TestNativeMergeLogs(t *testing.T) {
 	}{
 		{"merged", "", "merge_released,landed"},
 		{"restored", "", "merge_released,merge_timeout,merge_restored"},
+		{"limit", "", "merge_released,merge_timeout,merge_recovery_exhausted"},
 		{"error", "block", "merge_released,merge_timeout,merge_recovery_failed"},
 		{"rejected", "schedule", "merge_released,merge_timeout,merge_recovery_failed"},
 		{"pending", "pending", "merge_released,merge_timeout,merge_recovery_failed"},
@@ -2439,6 +2440,9 @@ func TestNativeMergeLogs(t *testing.T) {
 			now = now.Add(nativeMergeTimeout)
 			m.failStatusState, m.failStatusCount = tc.name, 1
 			m.scheduleRejected = tc.name == "rejected"
+			if tc.name == "limit" {
+				e.mergeStrikes[1] = mergeStrike{sha: "head-1", count: mergeStrikeCap - 1}
+			}
 			if err := e.Reconcile(t.Context()); (err != nil) != (tc.operation != "") {
 				t.Fatalf("unexpected recovery result: %v", err)
 			}
@@ -2464,8 +2468,8 @@ func TestNativeMergeLogs(t *testing.T) {
 				if event == "merge_timeout" && entry["timeout_ms"] != float64(nativeMergeTimeout.Milliseconds()) {
 					t.Error("missing timeout threshold")
 				}
-				if event == "merge_recovery_failed" && entry["operation"] != tc.operation {
-					t.Errorf("unexpected operation: %v", entry["operation"])
+				if event == "merge_recovery_failed" && (entry["operation"] != tc.operation || entry["error"] == nil) {
+					t.Errorf("missing recovery diagnostic for %s", tc.operation)
 				}
 			}
 			if got := strings.Join(events, ","); got != tc.want {

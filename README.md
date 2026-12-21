@@ -221,6 +221,15 @@ Logs are structured JSON on stdout. Filter by `event` instead of matching
 A successful batch normally logs `staged`, `gate_success`, then
 `merge_released` and `landed` for each PR. Only `landed` confirms a merge.
 
+When the release time is known, `duration_ms` on `landed` measures the time
+from release until Shunt observes the merge. A failed release logs
+`merge_release_failed`. If a scheduled merge exceeds `timeout_ms`,
+Shunt logs `merge_timeout` at warning level before attempting recovery.
+`merge_restored` means the PR is queued for a fresh test.
+`merge_recovery_failed` identifies the failed `operation` (`block`,
+`check_schedule`, `schedule` or `pending`). `merge_recovery_exhausted`
+indicates that the retry limit was reached.
+
 Filter by `pr` and `head_sha` to follow admission. `pr_queued` records entry
 into the queue. `pr_blocked` includes the reason and phase (admission,
 requeue, staging or release). For required CI, `check` names the blocking
