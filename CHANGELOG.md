@@ -11,6 +11,15 @@ All notable changes to this project are documented here. The format is based on
 - Structured logs identify events and staging attempts. Webhook consumers
   should read the incoming event type from `webhook_event` instead of `event`,
   which now identifies the Shunt event (`webhook_received`).
+- **Go API migration** for applications using `mq`. Implement
+  `ForgeClient.BranchHead` and `ForgeClient.CommitStatuses`, and supply
+  the merge commit and its first parent in `GetPR`. Add `baseAnchor`
+  between `base` and `stagingBranch` in `Stager.BuildStaging`. Build on
+  the supplied anchor when present and check each fetched head against
+  `MergedRef.ExpectedSHA`. Use keyed literals for the extended structs.
+- Back up queue state before upgrading. PostgreSQL stores the full queue
+  snapshot and reads older rows from the existing columns. Shunt can
+  restage work when saved evidence is stale or from an older format.
 
 ### Added
 
@@ -26,6 +35,16 @@ All notable changes to this project are documented here. The format is based on
 - Optionally label waiting, testing and confirmed merged PRs. Set
   `SHUNT_QUEUED_LABELS`, `SHUNT_TESTING_LABELS` or `SHUNT_MERGED_LABELS`
   to comma-separated names of existing repository labels.
+- Print the build revision with `shunt --version` before reading configuration.
+  Fork builds use the upstream version followed by a revision such as `-r1`.
+
+### Fixed
+
+- Recheck staged heads and required checks before releasing a PR. Recover
+  ordered bisection work across restarts and renew ownership during slow scans.
+- Keep confirmed merge labels pending until delivery. Reconcile label drift
+  on tracked PRs and cancel obsolete updates when a lease renewal fails.
+- Allow recovery after a cancelled health probe without extending the outage.
 
 ## [0.13.0] - 2026-08-12
 

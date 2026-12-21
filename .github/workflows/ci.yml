@@ -22,7 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(<REVISION)
-          make build VERSION="$version"
+          make lint test build VERSION="$version"
           test "$(./shunt --version)" = "shunt $version"
           make check-revision TAG="v$version"
           for invalid in "v${version%-r*}" "v$version-extra" "v${version%-r*}-r0"; do

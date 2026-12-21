@@ -120,7 +120,7 @@ while active count < bisection fan-out:
     cand = pending.pop_front()
     prs  = resolve(cand)                 # drop closed / no-longer-auto-merge
     staging_branch = fresh "mq/<base>/staging-*" ref
-    sha, conflictPR = BuildStaging(base, staging_branch, prs)
+    sha, conflictPR = BuildStaging(base, base_anchor, staging_branch, prs)
     if conflictPR and conflictPR is first:
         bounce(conflictPR); requeue(items after conflictPR); return
     if conflictPR:

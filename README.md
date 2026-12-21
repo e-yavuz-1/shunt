@@ -176,6 +176,14 @@ or infer a merge from a green check. A durable checkpoint retains the
 confirmed PR number and tested head until label delivery succeeds. A
 restart may repeat a read, but labels already present are not added again.
 
+While a PR is tracked, a later scan can restore a missing managed label.
+Shunt checks the current head again before applying a head-specific change.
+A write already accepted by the forge can still complete after cancellation.
+If updates keep failing, check the `label_update_failed` and
+`label_scan_failed` events, repository label names, exclusive scopes and
+issue write permissions. Fix persistent errors at the source. Repeated
+retries alone cannot resolve a missing label or a permission denial.
+
 If `SHUNT_WEBHOOK_URL` is set, shunt uses the same admin token it already needs
 for branch protection to create or update a repository webhook for each managed
 repo. It leaves unrelated hooks alone and only manages a hook whose URL matches
@@ -335,6 +343,24 @@ source-head status, auto-merge is cancelled, and the outcome comment includes th
 rejection reason and a staging run/commit link when one exists. PRs skipped before
 landing because their head changed, auto-merge was cancelled, or the forge did not
 complete its scheduled merge receive an error status and an explanatory outcome.
+
+## Revision builds
+
+`REVISION` records the next fork build without the leading `v`. For example,
+`0.13.0-r1` uses the 0.13.0 upstream baseline. Increment the revision for
+another release on that baseline. Start again at `r1` after updating the
+baseline and the changelog. Use exact tags because SemVer treats the
+revision suffix as a prerelease and sorts it lexically.
+
+Fork CI checks the binary, image and chart on pull requests and pushes to
+`develop`. Use `shunt --version` to inspect a binary without configuration
+or a forge connection. A plain local build reports `dev`.
+
+A release requires a separate tag push. Check the reviewed commit and CI
+results first. The fork release workflow accepts only the tag matching
+`v` followed by the contents of `REVISION`. The image and chart use the
+same version without the leading `v`. Replace the upstream image and chart
+paths below with the fork registry paths when installing a revision.
 
 ## Deploy
 

@@ -6,7 +6,17 @@ GOTOOLCHAIN := go1.26.12
 .PHONY: build test vet fmt lint docker helm-lint helm-package kustomize run tidy clean
 
 build: ## Build the static binary
-	CGO_ENABLED=0 GOTOOLCHAIN=$(GOTOOLCHAIN) go build -trimpath -o $(BINARY) ./cmd/shunt
+	CGO_ENABLED=0 GOTOOLCHAIN=$(GOTOOLCHAIN) go build -trimpath -ldflags="-X main.version=$${VERSION:-dev}" -o $(BINARY) ./cmd/shunt
+
+.PHONY: check-revision
+check-revision: ## Validate a fork release tag against the upstream baseline
+	@set -eu; \
+	version=$$(cat REVISION); \
+	printf '%s\n' "$$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]*$$'; \
+	base=$${version%-r*}; \
+	entry=$$(git grep -h -m1 -E '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' -- CHANGELOG.md); \
+	case "$$entry" in "## [$$base]"*) ;; *) echo "Revision does not match changelog"; exit 1 ;; esac; \
+	test "$$TAG" = "v$$version"
 
 test: ## Run unit tests
 	GOTOOLCHAIN=$(GOTOOLCHAIN) go test ./...
