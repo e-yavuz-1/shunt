@@ -122,8 +122,9 @@ type ScheduleAutomergeResult struct {
 
 // MergedRef represents a commit from a PR that needs to be included in the batch.
 type MergedRef struct {
-	PR  int
-	Ref string // e.g. refs/pull/12/head
+	PR          int
+	Ref         string // e.g. refs/pull/12/head
+	ExpectedSHA string // reject a ref that moved after admission
 }
 
 // New creates a merge queue engine.
@@ -399,7 +400,7 @@ type stagerAdapter struct {
 func (s *stagerAdapter) BuildStaging(ctx context.Context, base, baseAnchor, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
 	refs2 := make([]MergedRef, len(refs))
 	for i, r := range refs {
-		refs2[i] = MergedRef{PR: r.PR, Ref: r.Ref}
+		refs2[i] = MergedRef(r)
 	}
 	return s.st.BuildStaging(ctx, base, baseAnchor, stagingBranch, refs2)
 }
