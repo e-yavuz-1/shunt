@@ -22,6 +22,11 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+// QueueLabels lists the label names configured for each PR state.
+type QueueLabels struct {
+	Queued, Testing, Merged []string
+}
+
 type Config struct {
 	Owner         string
 	Repo          string
@@ -37,6 +42,7 @@ type Config struct {
 	BatchTarget   int
 	BisectFanout  int // max concurrent bisection staging runs (0 = 1)
 	QueueComments bool
+	QueueLabels   *QueueLabels // immutable, shared across queues
 	BotUser       string
 	// ConfigSource describes whether this queue's settings came from a repo-level
 	// .shunt.yml file ("repo") or from process-global defaults ("default").

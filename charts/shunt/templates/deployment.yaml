@@ -63,6 +63,12 @@ spec:
               value: {{ .Values.config.bisectFanout | quote }}
             - name: SHUNT_QUEUE_COMMENTS
               value: {{ .Values.config.queueComments | quote }}
+            - name: SHUNT_QUEUED_LABELS
+              value: {{ .Values.config.queuedLabels | quote }}
+            - name: SHUNT_TESTING_LABELS
+              value: {{ .Values.config.testingLabels | quote }}
+            - name: SHUNT_MERGED_LABELS
+              value: {{ .Values.config.mergedLabels | quote }}
             {{- if .Values.config.statePath }}
             - name: SHUNT_STATE_PATH
               value: {{ .Values.config.statePath | quote }}

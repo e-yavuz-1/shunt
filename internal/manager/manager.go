@@ -37,6 +37,7 @@ type Config struct {
 	BatchTarget   int
 	BisectFanout  int
 	QueueComments bool
+	QueueLabels   *engine.QueueLabels
 	WebhookURL    string
 	WebhookSecret string
 	InstanceURL   string
@@ -284,6 +285,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		BatchTarget:   settings.BatchTarget,
 		BisectFanout:  settings.BisectFanout,
 		QueueComments: m.cfg.QueueComments,
+		QueueLabels:   m.cfg.QueueLabels,
 		BotUser:       m.cfg.BotUser,
 		ConfigSource:  configSource,
 		Metrics:       m.cfg.Metrics,
