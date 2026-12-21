@@ -241,9 +241,15 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
 	e.transitions = nil
+	parent := ctx
+	renewer, renewable := e.cfg.Lease.(leaseRenewer)
 	if e.durableLease {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
+		budget := e.cfg.LeaseTTL / 2
+		if renewable {
+			budget = e.cfg.LeaseTTL / 4
+		}
+		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
 	if err := e.reconcileContextErr(ctx); err != nil {
@@ -259,6 +265,11 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if !held {
 		return nil
+	}
+	if renewable {
+		var stop func()
+		ctx, stop = e.keepLease(parent, renewer)
+		defer stop()
 	}
 	// Record reconcile duration only for the instance that holds the lease,
 	// to avoid standby instances skewing the histogram in HA deployments.
@@ -371,7 +382,10 @@ func (e *Engine) resetVolatileQueueState() {
 	e.baseGen = 0
 	e.stagingSeq = 0
 	e.runID = ""
-	e.lineage = nil
+	e.lineage = map[int]string{}
+	e.lineageRunID = map[int]string{}
+	e.trees = map[string]*bisectionTree{}
+	e.rootAnchor = map[string]string{}
 	e.queueComments = map[int]string{}
 	e.terminalQueueComments = map[int]string{}
 	e.requeueStates = map[int]string{}
@@ -562,7 +576,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -852,7 +866,6 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				// The old ref may be protected. Keep the attempt live until its
 				// replacement exists, and keep the same logical run and path.
 				branch := e.stagingBranchFor(a.runID, a.lineagePath)
-				branch += "-retry" + strconv.Itoa(e.stagingSeq)
 				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)
 				if err != nil && conflictPR == 0 {
 					return false, err
@@ -984,7 +997,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 		if err != nil {
 			return false, err
 		}
-		if current.State != "open" || current.Merged {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Merged {
 			e.discardIneligibleActive(ctx, a, staged.Number, "closed")
 			return true, nil
 		}
@@ -1033,7 +1046,7 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 		if err != nil {
 			return false, err
 		}
-		if current.State == "open" && !current.Merged && current.Head.Sha != staged.Head.Sha {
+		if current.State == "open" && !current.Merged && (current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha) {
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
@@ -1072,7 +1085,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			merged++
 			continue
 		}
-		if current.State != "open" {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
 			e.requeueActiveRemainder("requeued after an earlier PR left the batch", a.prs[1:])
 			e.markBatchSuperseded(a, "a PR left the batch before landing")
@@ -1146,7 +1159,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			if current.Merged {
 				continue
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				continue
 			}
 			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -1260,7 +1273,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if current.Merged {
 			continue
 		}
-		if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 			continue
 		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -1333,7 +1346,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				merged++
 				break
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				// PR left the mergeable state while we waited; the
 				// next tick's preflight will requeue it.
 				return false, merged, nil
@@ -1385,7 +1398,7 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 }
 
 func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) error {
-	if pr.State != "open" || pr.Merged {
+	if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 		return nil
 	}
 	result, err := e.fc.ScheduleAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number, e.cfg.MergeStyle, pr.Head.Sha)
@@ -1500,7 +1513,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequ
 func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest, reason string, hasRemainder bool, debugURL string, willRetry bool) {
 	num := staged.Number
 	e.logger.Info("PR skipped before merge", "pr", num, "reason", reason, "hasRemainder", hasRemainder)
-	if current.State == "open" && !current.Merged {
+	if current.State == "open" && !current.Merged && current.Base.Ref == e.cfg.Base {
 		sha := current.Head.Sha
 		if sha == "" {
 			sha = staged.Head.Sha
@@ -1643,12 +1656,11 @@ func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tre
 
 func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status string) (bool, error) {
 	nums := numbersOf(a.prs)
-	e.cleanupBatch(ctx, a)
-
 	if len(nums) == 1 {
 		if e.holdTreeLeaf(ctx, a, status) {
 			return true, nil
 		}
+		e.cleanupBatch(ctx, a)
 		bounced := e.bounceFrom(ctx, a.runID, a.stagingBranch, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
 		return bounced, nil
 	}
@@ -1661,6 +1673,7 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 			gateSHAs: map[string]string{a.exactKey: a.stagingSHA},
 		}
 	}
+	e.cleanupBatch(ctx, a)
 	e.markBisectOrigins(first[0], second[0])
 	e.markLineage(a.runID, a.lineagePath, first, second)
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
@@ -1795,7 +1808,7 @@ func (e *Engine) unresolvedEarlier(runID string, beforePR int) []forge.PullReque
 
 func (e *Engine) stagingBranchFor(runID, path string) string {
 	e.stagingSeq++
-	return fmt.Sprintf("%s-%s-%s", e.cfg.StagingBranch, runID, path)
+	return fmt.Sprintf("%s-%s-%d-%s", e.cfg.StagingBranch, runID, e.stagingSeq, path)
 }
 
 // Keep pending work and its lineage intact until staging has a decision.
@@ -2079,7 +2092,7 @@ func (e *Engine) invalidateRootsOnCandidateChange(ctx context.Context) (bool, er
 			if err != nil {
 				return false, err
 			}
-			if cur.State != "open" || cur.Merged || cur.Head.Sha != sha {
+			if cur.State != "open" || cur.Merged || cur.Base.Ref != e.cfg.Base || cur.Head.Sha != sha {
 				if changed == 0 || num < changed {
 					changed = num
 				}
@@ -2297,6 +2310,9 @@ func (e *Engine) removeActive(a *activeBatch) {
 // cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.removeActive(a)
+	if e.trees[a.runID] == nil {
+		delete(e.rootAnchor, a.runID)
+	}
 	e.deleteStagingBranch(ctx, a.stagingBranch)
 }
 

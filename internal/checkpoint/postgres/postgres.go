@@ -127,6 +127,15 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 // nil when another holder has an unexpired lease. A holder can renew its own
 // lease, and a different holder can take over after expiry.
 func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error) {
+	return p.lease(ctx, key, holderID, ttl, false)
+}
+
+// RenewLease extends only a live lease belonging to this worker.
+func (p *Store) RenewLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error) {
+	return p.lease(ctx, key, holderID, ttl, true)
+}
+
+func (p *Store) lease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration, renew bool) (bool, error) {
 	if err := p.ready(); err != nil {
 		return false, err
 	}
@@ -140,8 +149,7 @@ func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holde
 		return false, errors.New("state: queue lease TTL must be at least one microsecond")
 	}
 
-	var expiresAt time.Time
-	err := p.db.QueryRowContext(ctx, fmt.Sprintf(`
+	query := fmt.Sprintf(`
 INSERT INTO %s (owner, repo, base, holder_id, expires_at)
 VALUES ($1, $2, $3, $4, now() + $5 * interval '1 microsecond')
 ON CONFLICT (owner, repo, base) DO UPDATE SET
@@ -150,7 +158,14 @@ ON CONFLICT (owner, repo, base) DO UPDATE SET
 WHERE %s.holder_id = EXCLUDED.holder_id
    OR %s.expires_at <= now()
 RETURNING expires_at
-`, p.leaseTbl, p.leaseTbl, p.leaseTbl), key.Owner, key.Repo, key.Base, holderID, ttl.Microseconds()).Scan(&expiresAt)
+`, p.leaseTbl, p.leaseTbl, p.leaseTbl)
+	if renew {
+		query = fmt.Sprintf(`UPDATE %s SET expires_at = clock_timestamp() + $5 * interval '1 microsecond'
+WHERE owner = $1 AND repo = $2 AND base = $3 AND holder_id = $4 AND expires_at > clock_timestamp()
+RETURNING expires_at`, p.leaseTbl)
+	}
+	var expiresAt time.Time
+	err := p.db.QueryRowContext(ctx, query, key.Owner, key.Repo, key.Base, holderID, ttl.Microseconds()).Scan(&expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

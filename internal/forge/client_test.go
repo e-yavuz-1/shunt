@@ -13,6 +13,28 @@ import (
 	"time"
 )
 
+func TestTopicDiscoveryPagesPastArchivedRepos(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		var resp repoSearchResp
+		switch page {
+		case "", "1":
+			resp.Data = make([]repoSearchItem, 50)
+			for i := range resp.Data {
+				resp.Data[i].Archived = true
+			}
+		case "2":
+			resp.Data = []repoSearchItem{{Name: "last"}}
+		}
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+	repos, err := New(srv.URL, "token").SearchReposByTopic(t.Context(), "queue")
+	if err != nil || len(repos) != 1 || repos[0].Name != "last" {
+		t.Fatalf("repos %v, error %v", repos, err)
+	}
+}
+
 func TestScheduleAutomergeSendsQueuedMergeRequest(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -963,5 +985,23 @@ func TestRunStatusWalksAllRunsWhenTheForgeIgnoresTheFilter(t *testing.T) {
 	}
 	if status != "success" || len(pages) != 2 {
 		t.Fatalf("RunStatus = %q after requests %v, want success after the filtered try and one page", status, pages)
+	}
+}
+
+func TestGateNeedsAnActualSuccess(t *testing.T) {
+	run := workflowRun{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Status: "skipped"}
+	if got := aggregateMatchingRuns([]workflowRun{run}, "sha", "stage"); got == "success" {
+		t.Error("skipped workflow released staging")
+	}
+	tasks := []workflowTask{{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: "skipped"}}
+	c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: tasks})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got == "success" {
+		t.Errorf("skipped task: %q, %v", got, err)
+	}
+	tasks[0].Status = "success"
+	tasks = append(tasks, workflowTask{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "lint", RunNumber: 1, Status: "failure"})
+	c = newRunStatusTestClient(t, tasksResponse{WorkflowRuns: tasks})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
+		t.Errorf("failed sibling workflow: %q, %v", got, err)
 	}
 }

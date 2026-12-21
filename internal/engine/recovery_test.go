@@ -129,3 +129,18 @@ func TestRequiredCheckNeedsExplicitSuccess(t *testing.T) {
 		t.Fatal("empty check state allowed staging")
 	}
 }
+
+func TestEmptyCheckpointAfterLeaseTakeover(t *testing.T) {
+	e, m := readyPrefix()
+	e.cfg.Checkpoint = &memoryCheckpointStore{}
+	e.cfg.Lease = &testQueueLease{held: []bool{true}}
+	e.durableLease = true
+	e.lineageRunID[1] = "run"
+	m.runStatus = "running"
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.trees) != 0 || len(e.lineageRunID) != 0 || e.rootAnchor["run"] != "" || len(m.merged) > 0 {
+		t.Fatalf("stale state after takeover: roots %v, merged %v", e.rootAnchor, m.merged)
+	}
+}

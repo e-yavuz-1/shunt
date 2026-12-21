@@ -191,3 +191,14 @@ func TestBisectionPollChecksHeadsBeforeAndAfterGate(t *testing.T) {
 		t.Fatal("missed a push during the gate read")
 	}
 }
+
+func TestRestagingSameNodeUsesFreshRef(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	first := e.stagingBranchFor("run", "r1")
+	restarted := New(e.cfg, m, m)
+	restarted.stagingSeq = e.snapshot().StagingSequence
+	if got := restarted.stagingBranchFor("run", "r1"); got == first {
+		t.Fatalf("reused staging branch %q", got)
+	}
+}

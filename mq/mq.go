@@ -14,13 +14,14 @@ package mq
 
 import (
 	"context"
-	"github.com/rbtr/shunt/mq/checkpoint"
+	"crypto/rand"
 	"log/slog"
 	"time"
 
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/mq/checkpoint"
 )
 
 // Config holds the configuration for a single merge queue instance.
@@ -156,6 +157,7 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		BotUser:       cfg.BotUser,
 		Logger:        mqLogger(cfg),
 		Checkpoint:    cfg.Checkpoint,
+		LeaseTTL:      cfg.LeaseTTL,
 	}
 
 	// Apply defaults
@@ -168,8 +170,9 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 	if eCfg.StagingBranch == "" {
 		eCfg.StagingBranch = "mq/" + eCfg.Base + "/staging"
 	}
-	if eCfg.LeaseTTL == 0 {
-		eCfg.LeaseTTL = 45 * time.Second
+	if lease, ok := cfg.Checkpoint.(engine.QueueLease); ok {
+		eCfg.Lease = lease
+		eCfg.LeaseHolderID = rand.Text()
 	}
 	if eCfg.BisectFanout == 0 {
 		eCfg.BisectFanout = 1

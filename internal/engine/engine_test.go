@@ -1935,6 +1935,24 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	}
 }
 
+func TestCompletedRootReleasesAnchor(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage"}, m, m)
+	drive(e, 4)
+	if !m.prs[1].Merged || len(e.rootAnchor) != 0 {
+		t.Fatalf("merged %v, anchors %v", m.merged, e.rootAnchor)
+	}
+}
+
+func TestFailedLeafCleanedOnce(t *testing.T) {
+	m := newMock(1, 1, 2)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage"}, m, m)
+	drive(e, 4)
+	if got := strings.Count(fmt.Sprint(m.calls), "delete:"+m.stagingBranches[1]); got != 1 {
+		t.Fatalf("failed leaf cleanup count = %d", got)
+	}
+}
+
 func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	m := newMock(-1, 1)
 	m.protection = forge.BranchProtection{RuleName: "mq/main/staging*"}
@@ -3849,7 +3867,11 @@ func TestStagingBranchNamesEncodeBisectionLineage(t *testing.T) {
 		if cut < 0 {
 			t.Fatalf("branch %q has no lineage path segment", branch)
 		}
-		run, path := rest[:cut], rest[cut+1:]
+		attempt := strings.LastIndex(rest[:cut], "-")
+		if attempt < 0 {
+			t.Fatalf("branch %q has no attempt number", branch)
+		}
+		run, path := rest[:attempt], rest[cut+1:]
 		runs[run] = true
 		if !strings.HasPrefix(path, "r") {
 			t.Fatalf("branch %q path %q does not start at a root", branch, path)
@@ -4145,5 +4167,50 @@ func TestLandSkipsPRThatBecameBlockedAndLandsRemainder(t *testing.T) {
 	drive(e, 5)
 	if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
 		t.Fatalf("staged after extra ticks = %s, want no new batch containing blocked PR 1", got)
+	}
+}
+
+type renewableLease struct {
+	*mock
+	renewed chan struct{}
+	keep    bool
+}
+
+func (l *renewableLease) AcquireLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (l *renewableLease) RenewLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	if l.keep {
+		select {
+		case l.renewed <- struct{}{}:
+		default:
+		}
+	}
+	return l.keep, nil
+}
+
+func (l *renewableLease) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-l.renewed:
+		return l.mock.ListOpenPRs(ctx, owner, repo, base)
+	}
+}
+
+func TestSlowScanRenewsLease(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		l := &renewableLease{mock: newMock(-1, 1), renewed: make(chan struct{}, 1), keep: keep}
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", Lease: l, LeaseHolderID: "one", LeaseTTL: 150 * time.Millisecond}, l, l)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		err := e.Reconcile(ctx)
+		cancel()
+		if keep && (err != nil || len(l.staged) != 1) {
+			t.Errorf("scan stopped despite renewal: %v", err)
+		}
+		if !keep && (err == nil || len(l.staged) != 0 || e.leaseHeld) {
+			t.Errorf("lost lease: held %v, staged %v, error %v", e.leaseHeld, l.staged, err)
+		}
 	}
 }
