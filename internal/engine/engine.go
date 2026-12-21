@@ -565,7 +565,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -754,7 +754,7 @@ func (e *Engine) stagingInputs(runID, anchor string, prs []forge.PullRequest) ([
 	}
 	refs := make([]gitops.MergedRef, len(stagedPRs))
 	for i, p := range stagedPRs {
-		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+		refs[i] = gitops.MergedRef{PR: p.Number, ExpectedSHA: p.Head.Sha, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
 	}
 	return refs, e.exactKey(anchor, stagedPRs), speculative
 }
@@ -987,7 +987,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 		if err != nil {
 			return false, err
 		}
-		if current.State != "open" || current.Merged {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Merged {
 			e.discardIneligibleActive(ctx, a, staged.Number, "closed")
 			return true, nil
 		}
@@ -1036,7 +1036,7 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 		if err != nil {
 			return false, err
 		}
-		if current.State == "open" && !current.Merged && current.Head.Sha != staged.Head.Sha {
+		if current.State == "open" && !current.Merged && (current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha) {
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
@@ -1075,7 +1075,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			merged++
 			continue
 		}
-		if current.State != "open" {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
 			e.requeueActiveRemainder("requeued after an earlier PR left the batch", a.prs[1:])
 			e.markBatchSuperseded(a, "a PR left the batch before landing")
@@ -1149,7 +1149,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			if current.Merged {
 				continue
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				continue
 			}
 			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -1263,7 +1263,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if current.Merged {
 			continue
 		}
-		if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 			continue
 		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -1336,7 +1336,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				merged++
 				break
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				// PR left the mergeable state while we waited; the
 				// next tick's preflight will requeue it.
 				return false, merged, nil
@@ -1388,7 +1388,7 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 }
 
 func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) error {
-	if pr.State != "open" || pr.Merged {
+	if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 		return nil
 	}
 	result, err := e.fc.ScheduleAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number, e.cfg.MergeStyle, pr.Head.Sha)
@@ -1503,7 +1503,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequ
 func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest, reason string, hasRemainder bool, debugURL string, willRetry bool) {
 	num := staged.Number
 	e.logger.Info("PR skipped before merge", "pr", num, "reason", reason, "hasRemainder", hasRemainder)
-	if current.State == "open" && !current.Merged {
+	if current.State == "open" && !current.Merged && current.Base.Ref == e.cfg.Base {
 		sha := current.Head.Sha
 		if sha == "" {
 			sha = staged.Head.Sha
@@ -2082,7 +2082,7 @@ func (e *Engine) invalidateRootsOnCandidateChange(ctx context.Context) (bool, er
 			if err != nil {
 				return false, err
 			}
-			if cur.State != "open" || cur.Merged || cur.Head.Sha != sha {
+			if cur.State != "open" || cur.Merged || cur.Base.Ref != e.cfg.Base || cur.Head.Sha != sha {
 				if changed == 0 || num < changed {
 					changed = num
 				}
