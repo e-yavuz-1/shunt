@@ -438,6 +438,9 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	}
 	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
 	var ready []forge.PullRequest
+	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
+		e.labels.unscheduled = make(map[int]string)
+	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for _, p := range prs {
 		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base {
@@ -450,6 +453,9 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 			return nil, err
 		}
 		if !state.Scheduled {
+			if e.labels != nil && e.labels.unscheduled != nil {
+				e.labels.unscheduled[p.Number] = p.Head.Sha
+			}
 			logger.Debug("PR not eligible for merge queue", "event", "pr_skipped", "pr", p.Number, "head_sha", p.Head.Sha, "reason", "not scheduled")
 			e.observeQueueExit(p.Number, "ineligible")
 			continue

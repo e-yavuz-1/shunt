@@ -163,12 +163,15 @@ an exclusive label. It never creates or deletes repository labels.
 Updates run in the background and may skip short-lived states. They share
 the forge API rate limit with queue operations. Under sustained load, the
 first label request gets a turn after four queue requests, then one per
-eight queue requests. Labels can use spare capacity sooner. Shunt retries
-failed updates on later reconciles, reuses the label catalog for up to 30
-seconds and schedules waiting PR scans at most once every 30 seconds.
-A failed scan is retried on the next reconcile. Known queue transitions
-do not wait for a scan interval. Leave all three lists empty to disable
-this work.
+nine queue requests. Labels can use spare capacity sooner. When both
+kinds of update are waiting, the worker handles three short-lived updates
+per confirmed merge. It reuses the label catalog for up to 30 seconds
+and schedules waiting PR scans at most once every 30 seconds.
+
+The next reconcile retries failed scans and tracked updates. For PRs
+found only by discovery, Shunt checks eligibility again on the next scan
+before retrying a waiting label. Changes to tracked PRs take precedence
+over older scan results. Leave all three lists empty to disable this work.
 
 With only merged labels enabled, a durable checkpoint can resume a released
 PR after restart and confirm its merge. Shunt does not backfill closed PRs

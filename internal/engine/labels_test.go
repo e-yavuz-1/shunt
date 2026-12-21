@@ -40,6 +40,175 @@ func (m *labelMock) expect(t *testing.T, want string) {
 	}
 }
 
+func waitForScan(t *testing.T, q *labelQueue) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		q.mu.Lock()
+		running := q.running
+		q.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("label scan did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestShortLivedLabelsGetTimeBeforeMergeBacklog(t *testing.T) {
+	m := &labelMock{newMock(-1), make(chan string, 40)}
+	e := New(Config{QueueLabels: &QueueLabels{Testing: []string{"testing"}, Merged: []string{"done"}}}, m, m)
+	defer e.StopLabels()
+	q := e.labels
+	q.running = true // collect a complete batch before starting the worker
+	for i := 1; i <= 32; i++ {
+		q.landed[i] = "merged"
+	}
+	for i := 33; i <= 40; i++ {
+		pr := forge.PullRequest{Number: i}
+		pr.Head.Sha = "testing"
+		e.active = append(e.active, &activeBatch{prs: []forge.PullRequest{pr}})
+	}
+	e.syncLabels()
+	q.run(e.cfg, e.logger, false, nil)
+	if len(m.updates) != 40 || len(q.landed) != 0 {
+		t.Fatal("worker did not finish both kinds of update")
+	}
+	for range 2 {
+		var testingCount int
+		for range 4 {
+			var n int
+			fmt.Sscan(<-m.updates, &n)
+			if n > 32 {
+				testingCount++
+			}
+		}
+		if testingCount != 3 {
+			t.Fatalf("first four updates included %d testing labels, want 3", testingCount)
+		}
+	}
+}
+
+func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
+	var timelines atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
+		case "/api/v1/repos/o/r/branch_protections":
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/issues/1/timeline":
+			timelines.Add(1)
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	e := New(cfg, forge.New(server.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	q := e.labels
+	waitForScan(t, q)
+	if got := timelines.Load(); got != 1 {
+		t.Errorf("read the same timeline %d times in one reconcile", got)
+	}
+	q.run(cfg, e.logger, true, nil)
+	if got := timelines.Load(); got != 2 {
+		t.Errorf("independent scan: got %d timeline reads in total, want 2", got)
+	}
+	q.run(cfg, e.logger, true, map[int]string{1: "old"})
+	if got := timelines.Load(); got != 3 {
+		t.Errorf("changed head reused an old decision: got %d timeline reads", got)
+	}
+}
+
+func TestFailedWaitingLabelRechecksSchedule(t *testing.T) {
+	var writes, timelines atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
+		case "/api/v1/repos/o/r/issues/1/timeline":
+			timelines.Add(1)
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/labels":
+			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
+		case "/api/v1/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}`)
+		case "/api/v1/repos/o/r/issues/1/labels":
+			writes.Add(1)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	e := New(cfg, forge.New(server.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	q := e.labels
+	// Discovery found a scheduled PR, but the write failed and the user
+	// withdrew the request without changing the head.
+	q.waiting[1] = true
+	q.failed[1] = labelTarget{sha: "a", names: cfg.QueueLabels.Queued}
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	q.nextScan = now.Add(30 * time.Second)
+	e.syncLabels()
+	waitForScan(t, q)
+	now = q.nextScan
+	e.syncLabels()
+	waitForScan(t, q)
+	if timelines.Load() != 1 || writes.Load() != 0 || q.waiting[1] {
+		t.Fatalf("timeline reads %d, writes %d, waiting %v", timelines.Load(), writes.Load(), q.waiting[1])
+	}
+}
+
+func TestMergeDuringLabelScanInvalidatesOpenPR(t *testing.T) {
+	ready := make(chan *Engine, 1)
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}},
+				{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":"b"},"labels":[{"id":1,"name":"waiting"}]}]`)
+		case "/api/v1/repos/o/r/issues/1/timeline":
+			// PR 2 lands after the open list is read but before its turn.
+			e := <-ready
+			e.labels.mu.Lock()
+			e.labels.landed[2] = "b"
+			e.labels.mu.Unlock()
+			e.syncLabels()
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/labels":
+			fmt.Fprint(w, `[{"id":2,"name":"done"}]`)
+		case "/api/v1/repos/o/r/pulls/2":
+			reads.Add(1)
+			fmt.Fprint(w, `{"merged":true,"state":"closed","base":{"ref":"main"},"head":{"sha":"b"},"labels":[{"id":2,"name":"done"}]}`)
+		case "/api/v1/repos/o/r/issues/2/timeline":
+			t.Error("read a timeline after confirming the merge")
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Merged: []string{"done"}}}
+	e := New(cfg, forge.New(server.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	ready <- e
+	e.syncLabels()
+	waitForScan(t, e.labels)
+	if reads.Load() != 1 || len(e.labels.landed) != 0 {
+		t.Fatalf("merge reads %d, pending %v", reads.Load(), e.labels.landed)
+	}
+}
+
 func TestQueueLabelLifecycle(t *testing.T) {
 	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
 	cfg := Config{
@@ -269,7 +438,7 @@ func TestScanRepairsTrackedLabelsOnlyOnCurrentHead(t *testing.T) {
 	for i, sha := range []string{"a", "old", "b"} {
 		q.previous[i+1] = labelTarget{sha: sha, names: cfg.QueueLabels.Testing}
 	}
-	q.run(cfg, slog.Default(), true)
+	q.run(cfg, slog.Default(), true, nil)
 	if got := writes.Load(); got != 1 {
 		t.Fatalf("got %d repair writes, want 1", got)
 	}
@@ -301,19 +470,7 @@ func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 			now = now.Add(30 * time.Second)
 		}
 		e.syncLabels()
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			q.mu.Lock()
-			running := q.running
-			q.mu.Unlock()
-			if !running {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("label scan did not finish")
-			}
-			time.Sleep(time.Millisecond)
-		}
+		waitForScan(t, q)
 		if got := scans.Load(); got != want {
 			t.Fatalf("reconcile %d: got %d scans, want %d", i, got, want)
 		}
@@ -360,7 +517,7 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	c := forge.New(server.URL, "")
 	q := newLabelQueue(cfg.QueueLabels, c)
 	defer q.stop()
-	q.run(cfg, slog.Default(), true)
+	q.run(cfg, slog.Default(), true, nil)
 	if !applied.Load() {
 		t.Fatal("missing waiting label on last page")
 	}

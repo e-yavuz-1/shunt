@@ -31,12 +31,17 @@ type labelQueue struct {
 	previous map[int]labelTarget
 	landed   map[int]string // confirmed heads awaiting label delivery, protected by mu
 
-	mu       sync.Mutex
-	pending  map[int]labelTarget
-	failed   map[int]labelTarget
-	running  bool
-	nextScan time.Time
-	waiting  map[int]bool
+	// Owned by the reconcile loop and handed off to at most one scan.
+	unscheduled map[int]string
+
+	mu        sync.Mutex
+	pending   map[int]labelTarget
+	confirmed map[int]labelTarget
+	failed    map[int]labelTarget
+	running   bool
+	nextScan  time.Time
+	waiting   map[int]bool
+	changed   map[int]bool // PRs superseded during the current discovery scan
 
 	// One worker serves this queue. Only transient updates can be superseded.
 	activePR int
@@ -56,9 +61,15 @@ func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	return &labelQueue{
-		client: client, managed: slices.Concat(labels.Queued, labels.Testing, labels.Merged),
-		ctx: ctx, stop: stop, landed: make(map[int]string),
-		pending: make(map[int]labelTarget), failed: make(map[int]labelTarget), waiting: make(map[int]bool),
+		client:    client,
+		managed:   slices.Concat(labels.Queued, labels.Testing, labels.Merged),
+		ctx:       ctx,
+		stop:      stop,
+		landed:    make(map[int]string),
+		confirmed: make(map[int]labelTarget),
+		pending:   make(map[int]labelTarget),
+		failed:    make(map[int]labelTarget),
+		waiting:   make(map[int]bool),
 	}
 }
 
@@ -71,6 +82,9 @@ func (e *Engine) StopLabels() {
 
 // supersede drops outstanding work for a PR. The caller holds q.mu.
 func (q *labelQueue) supersede(n int) {
+	if q.changed != nil {
+		q.changed[n] = true
+	}
 	delete(q.pending, n)
 	delete(q.failed, n)
 	if q.activePR == n && q.cancel != nil {
@@ -107,7 +121,11 @@ func (e *Engine) syncLabels() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for n, target := range q.failed {
-		q.pending[n] = target
+		// Discovery owns waiting PRs. A retry must recheck scheduling
+		// because a withdrawal does not change the head SHA.
+		if !q.waiting[n] {
+			q.pending[n] = target
+		}
 		delete(q.failed, n)
 	}
 	for n := range q.previous {
@@ -130,32 +148,35 @@ func (e *Engine) syncLabels() {
 	for n, sha := range q.landed {
 		delete(q.waiting, n)
 		q.supersede(n)
-		q.pending[n] = labelTarget{sha: sha, merged: true, names: labels.Merged}
+		q.confirmed[n] = labelTarget{sha: sha, merged: true, names: labels.Merged}
 	}
 	// Coalesce bursts of reconciles without delaying known PR transitions.
 	now := e.now()
 	busy := len(q.waiting) > 0 || len(next) > 0
 	scan := len(labels.Queued)+len(labels.Testing) > 0 && (q.nextScan.IsZero() || busy && !now.Before(q.nextScan))
-	if !q.running && (len(q.pending) > 0 || scan) {
+	if !q.running && (len(q.pending)+len(q.confirmed) > 0 || scan) {
 		if scan {
 			q.nextScan = now.Add(30 * time.Second)
 		}
 		q.running = true
-		go q.run(e.cfg, e.logger, scan)
+		go q.run(e.cfg, e.logger, scan, q.unscheduled)
 	}
+	q.unscheduled = nil
 }
 
 // Coalesce updates per PR. Never hold the lock during a forge request.
-// Retry failures on the next reconcile, unless a newer state superseded them.
-func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
+// Retry tracked failures on reconcile and discovered ones on the next scan.
+func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, unscheduled map[int]string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer func() { q.running = false }()
 	q.drain(cfg, logger)
 	if c, ok := q.client.(*forge.Client); scan && ok && q.ctx.Err() == nil {
+		q.changed = make(map[int]bool)
 		q.mu.Unlock()
-		err := q.discover(c, cfg, logger)
+		err := q.discover(c, cfg, logger, unscheduled)
 		q.mu.Lock()
+		q.changed = nil
 		if err != nil {
 			q.nextScan = time.Time{}
 			if q.ctx.Err() == nil {
@@ -168,9 +189,18 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
 
 // The single worker holds q.mu except during forge requests.
 func (q *labelQueue) drain(cfg Config, logger *slog.Logger) {
-	for len(q.pending) > 0 && q.ctx.Err() == nil {
-		for n, target := range q.pending {
-			delete(q.pending, n)
+	// Give confirmed merges every fourth turn while both classes have work.
+	transient := 0
+	for len(q.pending)+len(q.confirmed) > 0 && q.ctx.Err() == nil {
+		work := q.pending
+		if len(q.pending) == 0 || len(q.confirmed) > 0 && transient >= 3 {
+			work = q.confirmed
+			transient = 0
+		} else {
+			transient++
+		}
+		for n, target := range work {
+			delete(work, n)
 			ctx := q.ctx
 			if !target.merged {
 				q.activePR = n
@@ -190,9 +220,12 @@ func (q *labelQueue) drain(cfg Config, logger *slog.Logger) {
 					break
 				}
 			}
-			if target.merged && err == nil && q.landed[n] == target.sha {
-				delete(q.landed, n)
-				delete(q.pending, n)
+			if target.merged && q.landed[n] == target.sha {
+				// A concurrent reconcile may have queued the same head again.
+				delete(q.confirmed, n)
+				if err == nil {
+					delete(q.landed, n)
+				}
 			}
 			if _, newer := q.pending[n]; !newer && err != nil {
 				q.failed[n] = target
@@ -204,7 +237,7 @@ func (q *labelQueue) drain(cfg Config, logger *slog.Logger) {
 
 // A busy queue may not run admission again until the active batch finishes.
 // Check the other open PRs against the same policy without changing admission.
-func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger) error {
+func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, unscheduled map[int]string) error {
 	prs, err := c.OpenLabelPRs(q.ctx, cfg.Owner, cfg.Repo)
 	if err != nil {
 		return err
@@ -221,6 +254,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger) 
 		q.mu.Lock()
 		target, tracked := q.previous[n]
 		_, pending := q.pending[n]
+		_, landed := q.landed[n]
+		pending = pending || landed || q.changed[n]
 		// Reuse the list response to detect drift. SyncPRLabels reads the
 		// current head and labels again before making any change.
 		if tracked && !pending && !target.landing && (target.sha == "" || target.sha == pr.Head.Sha) &&
@@ -234,7 +269,10 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger) 
 			continue
 		}
 		var want []string
-		if len(cfg.QueueLabels.Queued) > 0 {
+		// Never use a negative admission result to remove a label. A new
+		// head or an existing managed label needs fresh evidence.
+		skipped := pr.Head.Sha != "" && unscheduled[n] == pr.Head.Sha && !pr.NeedsLabels(q.managed, nil)
+		if len(cfg.QueueLabels.Queued) > 0 && !skipped {
 			state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, n)
 			if err != nil {
 				scanErr = err
@@ -261,7 +299,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger) 
 		q.mu.Lock()
 		_, tracked = q.previous[n]
 		_, pending = q.pending[n]
-		if !tracked && !pending {
+		_, landed = q.landed[n]
+		if !tracked && !pending && !landed && !q.changed[n] {
 			if len(want) > 0 {
 				q.waiting[n] = true
 			} else {
