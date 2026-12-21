@@ -9,11 +9,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 19
-    strategy:
-      fail-fast: false
-      matrix:
-        labels: ["off", "on"]
+    timeout-minutes: 10
     env:
       GOMAXPROCS: "2"
     steps:
@@ -22,10 +18,11 @@ jobs:
         with:
           go-version: "1.26.12"
           cache: false
-      - name: Compile once
-        run: go test -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
-      - name: Run at the default request rate
-        env:
-          LOAD_PROFILE: stock
-          LOAD_LABELS: ${{ matrix.labels }}
-        run: "$RUNNER_TEMP/queue.test -test.run '^TestQueueLoad$' -test.timeout 16m"
+      - name: Exercise concurrent queue and label updates
+        run: |
+          go test -race -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
+          for mode in off on; do
+            for profile in normal dense slow fault outage throttled steady; do
+              LOAD_PROFILE=$profile LOAD_LABELS=$mode "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 90s
+            done
+          done

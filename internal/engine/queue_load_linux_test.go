@@ -121,6 +121,12 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "issues/") && parts[2] == "labels":
 		p := &f.prs[n-1]
 		f.writes++
+		if f.profile == "throttled" && f.failures == 0 && r.Method == "POST" {
+			f.failures++
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 		if f.profile == "outage" && f.failures == 0 && r.Method == "POST" {
 			f.failures++
 			w.WriteHeader(503)
@@ -265,6 +271,9 @@ func TestQueueLoad(t *testing.T) {
 		if profile == "outage" {
 			time.Sleep(250 * time.Millisecond)
 		}
+		if profile == "throttled" {
+			time.Sleep(time.Second)
+		}
 		if profile == "restart" {
 			beforeRestart = failed
 			e.StopLabels()
@@ -299,6 +308,9 @@ func TestQueueLoad(t *testing.T) {
 	fmt.Printf("SAMPLE %s %t %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
 		profile, on, core.Microseconds(), elapsed.Microseconds(), (u.Utime.Nano()+u.Stime.Nano())/1000, u.Maxrss, f.count, f.writes,
 		f.stage[0], f.stage[len(f.stage)-1], f.first.Sub(f.start).Microseconds(), f.last.Sub(f.start).Microseconds(), f.failures, retries, wrong, f.merged)
+	if on && (profile == "throttled" || profile == "outage") && f.failures != 1 {
+		t.Fatal("did not exercise transient failure")
+	}
 	if profile == "restart" {
 		if wrong != beforeRestart {
 			t.Fatalf("pending before restart %d, missing after restart %d", beforeRestart, wrong)
