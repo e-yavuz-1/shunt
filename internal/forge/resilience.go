@@ -35,53 +35,54 @@ type tokenBucket struct {
 	last   time.Time
 
 	labelWaiters int
-	foreground   int
+	queueWaiters int
+	untilLabel   int
 }
 
 func newTokenBucket(rate float64, burst int) *tokenBucket {
 	return &tokenBucket{
-		rate:   rate,
-		burst:  float64(burst),
-		tokens: float64(burst),
-		last:   time.Now(),
+		rate:       rate,
+		burst:      float64(burst),
+		tokens:     float64(burst),
+		last:       time.Now(),
+		untilLabel: 4, // Give the first label an early turn.
 	}
 }
 
 func (b *tokenBucket) wait(ctx context.Context, background bool) error {
-	// Reserve the last token for queue traffic, but give waiting labels
-	// a turn after four foreground requests share the same budget.
-	const maxForeground = 4
+	// Count both kinds of waiter so even a single-token bucket can
+	// favor the queue without blocking labels when the queue is idle.
+	b.mu.Lock()
+	waiters := &b.queueWaiters
 	if background {
-		b.mu.Lock()
-		b.labelWaiters++
-		b.mu.Unlock()
-		defer func() {
-			b.mu.Lock()
-			b.labelWaiters--
-			b.mu.Unlock()
-		}()
+		waiters = &b.labelWaiters
 	}
+	*waiters++
+	defer func() {
+		*waiters--
+		b.mu.Unlock()
+	}()
 	for {
-		b.mu.Lock()
 		now := time.Now()
 		b.tokens = min(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
 		b.last = now
-		labelTurn := b.labelWaiters > 0 && b.foreground >= maxForeground
+		labelTurn := b.labelWaiters > 0 && b.untilLabel == 0
 		threshold := 1.0
-		if background && !labelTurn && b.burst > 1 || !background && labelTurn {
+		reserveForQueue := !labelTurn && (b.burst > 1 || b.queueWaiters > 0)
+		if background && reserveForQueue || !background && labelTurn {
 			threshold = 2
 		}
 		if b.tokens >= threshold {
 			b.tokens--
 			if background {
-				b.foreground = 0
-			} else if b.foreground < maxForeground {
-				b.foreground++
+				b.untilLabel = 8
+			} else if b.untilLabel > 0 {
+				b.untilLabel--
 			}
-			b.mu.Unlock()
 			return nil
 		}
-		wait := time.Duration((threshold - b.tokens) / b.rate * float64(time.Second))
+		missing := min(b.burst, threshold-b.tokens)
+		wait := time.Duration(missing / b.rate * float64(time.Second))
 		b.mu.Unlock()
 
 		timer := time.NewTimer(wait)
@@ -93,8 +94,10 @@ func (b *tokenBucket) wait(ctx context.Context, background bool) error {
 				default:
 				}
 			}
+			b.mu.Lock()
 			return ctx.Err()
 		case <-timer.C:
+			b.mu.Lock()
 		}
 	}
 }
