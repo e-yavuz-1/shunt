@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,17 +48,35 @@ type Config struct {
 	Logger        *slog.Logger
 }
 
+type heldLeaf struct {
+	batch   *activeBatch
+	outcome string
+}
+
+type bisectionTree struct {
+	accepted []forge.PullRequest
+	results  map[string]string
+	held     []heldLeaf
+	cursor   int
+}
+
 type activeBatch struct {
-	prs           []forge.PullRequest
-	stagingBranch string
-	stagingSHA    string
-	debugURL      string
-	baseGen       int
-	outcome       string
-	releasedPR    int
-	releasedAt    time.Time
-	phase         string    // "waiting_gate", "waiting_merge", or "bisecting"
-	phaseSince    time.Time // when the current phase started
+	prs                []forge.PullRequest
+	stagingBranch      string
+	stagingSHA         string
+	debugURL           string
+	baseGen            int
+	outcome            string
+	releasedPR         int
+	releasedAt         time.Time
+	phase              string    // "waiting_gate", "waiting_merge", or "bisecting"
+	phaseSince         time.Time // when the current phase started
+	missingGateRetries int
+	exactKey           string
+	runID              string // the root batch this was bisected out of
+	lineagePath        string // "r", "r0", "r01", … ; parent is this minus one char
+	// speculative marks a batch staged ahead of the authoritative frontier.
+	speculative bool
 }
 
 // ForgeAPI is the subset of the forge client the engine needs (interface so the
@@ -68,7 +87,9 @@ type ForgeAPI interface {
 	AutomergeState(ctx context.Context, owner, repo string, index int) (forge.AutomergeState, error)
 	ListReviews(ctx context.Context, owner, repo string, index int) ([]forge.Review, error)
 	ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error)
+	BranchHead(ctx context.Context, owner, repo, branch string) (string, error)
 	LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (forge.CommitStatus, bool, error)
+	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]forge.CommitStatus, error)
 	RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	SetCommitStatus(ctx context.Context, owner, repo, sha, context, state, desc, targetURL string) error
@@ -82,7 +103,9 @@ const (
 	landingClaimDescription   = "merge queue: preparing passed batch to land"
 	landingSuccessDescription = "merge queue: batch passed"
 	queueRestoreDescription   = "merge queue: re-queued after incomplete native merge"
+	queueBlockedDescription   = "merge queue: blocked by branch-protection policy on PR head"
 	nativeMergeTimeout        = 5 * time.Minute
+	missingGateMaxRetries     = 3
 	// mergeStrikeCap is how many consecutive native-merge failures on the
 	// same PR head bounce the PR out of the queue instead of re-queueing it
 	// forever. A never-mergeable PR (approval-blocked, changes requested,
@@ -100,9 +123,10 @@ var (
 	nativeMergePoll  = time.Second
 )
 
-// Stager builds an integration ("staging") branch from a base + PR head refs.
+// Stager builds a staging branch from a base and PR head references.
+// baseAnchor selects a fixed base commit when it is not empty.
 type Stager interface {
-	BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (sha string, conflictPR int, err error)
+	BuildStaging(ctx context.Context, base, baseAnchor, stagingBranch string, refs []gitops.MergedRef) (sha string, conflictPR int, err error)
 }
 
 type Engine struct {
@@ -119,6 +143,25 @@ type Engine struct {
 	baseGen        int
 	stagingSeq     int
 
+	// A staging branch records its position in one bisection tree.
+	//
+	//   <prefix>-<runID>-r      root batch
+	//   <prefix>-<runID>-r0     first child
+	//   <prefix>-<runID>-r01    second child of the first child
+	//
+	// The path identifies the parent and the child order.
+	// runID identifies one root batch and its child batches.
+	// lineage records the path for each pending candidate.
+	runID        string
+	lineage      map[int]string
+	lineageRunID map[int]string
+	trees        map[string]*bisectionTree
+	// rootAnchor pins the base-branch commit SHA read when each root runID was
+	// opened. Every staged integration and every exact test key under that root
+	// is anchored to it, so main moving between two nodes cannot silently
+	// change what a cached outcome means.
+	rootAnchor map[string]string
+
 	// bisectOrigins tracks the first PR number of each pending candidate that was
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
 	bisectOrigins map[int]bool
@@ -133,7 +176,31 @@ type Engine struct {
 	checkpointExists bool
 	leaseHeld        bool
 	durableLease     bool
+
+	// transitions accumulates single-shot lifecycle records for the current
+	// Reconcile call; see transitions.go.
+	transitions []Transition
+	// outbox holds terminal transitions (those with an EventID, driving an
+	// irreversible side effect) until they have been re-sent enough times to
+	// survive a dropped reconcile response. It is checkpointed, so it also
+	// survives a restart. Redelivery is safe because the consumer de-dups by
+	// EventID.
+	outbox []outboxEntry
+	// pendingAcks are EventIDs the consumer confirmed on the reconcile request
+	// but that could not be applied yet because the outbox is loaded from the
+	// checkpoint inside Reconcile. Applied right after loadCheckpoint.
+	pendingAcks []string
 }
+
+type outboxEntry struct {
+	t        Transition
+	attempts int
+}
+
+// outboxMaxAttempts bounds how many reconcile responses re-carry a terminal
+// transition. Seven gives generous coverage for a dropped response without
+// letting the outbox grow without bound.
+const outboxMaxAttempts = 7
 
 func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 	durableLease := cfg.Lease != nil
@@ -160,12 +227,17 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 		terminalQueueComments: map[int]string{},
 		requeueStates:         map[int]string{},
 		mergeStrikes:          map[string]int{},
+		lineage:               map[int]string{},
+		lineageRunID:          map[int]string{},
+		trees:                 map[string]*bisectionTree{},
+		rootAnchor:            map[string]string{},
 		durableLease:          durableLease,
 	}
 }
 
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
+	e.transitions = nil
 	if e.durableLease {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
@@ -203,6 +275,12 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		e.observeQueue()
 		return err
 	}
+	// The outbox only exists once the checkpoint is loaded, so consumer acks
+	// and the retransmit-attempt count are applied here, not at the top of the
+	// call — otherwise a fresh process would drop neither and redeliver every
+	// terminal transition forever.
+	e.applyPendingAcks()
+	e.ageOutbox()
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
@@ -289,10 +367,13 @@ func (e *Engine) resetVolatileQueueState() {
 	e.bisectOrigins = map[int]bool{}
 	e.baseGen = 0
 	e.stagingSeq = 0
+	e.runID = ""
+	e.lineage = nil
 	e.queueComments = map[int]string{}
 	e.terminalQueueComments = map[int]string{}
 	e.requeueStates = map[int]string{}
 	e.mergeStrikes = map[string]int{}
+	e.outbox = nil
 	e.checkpointLoaded = false
 	e.checkpointExists = false
 }
@@ -304,11 +385,10 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Fetch the base-branch protection rule once per admission pass. If the
-	// rule requires approvals or blocks on reviews, a PR that cannot satisfy
-	// it (approval-blocked, changes-requested) must not enter the queue at
-	// all — it would otherwise waste a full staging/CI run before the
-	// native-merge timeout bounce catches it.
+	// Fetch the base-branch protection rule once per admission pass. A PR
+	// that cannot satisfy its review policy or required status checks must
+	// not enter the queue at all — it would otherwise waste a full staging/CI
+	// run before the native-merge timeout bounce catches it.
 	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
 		return nil, err
@@ -327,6 +407,17 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
+		// Check the branch-protection gate before asking Forgejo to schedule:
+		// a PR blocked by review policy or a required status check on its head
+		// would never merge and must not consume a staging run (and needs no
+		// ScheduleAutomerge POST).
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
+			return nil, err
+		} else if blocked {
+			e.logger.Info("PR blocked from merge queue by branch-protection policy", "pr", p.Number, "reason", reason)
+			e.observeQueueExit(p.Number, "ineligible")
+			continue
+		}
 		// Admission gate: ask Forgejo to accept the PR into the merge queue.
 		// For PRs already scheduled, Forgejo returns 409 (already scheduled) → eligible.
 		// For new PRs, Forgejo validates merge requirements (e.g. approvals) and
@@ -342,24 +433,7 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		// For an already-scheduled PR the 409 path skips Forgejo's 422
-		// requirement validation, so re-check branch protection ourselves:
-		// a PR blocked by a required status or review policy would never merge
-		// and must not consume a staging/CI run.
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
-			return nil, err
-		} else if blocked {
-			e.logger.Info("PR blocked from merge queue by review policy", "pr", p.Number, "reason", reason)
-			e.observeQueueExit(p.Number, "ineligible")
-			continue
-		}
-		ok, err := e.queued(ctx, p)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			nums = append(nums, p.Number)
-		}
+		nums = append(nums, p.Number)
 	}
 	sort.Ints(nums)
 	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
@@ -368,66 +442,117 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	return nums, nil
 }
 
-// admissionGate replicates the branch-protection status and review policy
+// admissionGate replicates the branch-protection review and status-check policy
 // that Forgejo's merge gate applies, so shunt can refuse to queue a PR that
-// can never merge. shunt's own status is excluded because it is only written
-// after the staged batch passes.
+// cannot merge on its current head. The rule only blocks when it actually
+// requires something; a repo with no protection rule admits freely.
 type admissionGate struct {
 	protection forge.BranchProtection
-	statusCtx  string
+	statusCtx  string // shunt's own status context, never required before shunt runs
 }
 
-// blocks reports whether the PR is barred from the queue by base-branch
-// protection. Required statuses other than shunt's own must be successful.
-// Review semantics mirror HasEnoughApprovals, MergeBlockedByRejectedReview,
-// and MergeBlockedByOfficialReviewRequests.
-func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, sha string) (bool, string, error) {
-	p := g.protection
-	if p.EnableStatusCheck {
-		for _, context := range p.StatusCheckContexts {
-			if context == g.statusCtx {
-				continue
-			}
-			status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, sha, context)
-			if err != nil {
-				return false, "", err
-			}
-			if !ok || status.Status != "success" {
-				return true, fmt.Sprintf("required status check %q is not successful", context), nil
-			}
+// requiredContexts lists the branch-protection status contexts other than
+// shunt's own context (requiring shunt's context before staging would deadlock).
+func (g admissionGate) requiredContexts() []string {
+	if !g.protection.EnableStatusCheck {
+		return nil
+	}
+	var out []string
+	for _, c := range g.protection.StatusCheckContexts {
+		if c != "" && c != g.statusCtx {
+			out = append(out, c)
 		}
 	}
-	if p.RequiredApprovals == 0 && !p.BlockOnRejectedReviews && !p.BlockOnOfficialReviewRequests {
+	return out
+}
+
+// blocks reports whether the PR head is barred from the queue by the base-branch
+// review or status-check policy, and why. The review part mirrors
+// HasEnoughApprovals, MergeBlockedByRejectedReview, and
+// MergeBlockedByOfficialReviewRequests: approvals must be official,
+// non-dismissed, and (when IgnoreStaleApprovals) non-stale; a live
+// REQUEST_CHANGES blocks when BlockOnRejectedReviews; an outstanding official
+// review request blocks when BlockOnOfficialReviewRequests.
+func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, headSHA string) (bool, string, error) {
+	p := g.protection
+	reviewGates := p.RequiredApprovals > 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests
+	contexts := g.requiredContexts()
+	if !reviewGates && len(contexts) == 0 {
 		return false, "", nil
 	}
-	reviews, err := fc.ListReviews(ctx, owner, repo, num)
-	if err != nil {
-		return false, "", err
+	if reviewGates {
+		reviews, err := fc.ListReviews(ctx, owner, repo, num)
+		if err != nil {
+			return false, "", err
+		}
+		var granted int64
+		for _, r := range reviews {
+			if r.Dismissed {
+				continue
+			}
+			if r.State == "APPROVED" && r.Official && (!p.IgnoreStaleApprovals || !r.Stale) {
+				granted++
+			}
+			if p.BlockOnRejectedReviews && r.State == "REQUEST_CHANGES" && r.Official {
+				return true, "a reviewer requested changes", nil
+			}
+			if p.BlockOnOfficialReviewRequests && r.State == "REQUEST_REVIEW" && r.Official {
+				return true, "an official review was requested", nil
+			}
+		}
+		if p.RequiredApprovals > 0 && granted < p.RequiredApprovals {
+			return true, fmt.Sprintf("needs %d more approval(s)", p.RequiredApprovals-granted), nil
+		}
 	}
-	var granted int64
-	for _, r := range reviews {
-		if r.Dismissed {
-			continue
+	if len(contexts) > 0 {
+		statuses, err := fc.CommitStatuses(ctx, owner, repo, headSHA)
+		if err != nil {
+			return false, "", err
 		}
-		if r.State == "APPROVED" && r.Official && (!p.IgnoreStaleApprovals || !r.Stale) {
-			granted++
+		for _, pattern := range contexts {
+			anyMatch := false
+			matched := false
+			for _, s := range statuses {
+				if !forge.MatchGlob(pattern, s.Context) {
+					continue
+				}
+				anyMatch = true
+				if s.Context == g.statusCtx {
+					continue
+				}
+				matched = true
+				if s.Status != "success" {
+					if s.Status == "" {
+						return true, fmt.Sprintf("required status check %q has no reported state", s.Context), nil
+					}
+					return true, fmt.Sprintf("required status check %q is %s on the PR head", pattern, s.Status), nil
+				}
+			}
+			if !matched {
+				if anyMatch {
+					// The pattern matched only shunt's own status context.
+					continue
+				}
+				return true, fmt.Sprintf("required status check %q has not reported on the PR head", pattern), nil
+			}
 		}
-		if p.BlockOnRejectedReviews && r.State == "REQUEST_CHANGES" && r.Official {
-			return true, "a reviewer requested changes", nil
-		}
-		if p.BlockOnOfficialReviewRequests && r.State == "REQUEST_REVIEW" && r.Official {
-			return true, "an official review was requested", nil
-		}
-	}
-	if p.RequiredApprovals > 0 && granted < p.RequiredApprovals {
-		return true, fmt.Sprintf("needs %d more approval(s)", p.RequiredApprovals-granted), nil
 	}
 	return false, "", nil
 }
 
-// resolve drops PRs from a candidate that are no longer open or no longer have
-// auto-merge scheduled (e.g. merged in a prior sub-batch, or bounced).
+// resolve drops PRs from a candidate that are no longer open, no longer have
+// auto-merge scheduled (e.g. merged in a prior sub-batch, or bounced), or fail
+// the base-branch admission gate on their current head. Requeued candidates go
+// through here, so review or status failures cannot bypass admission.
 func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, error) {
+	if len(nums) == 0 {
+		return nil, nil
+	}
+	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	if err != nil {
+		return nil, err
+	}
+	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
 	var out []forge.PullRequest
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
@@ -438,8 +563,6 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		// Fast-fail for bounced/cancelled PRs — don't call ScheduleAutomerge
-		// (which is an admission gate for new PRs) just to re-check already-bounced ones.
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, n)
 		if err != nil {
 			return nil, err
@@ -449,21 +572,20 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		ok, err := e.queued(ctx, pr)
-		if err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
 			return nil, err
-		}
-		if ok {
-			out = append(out, pr)
-		} else {
+		} else if blocked {
+			e.logger.Info("dropping PR in resolve: admission gate blocked", "pr", n, "reason", reason)
+			// Best-effort annotation: never hold the queue hostage to a status POST.
+			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "pending", queueBlockedDescription, ""); err != nil && !errors.Is(err, forge.ErrUnavailable) {
+				e.logger.Warn("set admission-blocked status failed", "pr", n, "error", err)
+			}
 			e.observeQueueExit(n, "dropped")
+			continue
 		}
+		out = append(out, pr)
 	}
 	return out, nil
-}
-
-func (e *Engine) queued(ctx context.Context, pr forge.PullRequest) (bool, error) {
-	return e.queueEligibility(ctx, pr)
 }
 
 func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bool, error) {
@@ -502,22 +624,44 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
-	e.pending = e.pending[1:]
-
 	prs, err := e.resolve(ctx, cand)
 	if err != nil {
+		// Keep the candidate in e.pending so a transient API error cannot
+		// drop a requeued batch from state that is checkpointed on error.
 		return false, err
 	}
+	e.pending = e.pending[1:]
 	if len(prs) == 0 {
+		// Remove lineage when all PRs leave a candidate before staging.
+		// This lets its root continue finalization.
+		if len(cand) > 0 {
+			if runID := e.lineageRunID[cand[0]]; runID != "" {
+				path := e.lineage[cand[0]]
+				delete(e.lineage, cand[0])
+				delete(e.lineageRunID, cand[0])
+				delete(e.bisectOrigins, cand[0])
+				e.recordTransition(Transition{Kind: "bisected", RunID: runID, LineagePath: path})
+				e.logger.Info("bisection node dropped: all its candidates withdrew before staging", "prs", cand, "runID", runID)
+			}
+		}
 		return false, nil
 	}
 
-	refs := make([]gitops.MergedRef, len(prs))
-	for i, p := range prs {
-		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+	runID, lineagePath := e.lineageFor(cand)
+	anchor, err := e.ensureRootAnchor(ctx, runID)
+	if err != nil {
+		return false, err
 	}
-	stagingBranch := e.stagingBranch()
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
+	refs, exactKey, speculative := e.stagingInputs(runID, anchor, prs)
+	if tree, ok := e.trees[runID]; ok {
+		if outcome, cached := tree.results[exactKey]; cached {
+			e.active = append(e.active, &activeBatch{prs: prs, stagingBranch: e.stagingBranchFor(runID, lineagePath), outcome: outcome, phase: phaseForOutcome(outcome), phaseSince: e.now(), runID: runID, lineagePath: lineagePath, exactKey: exactKey, speculative: speculative})
+			return true, nil
+		}
+	}
+	stagingBranch := e.stagingBranchFor(runID, lineagePath)
+	// Build each root child on the root's fixed base anchor.
+	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, anchor, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 {
 			if e.cfg.Metrics != nil {
@@ -539,13 +683,46 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		baseGen:       e.baseGen,
 		phase:         phase,
 		phaseSince:    e.now(),
+		runID:         runID,
+		lineagePath:   lineagePath,
+		exactKey:      exactKey,
+		speculative:   speculative,
 	}
 	e.active = append(e.active, a)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBatchesStarted(e.metricLabels())
+		if speculative {
+			e.cfg.Metrics.IncSpeculativeStarted(e.metricLabels())
+		}
 	}
 	e.logger.Info("testing batch", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
+	e.recordTransition(Transition{
+		Kind: "staged", PRs: numbersOf(prs), StagingBranch: a.stagingBranch,
+		RunID: a.runID, LineagePath: a.lineagePath,
+	})
 	return true, nil
+}
+
+// stagingInputs keeps first attempts and missing-gate retries on the same
+// ordered baseline. The key must describe every PR passed to the stager.
+func (e *Engine) stagingInputs(runID, anchor string, prs []forge.PullRequest) ([]gitops.MergedRef, string, bool) {
+	stagedPRs := prs
+	speculative := false
+	if tree, ok := e.trees[runID]; ok {
+		baseline := append([]forge.PullRequest(nil), tree.accepted...)
+		// Include unresolved earlier nodes in a speculative staging attempt.
+		// checkActive replaces this attempt when its baseline is not valid.
+		if earlier := e.unresolvedEarlier(runID, prs[0].Number); len(earlier) > 0 {
+			baseline = append(baseline, earlier...)
+			speculative = true
+		}
+		stagedPRs = append(baseline, prs...)
+	}
+	refs := make([]gitops.MergedRef, len(stagedPRs))
+	for i, p := range stagedPRs {
+		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+	}
+	return refs, e.exactKey(anchor, stagedPRs), speculative
 }
 
 func (e *Engine) linger(ready []int) bool {
@@ -558,13 +735,40 @@ func (e *Engine) linger(ready []int) bool {
 	now := e.now()
 	if e.lingerSince.IsZero() {
 		e.lingerSince = now
-		e.logger.Info("batch linger started", "linger", e.cfg.BatchLinger, "target", e.cfg.BatchTarget, "ready", ready)
+	}
+	if now.Sub(e.lingerSince) < e.cfg.BatchLinger {
+		// Log every tick so the host's backoff scheduler treats a lingering
+		// repo as active (it must keep polling until the batch builds).
+		e.logger.Info("batch linger active", "linger", e.cfg.BatchLinger, "elapsed", now.Sub(e.lingerSince), "ready", ready)
 		return true
 	}
-	return now.Sub(e.lingerSince) < e.cfg.BatchLinger
+	return false
+}
+
+func missingGateGrace(retries int) time.Duration {
+	// retries is the number of fresh staging refs already attempted.
+	switch retries {
+	case 0:
+		return 10 * time.Minute
+	case 1:
+		return 20 * time.Minute
+	case 2:
+		return 40 * time.Minute
+	default:
+		return 60 * time.Minute
+	}
 }
 
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
+	if resolved, err := e.invalidateAdvancedRoots(ctx); resolved || err != nil {
+		return resolved, err
+	}
+	if resolved, err := e.invalidateRootsOnCandidateChange(ctx); resolved || err != nil {
+		return resolved, err
+	}
+	if resolved, err := e.finalizeReadyTree(ctx); resolved || err != nil {
+		return resolved, err
+	}
 	for _, a := range e.active {
 		if a.outcome == "" {
 			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
@@ -579,6 +783,72 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return false, err
 			}
 			switch status {
+			case "":
+				changed, err := e.invalidateStaleActive(ctx, a)
+				if err != nil {
+					return false, err
+				}
+				if changed {
+					return false, nil
+				}
+				// A staging ref without any gate result cannot make progress. Back off
+				// re-staging attempts, then bounce rather than creating refs forever.
+				if e.now().Sub(a.phaseSince) < missingGateGrace(a.missingGateRetries) {
+					continue
+				}
+				if a.missingGateRetries >= missingGateMaxRetries {
+					// A missing gate result cannot decide a source PR.
+					// Requeue the root when the retry limit is reached.
+					if e.requeuedTreeNode(ctx, a, "staging gate produced no result after retries",
+						"re-queued: the staging gate produced no result") {
+						e.logger.Error("bisection root aborted: a node's gate never ran", "prs", numbersOf(a.prs), "runID", a.runID)
+						return true, nil
+					}
+					e.cleanupBatch(ctx, a)
+					for _, staged := range a.prs {
+						e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no CI gate run after 3 retries", "error", "")
+					}
+					e.logger.Error("staging batch abandoned after missing gate retries", "prs", numbersOf(a.prs))
+					return true, nil
+				}
+
+				prs := a.prs
+				refs, key, speculative := e.stagingInputs(a.runID, e.rootAnchor[a.runID], prs)
+				if a.exactKey != "" && key != a.exactKey {
+					e.supersedeSpeculative(ctx, a)
+					return true, nil
+				}
+				e.markBatchSuperseded(a, "staging gate produced no result")
+				e.cleanupBatch(ctx, a)
+				// A missing-gate retry restages the SAME batch at the same
+				// point in the tree, so it keeps its run and path rather than
+				// becoming a new node. cleanupBatch above deleted the previous
+				// branch, so the name is free to reuse.
+				branch := e.stagingBranchFor(a.runID, a.lineagePath)
+				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)
+				if err != nil {
+					if conflictPR > 0 {
+						return false, e.handleStagingConflict(ctx, prs, conflictPR)
+					}
+					return false, err
+				}
+				retry := a.missingGateRetries + 1
+				e.active = append(e.active, &activeBatch{
+					prs:                prs,
+					runID:              a.runID,
+					lineagePath:        a.lineagePath,
+					stagingBranch:      branch,
+					stagingSHA:         sha,
+					baseGen:            e.baseGen,
+					phase:              "waiting_gate",
+					phaseSince:         e.now(),
+					missingGateRetries: retry,
+					exactKey:           key,
+					speculative:        speculative,
+				})
+				e.logger.Warn("staging batch re-staged after no gate result",
+					"prs", numbersOf(prs), "stagingBranch", branch, "retry", retry)
+				return true, nil
 			case "success", "failure", "cancelled", "error":
 				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
 				if err != nil {
@@ -597,6 +867,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				a.outcome = status
 				a.debugURL = debugURL
+				if tree, ok := e.trees[a.runID]; ok {
+					tree.results[a.exactKey] = status
+				}
 				if e.cfg.Metrics != nil {
 					e.cfg.Metrics.IncGateOutcome(e.metricLabels(), status)
 					e.cfg.Metrics.ObserveGateDuration(e.metricLabels(), status, e.now().Sub(a.phaseSince))
@@ -604,8 +877,19 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if status == "success" {
 					a.phase = "waiting_merge"
 					a.phaseSince = e.now()
+					e.recordTransition(Transition{
+						Kind: "gate_success", PRs: numbersOf(a.prs), StagingBranch: a.stagingBranch,
+						RunID: a.runID, LineagePath: a.lineagePath,
+					})
 				}
-			default: // "", running, waiting, blocked -> keep waiting
+			default: // running, waiting, blocked -> keep waiting
+				changed, err := e.invalidateStaleActive(ctx, a)
+				if err != nil {
+					return false, err
+				}
+				if changed {
+					return false, nil
+				}
 				continue
 			}
 		}
@@ -616,8 +900,25 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			e.requeueStaleActive(ctx, a)
 			return true, nil
 		}
+		// A speculative result is valid only when its exact key still matches
+		// the resolved frontier. Re-stage the node when the keys differ.
+		if a.exactKey != "" {
+			if tree, ok := e.trees[a.runID]; ok {
+				staged := append(append([]forge.PullRequest(nil), tree.accepted...), a.prs...)
+				if want := e.exactKey(e.rootAnchor[a.runID], staged); want != a.exactKey {
+					e.supersedeSpeculative(ctx, a)
+					return true, nil
+				}
+				if a.speculative && a.outcome != "" && e.cfg.Metrics != nil {
+					e.cfg.Metrics.IncSpeculativePromoted(e.metricLabels())
+				}
+			}
+		}
 		switch a.outcome {
 		case "success":
+			if e.holdTreeLeaf(ctx, a, "success") {
+				return true, nil
+			}
 			resolved, merged, err := e.land(ctx, a)
 			if merged > 0 {
 				e.baseGen++
@@ -646,25 +947,71 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
-	changed, err := e.activeHeadChanged(ctx, a)
-	if err != nil || !changed {
-		return changed, err
+// invalidateStaleActive discards a staged batch whose PR changed or is no
+// longer eligible. A head change is re-queued; cancellation or a review-policy
+// change is not, so it cannot recreate the batch until the PR becomes ready.
+func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (bool, error) {
+	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	if err != nil {
+		return false, err
 	}
-	e.requeueChangedActive(ctx, a)
-	return true, nil
-}
-
-func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
+	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
 	for _, staged := range a.prs {
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, err
 		}
 		if current.State != "open" || current.Merged {
-			continue
+			e.discardIneligibleActive(ctx, a, staged.Number, "closed")
+			return true, nil
 		}
 		if current.Head.Sha != staged.Head.Sha {
+			e.requeueChangedActive(ctx, a)
+			return true, nil
+		}
+		eligible, err := e.queueEligibility(ctx, current)
+		if err != nil {
+			return false, err
+		}
+		if !eligible {
+			e.discardIneligibleActive(ctx, a, staged.Number, "auto-merge cancelled")
+			return true, nil
+		}
+		blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, current.Head.Sha)
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			e.discardIneligibleActive(ctx, a, staged.Number, reason)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (e *Engine) discardIneligibleActive(ctx context.Context, a *activeBatch, pr int, reason string) {
+	if e.requeuedTreeNode(ctx, a, "a pinned candidate became ineligible", "re-queued: a pinned candidate became ineligible mid-test") {
+		e.observeQueueExit(pr, "ineligible")
+		e.logger.Info("bisection root torn down after a candidate became ineligible", "pr", pr, "reason", reason)
+		return
+	}
+	remaining := removeNum(numbersOf(a.prs), pr)
+	e.markBatchSuperseded(a, "a candidate became ineligible")
+	e.cleanupBatch(ctx, a)
+	e.enqueueWithState("requeued after another PR became ineligible", remaining)
+	e.observeQueueExit(pr, "ineligible")
+	e.logger.Info("active batch discarded after PR became ineligible",
+		"pr", pr, "reason", reason, "prs", numbersOf(a.prs), "requeued", remaining)
+}
+
+func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
+	for _, staged := range a.prs {
+		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, err
+		}
+		if current.State == "open" && !current.Merged && current.Head.Sha != staged.Head.Sha {
+			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
 	}
@@ -678,6 +1025,14 @@ func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, e
 // merge has not completed by the deadline it returns unresolved and the next
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
 func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merged int, err error) {
+	var gate admissionGate
+	if len(a.prs) > 0 {
+		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+		if err != nil {
+			return false, merged, err
+		}
+		gate = admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
+	}
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -703,6 +1058,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.State != "open" {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
 			e.requeueActiveRemainder("requeued after an earlier PR left the batch", a.prs[1:])
+			e.markBatchSuperseded(a, "a PR left the batch before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -720,6 +1076,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				true,
 			)
 			e.requeueActiveRemainder("requeued after PR head changed", a.prs)
+			e.markBatchSuperseded(a, "a PR head changed before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -729,8 +1086,30 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if !queued {
+			if e.strikeMergeFailure(staged) {
+				e.logger.Warn("PR bounced: auto-merge repeatedly cancelled", "pr", staged.Number, "head", short(staged.Head.Sha))
+				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+				e.cleanupBatch(ctx, a)
+				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
+				return true, merged, nil
+			}
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
 			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.markBatchSuperseded(a, "auto-merge was cancelled before landing")
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
+
+		// A PR can lose approval or turn a required check red while its batch is
+		// in staging. Do not release it into a doomed native merge, and do not
+		// land PRs behind it from a staging tree that contained it: requeue the
+		// remainder so it is tested again without the blocked PR.
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, current.Head.Sha); err != nil {
+			return false, merged, err
+		} else if blocked {
+			e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
+			e.requeueActiveRemainder("requeued after an earlier PR was blocked before landing", a.prs[1:])
+			e.markBatchSuperseded(a, "branch protection changed before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -758,8 +1137,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, err
 			}
 			if !state.Scheduled {
+				if e.strikeMergeFailure(staged) {
+					e.logger.Warn("PR bounced: auto-merge repeatedly cancelled", "pr", staged.Number, "head", short(staged.Head.Sha))
+					e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+					e.cleanupBatch(ctx, a)
+					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
+					return true, merged, nil
+				}
 				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
 				e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+				e.markBatchSuperseded(a, "auto-merge was cancelled during recovery")
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
 			}
@@ -780,6 +1167,13 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, err
 			}
 			if !state.Scheduled {
+				if e.strikeMergeFailure(staged) {
+					e.logger.Warn("PR bounced: auto-merge repeatedly cancelled during recovery", "pr", staged.Number, "head", short(staged.Head.Sha))
+					e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+					e.cleanupBatch(ctx, a)
+					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
+					return true, merged, nil
+				}
 				e.logger.Info("PR skipped during native merge recovery", "pr", staged.Number, "reason", "auto-merge is no longer scheduled")
 				e.notifyPR(
 					ctx,
@@ -806,11 +1200,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				e.logger.Warn("PR bounced: native merge repeatedly did not complete", "pr", staged.Number, "head", short(staged.Head.Sha))
 				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
 				e.cleanupBatch(ctx, a)
-				e.bounce(ctx, staged.Number, staged.Head.Sha,
+				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha,
 					"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL)
 				return true, merged, nil
 			}
 			e.requeueActiveRemainder("retrying after forge merge recovery", a.prs)
+			e.markBatchSuperseded(a, "native auto-merge timed out")
 			e.cleanupBatch(ctx, a)
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
 				return false, merged, fmt.Errorf("restore auto-merge for PR #%d: %w", staged.Number, err)
@@ -841,18 +1236,6 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.logger.Error("native auto-merge timed out", "pr", staged.Number)
 			return true, merged, nil
 		}
-		if err := e.fc.SetCommitStatus(
-			ctx,
-			e.cfg.Owner,
-			e.cfg.Repo,
-			staged.Head.Sha,
-			e.cfg.StatusCtx,
-			"pending",
-			landingClaimDescription,
-			e.commitURL(a.stagingSHA),
-		); err != nil {
-			return false, merged, err
-		}
 		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, merged, err
@@ -868,8 +1251,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if !state.Scheduled {
+			if e.strikeMergeFailure(staged) {
+				e.logger.Warn("PR bounced: auto-merge repeatedly cancelled", "pr", staged.Number, "head", short(staged.Head.Sha))
+				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+				e.cleanupBatch(ctx, a)
+				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
+				return true, merged, nil
+			}
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
 			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.markBatchSuperseded(a, "auto-merge was cancelled before release")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -1003,6 +1394,11 @@ func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.
 		true,
 	)
 	e.logger.Info("PR merged", "pr", staged.Number)
+	e.recordTransition(Transition{
+		Kind: "landed", PRs: []int{staged.Number}, StagingBranch: a.stagingBranch,
+		RunID: a.runID, LineagePath: a.lineagePath,
+		EventID: terminalEventID(a.runID, "landed", []int{staged.Number}),
+	})
 }
 
 func (e *Engine) releasedByShunt(ctx context.Context, a *activeBatch, staged forge.PullRequest) (bool, error) {
@@ -1030,7 +1426,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequ
 		return fmt.Errorf("stager reported conflict on PR #%d outside candidate %v", conflictPR, nums)
 	}
 	if idx == 0 {
-		e.bounce(ctx, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
+		e.bounce(ctx, "", conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
 			e.enqueueWithState("retrying after staging conflict; testing a smaller batch", rest)
@@ -1061,20 +1457,174 @@ func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest
 // bisectOrBounce: a size-1 failing batch bounces the culprit; a larger batch is
 // split in half, with the first half tested next (the good half lands, the
 // recursion isolates the bad PR(s)).
+// holdTreeLeaf moves a terminal-gate node of a bisection tree out of the
+// active list without publishing a source-PR decision; the decision is made
+// in queue order by finalizeReadyTree once every descendant is terminal.
+func (e *Engine) holdTreeLeaf(ctx context.Context, a *activeBatch, outcome string) bool {
+	tree, ok := e.trees[a.runID]
+	if !ok {
+		return false
+	}
+	e.cleanupBatch(ctx, a)
+	if outcome == "success" {
+		tree.accepted = append(tree.accepted, a.prs...)
+	}
+	tree.held = append(tree.held, heldLeaf{batch: a, outcome: outcome})
+	sort.Slice(tree.held, func(i, j int) bool {
+		return tree.held[i].batch.prs[0].Number < tree.held[j].batch.prs[0].Number
+	})
+	e.recordTransition(Transition{
+		Kind: "held", PRs: numbersOf(a.prs), StagingBranch: a.stagingBranch,
+		RunID: a.runID, LineagePath: a.lineagePath, Reason: outcome,
+	})
+	return true
+}
+
+// treeHasUnresolvedNode reports whether any candidate under runID is still
+// awaiting a gate result — staged in e.active, or waiting in e.pending. A tree
+// is ready to finalize exactly when this is false. It is derived on every read
+// rather than tracked as a counter so that no batch-removal path (a missing
+// gate, a requeue, a supersede) can strand a root by forgetting to decrement.
+func (e *Engine) treeHasUnresolvedNode(runID string) bool {
+	return e.unresolvedNodeCount(runID) > 0
+}
+
+func (e *Engine) unresolvedNodeCount(runID string) int {
+	n := 0
+	for _, a := range e.active {
+		if a.runID == runID {
+			n++
+		}
+	}
+	for _, node := range e.pending {
+		if len(node) > 0 && e.lineageRunID[node[0]] == runID {
+			n++
+		}
+	}
+	return n
+}
+
+// finalizeReadyTree performs one ordered source-PR decision only after every
+// descendant has produced terminal gate evidence.
+func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
+	for runID, tree := range e.trees {
+		if e.treeHasUnresolvedNode(runID) {
+			continue
+		}
+		if tree.cursor == len(tree.held) {
+			delete(e.trees, runID)
+			delete(e.rootAnchor, runID)
+			return true, nil
+		}
+		// An external base advance while a ready root has not yet landed
+		// anything means every not-yet-performed decision used stale evidence.
+		// A bounce does not move main, so if we have only bounced so far and
+		// the anchor no longer matches, someone else landed a change; re-root
+		// the unperformed suffix on current main. (An external advance
+		// interleaved with our own landings is a narrower case left for later:
+		// once a success has landed, main legitimately moved and the
+		// acknowledged actions are irreversible facts.)
+		if anchor := e.rootAnchor[runID]; anchor != "" && !treeFinalizedASuccess(tree) {
+			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+			if err != nil {
+				return false, err
+			}
+			if head != anchor {
+				e.reRootFinalizationSuffix(ctx, runID, tree)
+				return true, nil
+			}
+		}
+		leaf := tree.held[tree.cursor]
+		if leaf.outcome == "success" {
+			resolved, _, err := e.land(ctx, leaf.batch)
+			if err != nil {
+				return false, err
+			}
+			if !resolved {
+				return true, nil
+			}
+		} else {
+			staged := leaf.batch.prs[0]
+			e.bounceFrom(ctx, leaf.batch.runID, leaf.batch.stagingBranch, staged.Number, staged.Head.Sha,
+				fmt.Sprintf("merge-queue gate **%s**", leaf.outcome), gateOutcomeStatus(leaf.outcome), leaf.batch.debugURL)
+		}
+		tree.cursor++
+		return true, nil
+	}
+	return false, nil
+}
+
+// treeFinalizedASuccess reports whether any leaf up to the finalization cursor
+// was a success (and so legitimately moved the base branch).
+func treeFinalizedASuccess(tree *bisectionTree) bool {
+	for _, leaf := range tree.held[:tree.cursor] {
+		if leaf.outcome == "success" {
+			return true
+		}
+	}
+	return false
+}
+
+// reRootFinalizationSuffix handles an external base advance during a ready
+// root's finalization before any success has landed: the already-bounced
+// leaves stay bounced (irreversible), and every held leaf from the cursor
+// onward is re-queued as a fresh root on current main because its evidence
+// used the now-stale anchor.
+func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tree *bisectionTree) {
+	suffix := map[int]bool{}
+	for _, leaf := range tree.held[tree.cursor:] {
+		for _, pr := range leaf.batch.prs {
+			suffix[pr.Number] = true
+		}
+		e.deleteStagingBranch(ctx, leaf.batch.stagingBranch)
+		e.recordTransition(Transition{Kind: "bisected", StagingBranch: leaf.batch.stagingBranch, RunID: runID, LineagePath: leaf.batch.lineagePath})
+	}
+	nums := make([]int, 0, len(suffix))
+	for n := range suffix {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+
+	delete(e.trees, runID)
+	delete(e.rootAnchor, runID)
+	e.recordTransition(Transition{
+		Kind: "root_invalidated", PRs: nums, RunID: runID,
+		Reason:  "base branch advanced during finalization",
+		EventID: terminalEventID(runID, "root_invalidated", nums),
+	})
+	e.logger.Warn("root finalization aborted: base advanced before any decision landed; re-queuing the suffix",
+		"runID", runID, "suffix", nums)
+	if len(nums) > 0 {
+		e.enqueueWithState("re-queued: base advanced during finalization", nums)
+	}
+}
+
 func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status string) (bool, error) {
 	nums := numbersOf(a.prs)
 	e.cleanupBatch(ctx, a)
 
 	if len(nums) == 1 {
-		bounced := e.bounce(ctx, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
+		if e.holdTreeLeaf(ctx, a, status) {
+			return true, nil
+		}
+		bounced := e.bounceFrom(ctx, a.runID, a.stagingBranch, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
 		return bounced, nil
 	}
 	mid := len(nums) / 2
 	first := append([]int(nil), nums[:mid]...)
 	second := append([]int(nil), nums[mid:]...)
+	if _, ok := e.trees[a.runID]; !ok {
+		e.trees[a.runID] = &bisectionTree{results: map[string]string{a.exactKey: status}}
+	}
 	e.markBisectOrigins(first[0], second[0])
+	e.markLineage(a.runID, a.lineagePath, first, second)
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
-	e.logger.Info("batch failed; bisecting", "prs", nums, "status", status, "first", first, "second", second)
+	e.logger.Info("batch failed; bisecting", "prs", nums, "status", status, "first", first, "second", second,
+		"stagingBranch", a.stagingBranch, "firstPath", e.lineage[first[0]], "secondPath", e.lineage[second[0]])
+	e.recordTransition(Transition{
+		Kind: "bisected", PRs: nums, StagingBranch: a.stagingBranch,
+		RunID: a.runID, LineagePath: a.lineagePath,
+	})
 	return true, nil
 }
 
@@ -1096,7 +1646,14 @@ func gateOutcomeStatus(status string) string {
 	return "error"
 }
 
-func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
+func (e *Engine) bounce(ctx context.Context, runID string, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
+	return e.bounceFrom(ctx, runID, "", num, expectedHeadSHA, reason, statusState, debugURL)
+}
+
+// bounceFrom is bounce with the batch's staging branch attached to the
+// resulting Transition, when the caller has one (every caller does, except
+// the missing-gate-retries path which has already torn its batch down).
+func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
 	if pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num); err == nil && pr.State == "open" && !pr.Merged {
 		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
 			e.enqueueWithState("requeued after PR head changed", []int{num})
@@ -1115,6 +1672,15 @@ func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, s
 		}
 	}
 	e.logger.Info("PR bounced", "pr", num, "reason", reason)
+	t := Transition{Kind: "bounced", PRs: []int{num}, StagingBranch: stagingBranch, Reason: reason, RunID: runID}
+	if runID != "" {
+		// Only a root-scoped bounce gets a stable de-dup id. The rootless
+		// staging-conflict bounce has no unique key (the same PR can conflict
+		// in successive attempts), so it stays non-idempotent — acceptable
+		// because it drives no merge counter.
+		t.EventID = terminalEventID(runID, "bounced", []int{num})
+	}
+	e.recordTransition(t)
 	return true
 }
 
@@ -1125,9 +1691,106 @@ func (e *Engine) activeLimit() int {
 	return 1
 }
 
-func (e *Engine) stagingBranch() string {
+// frontierKeyVersion is bumped whenever the meaning of an exact key changes,
+// so a key written by an older engine can never be mistaken for a current one.
+// v1 was PR head SHAs only; v2 adds the base anchor and merge style.
+const frontierKeyVersion = 2
+
+// exactKey identifies one gate result.
+// It includes the base anchor, merge style, and ordered PR heads.
+// Results with different keys are independent.
+func (e *Engine) exactKey(anchor string, prs []forge.PullRequest) string {
+	parts := make([]string, 0, len(prs)+3)
+	parts = append(parts, "v"+strconv.Itoa(frontierKeyVersion), anchor, e.cfg.MergeStyle)
+	for _, pr := range prs {
+		parts = append(parts, pr.Head.Sha)
+	}
+	return strings.Join(parts, "\x1f")
+}
+
+// ensureRootAnchor pins, once per root, the base branch's commit SHA. Every
+// staged integration and exact key under that root is scoped to it.
+func (e *Engine) ensureRootAnchor(ctx context.Context, runID string) (string, error) {
+	if a := e.rootAnchor[runID]; a != "" {
+		return a, nil
+	}
+	head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	if err != nil {
+		return "", fmt.Errorf("read base anchor for %q: %w", e.cfg.Base, err)
+	}
+	if e.rootAnchor == nil {
+		e.rootAnchor = map[string]string{}
+	}
+	e.rootAnchor[runID] = head
+	return head, nil
+}
+
+// unresolvedEarlier returns, in PR order, the candidate PRs of every active
+// batch of runID whose first PR is left of beforePR. These are the earlier
+// nodes a speculatively-staged node is racing ahead of; assuming they all pass
+// gives the single most likely accumulator for the speculative integration.
+func (e *Engine) unresolvedEarlier(runID string, beforePR int) []forge.PullRequest {
+	var out []forge.PullRequest
+	for _, a := range e.active {
+		if a.runID == runID && len(a.prs) > 0 && a.prs[0].Number < beforePR {
+			out = append(out, a.prs...)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	return out
+}
+
+// stagingBranchFor names a staging branch for a batch at a known point in the
+// bisection tree. Callers pass the run this batch belongs to and its path.
+
+func (e *Engine) stagingBranchFor(runID, path string) string {
 	e.stagingSeq++
-	return fmt.Sprintf("%s-%d-%d", e.cfg.StagingBranch, e.now().UnixNano(), e.stagingSeq)
+	return fmt.Sprintf("%s-%s-%s", e.cfg.StagingBranch, runID, path)
+}
+
+// lineageFor returns the run and path for a candidate about to be staged,
+// consuming the entry recorded when it was split out of its parent. A
+// candidate with no recorded lineage is a new root: it starts a new run.
+func (e *Engine) lineageFor(cand []int) (string, string) {
+	if len(cand) > 0 {
+		if path, ok := e.lineage[cand[0]]; ok {
+			runID := e.lineageRunID[cand[0]]
+			delete(e.lineage, cand[0])
+			delete(e.lineageRunID, cand[0])
+			return runID, path
+		}
+	}
+	// The run id must be unique per root attempt, not merely per instant: a
+	// batch restacked because a PR head changed is a fresh root, and if it
+	// reused the name the gate status for the previous branch would still be
+	// attached to it. stagingSeq is monotonic over the engine's lifetime, so
+	// pairing it with the clock keeps roots distinct even when two are staged
+	// within the same nanosecond — which is exactly what happens under
+	// BisectFanout > 1, and in tests with a frozen clock.
+	e.runID = fmt.Sprintf("%d-%d", e.now().UnixNano(), e.stagingSeq)
+	return e.runID, "r"
+}
+
+// markLineage records the path each half of a split will stage under, keyed by
+// its first PR number so startNext can find it. Called before the halves are
+// enqueued.
+func (e *Engine) markLineage(runID, parentPath string, halves ...[]int) {
+	if e.lineage == nil {
+		e.lineage = map[int]string{}
+	}
+	if e.lineageRunID == nil {
+		e.lineageRunID = map[int]string{}
+	}
+	if parentPath == "" {
+		parentPath = "r"
+	}
+	for i, half := range halves {
+		if len(half) == 0 {
+			continue
+		}
+		e.lineage[half[0]] = fmt.Sprintf("%s%d", parentPath, i)
+		e.lineageRunID[half[0]] = runID
+	}
 }
 
 func (e *Engine) enqueue(cands ...[]int) {
@@ -1171,6 +1834,23 @@ func (e *Engine) readyToResolve(a *activeBatch) bool {
 	return true
 }
 
+// requeuedTreeNode intercepts a requeue/eviction that targets a live bisection
+// node. Detaching a node from its tree without accounting for it would leave
+// the root waiting forever on a slot nothing will fill. A candidate whose
+// evidence is now in doubt invalidates the whole immutable root, so tear it
+// down and re-queue every candidate as a fresh root. Returns true when it
+// handled the batch.
+func (e *Engine) requeuedTreeNode(ctx context.Context, a *activeBatch, reason, state string) bool {
+	if a.runID == "" {
+		return false
+	}
+	if _, ok := e.trees[a.runID]; !ok {
+		return false
+	}
+	e.tearDownAndRequeueRoot(ctx, a.runID, reason, state)
+	return true
+}
+
 func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	if len(e.pending) == 0 || len(e.active) < e.activeLimit() {
 		return
@@ -1179,6 +1859,11 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	idx := -1
 	latest := -1
 	for i, a := range e.active {
+		// A live bisection node must finish; do not evict it for a
+		// newly-arrived earlier candidate.
+		if _, inTree := e.trees[a.runID]; inTree && a.runID != "" {
+			continue
+		}
 		if first := firstPR(a.prs); first > earliestPending && first > latest {
 			idx = i
 			latest = first
@@ -1188,21 +1873,72 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 		return
 	}
 	a := e.active[idx]
+	e.markBatchSuperseded(a, "an earlier queue entry took the staging slot")
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued; waiting for an earlier queue entry", numbersOf(a.prs))
 	e.logger.Info("speculative batch requeued for earlier candidate", "prs", numbersOf(a.prs), "earlier", e.pending[0])
 }
 
 func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
+	if e.requeuedTreeNode(ctx, a, "base branch advanced", "re-queued: base branch advanced mid-test") {
+		return
+	}
+	e.markBatchSuperseded(a, "base branch advanced")
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after base branch advanced", numbersOf(a.prs))
 	e.logger.Info("stale speculative batch requeued after base advanced", "prs", numbersOf(a.prs))
 }
 
 func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
+	if e.requeuedTreeNode(ctx, a, "a pinned candidate changed", "re-queued: a pinned candidate changed mid-test") {
+		return
+	}
+	e.markBatchSuperseded(a, "a PR head changed")
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after PR head changed", numbersOf(a.prs))
 	e.logger.Info("active batch requeued after PR head changed", "prs", numbersOf(a.prs))
+}
+
+// markBatchSuperseded records that a staging attempt ended without a source
+// decision because its candidates will be tested again. The transition lets
+// callers retire the old staging row instead of leaving it as running.
+// `superseded` means "this attempt was replaced", not "a PR failed".
+func (e *Engine) markBatchSuperseded(a *activeBatch, reason string) {
+	if a.stagingBranch == "" {
+		return
+	}
+	e.recordTransition(Transition{
+		Kind: "node_superseded", PRs: numbersOf(a.prs), StagingBranch: a.stagingBranch,
+		RunID: a.runID, LineagePath: a.lineagePath, Reason: reason,
+	})
+}
+
+// supersedeSpeculative discards a fanout-staged bisection node whose gate ran
+// against an accumulator the resolved frontier no longer matches, and re-queues
+// the same node — keeping its run id and lineage path — so it re-stages on the
+// correct baseline. tree.open is untouched: the node still exists, unresolved.
+// A matching exact-key result already in tree.results is reused by startNext.
+func (e *Engine) supersedeSpeculative(ctx context.Context, a *activeBatch) {
+	first := a.prs[0].Number
+	e.recordTransition(Transition{
+		Kind: "node_superseded", StagingBranch: a.stagingBranch, PRs: numbersOf(a.prs),
+		RunID: a.runID, LineagePath: a.lineagePath,
+	})
+	e.cleanupBatch(ctx, a)
+	if e.lineage == nil {
+		e.lineage = map[int]string{}
+	}
+	if e.lineageRunID == nil {
+		e.lineageRunID = map[int]string{}
+	}
+	e.lineage[first] = a.lineagePath
+	e.lineageRunID[first] = a.runID
+	e.enqueueWithState("re-staged on the resolved frontier baseline", numbersOf(a.prs))
+	e.logger.Info("speculative batch superseded; re-staging on resolved baseline",
+		"prs", numbersOf(a.prs), "path", a.lineagePath)
+	if e.cfg.Metrics != nil {
+		e.cfg.Metrics.IncSpeculativeSuperseded(e.metricLabels())
+	}
 }
 
 func (e *Engine) requeueStaleActives(ctx context.Context) {
@@ -1210,6 +1946,288 @@ func (e *Engine) requeueStaleActives(ctx context.Context) {
 		if a.baseGen != e.baseGen {
 			e.requeueStaleActive(ctx, a)
 		}
+	}
+}
+
+// invalidateAdvancedRoots checks each testing root against its base anchor.
+// Shunt discards a root when the base changed. It requeues the root candidates.
+// Shunt does not publish a source decision during this operation.
+// A root in finalization has no unresolved nodes. Its base can move after a
+// Shunt merge.
+func (e *Engine) invalidateAdvancedRoots(ctx context.Context) (bool, error) {
+	testing := map[string]bool{}
+	for runID := range e.trees {
+		if e.treeHasUnresolvedNode(runID) {
+			testing[runID] = true
+		}
+	}
+	for _, a := range e.active {
+		if a.runID != "" && e.trees[a.runID] == nil {
+			testing[a.runID] = true
+		}
+	}
+	if len(testing) == 0 {
+		return false, nil
+	}
+	head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	if err != nil {
+		return false, err
+	}
+	for runID := range testing {
+		anchor := e.rootAnchor[runID]
+		if anchor == "" || anchor == head {
+			continue
+		}
+		e.tearDownAndRequeueRoot(ctx, runID, "base branch advanced",
+			"re-queued: base branch advanced mid-test")
+		return true, nil // one root per tick; re-observe on the next reconcile
+	}
+	return false, nil
+}
+
+// invalidateRootsOnCandidateChange checks every pinned candidate of a
+// still-testing root — accepted, held, AND the ones currently staged in an
+// active bisection node — for a head change, close, or merge. Any such change
+// invalidates the immutable root's evidence; reRootPreservingPrefix carries the
+// longest independently evidenced prefix into a successor, or the whole root is
+// torn down. Covering the active nodes here is what keeps a mid-test push from
+// falling through to requeueChangedActive, which would strand the tree.
+//
+// The GetPR sweep costs one call per distinct pinned candidate per reconcile.
+// That is the design's "revalidate every pinned root candidate on each
+// reconcile"; a root with no held leaves and one active node sweeps one PR.
+func (e *Engine) invalidateRootsOnCandidateChange(ctx context.Context) (bool, error) {
+	for runID := range e.trees {
+		if !e.treeHasUnresolvedNode(runID) {
+			continue // finalizing: acknowledged actions are irreversible facts
+		}
+		tree := e.trees[runID]
+		pinned := map[int]string{}
+		for _, pr := range tree.accepted {
+			pinned[pr.Number] = pr.Head.Sha
+		}
+		for _, leaf := range tree.held {
+			for _, pr := range leaf.batch.prs {
+				pinned[pr.Number] = pr.Head.Sha
+			}
+		}
+		for _, a := range e.active {
+			if a.runID == runID {
+				for _, pr := range a.prs {
+					pinned[pr.Number] = pr.Head.Sha
+				}
+			}
+		}
+		// Lowest changed PR number wins: the preserved prefix is everything
+		// strictly to its left.
+		changed := 0
+		for num, sha := range pinned {
+			cur, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num)
+			if err != nil {
+				return false, err
+			}
+			if cur.State != "open" || cur.Merged || cur.Head.Sha != sha {
+				if changed == 0 || num < changed {
+					changed = num
+				}
+			}
+		}
+		if changed == 0 {
+			continue
+		}
+		e.logger.Warn("root invalidated: a pinned candidate changed",
+			"runID", runID, "pr", changed)
+		if !e.reRootPreservingPrefix(ctx, runID, changed) {
+			e.tearDownAndRequeueRoot(ctx, runID, "a pinned candidate changed",
+				"re-queued: a pinned candidate changed mid-test")
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// reRootPreservingPrefix handles a pinned-candidate change by carrying the
+// longest queue-order prefix of held decisions that is provably independent of
+// the changed candidate into a successor root, and re-resolving only the suffix
+// from the changed candidate onward. A held leaf is independent iff every PR in
+// it is strictly left of `changed` — a successful group is indivisible, so a
+// change inside one discards the whole group. Returns false when nothing can be
+// preserved, leaving the caller to tear the whole root down.
+//
+// The successor keeps the predecessor's base anchor (a candidate change is not
+// a base change) and its own held/accepted evidence, but starts a fresh
+// outcome cache and owns finalization for the whole resulting queue. Inherited
+// leaves keep their original run id for audit.
+func (e *Engine) reRootPreservingPrefix(ctx context.Context, oldRunID string, changed int) bool {
+	tree := e.trees[oldRunID]
+	if tree == nil {
+		return false
+	}
+	maxPR := func(prs []forge.PullRequest) int {
+		m := 0
+		for _, pr := range prs {
+			if pr.Number > m {
+				m = pr.Number
+			}
+		}
+		return m
+	}
+
+	var preserved []heldLeaf
+	for _, leaf := range tree.held { // tree.held is kept sorted by first PR
+		if maxPR(leaf.batch.prs) < changed {
+			preserved = append(preserved, leaf)
+			continue
+		}
+		break
+	}
+	if len(preserved) == 0 {
+		return false
+	}
+
+	// Suffix: every still-pinned PR from the changed candidate onward, plus
+	// active batches and pending nodes of this root. resolve() drops the ones
+	// that are no longer eligible (including a withdrawn `changed`).
+	suffix := map[int]bool{}
+	var preservedAccepted []forge.PullRequest
+	for _, leaf := range preserved {
+		if leaf.outcome == "success" {
+			preservedAccepted = append(preservedAccepted, leaf.batch.prs...)
+		}
+	}
+	for _, leaf := range tree.held[len(preserved):] {
+		for _, pr := range leaf.batch.prs {
+			suffix[pr.Number] = true
+		}
+		e.deleteStagingBranch(ctx, leaf.batch.stagingBranch)
+		e.recordTransition(Transition{Kind: "bisected", StagingBranch: leaf.batch.stagingBranch, RunID: oldRunID, LineagePath: leaf.batch.lineagePath})
+	}
+	for _, a := range append([]*activeBatch(nil), e.active...) {
+		if a.runID == oldRunID {
+			for _, pr := range a.prs {
+				suffix[pr.Number] = true
+			}
+			e.recordTransition(Transition{Kind: "bisected", StagingBranch: a.stagingBranch, RunID: oldRunID, LineagePath: a.lineagePath})
+			e.cleanupBatch(ctx, a)
+		}
+	}
+	var keptPending [][]int
+	for _, node := range e.pending {
+		if len(node) > 0 && e.lineageRunID[node[0]] == oldRunID {
+			for _, n := range node {
+				suffix[n] = true
+			}
+			delete(e.lineage, node[0])
+			delete(e.lineageRunID, node[0])
+			delete(e.bisectOrigins, node[0])
+			continue
+		}
+		keptPending = append(keptPending, node)
+	}
+	e.pending = keptPending
+
+	suffixNums := make([]int, 0, len(suffix))
+	for n := range suffix {
+		suffixNums = append(suffixNums, n)
+	}
+	sort.Ints(suffixNums)
+
+	anchor := e.rootAnchor[oldRunID] // a candidate change does not move the base
+	newRunID := fmt.Sprintf("%d-%d-s", e.now().UnixNano(), e.stagingSeq)
+	delete(e.trees, oldRunID)
+	delete(e.rootAnchor, oldRunID)
+	e.trees[newRunID] = &bisectionTree{
+		accepted: preservedAccepted,
+		held:     preserved,
+		results:  map[string]string{},
+	}
+	e.rootAnchor[newRunID] = anchor
+
+	if e.lineage == nil {
+		e.lineage = map[int]string{}
+	}
+	if e.lineageRunID == nil {
+		e.lineageRunID = map[int]string{}
+	}
+	if len(suffixNums) > 0 {
+		e.lineage[suffixNums[0]] = "r"
+		e.lineageRunID[suffixNums[0]] = newRunID
+		e.enqueueWithState("re-resolved suffix after a pinned candidate changed", suffixNums)
+	}
+	// With no suffix the successor has no unresolved node, so
+	// treeHasUnresolvedNode reports it ready and finalizeReadyTree runs it out
+	// on the next pass.
+
+	e.recordTransition(Transition{
+		Kind: "root_invalidated", PRs: suffixNums, RunID: oldRunID,
+		Reason:  "a pinned candidate changed; prefix preserved",
+		EventID: terminalEventID(oldRunID, "root_invalidated", suffixNums),
+	})
+	e.logger.Info("root re-rooted with preserved prefix",
+		"oldRunID", oldRunID, "newRunID", newRunID,
+		"preservedLeaves", len(preserved), "suffix", suffixNums)
+	return true
+}
+
+func (e *Engine) tearDownAndRequeueRoot(ctx context.Context, runID, reason, requeueState string) {
+	var nums []int
+	seen := map[int]bool{}
+	add := func(ns ...int) {
+		for _, n := range ns {
+			if !seen[n] {
+				seen[n] = true
+				nums = append(nums, n)
+			}
+		}
+	}
+
+	var toClean []*activeBatch
+	for _, a := range e.active {
+		if a.runID == runID {
+			toClean = append(toClean, a)
+			add(numbersOf(a.prs)...)
+		}
+	}
+	if tree, ok := e.trees[runID]; ok {
+		for _, pr := range tree.accepted {
+			add(pr.Number)
+		}
+		for _, leaf := range tree.held {
+			add(numbersOf(leaf.batch.prs)...)
+			e.recordTransition(Transition{Kind: "bisected", StagingBranch: leaf.batch.stagingBranch, RunID: runID, LineagePath: leaf.batch.lineagePath})
+			e.deleteStagingBranch(ctx, leaf.batch.stagingBranch)
+		}
+		delete(e.trees, runID)
+	}
+	var keptPending [][]int
+	for _, node := range e.pending {
+		if len(node) > 0 && e.lineageRunID[node[0]] == runID {
+			add(node...)
+			delete(e.lineage, node[0])
+			delete(e.lineageRunID, node[0])
+			delete(e.bisectOrigins, node[0])
+			continue
+		}
+		keptPending = append(keptPending, node)
+	}
+	e.pending = keptPending
+
+	for _, a := range toClean {
+		e.recordTransition(Transition{Kind: "bisected", StagingBranch: a.stagingBranch, RunID: runID, LineagePath: a.lineagePath})
+		e.cleanupBatch(ctx, a)
+	}
+
+	delete(e.rootAnchor, runID)
+
+	sort.Ints(nums)
+	e.logger.Warn("root invalidated; re-queuing its candidates as a fresh root",
+		"runID", runID, "reason", reason, "candidates", nums)
+	e.recordTransition(Transition{
+		Kind: "root_invalidated", PRs: nums, RunID: runID, Reason: reason,
+		EventID: terminalEventID(runID, "root_invalidated", nums),
+	})
+	if len(nums) > 0 {
+		e.enqueueWithState(requeueState, nums)
 	}
 }
 
@@ -1222,14 +2240,33 @@ func (e *Engine) removeActive(a *activeBatch) {
 	}
 }
 
-// cleanupBatch removes the batch from the active list and deletes its staging
-// branch. Called on every path that finishes with a batch (land, skip, bounce).
+// cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.removeActive(a)
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
-		e.logger.Warn("failed to delete staging branch",
-			"branch", a.stagingBranch, "error", err)
+	e.deleteStagingBranch(ctx, a.stagingBranch)
+}
+
+func (e *Engine) deleteStagingBranch(ctx context.Context, branch string) {
+	if !e.ownsStagingBranch(branch) {
+		e.logger.Warn("not deleting a branch outside the staging namespace", "branch", branch)
+		return
 	}
+	// Retain protected refs and skip cleanup if protection is unknown.
+	bp, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch)
+	if err != nil {
+		e.logger.Warn("unable to verify staging branch protection", "branch", branch, "error", err)
+		return
+	}
+	if bp.RuleName != "" {
+		return
+	}
+	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch); err != nil {
+		e.logger.Warn("failed to delete staging branch", "branch", branch, "error", err)
+	}
+}
+
+func (e *Engine) ownsStagingBranch(branch string) bool {
+	return e.cfg.StagingBranch != "" && strings.HasPrefix(branch, e.cfg.StagingBranch+"-")
 }
 
 func firstPR(prs []forge.PullRequest) int {
