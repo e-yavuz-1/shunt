@@ -1,13 +1,39 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
+  revision:
+    if: github.event.repository.fork
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+      - name: Verify the revision build without publishing
+        run: |
+          set -euo pipefail
+          version=$(<REVISION)
+          make lint test build VERSION="$version"
+          test "$(./shunt --version)" = "shunt $version"
+          make check-revision TAG="v$version"
+          for invalid in "v${version%-r*}" "v$version-extra" "v${version%-r*}-r0"; do
+            if make check-revision TAG="$invalid"; then
+              echo "unexpected revision tag $invalid"
+              exit 1
+            fi
+          done
+          docker build --build-arg VERSION="$version" -t shunt:check .
+          test "$(docker run --network none shunt:check --version)" = "shunt $version"
+
   build:
     runs-on: ubuntu-24.04
     steps:
@@ -35,7 +61,7 @@ jobs:
       - name: helm lint
         run: helm lint charts/shunt
       - name: Check the packaged chart image
-        run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION=0.8.0-r1
+        run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION="$(<REVISION)"
 
   forge-integration:
     runs-on: ubuntu-24.04

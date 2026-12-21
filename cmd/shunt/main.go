@@ -167,7 +167,13 @@ func newLogger(w io.Writer) (*slog.Logger, error) {
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), err
 }
 
+var version = "dev"
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("shunt", version)
+		return
+	}
 	baseLogger, err := newLogger(os.Stdout)
 	slog.SetDefault(baseLogger)
 	logger := baseLogger.With("component", "main")
