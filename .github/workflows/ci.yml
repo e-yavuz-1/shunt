@@ -34,6 +34,8 @@ jobs:
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
       - name: helm lint
         run: helm lint charts/shunt
+      - name: Check the packaged chart image
+        run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION=0.8.0-r1
 
   forge-integration:
     runs-on: ubuntu-24.04
