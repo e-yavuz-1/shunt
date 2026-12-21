@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 func TestRestoreUsesValidatedHead(t *testing.T) {
@@ -88,5 +89,43 @@ func TestMissingGateRetryPreservesAcceptedPrefix(t *testing.T) {
 	}
 	if len(m.staged) != 4 || len(m.staged[3]) != 2 || m.staged[3][0] != 1 || m.staged[3][1] != 2 {
 		t.Fatalf("retry lost the tested prefix: %v", m.staged)
+	}
+}
+
+// A required external check may finish after several reconciles. A new
+// candidate must be able to progress without restarting the daemon.
+func TestExternalCheckRecoveryOnNewHead(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"external/test", "merge-queue"}}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+	for _, state := range []string{"pending", "failure", "", "pending", "success"} {
+		if state == "" {
+			m.prs[1].Head.Sha = "next"
+			m.prStatuses[1] = nil
+		} else {
+			m.prStatuses[1] = []forge.CommitStatus{{Context: "external/test", Status: state}}
+		}
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if state != "success" && len(m.staged) != 0 {
+			t.Fatalf("staged before check passed: %q", state)
+		}
+	}
+	if len(e.active) != 1 || e.active[0].prs[0].Head.Sha != "next" {
+		t.Fatal("new head did not stage after required check passed")
+	}
+}
+
+func TestRequiredCheckNeedsExplicitSuccess(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"external/test"}}
+	m.prStatuses[1] = []forge.CommitStatus{{Context: "external/test"}}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.staged) != 0 {
+		t.Fatal("empty check state allowed staging")
 	}
 }

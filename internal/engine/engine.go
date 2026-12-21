@@ -512,7 +512,6 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		for _, pattern := range contexts {
 			anyMatch := false
 			matched := false
-			badState := ""
 			for _, s := range statuses {
 				if !forge.MatchGlob(pattern, s.Context) {
 					continue
@@ -523,7 +522,10 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 				}
 				matched = true
 				if s.Status != "success" {
-					badState = s.Status
+					if s.Status == "" {
+						return true, fmt.Sprintf("required status check %q has no reported state", s.Context), nil
+					}
+					return true, fmt.Sprintf("required status check %q is %s on the PR head", pattern, s.Status), nil
 				}
 			}
 			if !matched {
@@ -532,9 +534,6 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 					continue
 				}
 				return true, fmt.Sprintf("required status check %q has not reported on the PR head", pattern), nil
-			}
-			if badState != "" {
-				return true, fmt.Sprintf("required status check %q is %s on the PR head", pattern, badState), nil
 			}
 		}
 	}
