@@ -16,6 +16,27 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+func TestQueueLimits(t *testing.T) {
+	for _, value := range []string{"bad", "-1"} {
+		t.Setenv("SHUNT_MAX_BATCH", value)
+		if _, _, _, err := queueLimits(); err == nil {
+			t.Errorf("accepted batch limit %q", value)
+		}
+	}
+	t.Setenv("SHUNT_MAX_BATCH", "0")
+	for _, value := range []string{"0s", "-1s"} {
+		t.Setenv("SHUNT_POLL_INTERVAL", value)
+		if _, _, _, err := queueLimits(); err == nil {
+			t.Errorf("accepted poll interval %q", value)
+		}
+	}
+	t.Setenv("SHUNT_POLL_INTERVAL", "1s")
+	t.Setenv("SHUNT_GATE_TIMEOUT", "-1s")
+	if _, _, _, err := queueLimits(); err == nil {
+		t.Fatal("accepted negative gate timeout")
+	}
+}
+
 func TestForgeConfigFromEnv(t *testing.T) {
 	for _, name := range []string{
 		"SHUNT_FORGE_RATE_PER_SECOND",

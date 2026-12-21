@@ -634,13 +634,33 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 	return ScheduleAutomergeResult{Eligible: true}, nil
 }
 
-// ListReviews returns the reviews posted on a pull request, newest first.
-func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error) {
-	var reviews []Review
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index), nil, &reviews); err != nil {
-		return nil, err
+// Some servers ignore page on unpaginated endpoints. A repeated full
+// page is ambiguous, so return an error instead of using incomplete data.
+func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) {
+	var all []T
+	var previous string
+	for page := 1; ; page++ {
+		data, err := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("%s?limit=%d&page=%d", path, issuePageLimit, page), nil)
+		if err != nil {
+			return nil, err
+		}
+		var batch []T
+		if err := json.Unmarshal(data, &batch); err != nil {
+			return nil, err
+		}
+		if len(batch) == issuePageLimit && string(data) == previous {
+			return nil, fmt.Errorf("repeated page for %s", path)
+		}
+		all = append(all, batch...)
+		if len(batch) != issuePageLimit {
+			return all, nil
+		}
+		previous = string(data)
 	}
-	return reviews, nil
+}
+
+func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error) {
+	return listPages[Review](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index))
 }
 
 // ProtectedBranch returns the first branch-protection rule matching branch, or

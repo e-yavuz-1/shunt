@@ -13,6 +13,35 @@ import (
 	"time"
 )
 
+func TestReviewAndHookPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected write: %s", r.Method)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		if r.URL.Query().Get("page") == "1" {
+			_ = json.NewEncoder(w).Encode(make([]struct{}, issuePageLimit))
+		} else if strings.HasSuffix(r.URL.Path, "/reviews") {
+			_ = json.NewEncoder(w).Encode([]Review{{State: "REQUEST_CHANGES"}})
+		} else {
+			_ = json.NewEncoder(w).Encode([]Hook{{
+				Type: "gitea", Active: true, Events: shuntWebhookEvents,
+				Config: map[string]string{"url": "target", "content_type": "json"},
+			}})
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "token")
+	reviews, err := c.ListReviews(t.Context(), "o", "r", 1)
+	if err != nil || len(reviews) != issuePageLimit+1 || reviews[issuePageLimit].State != "REQUEST_CHANGES" {
+		t.Errorf("reviews %v, error %v", reviews, err)
+	}
+	if changed, err := c.EnsureWebhook(t.Context(), "o", "r", "target", ""); err != nil || changed {
+		t.Fatalf("missed existing hook: %v, %v", changed, err)
+	}
+}
+
 func TestTopicDiscoveryPagesPastArchivedRepos(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		page := r.URL.Query().Get("page")

@@ -93,6 +93,22 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	return cfg, nil
 }
 
+func queueLimits() (int, time.Duration, time.Duration, error) {
+	batch, err := strconv.Atoi(env("SHUNT_MAX_BATCH", "0"))
+	if err != nil || batch < 0 {
+		return 0, 0, 0, errors.New("SHUNT_MAX_BATCH must be a nonnegative integer")
+	}
+	poll, err := time.ParseDuration(env("SHUNT_POLL_INTERVAL", "10s"))
+	if err != nil || poll <= 0 {
+		return 0, 0, 0, errors.New("SHUNT_POLL_INTERVAL must be positive")
+	}
+	timeout, err := time.ParseDuration(env("SHUNT_GATE_TIMEOUT", "0"))
+	if err != nil || timeout < 0 {
+		return 0, 0, 0, errors.New("SHUNT_GATE_TIMEOUT must be a nonnegative duration")
+	}
+	return batch, poll, timeout, nil
+}
+
 func queueLeaseTTLFromEnv() (time.Duration, error) {
 	ttl, err := time.ParseDuration(env("SHUNT_QUEUE_LEASE_TTL", "45s"))
 	if err != nil {
@@ -135,7 +151,10 @@ func main() {
 	if err != nil {
 		fatal(logger, "config error", "error", err)
 	}
-	maxBatch, _ := strconv.Atoi(env("SHUNT_MAX_BATCH", "0"))
+	maxBatch, interval, gateTimeout, err := queueLimits()
+	if err != nil {
+		fatal(logger, "bad queue limits", "error", err)
+	}
 	batchTarget, err := strconv.Atoi(env("SHUNT_BATCH_TARGET", "0"))
 	if err != nil || batchTarget < 0 {
 		fatal(logger, "bad SHUNT_BATCH_TARGET")
@@ -150,10 +169,6 @@ func main() {
 	}
 	webhookURL := strings.TrimSpace(os.Getenv("SHUNT_WEBHOOK_URL"))
 	webhookSecret := os.Getenv("SHUNT_WEBHOOK_SECRET")
-	interval, err := time.ParseDuration(env("SHUNT_POLL_INTERVAL", "10s"))
-	if err != nil {
-		fatal(logger, "bad SHUNT_POLL_INTERVAL", "error", err)
-	}
 	batchLinger, err := time.ParseDuration(env("SHUNT_BATCH_LINGER", "0"))
 	if err != nil || batchLinger < 0 {
 		fatal(logger, "bad SHUNT_BATCH_LINGER")
@@ -202,7 +217,7 @@ func main() {
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
 			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments,
-			WebhookURL: webhookURL, WebhookSecret: webhookSecret,
+			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
 			Logger:                  baseLogger.With("component", "manager"),
@@ -257,6 +272,7 @@ func main() {
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
+		GateTimeout:   gateTimeout,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger.With("component", "engine"),

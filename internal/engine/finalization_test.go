@@ -125,6 +125,36 @@ func TestCheckpointResumesAfterFirstLeaf(t *testing.T) {
 	}
 }
 
+func TestRestartWhileReleasedLeafIsMerging(t *testing.T) {
+	e, m := readyPrefix()
+	e.cfg.Checkpoint = &memoryCheckpointStore{}
+	m.beforeGetPR = nil
+	for i, path := range []string{"r0", "r1"} {
+		a := e.trees["run"].held[i].batch
+		a.lineagePath, a.stagingBranch, a.stagingSHA = path, "staging-"+path, "sha-"+path
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.advanceNative()
+	if !m.prs[1].Merged {
+		t.Fatal("first PR was not released")
+	}
+	restarted := New(e.cfg, m, m)
+	if err := restarted.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.staged) != 0 || m.nativePending[2] == "" {
+		t.Fatalf("lost the released prefix: staged %v, pending %v", m.staged, m.nativePending)
+	}
+	for _, event := range restarted.Transitions() {
+		if event.Kind == "landed" && len(event.PRs) == 1 && event.PRs[0] == 1 {
+			return
+		}
+	}
+	t.Fatal("lost merge confirmation for the first leaf")
+}
+
 func TestRetargetedPRCannotUseOldGate(t *testing.T) {
 	e, m := readyPrefix()
 	m.prs[1].Base.Ref = "other"

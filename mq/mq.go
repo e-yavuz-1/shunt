@@ -45,6 +45,7 @@ type Config struct {
 	PublicURL     string        // public URL for user-facing links (defaults to InstanceURL)
 	MaxBatch      int           // initial rollup cap (0 = unlimited)
 	BatchLinger   time.Duration // wait before starting batch (0 = no linger)
+	GateTimeout   time.Duration // optional deadline for each CI attempt
 	BatchTarget   int           // batch size at which to stop lingering
 	BisectFanout  int           // max concurrent bisection staging runs (0 = 1)
 	QueueComments bool          // post sticky queue-status comments on PRs
@@ -151,6 +152,7 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		PublicURL:     cfg.PublicURL,
 		MaxBatch:      cfg.MaxBatch,
 		BatchLinger:   cfg.BatchLinger,
+		GateTimeout:   cfg.GateTimeout,
 		BatchTarget:   cfg.BatchTarget,
 		BisectFanout:  cfg.BisectFanout,
 		QueueComments: cfg.QueueComments,

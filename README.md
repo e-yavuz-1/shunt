@@ -121,6 +121,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_POSTGRES_DSN` | — | Supported Postgres DSN for durable queue checkpoints and replica coordination. Do not set it with `SHUNT_STATE_PATH`. Shunt applies migrations at startup. |
 | `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`). Long reconciliations renew every third of the lease and stop if renewal fails. |
 | `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
+| `SHUNT_GATE_TIMEOUT` | `0` | Optional deadline per staging attempt (for example `2h`). A nonterminal result at the deadline uses the missing-gate retry policy. Zero leaves running jobs unbounded. |
 | `SHUNT_PUBLIC_URL` | = `SHUNT_INSTANCE` | Base URL for the links written into PR comments (set when the bot reaches the forge over an internal URL) |
 | `SHUNT_LISTEN` | `:8080` | Address for the `/healthz`, `/metrics`, `/status`, and `/webhook` endpoints |
 | `SHUNT_WEBHOOK_URL` | — | Public URL Forgejo/Gitea should call, usually `https://shunt.example.com/webhook`. When set, shunt creates/updates a repository webhook for each managed repo. |
