@@ -1902,7 +1902,7 @@ func TestNativeLandingReleasesOnePRAtATime(t *testing.T) {
 	if got := fmt.Sprint(m.statuses); got != "[head-1:success]" {
 		t.Fatalf("statuses before first merge = %s, want only PR 1 released", got)
 	}
-	if got := fmt.Sprint(m.calls); got != "[schedule:1 schedule:2 status:success]" {
+	if got := fmt.Sprint(m.calls); got != "[status:success]" {
 		t.Fatalf("landing calls = %s, want status-only native release", got)
 	}
 	if got := fmt.Sprint(m.merged); got != "[]" {
@@ -2175,14 +2175,13 @@ func TestNeverMergeablePRBouncedAfterRepeatedTimeouts(t *testing.T) {
 		t.Fatalf("pending = %s, want PR requeued after first timeout", got)
 	}
 
-	// Re-stage and re-release, then a second nativeMergeTimeout: strike 2 → bounce.
+	// Leave the second schedule live so the queue must actually cancel it.
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("re-stage: %v", err)
 	}
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("re-release: %v", err)
 	}
-	m.advanceNative()
 	now = now.Add(nativeMergeTimeout + time.Second)
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("second recovery: %v", err)
@@ -2234,8 +2233,8 @@ func TestMergeStrikesArePerHeadSHA(t *testing.T) {
 
 	// One timeout records exactly one strike for head-1, not a bounce, and no
 	// fabricated strikes for other heads.
-	if got := e.mergeStrikes["head-1"]; got != 1 {
-		t.Fatalf("mergeStrikes[head-1] = %d, want 1 after one timeout", got)
+	if got := e.mergeStrikes[1]; got.count != 1 || got.sha != "head-1" {
+		t.Fatalf("strike for PR 1 = %+v", got)
 	}
 	if got := len(e.mergeStrikes); got != 1 {
 		t.Fatalf("mergeStrikes = %d keys, want only the failed head recorded", got)
@@ -2297,7 +2296,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	// The branch name is recorded by the mock at staging time; assert the
 	// full call sequence with the exact branch so the delete is pinned to
 	// its position in the recovery path.
-	wantCalls := fmt.Sprintf("[schedule:1 status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
+	wantCalls := fmt.Sprintf("[status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
 	if got := fmt.Sprint(m.calls); got != wantCalls {
 		t.Fatalf("recovery calls = %s, want %s", got, wantCalls)
 	}
@@ -2781,7 +2780,7 @@ func TestTerminalFailureRestacksIfHeadChangesDuringBounce(t *testing.T) {
 	gets := 0
 	m.beforeGetPR = func(int) {
 		gets++
-		if gets == 4 {
+		if gets == 3 {
 			m.prs[1].Head.Sha = "head-1-new"
 		}
 	}
@@ -3121,7 +3120,7 @@ func TestStagingConflictOnFirstPRRestacksIfHeadChangesDuringBounce(t *testing.T)
 			return
 		}
 		gets++
-		if gets == 2 {
+		if gets == 1 {
 			m.prs[1].Head.Sha = "head-1-new"
 		}
 	}
@@ -4213,6 +4212,23 @@ func TestExpiredOwnershipReloadsState(t *testing.T) {
 	held, err := e.acquireLease(t.Context())
 	if err != nil || !held || e.checkpointLoaded || len(e.pending) != 0 {
 		t.Fatalf("expired lease reused state: %v, %v, %v", held, err, e.pending)
+	}
+}
+
+func TestRunningGateDeadline(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e := New(Config{Base: "main", StagingBranch: "stage", GateTimeout: time.Minute}, m, m)
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	for range 2 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+	}
+	if len(m.staged) != 2 || m.bounced[1] {
+		t.Fatalf("staging attempts %v, bounced %v", m.staged, m.bounced)
 	}
 }
 

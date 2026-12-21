@@ -12,6 +12,28 @@ import (
 	"github.com/rbtr/shunt/internal/checkpoint"
 )
 
+func TestCheckpointWritesRequireLiveHolder(t *testing.T) {
+	db := &fakeDB{}
+	store := &Store{db: db, stateTbl: "queue_state", leaseTbl: "queue_leases"}
+	key := checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"}
+	ctx := checkpoint.WithLeaseHolder(t.Context(), "worker")
+	if err := store.SaveQueue(ctx, checkpoint.QueueSnapshot{Key: key, Pending: [][]int{{1}}, FormatVersion: checkpoint.CurrentFormatVersion}); err == nil {
+		t.Error("accepted a write without a matching lease")
+	}
+	if err := store.DeleteQueue(ctx, key); err == nil {
+		t.Error("accepted a delete without a matching lease")
+	}
+	if len(db.execs) != 2 {
+		t.Fatalf("expected two guarded statements, got %d", len(db.execs))
+	}
+	for _, call := range db.execs {
+		if !strings.Contains(call.query, "FOR UPDATE") || !strings.Contains(call.query, "expires_at > clock_timestamp()") ||
+			call.args[len(call.args)-1] != "worker" {
+			t.Fatalf("unguarded write: %s", call.query)
+		}
+	}
+}
+
 func TestPostgresSaveQueueUpsertsSnapshot(t *testing.T) {
 	linger := time.Date(2026, 6, 22, 21, 30, 0, 0, time.FixedZone("local", -5*60*60))
 	db := &fakeDB{}

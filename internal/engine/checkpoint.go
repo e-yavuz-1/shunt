@@ -48,6 +48,9 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 	if e.cfg.Checkpoint == nil || !e.checkpointLoaded {
 		return nil
 	}
+	if e.durableLease {
+		ctx = checkpoint.WithLeaseHolder(ctx, e.cfg.LeaseHolderID)
+	}
 	if e.emptyCheckpoint() {
 		if !e.checkpointExists {
 			return nil
@@ -153,6 +156,8 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 		BaseGeneration:     a.baseGen,
 		Outcome:            a.outcome,
 		PhaseSince:         a.phaseSince,
+		ReleasedPR:         a.releasedPR,
+		ReleasedAt:         a.releasedAt,
 		MissingGateRetries: a.missingGateRetries,
 		RunID:              a.runID,
 		LineagePath:        a.lineagePath,
@@ -174,6 +179,8 @@ func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.P
 		outcome:            snap.Outcome,
 		phase:              phaseForOutcome(snap.Outcome),
 		phaseSince:         orNow(snap.PhaseSince, e.now()),
+		releasedPR:         snap.ReleasedPR,
+		releasedAt:         snap.ReleasedAt,
 		missingGateRetries: snap.MissingGateRetries,
 		runID:              snap.RunID,
 		lineagePath:        snap.LineagePath,
@@ -199,17 +206,15 @@ type restoredPRs map[int]forge.PullRequest
 func (r restoredPRs) batch(saved []checkpoint.PullRequestSnapshot) []forge.PullRequest {
 	out := make([]forge.PullRequest, 0, len(saved))
 	for _, ps := range saved {
-		if pr := r[ps.Number]; !pr.Merged {
-			out = append(out, pr)
-		}
+		out = append(out, r[ps.Number])
 	}
 	return out
 }
 
 func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSnapshot) (restoredPRs, error) {
 	current := make(restoredPRs)
-	check := func(saved []checkpoint.PullRequestSnapshot, allowMerged bool) (bool, error) {
-		for _, ps := range saved {
+	check := func(saved []checkpoint.PullRequestSnapshot, released int) (bool, error) {
+		for i, ps := range saved {
 			pr, ok := current[ps.Number]
 			if !ok {
 				var err error
@@ -228,7 +233,9 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 				}
 				current[ps.Number] = pr
 			}
-			if pr.Head.Sha != ps.HeadSHA || pr.Base.Ref != e.cfg.Base || (pr.Merged && !allowMerged) || (!pr.Merged && pr.State != "open") {
+			// Only the first released PR can be confirmed by land after restart.
+			if pr.Head.Sha != ps.HeadSHA || pr.Base.Ref != e.cfg.Base ||
+				(pr.Merged && (i != 0 || ps.Number != released)) || (!pr.Merged && pr.State != "open") {
 				return false, nil
 			}
 		}
@@ -238,19 +245,19 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 		if !e.ownsStagingBranch(batch.StagingBranch) {
 			return nil, nil
 		}
-		if ok, err := check(batch.PRs, true); !ok {
+		if ok, err := check(batch.PRs, batch.ReleasedPR); !ok {
 			return nil, err
 		}
 	}
 	for _, tree := range snapshot.Trees {
-		if ok, err := check(tree.Accepted, false); !ok {
+		if ok, err := check(tree.Accepted, 0); !ok {
 			return nil, err
 		}
 		for _, leaf := range tree.Held {
 			if !e.ownsStagingBranch(leaf.Batch.StagingBranch) {
 				return nil, nil
 			}
-			if ok, err := check(leaf.Batch.PRs, false); !ok {
+			if ok, err := check(leaf.Batch.PRs, leaf.Batch.ReleasedPR); !ok {
 				return nil, err
 			}
 		}

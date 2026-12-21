@@ -203,10 +203,15 @@ func (p *Store) SaveQueue(ctx context.Context, snapshot checkpoint.QueueSnapshot
 	if !snapshot.LingerSince.IsZero() {
 		linger = snapshot.LingerSince.UTC()
 	}
-	_, err = p.db.ExecContext(ctx, fmt.Sprintf(`
+	guard, holder := p.writeGuard(ctx, 11)
+	args := []any{snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence, snapshot.FormatVersion, string(full)}
+	if guard != "" {
+		args = append(args, holder)
+	}
+	result, err := p.db.ExecContext(ctx, fmt.Sprintf(`
 INSERT INTO %s (
     owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, format_version, snapshot, updated_at
-) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10::jsonb, now())
+) SELECT $1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10::jsonb, now() WHERE TRUE %s
 ON CONFLICT (owner, repo, base) DO UPDATE SET
     pending = EXCLUDED.pending,
     active = EXCLUDED.active,
@@ -216,9 +221,34 @@ ON CONFLICT (owner, repo, base) DO UPDATE SET
     format_version = EXCLUDED.format_version,
     snapshot = EXCLUDED.snapshot,
     updated_at = now()
-`, p.stateTbl), snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence, snapshot.FormatVersion, string(full))
+`, p.stateTbl, guard), args...)
 	if err != nil {
 		return fmt.Errorf("state: save queue %s/%s@%s: %w", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, err)
+	}
+	return checkLeaseWrite(result, guard)
+}
+
+// Lock the matching lease row until the checkpoint statement commits.
+// Standalone store users without a lease retain the original API.
+func (p *Store) writeGuard(ctx context.Context, param int) (string, string) {
+	holder, ok := checkpoint.LeaseHolder(ctx)
+	if !ok {
+		return "", ""
+	}
+	return fmt.Sprintf(`AND EXISTS (SELECT 1 FROM %s
+WHERE owner = $1 AND repo = $2 AND base = $3 AND holder_id = $%d
+AND expires_at > clock_timestamp() FOR UPDATE)`, p.leaseTbl, param), holder
+}
+
+func checkLeaseWrite(result sql.Result, guard string) error {
+	if guard != "" {
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("state: no checkpoint written under the current lease")
+		}
 	}
 	return nil
 }
@@ -292,14 +322,18 @@ func (p *Store) DeleteQueue(ctx context.Context, key checkpoint.QueueKey) error 
 	if err := key.Validate(); err != nil {
 		return err
 	}
-	_, err := p.db.ExecContext(ctx, fmt.Sprintf(`
-DELETE FROM %s
-WHERE owner = $1 AND repo = $2 AND base = $3
-`, p.stateTbl), key.Owner, key.Repo, key.Base)
+	guard, holder := p.writeGuard(ctx, 4)
+	args := []any{key.Owner, key.Repo, key.Base}
+	if guard != "" {
+		args = append(args, holder)
+	}
+	result, err := p.db.ExecContext(ctx, fmt.Sprintf(`
+DELETE FROM %s WHERE owner = $1 AND repo = $2 AND base = $3 %s
+`, p.stateTbl, guard), args...)
 	if err != nil {
 		return fmt.Errorf("state: delete queue %s/%s@%s: %w", key.Owner, key.Repo, key.Base, err)
 	}
-	return nil
+	return checkLeaseWrite(result, guard)
 }
 
 func (p *Store) ready() error {
