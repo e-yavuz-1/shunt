@@ -8,8 +8,40 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestLabelProgressUnderContinuousQueueTraffic(t *testing.T) {
+	for _, burst := range []int{1, 4} {
+		t.Run(fmt.Sprintf("burst=%d", burst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTokenBucket(1, burst)
+				b.tokens = 0
+				start := time.Now()
+				done := make(chan time.Duration, 1)
+				go func() {
+					if err := b.wait(t.Context(), true); err != nil {
+						t.Error(err)
+					}
+					done <- time.Since(start)
+				}()
+				synctest.Wait()
+				for range 8 {
+					if err := b.wait(t.Context(), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if elapsed := <-done; elapsed > 5*time.Second {
+					t.Errorf("label waited %s under sustained traffic", elapsed)
+				}
+				if elapsed := time.Since(start); elapsed != 9*time.Second {
+					t.Errorf("nine requests at 1/s took %s", elapsed)
+				}
+			})
+		})
+	}
+}
 
 func TestReadRetriesRetryableServerFailure(t *testing.T) {
 	resetProcessLimiter(t)

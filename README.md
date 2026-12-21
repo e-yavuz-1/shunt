@@ -160,9 +160,12 @@ the tested head released by Shunt qualifies for the merged list.
 Shunt manages only the configured names. It removes obsolete associations
 from the PR, keeps shared labels and skips additions that would displace
 an exclusive label. It never creates or deletes repository labels.
-Updates run in the background and may lag behind the queue. Failed updates
-are retried on later reconciles. Waiting PR discovery can add timeline and
-branch protection reads. Leave all three lists empty to disable this work.
+Updates run in the background and may skip short-lived states. They share
+the forge API rate limit with queue operations. Under sustained load, a
+waiting label request gets a turn after four queue requests. This can slow
+the queue when the API budget is exhausted. Failed updates are retried on
+later reconciles. Waiting PR discovery can add timeline and branch protection
+reads. Leave all three lists empty to disable this work.
 
 With only merged labels enabled, a durable checkpoint can resume a released
 PR after restart and confirm its merge. Shunt does not backfill closed PRs

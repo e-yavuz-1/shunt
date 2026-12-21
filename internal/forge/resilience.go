@@ -33,6 +33,9 @@ type tokenBucket struct {
 	burst  float64
 	tokens float64
 	last   time.Time
+
+	labelWaiters int
+	foreground   int
 }
 
 func newTokenBucket(rate float64, burst int) *tokenBucket {
@@ -45,18 +48,36 @@ func newTokenBucket(rate float64, burst int) *tokenBucket {
 }
 
 func (b *tokenBucket) wait(ctx context.Context, background bool) error {
-	// Leave a token for queue operations when the configured burst permits it.
-	threshold := 1.0
-	if background && b.burst > 1 {
-		threshold = 2
+	// Reserve the last token for queue traffic, but give waiting labels
+	// a turn after four foreground requests share the same budget.
+	const maxForeground = 4
+	if background {
+		b.mu.Lock()
+		b.labelWaiters++
+		b.mu.Unlock()
+		defer func() {
+			b.mu.Lock()
+			b.labelWaiters--
+			b.mu.Unlock()
+		}()
 	}
 	for {
 		b.mu.Lock()
 		now := time.Now()
 		b.tokens = min(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
 		b.last = now
+		labelTurn := b.labelWaiters > 0 && b.foreground >= maxForeground
+		threshold := 1.0
+		if background && !labelTurn && b.burst > 1 || !background && labelTurn {
+			threshold = 2
+		}
 		if b.tokens >= threshold {
 			b.tokens--
+			if background {
+				b.foreground = 0
+			} else if b.foreground < maxForeground {
+				b.foreground++
+			}
 			b.mu.Unlock()
 			return nil
 		}
