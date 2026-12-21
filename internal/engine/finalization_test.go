@@ -90,3 +90,37 @@ func TestFinalizationContinuesAfterVerifiedMerges(t *testing.T) {
 		t.Fatalf("merged %v, pending %v", m.merged, e.pending)
 	}
 }
+
+func TestCheckpointRestoresCachedResult(t *testing.T) {
+	m := newMock(2, 1, 2)
+	m.beforeGetPR = func(int) { m.advanceNative() }
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "staging", Checkpoint: &memoryCheckpointStore{}}
+	for range 8 {
+		if err := New(cfg, m, m).Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !m.prs[1].Merged || !m.bounced[2] || len(m.staged) != 2 {
+		t.Fatalf("merged %v, bounced %v, staged %v", m.merged, m.bounced, m.staged)
+	}
+}
+
+func TestCheckpointResumesAfterFirstLeaf(t *testing.T) {
+	e, m := readyPrefix()
+	e.cfg.Checkpoint = &memoryCheckpointStore{}
+	tree := e.trees["run"]
+	for i, path := range []string{"r0", "r1"} {
+		a := tree.held[i].batch
+		a.lineagePath, a.stagingBranch, a.stagingSHA = path, "staging-"+path, "sha-"+path
+		tree.accepted = append(tree.accepted, a.prs...)
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(e.cfg, m, m).Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.merged) != 3 || len(m.staged) != 0 {
+		t.Fatalf("merged %v, staged %v", m.merged, m.staged)
+	}
+}

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -98,12 +99,15 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 			// Open is derived on load from the restored active/pending nodes
 			// (treeHasUnresolvedNode); it is persisted only as an at-a-glance
 			// count for anyone inspecting the checkpoint.
-			Open:     e.unresolvedNodeCount(runID),
-			Cursor:   tree.cursor,
-			Accepted: snapshotPRs(tree.accepted),
-			Results:  tree.results,
+			Open: e.unresolvedNodeCount(runID),
 		}
-		for _, leaf := range tree.held {
+		if ts.Open > 0 {
+			ts.Accepted = snapshotPRs(tree.accepted)
+			ts.Results, ts.GateSHAs = tree.results, tree.gateSHAs
+		}
+		// The anchor already includes confirmed merges. Resume at the
+		// first outstanding leaf, without replaying completed actions.
+		for _, leaf := range tree.held[tree.cursor:] {
 			ts.Held = append(ts.Held, checkpoint.HeldLeafSnapshot{
 				Batch:   e.snapshotBatch(leaf.batch),
 				Outcome: leaf.outcome,
@@ -305,11 +309,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 
 	e.trees = map[string]*bisectionTree{}
 	for _, ts := range snapshot.Trees {
-		results := make(map[string]string, len(ts.Results))
-		for key, outcome := range ts.Results {
-			results[key] = outcome
-		}
-		tree := &bisectionTree{cursor: ts.Cursor, results: results}
+		tree := &bisectionTree{cursor: ts.Cursor, results: map[string]string{}, gateSHAs: map[string]string{}}
+		maps.Copy(tree.results, ts.Results)
+		maps.Copy(tree.gateSHAs, ts.GateSHAs)
 		tree.accepted = current.batch(ts.Accepted)
 		for _, held := range ts.Held {
 			prs := current.batch(held.Batch.PRs)
