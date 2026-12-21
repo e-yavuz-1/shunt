@@ -3459,6 +3459,26 @@ func TestDeadlinePreservesEarlierReconcileError(t *testing.T) {
 	}
 }
 
+func TestHeldQueueDepth(t *testing.T) {
+	e, m := readyPrefix()
+	e.cfg.Metrics = metrics.New()
+	e.cfg.QueueComments = true
+	m.runStatus = "running"
+	for _, want := range []int{3, 1, 0} {
+		e.observeQueue()
+		if got := e.cfg.Metrics.StatusSnapshot().Queues[0].QueueDepth; got != want {
+			t.Fatalf("depth = %d, want %d", got, want)
+		}
+		states, err := e.queueCommentStatuses(t.Context())
+		if err != nil || len(states) != want || m.listCalls != 0 {
+			t.Fatalf("states %v, scans %d, error %v", states, m.listCalls, err)
+		}
+		if _, err := e.finalizeReadyTree(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestPhaseTracking verifies that active batches expose correct phase labels
 // through the metrics collector and that bisection sub-batches are tagged
 // "bisecting" while fresh batches are tagged "waiting_gate".

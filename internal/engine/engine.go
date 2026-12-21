@@ -2351,6 +2351,12 @@ func (e *Engine) observeQueue() {
 	for _, cand := range e.pending {
 		pending = append(pending, append([]int(nil), cand...))
 	}
+	// Held leaves are pending a decision, not occupying a staging slot.
+	for _, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			pending = append(pending, numbersOf(leaf.batch.prs))
+		}
+	}
 	active := make([]metrics.ActiveBatchState, 0, len(e.active))
 	for _, a := range e.active {
 		active = append(active, metrics.ActiveBatchState{
@@ -2463,7 +2469,14 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 			states[pr.Number] = prState
 		}
 	}
-	if len(states) == 0 {
+	for _, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			for _, pr := range leaf.batch.prs {
+				states[pr.Number] = "gate " + leaf.outcome + "; waiting for finalization"
+			}
+		}
+	}
+	if len(states) == 0 && len(e.trees) == 0 {
 		ready, err := e.readyNumbers(ctx)
 		if err != nil {
 			return nil, err
