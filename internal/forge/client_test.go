@@ -965,3 +965,21 @@ func TestRunStatusWalksAllRunsWhenTheForgeIgnoresTheFilter(t *testing.T) {
 		t.Fatalf("RunStatus = %q after requests %v, want success after the filtered try and one page", status, pages)
 	}
 }
+
+func TestGateNeedsAnActualSuccess(t *testing.T) {
+	run := workflowRun{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Status: "skipped"}
+	if got := aggregateMatchingRuns([]workflowRun{run}, "sha", "stage"); got == "success" {
+		t.Error("skipped workflow released staging")
+	}
+	tasks := []workflowTask{{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: "skipped"}}
+	c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: tasks})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got == "success" {
+		t.Errorf("skipped task: %q, %v", got, err)
+	}
+	tasks[0].Status = "success"
+	tasks = append(tasks, workflowTask{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "lint", RunNumber: 1, Status: "failure"})
+	c = newRunStatusTestClient(t, tasksResponse{WorkflowRuns: tasks})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
+		t.Errorf("failed sibling workflow: %q, %v", got, err)
+	}
+}
