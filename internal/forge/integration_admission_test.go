@@ -2,6 +2,7 @@ package forge
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -24,6 +25,48 @@ func TestForgeAdmissionIntegration(t *testing.T) {
 	client := New(cfg.instance, cfg.token)
 	ctx := context.Background()
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+
+	t.Run("merged PR identifies the tested base", func(t *testing.T) {
+		repo := "/repos/" + repoPath(cfg.owner, cfg.repo)
+		base, topic := "it-base-"+suffix, "it-topic-"+suffix
+		branch := map[string]string{"old_branch_name": cfg.base, "new_branch_name": base}
+		if err := client.do(ctx, http.MethodPost, repo+"/branches", branch, nil); err != nil {
+			t.Fatal(err)
+		}
+		anchor, err := client.BranchHead(ctx, cfg.owner, cfg.repo, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := map[string]string{
+			"branch":     base,
+			"new_branch": topic,
+			"message":    "Add a test file",
+			"content":    base64.StdEncoding.EncodeToString([]byte("test\n")),
+		}
+		if err := client.do(ctx, http.MethodPost, repo+"/contents/"+topic, file, nil); err != nil {
+			t.Fatal(err)
+		}
+		var pr PullRequest
+		body := map[string]string{"base": base, "head": topic, "title": "Check merge ancestry"}
+		if err := client.do(ctx, http.MethodPost, repo+"/pulls", body, &pr); err != nil {
+			t.Fatal(err)
+		}
+		merge := map[string]string{"Do": "merge", "head_commit_id": pr.Head.Sha}
+		if err := client.do(ctx, http.MethodPost, fmt.Sprintf("%s/pulls/%d/merge", repo, pr.Number), merge, nil); err != nil {
+			t.Fatal(err)
+		}
+		merged, err := client.GetPR(ctx, cfg.owner, cfg.repo, pr.Number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err := client.BranchHead(ctx, cfg.owner, cfg.repo, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !merged.Merged || merged.Head.Sha != pr.Head.Sha || merged.MergeCommitSHA != tip || merged.MergeParentSHA != anchor {
+			t.Fatalf("merge = %q on %q, want %q on %q", merged.MergeCommitSHA, merged.MergeParentSHA, tip, anchor)
+		}
+	})
 
 	t.Run("ProtectedBranch returns rule, review and status check fields", func(t *testing.T) {
 		rule := "it-bp-" + suffix
