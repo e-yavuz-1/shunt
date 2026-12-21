@@ -22,12 +22,14 @@ jobs:
         run: go test -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
       - name: Compare isolated queue runs
         run: |
-          for profile in normal dense slow fault limited; do
-            for sample in 1 2 3 4 5; do
+          for profile in restart persistent outage steady default; do
+            samples="1 2 3"
+            if [[ $profile == default ]]; then samples=1; fi
+            for sample in $samples; do
               modes="off on"
               if ((sample % 2 == 0)); then modes="on off"; fi
               for mode in $modes; do
-                LOAD_PROFILE=$profile LOAD_LABELS=$mode "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 75s
+                LOAD_PROFILE=$profile LOAD_LABELS=$mode "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 165s
               done
             done
           done

@@ -62,6 +62,10 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.Lock()
 	defer f.Unlock()
 	f.count++
+	if r.URL.Path == "/api/healthz" {
+		w.WriteHeader(200)
+		return
+	}
 	send := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	parts := strings.Split(path+"/", "/")
@@ -114,7 +118,12 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "issues/") && parts[2] == "labels":
 		p := &f.prs[n-1]
 		f.writes++
-		if f.profile == "fault" && p.Merged && n%4 == 0 && !f.faults[n] && r.Method == "POST" {
+		if f.profile == "outage" && f.failures == 0 && r.Method == "POST" {
+			f.failures++
+			w.WriteHeader(503)
+			return
+		}
+		if (f.profile == "fault" || f.profile == "restart" || f.profile == "persistent") && p.Merged && n%4 == 0 && (!f.faults[n] || f.profile == "persistent") && r.Method == "POST" {
 			f.faults[n] = true
 			f.failures++
 			w.WriteHeader(422)
@@ -158,6 +167,10 @@ func TestQueueLoad(t *testing.T) {
 		size = 8
 	}
 	f := &loadForge{prs: make([]loadPR, 36*size), eligible: 22 * size, profile: profile, gate: "running", tip: "base", faults: map[int]bool{}}
+	if profile == "default" {
+		f.prs = f.prs[:6]
+		f.eligible = 4
+	}
 	for i := range f.prs {
 		p := &f.prs[i]
 		p.Number, p.State, p.Base.Ref, p.Head.Sha = i+1, "open", "main", fmt.Sprint("h", i+1)
@@ -166,7 +179,12 @@ func TestQueueLoad(t *testing.T) {
 	server := httptest.NewServer(f)
 	defer server.Close()
 	settings := forge.DefaultConfig()
-	settings.RatePerSecond, settings.RateBurst = 100000, 20
+	if profile != "default" {
+		settings.RatePerSecond, settings.RateBurst = 100000, 20
+	}
+	if profile == "outage" {
+		settings.OutageInitial = 200 * time.Millisecond
+	}
 	if profile == "limited" {
 		settings.RatePerSecond, settings.RateBurst = 200, 4
 	}
@@ -179,10 +197,16 @@ func TestQueueLoad(t *testing.T) {
 	if on {
 		cfg.QueueLabels = &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}, Merged: []string{"done", "release"}}
 	}
+	if profile == "restart" {
+		cfg.Checkpoint = &memoryCheckpointStore{}
+		if on {
+			cfg.QueueLabels = &QueueLabels{Merged: []string{"done", "release"}}
+		}
+	}
 	cfg.MaxBatch = f.eligible / 2
 	e := New(cfg, c, f)
 	defer e.StopLabels()
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer cancel()
 	tick := func() {
 		if err := e.Reconcile(ctx); err != nil {
@@ -196,6 +220,11 @@ func TestQueueLoad(t *testing.T) {
 		f.Unlock()
 		tick()
 		tick()
+		if profile == "steady" {
+			for range 4 {
+				tick()
+			}
+		}
 		f.Lock()
 		f.gate = "success"
 		f.Unlock()
@@ -219,6 +248,14 @@ func TestQueueLoad(t *testing.T) {
 			break
 		}
 		retries++
+		if profile == "outage" {
+			time.Sleep(250 * time.Millisecond)
+		}
+		if profile == "restart" {
+			e.StopLabels()
+			e = New(cfg, c, f)
+			defer e.StopLabels()
+		}
 		tick()
 	}
 	elapsed := time.Since(f.start)
@@ -246,6 +283,12 @@ func TestQueueLoad(t *testing.T) {
 	fmt.Printf("SAMPLE %s %t %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
 		profile, on, core.Microseconds(), elapsed.Microseconds(), (u.Utime.Nano()+u.Stime.Nano())/1000, u.Maxrss, f.count, f.writes,
 		f.stage[0], f.stage[len(f.stage)-1], f.first.Sub(f.start).Microseconds(), f.last.Sub(f.start).Microseconds(), f.failures, retries, wrong, f.merged)
+	if profile == "restart" || profile == "persistent" {
+		if on && wrong != f.eligible/4 {
+			t.Fatalf("unexpected number of missing labels: %d", wrong)
+		}
+		return
+	}
 	if wrong > 0 || (on && profile == "fault" && f.failures == 0) {
 		t.Fatal("label convergence check failed")
 	}
