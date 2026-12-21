@@ -316,3 +316,20 @@ func equalInts(got, want []int) bool {
 	}
 	return true
 }
+
+func TestStagingConflictRequiresUnmergedFiles(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	burn := newBurnInForge(t, dir, 1, 2)
+	burn.addPRRef(t, 1, map[string]string{"README.md": "one\n"})
+	burn.addPRRef(t, 2, map[string]string{"README.md": "two\n"})
+	stager := gitops.NewStager(dir, "bot", "", "bot", "bot@example.invalid")
+	refs := []gitops.MergedRef{{PR: 1, Ref: "refs/pull/1/head"}, {PR: 2, Ref: "refs/pull/2/head"}}
+	if _, pr, err := stager.BuildStaging(t.Context(), "main", "", "stage", refs); err == nil || pr != 2 {
+		t.Fatalf("conflicting changes: PR %d, error %v", pr, err)
+	}
+	refs[0].Ref = "refs/pull/99/head"
+	if _, pr, err := stager.BuildStaging(t.Context(), "main", "", "stage", refs); err == nil || pr != 0 {
+		t.Fatalf("missing ref: PR %d, error %v", pr, err)
+	}
+}

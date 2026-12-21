@@ -102,11 +102,14 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 	}
 	for _, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
-			return "", r.PR, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
+			return "", 0, fmt.Errorf("fetch pr %d (%s): %w: %s", r.PR, r.Ref, err, out)
 		}
 		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
-			_, _ = run("merge", "--abort")
-			return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
+			files, checkErr := run("ls-files", "--unmerged")
+			if checkErr == nil && files != "" {
+				return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
+			}
+			return "", 0, fmt.Errorf("merge pr %d: %w: %s", r.PR, err, out)
 		}
 	}
 	sha, err = run("rev-parse", "HEAD")
