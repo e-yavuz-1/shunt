@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -247,6 +248,7 @@ func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 }
 
 func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
+	var applied atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
@@ -254,7 +256,19 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(make([]forge.PullRequest, 50))
 				return
 			}
-			fmt.Fprint(w, `[{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}}]`)
+			fmt.Fprint(w, `[{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}},
+				{"number":52,"state":"open","base":{"ref":"main"},"head":{"sha":"last"}}]`)
+		case "/api/v1/repos/o/r/labels":
+			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
+		case "/api/v1/repos/o/r/pulls/51":
+			fmt.Fprint(w, `{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}}`)
+		case "/api/v1/repos/o/r/issues/51/labels":
+			applied.Store(r.Method == http.MethodPost)
+		case "/api/v1/repos/o/r/issues/52/timeline":
+			if !applied.Load() {
+				t.Error("waiting label delayed behind unrelated timeline reads")
+			}
+			fmt.Fprint(w, "[]")
 		case "/api/v1/repos/o/r/issues/51/timeline":
 			if r.URL.Query().Get("page") == "1" {
 				fmt.Fprint(w, `[{"type":"pull_scheduled_merge","id":1}]`)
@@ -273,10 +287,8 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	c := forge.New(server.URL, "")
 	q := newLabelQueue(cfg.QueueLabels, c)
 	defer q.stop()
-	if err := q.discover(c, cfg); err != nil {
-		t.Fatal(err)
-	}
-	if got := q.pending[51]; got.sha != "next" || fmt.Sprint(got.names) != "[waiting]" {
-		t.Fatalf("last page target = %v", got)
+	q.run(cfg, slog.Default(), true)
+	if !applied.Load() {
+		t.Fatal("missing waiting label on last page")
 	}
 }
