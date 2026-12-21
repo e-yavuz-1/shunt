@@ -22,6 +22,11 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+// QueueLabels lists the label names configured for each PR state.
+type QueueLabels struct {
+	Queued, Testing, Merged []string
+}
+
 type Config struct {
 	Owner         string
 	Repo          string

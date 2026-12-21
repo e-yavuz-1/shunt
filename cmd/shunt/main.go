@@ -41,6 +41,10 @@ func env(k, def string) string {
 	return def
 }
 
+func queueLabelsFromEnv() engine.QueueLabels {
+	return engine.QueueLabels{}
+}
+
 func envBool(k string, def bool) (bool, error) {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
