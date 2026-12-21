@@ -82,6 +82,13 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) emptyCheckpoint() bool {
+	if e.labels != nil {
+		e.labels.mu.Lock()
+		defer e.labels.mu.Unlock()
+		if len(e.labels.landed) > 0 {
+			return false
+		}
+	}
 	return len(e.pending) == 0 && len(e.active) == 0 && len(e.trees) == 0 &&
 		len(e.outbox) == 0 && e.lingerSince.IsZero()
 }
@@ -140,7 +147,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 			Attempts:      entry.attempts,
 		}
 	}
-	return checkpoint.QueueSnapshot{
+	snapshot := checkpoint.QueueSnapshot{
 		FormatVersion:    checkpoint.CurrentFormatVersion,
 		Key:              e.queueKey(),
 		Pending:          clonePending(e.pending),
@@ -152,6 +159,12 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		Trees:            trees,
 		TransitionOutbox: outbox,
 	}
+	if e.labels != nil {
+		e.labels.mu.Lock()
+		snapshot.PendingMergeLabels = maps.Clone(e.labels.landed)
+		e.labels.mu.Unlock()
+	}
+	return snapshot
 }
 
 // snapshotBatch is the single place an in-memory activeBatch is projected into
@@ -287,6 +300,11 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		if err != nil {
 			return err
 		}
+	}
+	if e.labels != nil {
+		e.labels.mu.Lock()
+		maps.Copy(e.labels.landed, snapshot.PendingMergeLabels)
+		e.labels.mu.Unlock()
 	}
 	if current == nil {
 		reason := "stale"

@@ -166,8 +166,9 @@ branch protection reads. Leave all three lists empty to disable this work.
 
 With only merged labels enabled, a durable checkpoint can resume a released
 PR after restart and confirm its merge. Shunt does not backfill closed PRs
-or infer a merge from a green check. Pending label writes are in memory.
-A restart after confirmation but before the write can miss that update.
+or infer a merge from a green check. A durable checkpoint retains the
+confirmed PR number and tested head until label delivery succeeds. A
+restart may repeat a read, but labels already present are not added again.
 
 If `SHUNT_WEBHOOK_URL` is set, shunt uses the same admin token it already needs
 for branch protection to create or update a repository webhook for each managed
