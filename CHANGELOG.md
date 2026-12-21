@@ -40,6 +40,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Give waiting and testing labels priority under sustained load while
+  reserving capacity for confirmed merges. Ignore obsolete scan results
+  after a merge and recheck withdrawals before retrying waiting labels.
 - Recheck staged heads and required checks before releasing a PR. Recover
   ordered bisection work across restarts and renew ownership during slow scans.
 - Keep confirmed merge labels pending until delivery. Reconcile label drift

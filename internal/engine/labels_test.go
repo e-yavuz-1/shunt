@@ -122,6 +122,10 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	if got := timelines.Load(); got != 2 {
 		t.Errorf("independent scan: got %d timeline reads in total, want 2", got)
 	}
+	q.run(cfg, e.logger, true, map[int]string{1: "old"})
+	if got := timelines.Load(); got != 3 {
+		t.Errorf("changed head reused an old decision: got %d timeline reads", got)
+	}
 }
 
 func TestFailedWaitingLabelRechecksSchedule(t *testing.T) {
