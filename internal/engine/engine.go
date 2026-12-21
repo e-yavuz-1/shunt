@@ -720,11 +720,15 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 	}
 	e.logger.Info("testing batch", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
+	e.recordStaged(a)
+	return true, nil
+}
+
+func (e *Engine) recordStaged(a *activeBatch) {
 	e.recordTransition(Transition{
-		Kind: "staged", PRs: numbersOf(prs), StagingBranch: a.stagingBranch,
+		Kind: "staged", PRs: numbersOf(a.prs), StagingBranch: a.stagingBranch,
 		RunID: a.runID, LineagePath: a.lineagePath,
 	})
-	return true, nil
 }
 
 // stagingInputs keeps first attempts and missing-gate retries on the same
@@ -842,36 +846,27 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					e.supersedeSpeculative(ctx, a)
 					return true, nil
 				}
-				e.markBatchSuperseded(a, "staging gate produced no result")
-				e.cleanupBatch(ctx, a)
-				// A missing-gate retry restages the SAME batch at the same
-				// point in the tree, so it keeps its run and path rather than
-				// becoming a new node. cleanupBatch above deleted the previous
-				// branch, so the name is free to reuse.
+				// The old ref may be protected. Keep the attempt live until its
+				// replacement exists, and keep the same logical run and path.
 				branch := e.stagingBranchFor(a.runID, a.lineagePath)
+				branch += "-retry" + strconv.Itoa(e.stagingSeq)
 				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)
-				if err != nil {
-					if conflictPR > 0 {
-						return false, e.handleStagingConflict(ctx, prs, conflictPR)
-					}
+				if err != nil && conflictPR == 0 {
 					return false, err
 				}
-				retry := a.missingGateRetries + 1
-				e.active = append(e.active, &activeBatch{
-					prs:                prs,
-					runID:              a.runID,
-					lineagePath:        a.lineagePath,
-					stagingBranch:      branch,
-					stagingSHA:         sha,
-					baseGen:            e.baseGen,
-					phase:              "waiting_gate",
-					phaseSince:         e.now(),
-					missingGateRetries: retry,
-					exactKey:           key,
-					speculative:        speculative,
-				})
+				e.markBatchSuperseded(a, "staging gate produced no result")
+				if err != nil {
+					e.cleanupBatch(ctx, a)
+					return false, e.handleStagingConflict(ctx, prs, conflictPR)
+				}
+				e.deleteStagingBranch(ctx, a.stagingBranch)
+				a.stagingBranch, a.stagingSHA = branch, sha
+				a.phase, a.phaseSince = "waiting_gate", e.now()
+				a.exactKey, a.speculative = key, speculative
+				a.missingGateRetries++
+				e.recordStaged(a)
 				e.logger.Warn("staging batch re-staged after no gate result",
-					"prs", numbersOf(prs), "stagingBranch", branch, "retry", retry)
+					"prs", numbersOf(prs), "stagingBranch", branch, "retry", a.missingGateRetries)
 				return true, nil
 			case "success", "failure", "cancelled", "error":
 				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
