@@ -1211,6 +1211,11 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
 			}
+			recovery := e.batchLogger(a).With("pr", staged.Number, "head_sha", staged.Head.Sha)
+			recovery.Warn("native auto-merge timed out", "event", "merge_timeout", "timeout_ms", nativeMergeTimeout.Milliseconds())
+			failed := func(operation string, err error) {
+				recovery.Error("native merge recovery failed", "event", "merge_recovery_failed", "operation", operation, "error", logging.Error(err))
+			}
 			if err := e.fc.SetCommitStatus(
 				ctx,
 				e.cfg.Owner,
@@ -1221,10 +1226,12 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				statusDescription("Merge did not complete"),
 				a.debugURL,
 			); err != nil {
+				failed("block", err)
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
 			}
 			state, err = e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
+				failed("check_schedule", err)
 				return false, merged, err
 			}
 			if !state.Scheduled {
@@ -1235,7 +1242,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 					return true, merged, nil
 				}
-				e.batchLogger(a).Info("PR skipped during native merge recovery", "event", "pr_skipped", "pr", staged.Number, "reason", "auto-merge is no longer scheduled")
+				recovery.Info("PR skipped during native merge recovery", "event", "pr_skipped", "reason", "auto-merge is no longer scheduled")
 				e.notifyPR(
 					ctx,
 					staged.Number,
@@ -1258,7 +1265,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			// mergeStrikeCap consecutive timeouts, bounce it instead of
 			// re-queueing it forever.
 			if e.strikeMergeFailure(staged) {
-				e.batchLogger(a).Warn("native merge repeatedly did not complete", "event", "merge_timeout", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
+				recovery.Warn("native merge retry limit reached", "event", "merge_recovery_exhausted", "head", short(staged.Head.Sha), "limit", mergeStrikeCap)
 				e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 				e.cleanupBatch(ctx, a)
 				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha,
@@ -1269,6 +1276,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			e.markBatchSuperseded(a, "native auto-merge timed out")
 			e.cleanupBatch(ctx, a)
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
+				failed("schedule", err)
 				return false, merged, fmt.Errorf("restore auto-merge for PR #%d: %w", staged.Number, err)
 			}
 			if err := e.fc.SetCommitStatus(
@@ -1281,6 +1289,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				queueRestoreDescription,
 				a.debugURL,
 			); err != nil {
+				failed("pending", err)
 				return false, merged, fmt.Errorf("block restored auto-merge for PR #%d: %w", staged.Number, err)
 			}
 			e.notifyPR(
@@ -1294,7 +1303,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				true,
 				false,
 			)
-			e.batchLogger(a).Error("native auto-merge timed out", "event", "merge_timeout", "pr", staged.Number)
+			recovery.Info("queue entry restored for a fresh test", "event", "merge_restored")
 			return true, merged, nil
 		}
 		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -1348,6 +1357,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			landingSuccessDescription,
 			e.commitURL(a.stagingSHA),
 		); err != nil {
+			e.batchLogger(a).Error("native merge release failed", "event", "merge_release_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
 			return false, merged, err
 		}
 		a.releasedPR = staged.Number
@@ -1366,7 +1376,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		for {
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
-				e.batchLogger(a).Warn("post-merge check failed", "event", "merge_check_failed", "pr", staged.Number, "error", logging.Error(err))
+				e.batchLogger(a).Warn("post-merge check failed", "event", "merge_check_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
 				return false, merged, nil
 			}
 			if current.Merged {
@@ -1471,9 +1481,12 @@ func (e *Engine) strikeMergeFailure(staged forge.PullRequest) bool {
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
+	logger := e.batchLogger(a)
 	if !a.releasedAt.IsZero() {
+		duration := e.now().Sub(a.releasedAt)
+		logger = logger.With("duration_ms", duration.Milliseconds())
 		if e.cfg.Metrics != nil {
-			e.cfg.Metrics.ObserveNativeMergeDuration(e.metricLabels(), e.now().Sub(a.releasedAt))
+			e.cfg.Metrics.ObserveNativeMergeDuration(e.metricLabels(), duration)
 		}
 	}
 	if e.cfg.Metrics != nil {
@@ -1491,7 +1504,7 @@ func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.
 		true,
 		true,
 	)
-	e.batchLogger(a).Info("PR merged", "event", "landed", "pr", staged.Number, "head_sha", staged.Head.Sha)
+	logger.Info("PR merged", "event", "landed", "pr", staged.Number, "head_sha", staged.Head.Sha)
 	e.recordTransition(Transition{
 		Kind: "landed", PRs: []int{staged.Number}, StagingBranch: a.stagingBranch,
 		RunID: a.runID, LineagePath: a.lineagePath,
