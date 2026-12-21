@@ -12,7 +12,7 @@ type labelMock struct {
 	updates chan string
 }
 
-func (m *labelMock) SyncPRLabels(ctx context.Context, owner, repo, base string, num int, sha string, managed, want []string) error {
+func (m *labelMock) SyncPRLabels(ctx context.Context, owner, repo, base string, num int, sha string, merged bool, managed, want []string) error {
 	select {
 	case m.updates <- fmt.Sprint(num, " ", sha, " ", want):
 		return nil

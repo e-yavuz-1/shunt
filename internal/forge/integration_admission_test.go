@@ -53,6 +53,26 @@ func TestForgeAdmissionIntegration(t *testing.T) {
 		if err := client.do(ctx, http.MethodPost, repo+"/pulls", body, &pr); err != nil {
 			t.Fatal(err)
 		}
+		names := []string{"testing-" + suffix, "merged-" + suffix}
+		for _, name := range names {
+			if err := client.do(ctx, http.MethodPost, repo+"/labels", map[string]string{"name": name, "color": "#336699"}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		syncLabels := func(merged bool, want string) {
+			t.Helper()
+			if err := client.SyncPRLabels(ctx, cfg.owner, cfg.repo, base, pr.Number, pr.Head.Sha, merged, names, []string{want}); err != nil {
+				t.Fatal(err)
+			}
+			var got []label
+			if err := client.do(ctx, http.MethodGet, fmt.Sprintf("%s/issues/%d/labels", repo, pr.Number), nil, &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].Name != want {
+				t.Fatalf("PR labels = %v, want %s", got, want)
+			}
+		}
+		syncLabels(false, names[0])
 		merge := map[string]string{"Do": "merge", "head_commit_id": pr.Head.Sha}
 		// Forgejo computes mergeability asynchronously after opening a PR.
 		for attempt := 0; ; attempt++ {
@@ -78,6 +98,7 @@ func TestForgeAdmissionIntegration(t *testing.T) {
 		if !merged.Merged || merged.Head.Sha != pr.Head.Sha || merged.MergeCommitSHA != tip || merged.MergeParentSHA != anchor {
 			t.Fatalf("merge = %q on %q, want %q on %q", merged.MergeCommitSHA, merged.MergeParentSHA, tip, anchor)
 		}
+		syncLabels(true, names[1])
 	})
 
 	t.Run("ProtectedBranch returns rule, review and status check fields", func(t *testing.T) {

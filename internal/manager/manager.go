@@ -94,6 +94,9 @@ func newManagedEngine(eng reconciler, cfg engine.Config) *managedEngine {
 func (me *managedEngine) drain() {
 	me.stop()      // signal Reconcile to exit at its next ctx.Err() check
 	me.mu.Lock()   // block until any in-flight Reconcile has returned
+	if eng, ok := me.engine.(*engine.Engine); ok {
+		eng.StopLabels()
+	}
 	me.mu.Unlock() //nolint:staticcheck
 }
 

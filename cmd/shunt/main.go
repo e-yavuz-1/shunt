@@ -323,6 +323,7 @@ func main() {
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger,
 	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
 	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
+	defer eng.StopLabels()
 	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 			queueLogger.Error("reconcile failed", "event", "reconcile_failed", "error", logging.Error(err))

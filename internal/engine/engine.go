@@ -144,6 +144,7 @@ type Engine struct {
 	fc      ForgeAPI
 	st      Stager
 	logger  *slog.Logger
+	labels  *labelQueue
 	pending [][]int // work queue of candidate batches (PR numbers, in order)
 	active  []*activeBatch
 	now     func() time.Time
@@ -231,6 +232,7 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 		fc:                    fc,
 		st:                    st,
 		logger:                logger,
+		labels:                newLabelQueue(cfg.QueueLabels, fc),
 		now:                   time.Now,
 		queueFirstSeen:        map[int]time.Time{},
 		bisectOrigins:         map[int]bool{},
@@ -296,6 +298,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		}
 		e.observeQueue()
 		return err
+	}
+	if e.labels != nil {
+		defer e.syncLabels()
 	}
 	// The outbox only exists once the checkpoint is loaded, so consumer acks
 	// and the retransmit-attempt count are applied here, not at the top of the
@@ -1487,6 +1492,9 @@ func (e *Engine) strikeMergeFailure(staged forge.PullRequest) bool {
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
+	if e.labels != nil && staged.Head.Sha != "" {
+		e.labels.landed[staged.Number] = staged.Head.Sha
+	}
 	logger := e.batchLogger(a)
 	if !a.releasedAt.IsZero() {
 		duration := e.now().Sub(a.releasedAt)

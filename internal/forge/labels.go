@@ -1,0 +1,104 @@
+package forge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+type label struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Exclusive bool   `json:"exclusive"`
+}
+
+// LabelClient shares the process rate limit but keeps label failures out of
+// the merge client's outage circuit.
+func (c *Client) LabelClient() *Client {
+	return newClient(c.instanceBase, c.token, c.cfg)
+}
+
+func (c *Client) repoLabels(ctx context.Context, repo string) (map[string]label, error) {
+	labels := make(map[string]label)
+	for page := 1; ; page++ {
+		var batch []label
+		path := fmt.Sprintf("%s/labels?page=%d&limit=%d", repo, page, issuePageLimit)
+		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		for _, l := range batch {
+			labels[l.Name] = l
+		}
+		if len(batch) < issuePageLimit {
+			return labels, nil
+		}
+	}
+}
+
+func conflicts(l label, others []label) bool {
+	scope, _, scoped := strings.Cut(l.Name, "/")
+	return scoped && slices.ContainsFunc(others, func(other label) bool {
+		return other.ID != l.ID && (l.Exclusive || other.Exclusive) && strings.HasPrefix(other.Name, scope+"/")
+	})
+}
+
+// SyncPRLabels only changes individual issue associations. Never replace the
+// full set: another user may have edited it since the read.
+func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num int, sha string, merged bool, managed, want []string) error {
+	root := "/repos/" + repoPath(owner, repo)
+	var pr struct {
+		PullRequest
+		Labels []label `json:"labels"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", root, num), nil, &pr); err != nil {
+		return err
+	}
+	if pr.Base.Ref != base {
+		return nil
+	}
+	if merged && (!pr.Merged || sha == "" || pr.Head.Sha != sha) {
+		return errors.New("merge not confirmed for label update")
+	}
+	if !merged && (pr.Merged || pr.State != "open" || (sha != "" && pr.Head.Sha != sha)) {
+		want = nil
+	}
+	path := fmt.Sprintf("%s/issues/%d/labels", root, num)
+	var keep []label
+	var firstErr error
+	for _, l := range pr.Labels {
+		if slices.Contains(managed, l.Name) && !slices.Contains(want, l.Name) {
+			err := c.do(ctx, http.MethodDelete, fmt.Sprintf("%s/%d", path, l.ID), nil, nil)
+			if err == nil {
+				continue
+			}
+			firstErr = err
+		}
+		keep = append(keep, l)
+	}
+	var available map[string]label
+	for _, name := range want {
+		if slices.ContainsFunc(keep, func(l label) bool { return l.Name == name }) {
+			continue
+		}
+		if available == nil {
+			var err error
+			available, err = c.repoLabels(ctx, root)
+			if err != nil {
+				return err
+			}
+		}
+		l, ok := available[name]
+		if !ok || conflicts(l, keep) {
+			firstErr = errors.New("label missing or exclusive scope occupied")
+			continue
+		}
+		if err := c.do(ctx, http.MethodPost, path, map[string][]int64{"labels": {l.ID}}, nil); err != nil {
+			return err
+		}
+		keep = append(keep, l)
+	}
+	return firstErr
+}
