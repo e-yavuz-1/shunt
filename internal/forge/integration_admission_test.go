@@ -3,11 +3,13 @@ package forge
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"strconv"
 	"testing"
 	"time"
@@ -52,8 +54,18 @@ func TestForgeAdmissionIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		merge := map[string]string{"Do": "merge", "head_commit_id": pr.Head.Sha}
-		if err := client.do(ctx, http.MethodPost, fmt.Sprintf("%s/pulls/%d/merge", repo, pr.Number), merge, nil); err != nil {
-			t.Fatal(err)
+		// Forgejo computes mergeability asynchronously after opening a PR.
+		for attempt := 0; ; attempt++ {
+			err := client.do(ctx, http.MethodPost, fmt.Sprintf("%s/pulls/%d/merge", repo, pr.Number), merge, nil)
+			if err == nil {
+				break
+			}
+			var status *httpStatusError
+			if attempt >= 5 || !errors.As(err, &status) || status.status != http.StatusMethodNotAllowed ||
+				!strings.Contains(string(status.body), "Please try again later") {
+				t.Fatal(err)
+			}
+			time.Sleep(250 * time.Millisecond)
 		}
 		merged, err := client.GetPR(ctx, cfg.owner, cfg.repo, pr.Number)
 		if err != nil {
