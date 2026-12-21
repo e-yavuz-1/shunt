@@ -216,8 +216,17 @@ Forgejo/Gitea events and wakes reconciliation promptly.
   forge auto-merge worker until the merge was observed.
 - `shunt_reconcile_seconds` — histogram of per-queue `Reconcile` call duration.
 
-Logs are structured JSON on stdout, with stable fields such as `component`,
-`owner`, `repo`, and `base` where they apply. Metrics are process-local and
+Logs are structured JSON on stdout. Filter by `event` instead of matching
+`msg` text. Use `component`, `owner`, `repo`, and `base` to narrow the search.
+A successful batch normally logs `staged`, `gate_success`, then
+`merge_released` and `landed` for each PR. Only `landed` confirms a merge.
+
+Follow a batch by `run_id` and its position in a split by `lineage_path`.
+Each staging attempt has its own `staging_branch` and reports `staging_sha`.
+Use `pr` for individual decisions and `prs` for groups. For `webhook_received`,
+`webhook_event` identifies the incoming event, such as `push`.
+
+Metrics are process-local and
 restart when the process restarts; queue-age and time-in-queue observations
 start when the current process first sees a PR, and persisted history remains
 a roadmap item. Forge API rate limiting and health circuits are also

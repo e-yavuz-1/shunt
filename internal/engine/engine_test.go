@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +18,40 @@ import (
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestBatchLogEvents(t *testing.T) {
+	m := newMock(-1, 1)
+	var logs bytes.Buffer
+	e := New(Config{
+		Owner: "example", Repo: "project", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	}, m, m)
+	drive(e, 4)
+
+	var events []string
+	var runID string
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var entry map[string]any
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatal(err)
+		}
+		event, _ := entry["event"].(string)
+		events = append(events, event)
+		if runID == "" {
+			runID, _ = entry["run_id"].(string)
+		}
+		if entry["component"] != "engine" || entry["owner"] != "example" || entry["repo"] != "project" || entry["base"] != "main" ||
+			runID == "" || entry["run_id"] != runID || entry["lineage_path"] != "r" || entry["staging_branch"] != m.stagingBranches[0] {
+			t.Errorf("missing queue or attempt context for %q", event)
+		}
+		if event == "staged" && (entry["msg"] != "testing batch" || entry["stagingBranch"] != entry["staging_branch"] || entry["sha"] == nil) {
+			t.Error("lost existing staging fields")
+		}
+	}
+	if got := strings.Join(events, ","); got != "staged,gate_success,merge_released,landed" {
+		t.Fatalf("events = %q", got)
+	}
+}
 
 func TestQueueRemovalLogsOnlySafeContext(t *testing.T) {
 	m := newMock(-1, 1)

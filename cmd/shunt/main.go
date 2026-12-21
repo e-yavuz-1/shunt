@@ -242,14 +242,14 @@ func main() {
 			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
-			Logger:                  baseLogger.With("component", "manager"),
-			EngineLogger:            baseLogger.With("component", "engine"),
+			Logger:                  baseLogger,
+			EngineLogger:            baseLogger,
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		})
-		logger.Info("multi-repo mode", "topic", topic, "interval", interval)
+		logger.Info("multi-repo mode", "event", "startup", "topic", topic, "interval", interval)
 		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
 			if err := mgr.Refresh(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
-				logger.Error("discovery failed", "error", logging.Error(err))
+				logger.Error("discovery failed", "event", "discovery_failed", "error", logging.Error(err))
 			}
 			mgr.Tick(ctx)
 		}); err != nil {
@@ -283,12 +283,12 @@ func main() {
 	if changed, err := fc.EnsureStagingBranchProtection(ctx, owner, repo, base, botUser); err != nil {
 		fatal(queueLogger, "ensure staging branch protection failed", "error", logging.Error(err))
 	} else if changed {
-		queueLogger.Info("staging branch protection configured")
+		queueLogger.Info("staging branch protection configured", "event", "staging_protection_configured")
 	}
 	if changed, err := fc.EnsureWebhook(ctx, owner, repo, webhookURL, webhookSecret); err != nil {
 		fatal(queueLogger, "ensure webhook failed", "error", logging.Error(err))
 	} else if changed {
-		queueLogger.Info("webhook configured")
+		queueLogger.Info("webhook configured", "event", "webhook_configured")
 	}
 	cloneURL := strings.TrimRight(instance, "/") + "/" + owner + "/" + repo + ".git"
 	eng := engine.New(engine.Config{
@@ -297,12 +297,12 @@ func main() {
 		GateTimeout:   gateTimeout,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
-		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger.With("component", "engine"),
+		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger,
 	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
-	queueLogger.Info("single-repo mode", "interval", interval)
+	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
 	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
-			queueLogger.Error("reconcile failed", "error", logging.Error(err))
+			queueLogger.Error("reconcile failed", "event", "reconcile_failed", "error", logging.Error(err))
 		}
 	}); err != nil {
 		fatal(logger, "daemon failed", "error", logging.Error(err))
@@ -310,7 +310,7 @@ func main() {
 }
 
 func fatal(logger *slog.Logger, msg string, args ...any) {
-	logger.Error(msg, args...)
+	logger.With("event", "fatal").Error(msg, args...)
 	os.Exit(1)
 }
 
@@ -357,14 +357,14 @@ func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointSt
 			_ = db.Close()
 			return nil, err
 		}
-		logger.Info("using postgres queue state")
+		logger.Info("using postgres queue state", "event", "checkpoint_store_opened")
 		return &postgresCheckpointStore{Store: store, db: db}, nil
 	}
 	store, err := checkpointbolt.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open SHUNT_STATE_PATH: %w", err)
 	}
-	logger.Info("using bbolt queue state")
+	logger.Info("using bbolt queue state", "event", "checkpoint_store_opened")
 	return store, nil
 }
 
@@ -401,11 +401,11 @@ func serveHealth(ctx context.Context, logger *slog.Logger, addr string, metricsC
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("HTTP shutdown failed", "error", logging.Error(err))
+			logger.Warn("HTTP shutdown failed", "event", "http_shutdown_failed", "error", logging.Error(err))
 		}
 	}()
 
-	logger.Info("HTTP listener started", "addr", addr)
+	logger.Info("HTTP listener started", "event", "http_started", "addr", addr)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", err)
 	}
@@ -456,7 +456,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !webhookWakes(event) {
-		c.logger().Debug("webhook ignored")
+		c.logger().Debug("webhook ignored", "event", "webhook_ignored")
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte("ignored\n"))
 		return
@@ -466,7 +466,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Wake()
-	c.logger().Info("webhook wake requested", "event", event)
+	c.logger().Info("webhook wake requested", "event", "webhook_received", "webhook_event", event)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("wake\n"))
 }

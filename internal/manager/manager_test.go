@@ -36,15 +36,18 @@ func TestTickLogsStatusWithoutPrivateDetails(t *testing.T) {
 	m.engines["queue"] = newManagedEngine(&fakeReconciler{fn: func(ctx context.Context) error {
 		_, err := client.GetPR(ctx, "example", "project", 1)
 		return fmt.Errorf("private-wrapper: %w", err)
-	}}, engine.Config{})
+	}}, engine.Config{Owner: "example", Repo: "project", Base: "main"})
 	m.Tick(t.Context())
 
-	var record struct{ Msg, Queue, Error string }
+	var record struct{ Msg, Event, Owner, Repo, Base, Queue, Error string }
 	if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
 		t.Fatal(err)
 	}
 	if record.Msg != "reconcile failed" || record.Queue != "queue" || !strings.Contains(record.Error, "403") {
 		t.Error("missing queue or HTTP status")
+	}
+	if record.Event != "reconcile_failed" || record.Owner != "example" || record.Repo != "project" || record.Base != "main" {
+		t.Error("missing reconcile event or queue context")
 	}
 	if strings.Contains(logs.String(), "private-") {
 		t.Error("logged a response body or wrapped error text")

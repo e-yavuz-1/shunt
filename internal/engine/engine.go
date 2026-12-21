@@ -217,9 +217,9 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 	}
 	logger := cfg.Logger
 	if logger == nil {
-		logger = slog.Default().With("component", "engine")
+		logger = slog.Default()
 	}
-	logger = logger.With("owner", cfg.Owner, "repo", cfg.Repo, "base", cfg.Base)
+	logger = logger.With("component", "engine", "owner", cfg.Owner, "repo", cfg.Repo, "base", cfg.Base)
 	return &Engine{
 		cfg:                   cfg,
 		fc:                    fc,
@@ -344,7 +344,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if commentErr := e.syncQueueComments(ctx); commentErr != nil {
 		if !errors.Is(commentErr, forge.ErrUnavailable) {
-			e.logger.Error("queue status comment sync failed", "error", logging.Error(commentErr))
+			e.logger.Error("queue status comment sync failed", "event", "queue_comment_sync_failed", "error", logging.Error(commentErr))
 		}
 	}
 	e.observeQueue()
@@ -434,14 +434,14 @@ func (e *Engine) readyPRs(ctx context.Context) ([]forge.PullRequest, error) {
 			return nil, err
 		}
 		if !state.Scheduled {
-			e.logger.Info("PR not eligible for merge queue", "pr", p.Number, "reason", "not scheduled")
+			e.logger.Info("PR not eligible for merge queue", "event", "pr_skipped", "pr", p.Number, "reason", "not scheduled")
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
 			return nil, err
 		} else if blocked {
-			e.logger.Info("PR blocked from merge queue by branch-protection policy", "pr", p.Number, "reason", reason)
+			e.logger.Info("PR blocked from merge queue by branch-protection policy", "event", "pr_blocked", "pr", p.Number, "reason", reason)
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
@@ -579,17 +579,17 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			return nil, err
 		}
 		if !state.Scheduled {
-			e.logger.Info("dropping PR in resolve: not scheduled", "pr", n)
+			e.logger.Info("dropping PR in resolve: not scheduled", "event", "pr_skipped", "pr", n)
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
 			return nil, err
 		} else if blocked {
-			e.logger.Info("dropping PR in resolve: admission gate blocked", "pr", n, "reason", reason)
+			e.logger.Info("dropping PR in resolve: admission gate blocked", "event", "pr_blocked", "pr", n, "reason", reason)
 			// Best-effort annotation: never hold the queue hostage to a status POST.
 			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "pending", queueBlockedDescription, ""); err != nil && !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("set admission-blocked status failed", "pr", n, "error", logging.Error(err))
+				e.logger.Warn("set admission-blocked status failed", "event", "status_update_failed", "pr", n, "error", logging.Error(err))
 			}
 			e.observeQueueExit(n, "dropped")
 			continue
@@ -665,7 +665,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 				delete(e.lineageRunID, cand[0])
 				delete(e.bisectOrigins, cand[0])
 				e.recordTransition(Transition{Kind: "bisected", RunID: runID, LineagePath: path})
-				e.logger.Info("bisection node dropped: all its candidates withdrew before staging", "prs", cand, "runID", runID)
+				e.logger.Info("bisection node dropped: all its candidates withdrew before staging", "event", "node_dropped", "run_id", runID, "lineage_path", path, "prs", cand, "runID", runID)
 			}
 		}
 		return false, nil
@@ -737,9 +737,14 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			e.cfg.Metrics.IncSpeculativeStarted(e.metricLabels())
 		}
 	}
-	e.logger.Info("testing batch", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
+	e.batchLogger(a).Info("testing batch", "event", "staged", "attempt", 1, "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
 	e.recordStaged(a)
 	return true, nil
+}
+
+func (e *Engine) batchLogger(a *activeBatch) *slog.Logger {
+	return e.logger.With("run_id", a.runID, "lineage_path", a.lineagePath,
+		"staging_branch", a.stagingBranch, "staging_sha", a.stagingSHA)
 }
 
 func (e *Engine) recordStaged(a *activeBatch) {
@@ -785,7 +790,7 @@ func (e *Engine) linger(ready []int) bool {
 	if now.Sub(e.lingerSince) < e.cfg.BatchLinger {
 		// Log every tick so the host's backoff scheduler treats a lingering
 		// repo as active (it must keep polling until the batch builds).
-		e.logger.Info("batch linger active", "linger", e.cfg.BatchLinger, "elapsed", now.Sub(e.lingerSince), "ready", ready)
+		e.logger.Info("batch linger active", "event", "batch_lingering", "linger", e.cfg.BatchLinger, "elapsed", now.Sub(e.lingerSince), "ready", ready)
 		return true
 	}
 	return false
@@ -856,14 +861,14 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					// Requeue the root when the retry limit is reached.
 					if e.requeuedTreeNode(ctx, a, "staging gate produced no result after retries",
 						"re-queued: the staging gate produced no result") {
-						e.logger.Error("bisection root aborted: a node's gate never ran", "prs", numbersOf(a.prs), "runID", a.runID)
+						e.batchLogger(a).Error("bisection root aborted: a node's gate never ran", "event", "root_aborted", "prs", numbersOf(a.prs), "runID", a.runID)
 						return true, nil
 					}
 					e.cleanupBatch(ctx, a)
 					for _, staged := range a.prs {
 						e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no terminal CI result after 3 retries", "error", "")
 					}
-					e.logger.Error("staging batch abandoned after missing gate retries", "prs", numbersOf(a.prs))
+					e.batchLogger(a).Error("staging batch abandoned after missing gate retries", "event", "staging_abandoned", "prs", numbersOf(a.prs))
 					return true, nil
 				}
 
@@ -891,8 +896,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				a.exactKey, a.speculative = key, speculative
 				a.missingGateRetries++
 				e.recordStaged(a)
-				e.logger.Warn("staging batch re-staged after no gate result",
-					"prs", numbersOf(prs), "stagingBranch", branch, "retry", a.missingGateRetries)
+				e.batchLogger(a).Warn("staging batch re-staged after no gate result", "event", "staged",
+					"prs", numbersOf(prs), "stagingBranch", branch, "attempt", a.missingGateRetries+1, "retry", a.missingGateRetries)
 				return true, nil
 			case "success", "failure", "cancelled", "error":
 				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
@@ -919,6 +924,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if e.cfg.Metrics != nil {
 					e.cfg.Metrics.IncGateOutcome(e.metricLabels(), status)
 					e.cfg.Metrics.ObserveGateDuration(e.metricLabels(), status, e.now().Sub(a.phaseSince))
+				}
+				if e.logger.Enabled(ctx, slog.LevelInfo) {
+					e.batchLogger(a).Info("staging gate completed", "event", "gate_"+status, "status", status, "prs", numbersOf(a.prs))
 				}
 				if status == "success" {
 					a.phase = "waiting_merge"
@@ -1038,7 +1046,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 func (e *Engine) discardIneligibleActive(ctx context.Context, a *activeBatch, pr int, reason string) {
 	if e.requeuedTreeNode(ctx, a, "a pinned candidate became ineligible", "re-queued: a pinned candidate became ineligible mid-test") {
 		e.observeQueueExit(pr, "ineligible")
-		e.logger.Info("bisection root torn down after a candidate became ineligible", "pr", pr, "reason", reason)
+		e.batchLogger(a).Info("bisection root torn down after a candidate became ineligible", "event", "root_discarded", "pr", pr, "reason", reason)
 		return
 	}
 	remaining := removeNum(numbersOf(a.prs), pr)
@@ -1046,7 +1054,7 @@ func (e *Engine) discardIneligibleActive(ctx context.Context, a *activeBatch, pr
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after another PR became ineligible", remaining)
 	e.observeQueueExit(pr, "ineligible")
-	e.logger.Info("active batch discarded after PR became ineligible",
+	e.batchLogger(a).Info("active batch discarded after PR became ineligible", "event", "batch_discarded",
 		"pr", pr, "reason", reason, "prs", numbersOf(a.prs), "requeued", remaining)
 }
 
@@ -1127,7 +1135,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		}
 		if !queued {
 			if e.strikeMergeFailure(staged) {
-				e.logger.Warn("PR bounced: auto-merge repeatedly cancelled", "pr", staged.Number, "head", short(staged.Head.Sha))
+				e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
 				e.cleanupBatch(ctx, a)
 				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
@@ -1178,7 +1186,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			}
 			if !state.Scheduled {
 				if e.strikeMergeFailure(staged) {
-					e.logger.Warn("PR bounced: auto-merge repeatedly cancelled", "pr", staged.Number, "head", short(staged.Head.Sha))
+					e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 					e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
 					e.cleanupBatch(ctx, a)
 					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
@@ -1208,13 +1216,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			}
 			if !state.Scheduled {
 				if e.strikeMergeFailure(staged) {
-					e.logger.Warn("PR bounced: auto-merge repeatedly cancelled during recovery", "pr", staged.Number, "head", short(staged.Head.Sha))
+					e.batchLogger(a).Warn("auto-merge repeatedly cancelled during recovery", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 					e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
 					e.cleanupBatch(ctx, a)
 					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 					return true, merged, nil
 				}
-				e.logger.Info("PR skipped during native merge recovery", "pr", staged.Number, "reason", "auto-merge is no longer scheduled")
+				e.batchLogger(a).Info("PR skipped during native merge recovery", "event", "pr_skipped", "pr", staged.Number, "reason", "auto-merge is no longer scheduled")
 				e.notifyPR(
 					ctx,
 					staged.Number,
@@ -1237,7 +1245,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			// mergeStrikeCap consecutive timeouts, bounce it instead of
 			// re-queueing it forever.
 			if e.strikeMergeFailure(staged) {
-				e.logger.Warn("PR bounced: native merge repeatedly did not complete", "pr", staged.Number, "head", short(staged.Head.Sha))
+				e.batchLogger(a).Warn("native merge repeatedly did not complete", "event", "merge_timeout", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
 				e.cleanupBatch(ctx, a)
 				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha,
@@ -1273,7 +1281,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				true,
 				false,
 			)
-			e.logger.Error("native auto-merge timed out", "pr", staged.Number)
+			e.batchLogger(a).Error("native auto-merge timed out", "event", "merge_timeout", "pr", staged.Number)
 			return true, merged, nil
 		}
 		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -1292,7 +1300,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		}
 		if !state.Scheduled {
 			if e.strikeMergeFailure(staged) {
-				e.logger.Warn("PR bounced: auto-merge repeatedly cancelled", "pr", staged.Number, "head", short(staged.Head.Sha))
+				e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
 				e.cleanupBatch(ctx, a)
 				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
@@ -1331,7 +1339,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		}
 		a.releasedPR = staged.Number
 		a.releasedAt = e.now()
-		e.logger.Info("PR released to native auto-merge", "pr", staged.Number)
+		e.batchLogger(a).Info("PR released to native auto-merge", "event", "merge_released", "pr", staged.Number, "head_sha", staged.Head.Sha)
 
 		// Wait for the forge to complete the scheduled merge so the
 		// whole queue can land within this tick. The merge queue must
@@ -1345,7 +1353,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		for {
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
-				e.logger.Warn("post-merge check failed", "pr", staged.Number, "error", logging.Error(err))
+				e.batchLogger(a).Warn("post-merge check failed", "event", "merge_check_failed", "pr", staged.Number, "error", logging.Error(err))
 				return false, merged, nil
 			}
 			if current.Merged {
@@ -1470,7 +1478,7 @@ func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.
 		true,
 		true,
 	)
-	e.logger.Info("PR merged", "pr", staged.Number)
+	e.batchLogger(a).Info("PR merged", "event", "landed", "pr", staged.Number, "head_sha", staged.Head.Sha)
 	e.recordTransition(Transition{
 		Kind: "landed", PRs: []int{staged.Number}, StagingBranch: a.stagingBranch,
 		RunID: a.runID, LineagePath: a.lineagePath,
@@ -1510,7 +1518,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
 			e.enqueueWithState("retrying after staging conflict; testing a smaller batch", rest)
-			e.logger.Info("batch conflict on first PR", "prs", nums, "conflictPR", conflictPR, "requeued", rest)
+			e.logger.Info("batch conflict on first PR", "event", "staging_conflict", "run_id", runID, "lineage_path", path, "prs", nums, "conflictPR", conflictPR, "requeued", rest)
 		}
 		return nil
 	}
@@ -1521,13 +1529,13 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 		e.markLineage(runID, path, prefix, suffix)
 	}
 	e.enqueueWithState("retrying after staging conflict; testing a smaller batch", prefix, suffix)
-	e.logger.Info("batch conflict split", "prs", nums, "conflictPR", conflictPR, "prefix", prefix, "suffix", suffix)
+	e.logger.Info("batch conflict split", "event", "staging_conflict", "run_id", runID, "lineage_path", path, "prs", nums, "conflictPR", conflictPR, "prefix", prefix, "suffix", suffix)
 	return nil
 }
 
 func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest, reason string, hasRemainder bool, debugURL string, willRetry bool) {
 	num := staged.Number
-	e.logger.Info("PR skipped before merge", "pr", num, "reason", reason, "hasRemainder", hasRemainder)
+	e.logger.Info("PR skipped before merge", "event", "pr_skipped", "pr", num, "reason", reason, "hasRemainder", hasRemainder)
 	if current.State == "open" && !current.Merged && current.Base.Ref == e.cfg.Base {
 		sha := current.Head.Sha
 		if sha == "" {
@@ -1556,6 +1564,7 @@ func (e *Engine) holdTreeLeaf(ctx context.Context, a *activeBatch, outcome strin
 	sort.Slice(tree.held, func(i, j int) bool {
 		return tree.held[i].batch.prs[0].Number < tree.held[j].batch.prs[0].Number
 	})
+	e.batchLogger(a).Info("batch held for finalization", "event", "held", "prs", numbersOf(a.prs), "status", outcome)
 	e.recordTransition(Transition{
 		Kind: "held", PRs: numbersOf(a.prs), StagingBranch: a.stagingBranch,
 		RunID: a.runID, LineagePath: a.lineagePath, Reason: outcome,
@@ -1662,8 +1671,8 @@ func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tre
 		Reason:  reason,
 		EventID: terminalEventID(runID, "root_invalidated", nums),
 	})
-	e.logger.Warn("re-queuing finalization suffix", "reason", reason,
-		"runID", runID, "suffix", nums)
+	e.logger.Warn("re-queuing finalization suffix", "event", "root_invalidated", "reason", reason,
+		"run_id", runID, "runID", runID, "suffix", nums)
 	if len(nums) > 0 {
 		e.enqueueWithState("re-queued: "+reason, nums)
 	}
@@ -1692,7 +1701,7 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 	e.markBisectOrigins(first[0], second[0])
 	e.markLineage(a.runID, a.lineagePath, first, second)
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
-	e.logger.Info("batch failed; bisecting", "prs", nums, "status", status, "first", first, "second", second,
+	e.batchLogger(a).Info("batch failed; bisecting", "event", "bisected", "prs", nums, "status", status, "first", first, "second", second,
 		"stagingBranch", a.stagingBranch, "firstPath", e.lineage[first[0]], "secondPath", e.lineage[second[0]])
 	e.recordTransition(Transition{
 		Kind: "bisected", PRs: nums, StagingBranch: a.stagingBranch,
@@ -1745,7 +1754,7 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 		}
 	}
 	if err != nil {
-		e.logger.Warn("could not confirm queue removal", "pr", num, "error", logging.Error(err))
+		e.logger.Warn("could not confirm queue removal", "event", "queue_removal_failed", "pr", num, "run_id", runID, "staging_branch", stagingBranch, "head_sha", expectedHeadSHA, "error", logging.Error(err))
 		e.enqueueWithState("rechecking queue membership after a forge error", []int{num})
 		return false
 	}
@@ -1754,7 +1763,7 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 		e.cfg.Metrics.IncBounce(e.metricLabels())
 	}
 	e.observeQueueExit(num, "bounced")
-	e.logger.Info("PR bounced", "pr", num, "reason", reason)
+	e.logger.Info("PR bounced", "event", "bounced", "pr", num, "run_id", runID, "staging_branch", stagingBranch, "head_sha", expectedHeadSHA, "reason", reason)
 	t := Transition{Kind: "bounced", PRs: []int{num}, StagingBranch: stagingBranch, Reason: reason, RunID: runID}
 	if runID != "" {
 		// Only a root-scoped bounce gets a stable de-dup id. The rootless
@@ -1962,7 +1971,7 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	e.markBatchSuperseded(a, "an earlier queue entry took the staging slot")
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued; waiting for an earlier queue entry", numbersOf(a.prs))
-	e.logger.Info("speculative batch requeued for earlier candidate", "prs", numbersOf(a.prs), "earlier", e.pending[0])
+	e.batchLogger(a).Info("speculative batch requeued for earlier candidate", "event", "batch_requeued", "prs", numbersOf(a.prs), "earlier", e.pending[0])
 }
 
 func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
@@ -1972,7 +1981,7 @@ func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
 	e.markBatchSuperseded(a, "base branch advanced")
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after base branch advanced", numbersOf(a.prs))
-	e.logger.Info("stale speculative batch requeued after base advanced", "prs", numbersOf(a.prs))
+	e.batchLogger(a).Info("stale speculative batch requeued after base advanced", "event", "batch_requeued", "prs", numbersOf(a.prs))
 }
 
 func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
@@ -1982,7 +1991,7 @@ func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
 	e.markBatchSuperseded(a, "a PR head changed")
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after PR head changed", numbersOf(a.prs))
-	e.logger.Info("active batch requeued after PR head changed", "prs", numbersOf(a.prs))
+	e.batchLogger(a).Info("active batch requeued after PR head changed", "event", "batch_requeued", "prs", numbersOf(a.prs))
 }
 
 // markBatchSuperseded records that a staging attempt ended without a source
@@ -1992,6 +2001,9 @@ func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
 func (e *Engine) markBatchSuperseded(a *activeBatch, reason string) {
 	if a.stagingBranch == "" {
 		return
+	}
+	if e.logger.Enabled(context.Background(), slog.LevelDebug) {
+		e.batchLogger(a).Debug("staging attempt replaced", "event", "node_superseded", "prs", numbersOf(a.prs), "reason", reason)
 	}
 	e.recordTransition(Transition{
 		Kind: "node_superseded", PRs: numbersOf(a.prs), StagingBranch: a.stagingBranch,
@@ -2020,7 +2032,7 @@ func (e *Engine) supersedeSpeculative(ctx context.Context, a *activeBatch) {
 	e.lineage[first] = a.lineagePath
 	e.lineageRunID[first] = a.runID
 	e.enqueueWithState("re-staged on the resolved frontier baseline", numbersOf(a.prs))
-	e.logger.Info("speculative batch superseded; re-staging on resolved baseline",
+	e.batchLogger(a).Info("speculative batch superseded; re-staging on resolved baseline", "event", "node_superseded",
 		"prs", numbersOf(a.prs), "path", a.lineagePath)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncSpeculativeSuperseded(e.metricLabels())
@@ -2121,8 +2133,8 @@ func (e *Engine) invalidateRootsOnCandidateChange(ctx context.Context) (bool, er
 		if changed == 0 {
 			continue
 		}
-		e.logger.Warn("root invalidated: a pinned candidate changed",
-			"runID", runID, "pr", changed)
+		e.logger.Warn("root invalidated: a pinned candidate changed", "event", "candidate_changed",
+			"run_id", runID, "runID", runID, "pr", changed)
 		if !e.reRootPreservingPrefix(ctx, runID, changed) {
 			e.tearDownAndRequeueRoot(ctx, runID, "a pinned candidate changed",
 				"re-queued: a pinned candidate changed mid-test")
@@ -2250,8 +2262,8 @@ func (e *Engine) reRootPreservingPrefix(ctx context.Context, oldRunID string, ch
 		Reason:  "a pinned candidate changed; prefix preserved",
 		EventID: terminalEventID(oldRunID, "root_invalidated", suffixNums),
 	})
-	e.logger.Info("root re-rooted with preserved prefix",
-		"oldRunID", oldRunID, "newRunID", newRunID,
+	e.logger.Info("root re-rooted with preserved prefix", "event", "root_replaced",
+		"run_id", newRunID, "oldRunID", oldRunID, "newRunID", newRunID,
 		"preservedLeaves", len(preserved), "suffix", suffixNums)
 	return true
 }
@@ -2307,8 +2319,8 @@ func (e *Engine) tearDownAndRequeueRoot(ctx context.Context, runID, reason, requ
 	delete(e.rootAnchor, runID)
 
 	sort.Ints(nums)
-	e.logger.Warn("root invalidated; re-queuing its candidates as a fresh root",
-		"runID", runID, "reason", reason, "candidates", nums)
+	e.logger.Warn("root invalidated; re-queuing its candidates as a fresh root", "event", "root_invalidated",
+		"run_id", runID, "runID", runID, "reason", reason, "candidates", nums)
 	e.recordTransition(Transition{
 		Kind: "root_invalidated", PRs: nums, RunID: runID, Reason: reason,
 		EventID: terminalEventID(runID, "root_invalidated", nums),
@@ -2338,20 +2350,20 @@ func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 
 func (e *Engine) deleteStagingBranch(ctx context.Context, branch string) {
 	if !e.ownsStagingBranch(branch) {
-		e.logger.Warn("not deleting a branch outside the staging namespace", "branch", branch)
+		e.logger.Warn("not deleting a branch outside the staging namespace", "event", "branch_cleanup_skipped", "staging_branch", branch, "branch", branch)
 		return
 	}
 	// Retain protected refs and skip cleanup if protection is unknown.
 	bp, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch)
 	if err != nil {
-		e.logger.Warn("unable to verify staging branch protection", "branch", branch, "error", logging.Error(err))
+		e.logger.Warn("unable to verify staging branch protection", "event", "branch_protection_check_failed", "staging_branch", branch, "branch", branch, "error", logging.Error(err))
 		return
 	}
 	if bp.RuleName != "" {
 		return
 	}
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch); err != nil {
-		e.logger.Warn("failed to delete staging branch", "branch", branch, "error", logging.Error(err))
+		e.logger.Warn("failed to delete staging branch", "event", "branch_cleanup_failed", "staging_branch", branch, "branch", branch, "error", logging.Error(err))
 	}
 }
 
@@ -2583,7 +2595,7 @@ func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title,
 	if statusState != "" && sha != "" {
 		if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx, statusState, statusDescription(title), debugURL); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("set source PR status failed", "pr", num, "error", logging.Error(err))
+				e.logger.Warn("set source PR status failed", "event", "status_update_failed", "pr", num, "error", logging.Error(err))
 			}
 		}
 	}
@@ -2592,7 +2604,7 @@ func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title,
 		sticky := e.queueCommentTerminalBody(title, detail, debugURL)
 		if err := e.fc.UpsertComment(ctx, e.cfg.Owner, e.cfg.Repo, num, queueCommentMarker, e.cfg.BotUser, sticky); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("update sticky PR comment failed", "pr", num, "error", logging.Error(err))
+				e.logger.Warn("update sticky PR comment failed", "event", "queue_comment_failed", "pr", num, "error", logging.Error(err))
 			}
 		} else {
 			e.queueComments[num] = sticky
@@ -2604,7 +2616,7 @@ func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title,
 	if durableComment {
 		if err := e.fc.UpsertComment(ctx, e.cfg.Owner, e.cfg.Repo, num, outcomeCommentMarker, e.cfg.BotUser, body); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("update durable PR comment failed", "pr", num, "error", logging.Error(err))
+				e.logger.Warn("update durable PR comment failed", "event", "outcome_comment_failed", "pr", num, "error", logging.Error(err))
 			}
 		}
 	}
@@ -2626,7 +2638,7 @@ func (e *Engine) acknowledgeQueued(ctx context.Context, nums []int) {
 		}
 		if err := e.fc.UpsertComment(ctx, e.cfg.Owner, e.cfg.Repo, num, queueCommentMarker, e.cfg.BotUser, body); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("queue acknowledgement failed", "pr", num, "error", logging.Error(err))
+				e.logger.Warn("queue acknowledgement failed", "event", "queue_ack_failed", "pr", num, "error", logging.Error(err))
 			}
 			continue
 		}
@@ -2758,7 +2770,7 @@ func (e *Engine) debugURL(ctx context.Context, a *activeBatch) string {
 	targetURL, err := e.fc.RunTargetURL(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 	if err != nil {
 		if !errors.Is(err, forge.ErrUnavailable) {
-			e.logger.Warn("run target lookup failed", "sha", short(a.stagingSHA), "error", logging.Error(err))
+			e.batchLogger(a).Warn("run target lookup failed", "event", "run_target_lookup_failed", "sha", short(a.stagingSHA), "error", logging.Error(err))
 		}
 	}
 	if targetURL != "" {

@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Structured logs identify events and staging attempts. Webhook consumers
+  should read the incoming event type from `webhook_event` instead of `event`,
+  which now identifies the Shunt event (`webhook_received`).
+
 ### Added
 
 - Set the minimum daemon log level with `SHUNT_LOG_LEVEL` or the Helm chart's
