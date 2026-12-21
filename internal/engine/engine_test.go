@@ -1686,10 +1686,22 @@ func TestCheckpointRestartResumesRemainderAfterReleasedPRMerges(t *testing.T) {
 
 	// The staged branch is resumed, not re-staged: the remaining PR keeps the
 	// already-gated branch rather than triggering a fresh staging run.
+	landed := 0
+	for _, event := range restarted.Transitions() {
+		if event.Kind == "landed" && fmt.Sprint(event.PRs) == "[1]" {
+			landed++
+		}
+	}
+	if landed != 1 {
+		t.Fatalf("landed events for the released PR = %d", landed)
+	}
 	if got := fmt.Sprint(m.staged); got != "[[1 2]]" {
 		t.Fatalf("staged = %s, want remaining PR resumed on the same staging branch", got)
 	}
 	drive(restarted, 4)
+	if len(m.staged) != 1 {
+		t.Fatalf("restaged after recovery: %v", m.staged)
+	}
 	if got := fmt.Sprint(m.merged); got != "[1 2]" {
 		t.Fatalf("merged after resume = %s, want [1 2]", got)
 	}
@@ -4167,6 +4179,72 @@ func TestLandSkipsPRThatBecameBlockedAndLandsRemainder(t *testing.T) {
 	drive(e, 5)
 	if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
 		t.Fatalf("staged after extra ticks = %s, want no new batch containing blocked PR 1", got)
+	}
+}
+
+func TestReadOnlyAdmission(t *testing.T) {
+	m := newMock(-1, 1)
+	reads := 0
+	m.beforeAutomergeState = func(int) { reads++ }
+	e := New(Config{Base: "main"}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 || len(m.staged) != 1 || strings.Contains(fmt.Sprint(m.calls), "schedule:") {
+		t.Fatalf("admission reads %d, calls %v, staged %v", reads, m.calls, m.staged)
+	}
+}
+
+func TestCancelledBeforeBounce(t *testing.T) {
+	m := newMock(-1, 1)
+	m.scheduleLive[1] = false
+	e := New(Config{Base: "main"}, m, m)
+	if e.bounce(t.Context(), "run", 1, "head-1", "conflict", "error", "") ||
+		len(e.Transitions()) != 0 || len(m.statuses) != 0 || len(m.comments[1]) != 0 {
+		t.Fatal("attributed an existing cancellation to the queue")
+	}
+}
+
+func TestExpiredOwnershipReloadsState(t *testing.T) {
+	m := newMock(-1)
+	e := New(Config{Base: "main", Lease: &renewableLease{mock: m}}, m, m)
+	e.leaseHeld, e.checkpointLoaded = true, true
+	e.pending = [][]int{{42}}
+	held, err := e.acquireLease(t.Context())
+	if err != nil || !held || e.checkpointLoaded || len(e.pending) != 0 {
+		t.Fatalf("expired lease reused state: %v, %v, %v", held, err, e.pending)
+	}
+}
+
+func TestConflictKeepsTree(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	m.conflictPR = 2
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	e.trees["root"] = &bisectionTree{}
+	e.pending = [][]int{{1, 2, 3}}
+	e.lineage[1], e.lineageRunID[1] = "r0", "root"
+	if _, err := e.startNext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if e.unresolvedNodeCount("root") != 2 || e.lineage[1] != "r00" || e.lineage[2] != "r01" {
+		t.Fatalf("lost split lineage: %v, %v", e.pending, e.lineage)
+	}
+}
+
+func TestSeparateStrikesAndForgetCompletedComments(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	e := New(Config{Base: "main", QueueComments: true}, m, m)
+	if e.strikeMergeFailure(*m.prs[1]) || e.strikeMergeFailure(*m.prs[2]) {
+		t.Fatal("strikes shared between PRs")
+	}
+	m.automerge[1], m.automerge[2] = false, false
+	e.notifyPR(t.Context(), 1, "", "", "Done", "", "", false, true)
+	if err := e.syncQueueComments(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.queueComments)+len(e.terminalQueueComments) != 0 {
+		t.Fatal("retained completed comments")
 	}
 }
 
