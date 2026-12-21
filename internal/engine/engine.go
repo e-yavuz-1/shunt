@@ -382,7 +382,10 @@ func (e *Engine) resetVolatileQueueState() {
 	e.baseGen = 0
 	e.stagingSeq = 0
 	e.runID = ""
-	e.lineage = nil
+	e.lineage = map[int]string{}
+	e.lineageRunID = map[int]string{}
+	e.trees = map[string]*bisectionTree{}
+	e.rootAnchor = map[string]string{}
 	e.queueComments = map[int]string{}
 	e.terminalQueueComments = map[int]string{}
 	e.requeueStates = map[int]string{}
