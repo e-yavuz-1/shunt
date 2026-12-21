@@ -26,7 +26,7 @@ type loadPR struct {
 
 type loadForge struct {
 	sync.Mutex
-	prs                       []loadPR
+	prs                        []loadPR
 	eligible, count, writes    int
 	misses, failures, merged   int
 	tip, gate, branch, profile string
@@ -186,7 +186,7 @@ func TestQueueLoad(t *testing.T) {
 	server := httptest.NewServer(f)
 	defer server.Close()
 	settings := forge.DefaultConfig()
-	if profile != "default" {
+	if profile != "default" && profile != "stock" {
 		settings.RatePerSecond, settings.RateBurst = 100000, 20
 	}
 	if profile == "outage" {
@@ -213,7 +213,7 @@ func TestQueueLoad(t *testing.T) {
 	cfg.MaxBatch = f.eligible / 2
 	e := New(cfg, c, f)
 	defer e.StopLabels()
-	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
 	tick := func() {
 		if err := e.Reconcile(ctx); err != nil {
