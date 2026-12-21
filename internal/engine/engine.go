@@ -407,7 +407,7 @@ func (e *Engine) resetVolatileQueueState() {
 }
 
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
-func (e *Engine) readyPRs(ctx context.Context) ([]forge.PullRequest, error) {
+func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.PullRequest, error) {
 	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
 		return nil, err
@@ -420,7 +420,7 @@ func (e *Engine) readyPRs(ctx context.Context) ([]forge.PullRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
+	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
 	var ready []forge.PullRequest
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for _, p := range prs {
@@ -434,14 +434,13 @@ func (e *Engine) readyPRs(ctx context.Context) ([]forge.PullRequest, error) {
 			return nil, err
 		}
 		if !state.Scheduled {
-			e.logger.Info("PR not eligible for merge queue", "event", "pr_skipped", "pr", p.Number, "reason", "not scheduled")
+			logger.Debug("PR not eligible for merge queue", "event", "pr_skipped", "pr", p.Number, "head_sha", p.Head.Sha, "reason", "not scheduled")
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
+		if blocked, _, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
 			return nil, err
 		} else if blocked {
-			e.logger.Info("PR blocked from merge queue by branch-protection policy", "event", "pr_blocked", "pr", p.Number, "reason", reason)
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
@@ -460,6 +459,7 @@ func (e *Engine) readyPRs(ctx context.Context) ([]forge.PullRequest, error) {
 type admissionGate struct {
 	protection forge.BranchProtection
 	statusCtx  string // shunt's own status context, never required before shunt runs
+	logger     *slog.Logger
 }
 
 // requiredContexts lists the branch-protection status contexts other than
@@ -485,6 +485,14 @@ func (g admissionGate) requiredContexts() []string {
 // REQUEST_CHANGES blocks when BlockOnRejectedReviews; an outstanding official
 // review request blocks when BlockOnOfficialReviewRequests.
 func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, headSHA string) (bool, string, error) {
+	blocked := func(reason, check, status string) (bool, string, error) {
+		logger := g.logger
+		if check != "" {
+			logger = logger.With("check", check, "status", status)
+		}
+		logger.Info("PR blocked by branch protection", "event", "pr_blocked", "pr", num, "head_sha", headSHA, "reason", reason)
+		return true, reason, nil
+	}
 	p := g.protection
 	reviewGates := p.RequiredApprovals > 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests
 	contexts := g.requiredContexts()
@@ -505,14 +513,14 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 				granted++
 			}
 			if p.BlockOnRejectedReviews && r.State == "REQUEST_CHANGES" && r.Official {
-				return true, "a reviewer requested changes", nil
+				return blocked("a reviewer requested changes", "", "")
 			}
 			if p.BlockOnOfficialReviewRequests && r.State == "REQUEST_REVIEW" && r.Official {
-				return true, "an official review was requested", nil
+				return blocked("an official review was requested", "", "")
 			}
 		}
 		if p.RequiredApprovals > 0 && granted < p.RequiredApprovals {
-			return true, fmt.Sprintf("needs %d more approval(s)", p.RequiredApprovals-granted), nil
+			return blocked(fmt.Sprintf("needs %d more approval(s)", p.RequiredApprovals-granted), "", "")
 		}
 	}
 	if len(contexts) > 0 {
@@ -534,9 +542,12 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 				matched = true
 				if s.Status != "success" {
 					if s.Status == "" {
-						return true, fmt.Sprintf("required status check %q has no reported state", s.Context), nil
+						return blocked(fmt.Sprintf("required status check %q has no reported state", s.Context), s.Context, "unknown")
 					}
-					return true, fmt.Sprintf("required status check %q is %s on the PR head", pattern, s.Status), nil
+					return blocked(fmt.Sprintf("required status check %q is %s on the PR head", pattern, s.Status), s.Context, s.Status)
+				}
+				if g.logger.Enabled(ctx, slog.LevelDebug) {
+					g.logger.Debug("Required check passed", "event", "required_check", "pr", num, "head_sha", headSHA, "check", s.Context, "status", s.Status)
 				}
 			}
 			if !matched {
@@ -544,7 +555,7 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 					// The pattern matched only shunt's own status context.
 					continue
 				}
-				return true, fmt.Sprintf("required status check %q has not reported on the PR head", pattern), nil
+				return blocked(fmt.Sprintf("required status check %q has not reported on the PR head", pattern), pattern, "missing")
 			}
 		}
 	}
@@ -563,7 +574,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
+	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "requeue")}
 	var out []forge.PullRequest
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
@@ -579,14 +590,13 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			return nil, err
 		}
 		if !state.Scheduled {
-			e.logger.Info("dropping PR in resolve: not scheduled", "event", "pr_skipped", "pr", n)
+			e.logger.Info("dropping PR in resolve: not scheduled", "event", "pr_skipped", "pr", n, "head_sha", pr.Head.Sha, "reason", "not scheduled", "phase", "requeue")
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
+		if blocked, _, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
 			return nil, err
 		} else if blocked {
-			e.logger.Info("dropping PR in resolve: admission gate blocked", "event", "pr_blocked", "pr", n, "reason", reason)
 			// Best-effort annotation: never hold the queue hostage to a status POST.
 			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "pending", queueBlockedDescription, ""); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 				e.logger.Warn("set admission-blocked status failed", "event", "status_update_failed", "pr", n, "error", logging.Error(err))
@@ -614,7 +624,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		if len(e.active) > 0 {
 			return false, nil
 		}
-		prs, err = e.readyPRs(ctx)
+		prs, err = e.readyPRs(ctx, e.logger.With("phase", "admission"))
 		if err != nil {
 			return false, err
 		}
@@ -630,6 +640,9 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 		e.enqueue(ready)
+		for _, pr := range prs {
+			e.logger.Info("PR added to merge queue", "event", "pr_queued", "pr", pr.Number, "head_sha", pr.Head.Sha)
+		}
 		if !e.lingerSince.IsZero() {
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.ObserveLingerDuration(e.metricLabels(), e.now().Sub(e.lingerSince))
@@ -1009,7 +1022,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 	if err != nil {
 		return false, err
 	}
-	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
+	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "staging")}
 	for _, staged := range a.prs {
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1087,7 +1100,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if err != nil {
 			return false, merged, err
 		}
-		gate = admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
+		gate = admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "release")}
 	}
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
@@ -2508,7 +2521,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 	}
 	if len(states) == 0 && len(e.trees) == 0 {
-		ready, err := e.readyPRs(ctx)
+		ready, err := e.readyPRs(ctx, slog.New(slog.DiscardHandler))
 		if err != nil {
 			return nil, err
 		}

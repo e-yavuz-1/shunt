@@ -221,6 +221,14 @@ Logs are structured JSON on stdout. Filter by `event` instead of matching
 A successful batch normally logs `staged`, `gate_success`, then
 `merge_released` and `landed` for each PR. Only `landed` confirms a merge.
 
+Filter by `pr` and `head_sha` to follow admission. `pr_queued` records entry
+into the queue. `pr_blocked` includes the reason and phase (admission,
+requeue, staging or release). For required CI, `check` names the blocking
+check and `status` gives its state. A missing report uses the required
+pattern and `missing`. An empty state is `unknown`. Debug logging adds
+`required_check` for passing checks and `pr_skipped` for unscheduled PRs
+during admission scans.
+
 Follow a batch by `run_id` and its position in a split by `lineage_path`.
 Each staging attempt has its own `staging_branch` and reports `staging_sha`.
 Use `pr` for individual decisions and `prs` for groups. For `webhook_received`,

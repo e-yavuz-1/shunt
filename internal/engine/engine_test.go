@@ -36,6 +36,9 @@ func TestBatchLogEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 		event, _ := entry["event"].(string)
+		if event == "pr_queued" {
+			continue // Admission precedes the batch attempt.
+		}
 		events = append(events, event)
 		if runID == "" {
 			runID, _ = entry["run_id"].(string)
@@ -396,6 +399,53 @@ func drive(e *Engine, n int) {
 		if m, ok := e.fc.(*mock); ok {
 			m.advanceNative()
 		}
+	}
+}
+
+func TestAdmissionLogEvents(t *testing.T) {
+	m := newMock(-1, 1, 2, 3, 4, 5, 6)
+	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"ci/*"}}
+	for n, state := range []string{"pending", "failure", "", "success"} {
+		m.prStatuses[n+1] = []forge.CommitStatus{
+			{Context: "ci/queue", Status: "pending"},
+			{Context: "ci/unit", Status: state, Description: "private detail"},
+		}
+	}
+	m.automerge[6] = false
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "ci/queue", Logger: logger}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "private detail") {
+		t.Fatal("logged a check description")
+	}
+	var got []string
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var entry map[string]any
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatal(err)
+		}
+		switch entry["event"] {
+		case "pr_blocked", "pr_skipped", "pr_queued", "required_check":
+			if entry["head_sha"] != fmt.Sprintf("head-%v", entry["pr"]) {
+				t.Errorf("missing or incorrect PR head for %v", entry["pr"])
+			}
+			got = append(got, fmt.Sprint(entry["event"], " ", entry["pr"], " ", entry["check"], " ", entry["status"], " ", entry["level"]))
+		}
+	}
+	want := []string{
+		"pr_blocked 1 ci/unit pending INFO",
+		"pr_blocked 2 ci/unit failure INFO",
+		"pr_blocked 3 ci/unit unknown INFO",
+		"required_check 4 ci/unit success DEBUG",
+		"pr_blocked 5 ci/* missing INFO",
+		"pr_skipped 6 <nil> <nil> DEBUG",
+		"pr_queued 4 <nil> <nil> INFO",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("admission events = %v, want %v", got, want)
 	}
 }
 
