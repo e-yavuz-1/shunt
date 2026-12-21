@@ -8,11 +8,17 @@ import (
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/logging"
 )
 
 // CheckpointStore persists queue snapshots for one engine-managed queue.
 // Alias of the public mq/checkpoint.Store so hosts can implement it.
 type CheckpointStore = checkpoint.Store
+
+func (e *Engine) checkpointError(operation string, err error) error {
+	e.logger.Error("queue checkpoint failed", "event", "checkpoint_failed", "operation", operation, "error", logging.Error(err))
+	return err
+}
 
 func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if e.checkpointLoaded {
@@ -24,20 +30,21 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	}
 	snapshot, ok, err := e.cfg.Checkpoint.LoadQueue(ctx, e.queueKey())
 	if err != nil {
-		return fmt.Errorf("load queue checkpoint: %w", err)
+		return e.checkpointError("load", fmt.Errorf("load queue checkpoint: %w", err))
 	}
 	if !ok {
+		e.logger.Debug("no queue checkpoint found", "event", "checkpoint_missing")
 		e.checkpointLoaded = true
 		return nil
 	}
 	if err := snapshot.Validate(); err != nil {
-		return err
+		return e.checkpointError("validate_load", err)
 	}
 	if snapshot.Key != e.queueKey() {
-		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
+		return e.checkpointError("validate_key", fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base))
 	}
 	if err := e.applySnapshot(ctx, snapshot); err != nil {
-		return err
+		return e.checkpointError("restore", err)
 	}
 	e.checkpointLoaded = true
 	e.checkpointExists = true
@@ -56,19 +63,21 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 			return nil
 		}
 		if err := e.cfg.Checkpoint.DeleteQueue(ctx, e.queueKey()); err != nil {
-			return fmt.Errorf("delete queue checkpoint: %w", err)
+			return e.checkpointError("delete", fmt.Errorf("delete queue checkpoint: %w", err))
 		}
 		e.checkpointExists = false
+		e.logger.Debug("empty queue checkpoint deleted", "event", "checkpoint_deleted")
 		return nil
 	}
 	snapshot := e.snapshot()
 	if err := snapshot.Validate(); err != nil {
-		return err
+		return e.checkpointError("validate_save", err)
 	}
 	if err := e.cfg.Checkpoint.SaveQueue(ctx, snapshot); err != nil {
-		return fmt.Errorf("save queue checkpoint: %w", err)
+		return e.checkpointError("save", fmt.Errorf("save queue checkpoint: %w", err))
 	}
 	e.checkpointExists = true
+	e.logger.Debug("queue checkpoint saved", "event", "checkpoint_saved")
 	return nil
 }
 
@@ -280,7 +289,11 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		}
 	}
 	if current == nil {
-		e.logger.Warn("discarding stale or legacy checkpoint work", "event", "checkpoint_discarded", "format_version", snapshot.FormatVersion)
+		reason := "stale"
+		if snapshot.FormatVersion != checkpoint.CurrentFormatVersion {
+			reason = "legacy"
+		}
+		e.logger.Warn("discarding stale or legacy checkpoint work", "event", "checkpoint_discarded", "format_version", snapshot.FormatVersion, "reason", reason)
 		e.discardSnapshotBranches(ctx, snapshot)
 		// Terminal events describe completed work, independent of the frontier.
 		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key, TransitionOutbox: snapshot.TransitionOutbox}
@@ -344,6 +357,10 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			},
 			attempts: ob.Attempts,
 		})
+	}
+	if current != nil {
+		e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "format_version", snapshot.FormatVersion,
+			"active_batches", len(e.active), "pending_batches", len(e.pending), "trees", len(e.trees), "outbox_events", len(e.outbox))
 	}
 	return nil
 }

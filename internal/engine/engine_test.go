@@ -1721,6 +1721,74 @@ func TestParallelBisectionStartsSplitSubtreesTogether(t *testing.T) {
 	}
 }
 
+func TestCheckpointLogEvents(t *testing.T) {
+	m := newMock(-1, 1)
+	store := &memoryCheckpointStore{}
+	var logs bytes.Buffer
+	cfg := Config{
+		Owner: "example", Repo: "project", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
+		Checkpoint: store,
+		Logger:     slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	}
+	if err := New(cfg, m, m).Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(cfg, m, m)
+	for range 2 {
+		if err := restarted.loadCheckpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.saved.Key.Owner = "private-owner"
+	if err := New(cfg, m, m).loadCheckpoint(t.Context()); err == nil {
+		t.Fatal("accepted a checkpoint from another queue")
+	}
+	store.saved.Key.Owner = cfg.Owner
+	m.prs[1].Head.Sha = "new-head"
+	stale := New(cfg, m, m)
+	if err := stale.loadCheckpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.saveCheckpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "private-owner") {
+		t.Error("logged a foreign checkpoint key")
+	}
+
+	var events []string
+	dec := json.NewDecoder(&logs)
+	for dec.More() {
+		var entry map[string]any
+		if err := dec.Decode(&entry); err != nil {
+			t.Fatal(err)
+		}
+		event, _ := entry["event"].(string)
+		if !strings.HasPrefix(event, "checkpoint_") {
+			continue
+		}
+		events = append(events, fmt.Sprint(event, " ", entry["level"]))
+		switch event {
+		case "checkpoint_restored":
+			if entry["active_batches"] != float64(1) || entry["pending_batches"] != float64(0) {
+				t.Error("wrong restored batch counts")
+			}
+		case "checkpoint_failed":
+			if entry["operation"] != "validate_key" {
+				t.Error("missing key validation diagnostic")
+			}
+		case "checkpoint_discarded":
+			if entry["reason"] != "stale" {
+				t.Error("missing discard reason")
+			}
+		}
+	}
+	want := "checkpoint_missing DEBUG,checkpoint_saved DEBUG,checkpoint_restored INFO,checkpoint_failed ERROR,checkpoint_discarded WARN,checkpoint_deleted DEBUG"
+	if got := strings.Join(events, ","); got != want {
+		t.Errorf("events = %s, want %s", got, want)
+	}
+}
+
 func TestCheckpointRestoresActiveBatchByRestaging(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	store := &memoryCheckpointStore{}
