@@ -63,3 +63,30 @@ func TestFinalizationRetestsDependentLeaf(t *testing.T) {
 		})
 	}
 }
+
+func TestFinalizationVerifiesNativeMergeParent(t *testing.T) {
+	e, m := readyPrefix()
+	m.beforeNative = func(n int) {
+		if n == 1 {
+			m.branchHead = "external-commit"
+		}
+	}
+	if _, err := e.finalizeReadyTree(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !m.prs[1].Merged || m.latestStatus[2].Status == "success" || len(e.trees) != 0 {
+		t.Fatalf("unexpected merge parent did not stop finalization: %v", m.statuses)
+	}
+}
+
+func TestFinalizationContinuesAfterVerifiedMerges(t *testing.T) {
+	e, m := readyPrefix()
+	for range 2 {
+		if _, err := e.finalizeReadyTree(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !m.prs[3].Merged || len(e.pending) != 0 {
+		t.Fatalf("merged %v, pending %v", m.merged, e.pending)
+	}
+}

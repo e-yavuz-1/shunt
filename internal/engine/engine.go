@@ -159,7 +159,8 @@ type Engine struct {
 	// rootAnchor pins the base-branch commit SHA read when each root runID was
 	// opened. Every staged integration and every exact test key under that root
 	// is anchored to it, so main moving between two nodes cannot silently
-	// change what a cached outcome means.
+	// change what a cached outcome means. During landing it advances only
+	// to verified merge commits, never to an arbitrary observed tip.
 	rootAnchor map[string]string
 
 	// bisectOrigins tracks the first PR number of each pending candidate that was
@@ -1040,18 +1041,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if current.Merged {
-			released, err := e.releasedByShunt(ctx, a, staged)
-			if err != nil {
-				return false, merged, err
+			ok, err := e.confirmMerge(ctx, a, current)
+			if err != nil || !ok {
+				return err == nil, merged, err
 			}
-			if released {
-				e.recordLanded(ctx, a, staged)
-			} else {
-				e.observeQueueExit(staged.Number, "dropped")
-			}
-			a.prs = a.prs[1:]
-			a.releasedPR = 0
-			a.releasedAt = time.Time{}
 			merged++
 			continue
 		}
@@ -1264,6 +1257,19 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
+		// Recheck the base before each release, even within a single tick.
+		if expected := e.rootAnchor[a.runID]; expected != "" {
+			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+			if err != nil {
+				return false, merged, err
+			}
+			if head != expected {
+				e.requeueActiveRemainder("requeued after base branch advanced", a.prs)
+				e.markBatchSuperseded(a, "base branch advanced before release")
+				e.cleanupBatch(ctx, a)
+				return true, merged, nil
+			}
+		}
 		if err := e.fc.SetCommitStatus(
 			ctx,
 			e.cfg.Owner,
@@ -1296,15 +1302,11 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, nil
 			}
 			if current.Merged {
-				released, _ := e.releasedByShunt(ctx, a, staged)
-				if released {
-					e.recordLanded(ctx, a, staged)
+				ok, err := e.confirmMerge(ctx, a, current)
+				if err != nil || !ok {
+					return err == nil, merged, err
 				}
-				a.prs = a.prs[1:]
-				a.releasedPR = 0
-				a.releasedAt = time.Time{}
 				merged++
-				// Merged — continue to the next PR in the batch.
 				break
 			}
 			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
@@ -1327,6 +1329,35 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 	e.cleanupBatch(ctx, a)
 
 	return true, merged, nil
+}
+
+// confirmMerge consumes one PR only if the forge merged the staged head
+// directly onto the expected base. A different parent means the remaining
+// PRs were tested against a different history.
+func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge.PullRequest) (bool, error) {
+	staged := a.prs[0]
+	released, err := e.releasedByShunt(ctx, a, staged)
+	if err != nil {
+		return false, err
+	}
+	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
+	if released && sameHead {
+		e.recordLanded(ctx, a, staged)
+	} else {
+		e.observeQueueExit(staged.Number, "dropped")
+	}
+	expected := e.rootAnchor[a.runID]
+	if !released || !sameHead || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
+		e.requeueActiveRemainder("requeued after an unexpected merge", a.prs[1:])
+		e.markBatchSuperseded(a, "merge did not match the tested prefix")
+		e.cleanupBatch(ctx, a)
+		return false, nil
+	}
+	e.rootAnchor[a.runID] = current.MergeCommitSHA
+	a.prs = a.prs[1:]
+	a.releasedPR = 0
+	a.releasedAt = time.Time{}
+	return true, nil
 }
 
 func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) error {
@@ -1516,31 +1547,33 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 			delete(e.rootAnchor, runID)
 			return true, nil
 		}
-		// An external base advance while a ready root has not yet landed
-		// anything means every not-yet-performed decision used stale evidence.
-		// A bounce does not move main, so if we have only bounced so far and
-		// the anchor no longer matches, someone else landed a change; re-root
-		// the unperformed suffix on current main. (An external advance
-		// interleaved with our own landings is a narrower case left for later:
-		// once a success has landed, main legitimately moved and the
-		// acknowledged actions are irreversible facts.)
-		if anchor := e.rootAnchor[runID]; anchor != "" && !treeFinalizedASuccess(tree) {
+		leaf := tree.held[tree.cursor]
+		// A released PR may have just moved the base. Let land verify its
+		// merge before deciding whether the remaining evidence is stale.
+		if anchor := e.rootAnchor[runID]; anchor != "" && leaf.batch.releasedPR == 0 {
 			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 			if err != nil {
 				return false, err
 			}
 			if head != anchor {
-				e.reRootFinalizationSuffix(ctx, runID, tree)
+				e.reRootFinalizationSuffix(ctx, runID, tree, "base branch advanced during finalization")
 				return true, nil
 			}
 		}
-		leaf := tree.held[tree.cursor]
 		if leaf.outcome == "success" {
-			resolved, _, err := e.land(ctx, leaf.batch)
+			remaining := len(leaf.batch.prs)
+			resolved, merged, err := e.land(ctx, leaf.batch)
 			if err != nil {
 				return false, err
 			}
 			if !resolved {
+				return true, nil
+			}
+			if merged != remaining {
+				// land already handled this leaf. Later leaves depend on
+				// every PR in it, including any skipped or replaced head.
+				tree.cursor++
+				e.reRootFinalizationSuffix(ctx, runID, tree, "incomplete merge prefix")
 				return true, nil
 			}
 		} else {
@@ -1554,23 +1587,8 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// treeFinalizedASuccess reports whether any leaf up to the finalization cursor
-// was a success (and so legitimately moved the base branch).
-func treeFinalizedASuccess(tree *bisectionTree) bool {
-	for _, leaf := range tree.held[:tree.cursor] {
-		if leaf.outcome == "success" {
-			return true
-		}
-	}
-	return false
-}
-
-// reRootFinalizationSuffix handles an external base advance during a ready
-// root's finalization before any success has landed: the already-bounced
-// leaves stay bounced (irreversible), and every held leaf from the cursor
-// onward is re-queued as a fresh root on current main because its evidence
-// used the now-stale anchor.
-func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tree *bisectionTree) {
+// Re-test only the unprocessed suffix. Completed actions are irreversible.
+func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tree *bisectionTree, reason string) {
 	suffix := map[int]bool{}
 	for _, leaf := range tree.held[tree.cursor:] {
 		for _, pr := range leaf.batch.prs {
@@ -1589,13 +1607,13 @@ func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tre
 	delete(e.rootAnchor, runID)
 	e.recordTransition(Transition{
 		Kind: "root_invalidated", PRs: nums, RunID: runID,
-		Reason:  "base branch advanced during finalization",
+		Reason:  reason,
 		EventID: terminalEventID(runID, "root_invalidated", nums),
 	})
-	e.logger.Warn("root finalization aborted: base advanced before any decision landed; re-queuing the suffix",
+	e.logger.Warn("re-queuing finalization suffix", "reason", reason,
 		"runID", runID, "suffix", nums)
 	if len(nums) > 0 {
-		e.enqueueWithState("re-queued: base advanced during finalization", nums)
+		e.enqueueWithState("re-queued: "+reason, nums)
 	}
 }
 
@@ -1962,7 +1980,7 @@ func (e *Engine) invalidateAdvancedRoots(ctx context.Context) (bool, error) {
 		}
 	}
 	for _, a := range e.active {
-		if a.runID != "" && e.trees[a.runID] == nil {
+		if a.runID != "" && e.trees[a.runID] == nil && a.releasedPR == 0 {
 			testing[a.runID] = true
 		}
 	}

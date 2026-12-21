@@ -134,9 +134,7 @@ func (b *burnInForge) GetPR(_ context.Context, _, _ string, index int) (forge.Pu
 }
 
 func (b *burnInForge) BranchHead(_ context.Context, _, _, _ string) (string, error) {
-	// The burn-in drives the real git stager against a scratch repo; return no
-	// anchor so staging checks out the live base branch instead of a fake SHA.
-	return "", nil
+	return gitOutput(b.t, b.repoDir, "rev-parse", "main"), nil
 }
 
 func (b *burnInForge) AutomergeState(_ context.Context, _, _ string, index int) (forge.AutomergeState, error) {
@@ -232,6 +230,8 @@ func (b *burnInForge) advanceNative() {
 		git(b.t, b.repoDir, "merge", "--no-ff", "-m", fmt.Sprintf("merge PR %d", n), fmt.Sprintf("refs/pull/%d/head", n))
 		pr.State = "closed"
 		pr.Merged = true
+		pr.MergeCommitSHA = gitOutput(b.t, b.repoDir, "rev-parse", "main")
+		pr.MergeParentSHA = gitOutput(b.t, b.repoDir, "rev-parse", "main^1")
 		b.automerge[n] = false
 		b.merged = append(b.merged, n)
 	}
