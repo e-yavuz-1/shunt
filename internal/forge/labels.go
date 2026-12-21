@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
 
 type label struct {
@@ -23,7 +24,16 @@ func (c *Client) LabelClient() *Client {
 	return client
 }
 
+type labelCatalog struct {
+	repo    string
+	expires time.Time
+	labels  map[string]label
+}
+
 func (c *Client) repoLabels(ctx context.Context, repo string) (map[string]label, error) {
+	if cached := c.catalog.Load(); cached != nil && cached.repo == repo && time.Now().Before(cached.expires) {
+		return cached.labels, nil
+	}
 	labels := make(map[string]label)
 	for page := 1; ; page++ {
 		var batch []label
@@ -35,6 +45,9 @@ func (c *Client) repoLabels(ctx context.Context, repo string) (map[string]label,
 			labels[l.Name] = l
 		}
 		if len(batch) < issuePageLimit {
+			if c.background {
+				c.catalog.Store(&labelCatalog{repo, time.Now().Add(30 * time.Second), labels})
+			}
 			return labels, nil
 		}
 	}
@@ -116,6 +129,9 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 			continue
 		}
 		l, ok := available[name]
+		if !ok {
+			c.catalog.Store(nil)
+		}
 		if !ok || conflicts(l, keep) {
 			firstErr = errors.New("label missing or exclusive scope occupied")
 			continue
@@ -125,6 +141,7 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 	}
 	if len(add) > 0 {
 		if err := c.do(ctx, http.MethodPost, path, map[string][]int64{"labels": add}, nil); err != nil {
+			c.catalog.Store(nil)
 			return err
 		}
 	}

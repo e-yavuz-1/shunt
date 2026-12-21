@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -197,6 +198,51 @@ func TestLabelWorkerDoesNotHoldMerge(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("label request held the queue")
+	}
+}
+
+func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
+	var scans atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/o/r/pulls" {
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+		if scans.Add(1) == 1 {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	e := New(cfg, forge.New(server.URL, ""), newMock(-1, 1))
+	defer e.StopLabels()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	e.queueFirstSeen[1] = now
+	q := e.labels
+	q.previous = map[int]labelTarget{1: {names: cfg.QueueLabels.Queued}}
+	for i, want := range []int32{1, 2, 2, 3} {
+		if i == 3 {
+			now = now.Add(30 * time.Second)
+		}
+		e.syncLabels()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			q.mu.Lock()
+			running := q.running
+			q.mu.Unlock()
+			if !running {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("label scan did not finish")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if got := scans.Load(); got != want {
+			t.Fatalf("reconcile %d: got %d scans, want %d", i, got, want)
+		}
 	}
 }
 

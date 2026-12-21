@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/logging"
@@ -29,12 +30,12 @@ type labelQueue struct {
 	previous map[int]labelTarget
 	landed   map[int]string // confirmed heads awaiting label delivery, protected by mu
 
-	mu      sync.Mutex
-	pending map[int]labelTarget
-	failed  map[int]labelTarget
-	running bool
-	scanned bool
-	waiting map[int]bool
+	mu       sync.Mutex
+	pending  map[int]labelTarget
+	failed   map[int]labelTarget
+	running  bool
+	nextScan time.Time
+	waiting  map[int]bool
 
 	// One worker serves this queue. Only transient updates can be superseded.
 	activePR int
@@ -128,9 +129,14 @@ func (e *Engine) syncLabels() {
 		q.supersede(n)
 		q.pending[n] = labelTarget{sha: sha, merged: true, names: labels.Merged}
 	}
-	scan := len(labels.Queued)+len(labels.Testing) > 0 && (!q.scanned || len(q.waiting) > 0 ||
-		(len(labels.Queued) > 0 && len(next) > 0))
+	// Coalesce bursts of reconciles without delaying known PR transitions.
+	now := e.now()
+	busy := len(q.waiting) > 0 || len(labels.Queued) > 0 && len(next) > 0
+	scan := len(labels.Queued)+len(labels.Testing) > 0 && (q.nextScan.IsZero() || busy && !now.Before(q.nextScan))
 	if !q.running && (len(q.pending) > 0 || scan) {
+		if scan {
+			q.nextScan = now.Add(30 * time.Second)
+		}
 		q.running = true
 		go q.run(e.cfg, e.logger, scan)
 	}
@@ -152,7 +158,9 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
 			q.mu.Unlock()
 			err := q.discover(c, cfg)
 			q.mu.Lock()
-			q.scanned = err == nil
+			if err != nil {
+				q.nextScan = time.Time{}
+			}
 			if err != nil && q.ctx.Err() == nil {
 				logger.Warn("queue label scan failed", "event", "label_scan_failed", "error", logging.Error(err))
 			}
