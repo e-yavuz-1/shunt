@@ -42,7 +42,23 @@ func env(k, def string) string {
 }
 
 func queueLabelsFromEnv() engine.QueueLabels {
-	return engine.QueueLabels{}
+	labels := func(key string) []string {
+		var names []string
+		seen := make(map[string]bool)
+		for name := range strings.SplitSeq(os.Getenv(key), ",") {
+			name = strings.TrimSpace(name)
+			if name != "" && !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		return names
+	}
+	return engine.QueueLabels{
+		Queued:  labels("SHUNT_QUEUED_LABELS"),
+		Testing: labels("SHUNT_TESTING_LABELS"),
+		Merged:  labels("SHUNT_MERGED_LABELS"),
+	}
 }
 
 func envBool(k string, def bool) (bool, error) {
@@ -243,6 +259,7 @@ func main() {
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
 			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments,
+			QueueLabels: queueLabelsFromEnv(),
 			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
@@ -298,6 +315,7 @@ func main() {
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
+		QueueLabels:   queueLabelsFromEnv(),
 		GateTimeout:   gateTimeout,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,

@@ -23,6 +23,7 @@ All notable changes to this project are documented here. The format is based on
 - Report native merge duration when available. Log timeouts at warning level
   before recovery and distinguish restoration, failure and retry exhaustion.
 - Log restored queue counts, checkpoint discard reasons and failed operations.
+- Parse optional queued, testing and merged PR label lists without changing PRs.
 
 ## [0.13.0] - 2026-08-12
 
