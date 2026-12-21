@@ -45,14 +45,34 @@ func conflicts(l label, others []label) bool {
 	})
 }
 
+type LabelPR struct {
+	PullRequest
+	Labels []label `json:"labels"`
+}
+
+func (c *Client) OpenLabelPRs(ctx context.Context, owner, repo string) ([]LabelPR, error) {
+	return openPRs[LabelPR](ctx, c, owner, repo)
+}
+
+func (pr LabelPR) NeedsLabels(managed, want []string) bool {
+	for _, l := range pr.Labels {
+		if slices.Contains(managed, l.Name) && !slices.Contains(want, l.Name) {
+			return true
+		}
+	}
+	for _, name := range want {
+		if !slices.ContainsFunc(pr.Labels, func(l label) bool { return l.Name == name }) {
+			return true
+		}
+	}
+	return false
+}
+
 // SyncPRLabels only changes individual issue associations. Never replace the
 // full set: another user may have edited it since the read.
 func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num int, sha string, merged bool, managed, want []string) error {
 	root := "/repos/" + repoPath(owner, repo)
-	var pr struct {
-		PullRequest
-		Labels []label `json:"labels"`
-	}
+	var pr LabelPR
 	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", root, num), nil, &pr); err != nil {
 		return err
 	}

@@ -48,7 +48,9 @@ func TestQueueLabelLifecycle(t *testing.T) {
 	now = now.Add(time.Minute)
 	drive(e, 1)
 	m.expect(t, "1 head-1 [testing]")
-	drive(e, 2)
+	drive(e, 1)
+	m.advanceNative()
+	drive(e, 1)
 	m.expect(t, "1 head-1 [done]")
 }
 
@@ -63,6 +65,7 @@ func TestMergedLabelsAfterRestart(t *testing.T) {
 	if len(m.updates) != 0 {
 		t.Fatal("green gate labeled the PR before merge confirmation")
 	}
+	m.advanceNative()
 	drive(New(cfg, m, m), 1)
 	m.expect(t, "1 head-1 [done release]")
 }

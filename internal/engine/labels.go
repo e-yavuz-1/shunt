@@ -34,6 +34,8 @@ type labelQueue struct {
 	pending map[int]labelTarget
 	failed  map[int]labelTarget
 	running bool
+	scanned bool
+	waiting map[int]bool
 }
 
 func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
@@ -105,28 +107,49 @@ func (e *Engine) syncLabels() {
 			q.pending[n] = target
 		}
 	}
+	for n := range next {
+		delete(q.waiting, n)
+	}
 	q.previous = next
 	for n, sha := range q.landed {
+		delete(q.waiting, n)
 		q.pending[n] = labelTarget{sha: sha, merged: true, names: labels.Merged}
 		delete(q.landed, n)
 	}
-	if !q.running && len(q.pending) > 0 {
+	scan := len(labels.Queued)+len(labels.Testing) > 0 && (!q.scanned || len(q.waiting) > 0 ||
+		(len(labels.Queued) > 0 && len(next) > 0))
+	if !q.running && (len(q.pending) > 0 || scan) {
 		q.running = true
-		go q.run(e.cfg.Owner, e.cfg.Repo, e.cfg.Base, e.logger)
+		go q.run(e.cfg, e.logger, scan)
 	}
 }
 
 // Coalesce updates per PR. Never hold the lock during a forge request.
 // Retry failures on the next reconcile, unless a newer state superseded them.
-func (q *labelQueue) run(owner, repo, base string, logger *slog.Logger) {
+func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer func() { q.running = false }()
-	for len(q.pending) > 0 && q.ctx.Err() == nil {
+	for q.ctx.Err() == nil {
+		if len(q.pending) == 0 {
+			c, ok := q.client.(*forge.Client)
+			if !scan || !ok {
+				return
+			}
+			scan = false
+			q.mu.Unlock()
+			err := q.discover(c, cfg)
+			q.mu.Lock()
+			q.scanned = err == nil
+			if err != nil && q.ctx.Err() == nil {
+				logger.Warn("queue label scan failed", "event", "label_scan_failed", "error", logging.Error(err))
+			}
+			continue
+		}
 		for n, target := range q.pending {
 			delete(q.pending, n)
 			q.mu.Unlock()
-			err := q.client.SyncPRLabels(q.ctx, owner, repo, base, n, target.sha, target.merged, q.managed, target.names)
+			err := q.client.SyncPRLabels(q.ctx, cfg.Owner, cfg.Repo, cfg.Base, n, target.sha, target.merged, q.managed, target.names)
 			if err != nil && q.ctx.Err() == nil {
 				logger.Warn("PR label update failed", "event", "label_update_failed", "pr", n, "error", logging.Error(err))
 			}
@@ -137,4 +160,78 @@ func (q *labelQueue) run(owner, repo, base string, logger *slog.Logger) {
 			break
 		}
 	}
+}
+
+// A busy queue may not run admission again until the active batch finishes.
+// Check the other open PRs against the same policy without changing admission.
+func (q *labelQueue) discover(c *forge.Client, cfg Config) error {
+	prs, err := c.OpenLabelPRs(q.ctx, cfg.Owner, cfg.Repo)
+	if err != nil {
+		return err
+	}
+	var gate *admissionGate
+	open := make(map[int]bool)
+	for _, pr := range prs {
+		n := pr.Number
+		if pr.Base.Ref != cfg.Base || pr.Merged || pr.State != "open" {
+			continue
+		}
+		open[n] = true
+		q.mu.Lock()
+		_, tracked := q.previous[n]
+		_, pending := q.pending[n]
+		q.mu.Unlock()
+		if tracked || pending {
+			continue
+		}
+		var want []string
+		if len(cfg.QueueLabels.Queued) > 0 {
+			state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, n)
+			if err != nil {
+				return err
+			}
+			if state.Scheduled {
+				if gate == nil {
+					rule, err := c.ProtectedBranch(q.ctx, cfg.Owner, cfg.Repo, cfg.Base)
+					if err != nil {
+						return err
+					}
+					gate = &admissionGate{protection: rule, statusCtx: cfg.StatusCtx, logger: slog.New(slog.DiscardHandler)}
+				}
+				blocked, _, err := gate.blocks(q.ctx, c, cfg.Owner, cfg.Repo, n, pr.Head.Sha)
+				if err != nil {
+					return err
+				}
+				if !blocked {
+					want = cfg.QueueLabels.Queued
+				}
+			}
+		}
+		q.mu.Lock()
+		_, tracked = q.previous[n]
+		_, pending = q.pending[n]
+		if !tracked && !pending {
+			if q.waiting == nil {
+				q.waiting = make(map[int]bool)
+			}
+			if len(want) > 0 {
+				q.waiting[n] = true
+			} else {
+				delete(q.waiting, n)
+			}
+			if pr.NeedsLabels(q.managed, want) {
+				q.pending[n] = labelTarget{sha: pr.Head.Sha, names: want}
+			}
+		}
+		q.mu.Unlock()
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for n := range q.waiting {
+		if !open[n] {
+			q.pending[n] = labelTarget{}
+			delete(q.waiting, n)
+		}
+	}
+	return nil
 }
