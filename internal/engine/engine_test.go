@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strings"
@@ -15,6 +17,21 @@ import (
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestQueueRemovalLogsOnlySafeContext(t *testing.T) {
+	m := newMock(-1, 1)
+	m.cancelErr = errors.New("private-driver-output")
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	e := New(Config{Base: "main", Logger: logger}, m, m)
+	e.bounce(t.Context(), "run", 1, "head-1", "conflict", "error", "")
+	if !strings.Contains(logs.String(), "pr=1") || !strings.Contains(logs.String(), "could not confirm queue removal") {
+		t.Error("missing PR or operation")
+	}
+	if strings.Contains(logs.String(), "private-driver-output") {
+		t.Error("forwarded raw error to a custom logger")
+	}
+}
 
 // Shrink the native-merge grace window to zero so tests drive merges
 // explicitly with advanceNative() between Reconcile calls, as before the

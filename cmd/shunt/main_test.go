@@ -16,6 +16,19 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+func TestIgnoredWebhookDoesNotLogInput(t *testing.T) {
+	var logs strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger})
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader("private-body"))
+	req.Header.Set("X-Forgejo-Event", "private-event")
+	req.Header.Set("Authorization", "private-auth")
+	mux.ServeHTTP(httptest.NewRecorder(), req)
+	if !strings.Contains(logs.String(), "webhook ignored") || strings.Contains(logs.String(), "private-") {
+		t.Error("expected a debug message without request data")
+	}
+}
+
 func TestQueueLimits(t *testing.T) {
 	for _, value := range []string{"bad", "-1"} {
 		t.Setenv("SHUNT_MAX_BATCH", value)
