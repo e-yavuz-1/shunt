@@ -29,6 +29,20 @@ func TestIgnoredWebhookDoesNotLogInput(t *testing.T) {
 	}
 }
 
+func TestInvalidSettingsDoNotEchoValues(t *testing.T) {
+	const input = "private-setting"
+	t.Setenv("SHUNT_FORGE_RATE_PER_SECOND", input)
+	t.Setenv("SHUNT_QUEUE_LEASE_TTL", input)
+	_, rateErr := forgeConfigFromEnv()
+	_, ttlErr := queueLeaseTTLFromEnv()
+	_, styleErr := normalizeMergeStyle(input)
+	for _, err := range []error{rateErr, ttlErr, styleErr} {
+		if err == nil || strings.Contains(err.Error(), input) || !strings.Contains(err.Error(), "SHUNT_") {
+			t.Error("expected a setting name without its value")
+		}
+	}
+}
+
 func TestQueueLimits(t *testing.T) {
 	for _, value := range []string{"bad", "-1"} {
 		t.Setenv("SHUNT_MAX_BATCH", value)

@@ -18,6 +18,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -343,7 +344,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if commentErr := e.syncQueueComments(ctx); commentErr != nil {
 		if !errors.Is(commentErr, forge.ErrUnavailable) {
-			e.logger.Error("queue status comment sync failed", "error", commentErr)
+			e.logger.Error("queue status comment sync failed", "error", logging.Error(commentErr))
 		}
 	}
 	e.observeQueue()
@@ -588,7 +589,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.logger.Info("dropping PR in resolve: admission gate blocked", "pr", n, "reason", reason)
 			// Best-effort annotation: never hold the queue hostage to a status POST.
 			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "pending", queueBlockedDescription, ""); err != nil && !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("set admission-blocked status failed", "pr", n, "error", err)
+				e.logger.Warn("set admission-blocked status failed", "pr", n, "error", logging.Error(err))
 			}
 			e.observeQueueExit(n, "dropped")
 			continue
@@ -1344,7 +1345,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		for {
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
-				e.logger.Warn("post-merge check failed", "pr", staged.Number, "error", err)
+				e.logger.Warn("post-merge check failed", "pr", staged.Number, "error", logging.Error(err))
 				return false, merged, nil
 			}
 			if current.Merged {
@@ -1744,7 +1745,7 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 		}
 	}
 	if err != nil {
-		e.logger.Warn("could not confirm queue removal", "pr", num, "error", err)
+		e.logger.Warn("could not confirm queue removal", "pr", num, "error", logging.Error(err))
 		e.enqueueWithState("rechecking queue membership after a forge error", []int{num})
 		return false
 	}
@@ -2343,14 +2344,14 @@ func (e *Engine) deleteStagingBranch(ctx context.Context, branch string) {
 	// Retain protected refs and skip cleanup if protection is unknown.
 	bp, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch)
 	if err != nil {
-		e.logger.Warn("unable to verify staging branch protection", "branch", branch, "error", err)
+		e.logger.Warn("unable to verify staging branch protection", "branch", branch, "error", logging.Error(err))
 		return
 	}
 	if bp.RuleName != "" {
 		return
 	}
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch); err != nil {
-		e.logger.Warn("failed to delete staging branch", "branch", branch, "error", err)
+		e.logger.Warn("failed to delete staging branch", "branch", branch, "error", logging.Error(err))
 	}
 }
 
@@ -2582,7 +2583,7 @@ func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title,
 	if statusState != "" && sha != "" {
 		if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx, statusState, statusDescription(title), debugURL); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("set source PR status failed", "pr", num, "error", err)
+				e.logger.Warn("set source PR status failed", "pr", num, "error", logging.Error(err))
 			}
 		}
 	}
@@ -2591,7 +2592,7 @@ func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title,
 		sticky := e.queueCommentTerminalBody(title, detail, debugURL)
 		if err := e.fc.UpsertComment(ctx, e.cfg.Owner, e.cfg.Repo, num, queueCommentMarker, e.cfg.BotUser, sticky); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("update sticky PR comment failed", "pr", num, "error", err)
+				e.logger.Warn("update sticky PR comment failed", "pr", num, "error", logging.Error(err))
 			}
 		} else {
 			e.queueComments[num] = sticky
@@ -2603,7 +2604,7 @@ func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title,
 	if durableComment {
 		if err := e.fc.UpsertComment(ctx, e.cfg.Owner, e.cfg.Repo, num, outcomeCommentMarker, e.cfg.BotUser, body); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("update durable PR comment failed", "pr", num, "error", err)
+				e.logger.Warn("update durable PR comment failed", "pr", num, "error", logging.Error(err))
 			}
 		}
 	}
@@ -2625,7 +2626,7 @@ func (e *Engine) acknowledgeQueued(ctx context.Context, nums []int) {
 		}
 		if err := e.fc.UpsertComment(ctx, e.cfg.Owner, e.cfg.Repo, num, queueCommentMarker, e.cfg.BotUser, body); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				e.logger.Warn("queue acknowledgement failed", "pr", num, "error", err)
+				e.logger.Warn("queue acknowledgement failed", "pr", num, "error", logging.Error(err))
 			}
 			continue
 		}
@@ -2757,7 +2758,7 @@ func (e *Engine) debugURL(ctx context.Context, a *activeBatch) string {
 	targetURL, err := e.fc.RunTargetURL(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 	if err != nil {
 		if !errors.Is(err, forge.ErrUnavailable) {
-			e.logger.Warn("run target lookup failed", "sha", short(a.stagingSHA), "error", err)
+			e.logger.Warn("run target lookup failed", "sha", short(a.stagingSHA), "error", logging.Error(err))
 		}
 	}
 	if targetURL != "" {

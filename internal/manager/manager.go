@@ -15,6 +15,7 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
 )
@@ -134,7 +135,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 				m.keepExistingRepo(seen, r.Owner, r.Name)
 				continue
 			}
-			m.logger.Warn("repo config skipped", "owner", r.Owner, "repo", r.Name, "path", repoconfig.FileName, "error", err)
+			m.logger.Warn("repo config skipped", "owner", r.Owner, "repo", r.Name, "path", repoconfig.FileName, "error", logging.Error(err))
 			m.keepExistingRepo(seen, r.Owner, r.Name)
 			continue
 		}
@@ -147,7 +148,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		queueLogger := m.logger.With("owner", r.Owner, "repo", r.Name, "base", settings.Base)
 		if changed, err := m.fc.EnsureBranchProtection(ctx, r.Owner, r.Name, settings.Base, settings.StatusCtx, m.cfg.BotUser); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				queueLogger.Warn("ensure branch protection failed", "error", err)
+				queueLogger.Warn("ensure branch protection failed", "error", logging.Error(err))
 			}
 			continue
 		} else if changed {
@@ -155,7 +156,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		}
 		if changed, err := m.fc.EnsureStagingBranchProtection(ctx, r.Owner, r.Name, settings.Base, m.cfg.BotUser); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				queueLogger.Warn("ensure staging branch protection failed", "error", err)
+				queueLogger.Warn("ensure staging branch protection failed", "error", logging.Error(err))
 			}
 			continue
 		} else if changed {
@@ -163,7 +164,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		}
 		if changed, err := m.fc.EnsureWebhook(ctx, r.Owner, r.Name, m.cfg.WebhookURL, m.cfg.WebhookSecret); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				queueLogger.Warn("ensure webhook failed", "error", err)
+				queueLogger.Warn("ensure webhook failed", "error", logging.Error(err))
 			}
 			continue
 		} else if changed {
@@ -226,7 +227,7 @@ func (m *Manager) Tick(ctx context.Context) {
 			defer stop()
 			if err := e.engine.Reconcile(rctx); err != nil {
 				if !errors.Is(err, forge.ErrUnavailable) {
-					m.logger.Error("reconcile failed", "queue", k, "error", err)
+					m.logger.Error("reconcile failed", "queue", k, "error", logging.Error(err))
 				}
 			}
 			return nil
