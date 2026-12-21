@@ -129,9 +129,6 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 			continue
 		}
 		l, ok := available[name]
-		if !ok {
-			c.catalog.Store(nil)
-		}
 		if !ok || conflicts(l, keep) {
 			firstErr = errors.New("label missing or exclusive scope occupied")
 			continue

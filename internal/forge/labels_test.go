@@ -61,8 +61,8 @@ func TestLabelCatalogReuse(t *testing.T) {
 			t.Fatalf("update %d: got %d catalog reads, want %d", i, got, want)
 		}
 	}
+	missing := []string{"missing"}
 	for i := range 3 {
-		missing := []string{"missing"}
 		if err := c.SyncPRLabels(t.Context(), "o", "two", "main", i+5, "head", false, missing, missing); err == nil {
 			t.Fatal("missing label should still fail")
 		}

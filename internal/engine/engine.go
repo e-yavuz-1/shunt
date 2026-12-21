@@ -935,15 +935,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					"prs", numbersOf(prs), "stagingBranch", branch, "attempt", a.missingGateRetries+1, "retry", a.missingGateRetries)
 				return true, nil
 			case "success", "failure", "cancelled", "error":
-				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
-				if err != nil {
-					return false, err
-				}
-				if changed {
-					return false, nil
-				}
+				// A push can race either lookup. Check the batch once after both.
 				debugURL := e.debugURL(ctx, a)
-				changed, err = e.requeueActiveIfHeadChanged(ctx, a)
+				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
 				if err != nil {
 					return false, err
 				}
