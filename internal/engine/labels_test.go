@@ -59,6 +59,21 @@ func TestQueueLabelLifecycle(t *testing.T) {
 	m.expect(t, "1 head-1 [done]")
 }
 
+func TestSplitReturnsBothHalvesToQueuedLabels(t *testing.T) {
+	m := &labelMock{newMock(2, 1, 2), make(chan string, 4)}
+	e := New(Config{
+		Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}},
+	}, m, m)
+	defer e.StopLabels()
+	drive(e, 2)
+	for _, n := range []int{1, 2} {
+		if got := e.labels.previous[n]; got.sha != "" || fmt.Sprint(got.names) != "[waiting]" {
+			t.Errorf("PR %d after split = %v", n, got)
+		}
+	}
+}
+
 func TestTestingLabelsFollowRequeueAndCancellation(t *testing.T) {
 	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
 	m.runStatus = "running"
@@ -71,8 +86,7 @@ func TestTestingLabelsFollowRequeueAndCancellation(t *testing.T) {
 	m.expect(t, "1 head-1 [testing]")
 	m.prs[1].Head.Sha = "next"
 	drive(e, 1)
-	m.expect(t, "1  [waiting]")
-	drive(e, 1)
+	// The new head is staged again in the same reconcile.
 	m.expect(t, "1 next [testing]")
 	m.automerge[1] = false
 	drive(e, 1)
