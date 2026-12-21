@@ -22,7 +22,7 @@ jobs:
         run: go test -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
       - name: Compare isolated queue runs
         run: |
-          for profile in restart persistent outage steady default; do
+          for profile in restart persistent outage steady normal slow limited paced default; do
             samples="1 2 3"
             if [[ $profile == default ]]; then samples=1; fi
             for sample in $samples; do

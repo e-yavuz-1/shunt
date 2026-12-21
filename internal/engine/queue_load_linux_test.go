@@ -33,6 +33,8 @@ type loadForge struct {
 	faults                     map[int]bool
 	start, first, last         time.Time
 	stage                      []int64
+	applied                    [5]int
+	late, lookups              int
 }
 
 var catalog = []map[string]any{
@@ -114,6 +116,7 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.Atoi(strings.TrimPrefix(parts[2], "m"))
 		fmt.Fprintf(w, `{"parents":[{"sha":%q}]}`, f.prs[id-1].MergeParentSHA)
 	case path == "labels":
+		f.lookups++
 		send(catalog)
 	case strings.HasPrefix(path, "issues/") && parts[2] == "labels":
 		p := &f.prs[n-1]
@@ -136,6 +139,10 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for _, id := range body.Labels {
 				if (id == 3 || id == 4) && !p.Merged {
 					f.misses++
+				}
+				f.applied[id]++
+				if id < 3 && p.Merged {
+					f.late++
 				}
 				p.Labels = append(p.Labels, catalog[id-1])
 			}
@@ -185,7 +192,7 @@ func TestQueueLoad(t *testing.T) {
 	if profile == "outage" {
 		settings.OutageInitial = 200 * time.Millisecond
 	}
-	if profile == "limited" {
+	if profile == "limited" || profile == "paced" {
 		settings.RatePerSecond, settings.RateBurst = 200, 4
 	}
 	c, err := forge.NewWithConfig(server.URL, "", settings)
@@ -219,7 +226,13 @@ func TestQueueLoad(t *testing.T) {
 		f.gate = "running"
 		f.Unlock()
 		tick()
+		if profile == "paced" {
+			time.Sleep(1200 * time.Millisecond)
+		}
 		tick()
+		if profile == "paced" {
+			time.Sleep(1200 * time.Millisecond)
+		}
 		if profile == "steady" {
 			for range 4 {
 				tick()
@@ -232,6 +245,7 @@ func TestQueueLoad(t *testing.T) {
 	}
 	core := time.Since(f.start)
 	retries := 0
+	beforeRestart := 0
 	for on {
 		q := e.labels
 		q.mu.Lock()
@@ -252,6 +266,7 @@ func TestQueueLoad(t *testing.T) {
 			time.Sleep(250 * time.Millisecond)
 		}
 		if profile == "restart" {
+			beforeRestart = failed
 			e.StopLabels()
 			e = New(cfg, c, f)
 			defer e.StopLabels()
@@ -280,10 +295,17 @@ func TestQueueLoad(t *testing.T) {
 	if len(f.stage) != f.eligible || f.merged != f.eligible || f.misses != 0 {
 		t.Fatalf("staged=%d merged=%d unexpected=%d", len(f.stage), f.merged, f.misses)
 	}
+	fmt.Printf("DELIVERY %s %t %d %d %d %d %d %d\n", profile, on, f.applied[1], f.applied[2], f.applied[3], f.lookups, f.late, beforeRestart)
 	fmt.Printf("SAMPLE %s %t %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
 		profile, on, core.Microseconds(), elapsed.Microseconds(), (u.Utime.Nano()+u.Stime.Nano())/1000, u.Maxrss, f.count, f.writes,
 		f.stage[0], f.stage[len(f.stage)-1], f.first.Sub(f.start).Microseconds(), f.last.Sub(f.start).Microseconds(), f.failures, retries, wrong, f.merged)
-	if profile == "restart" || profile == "persistent" {
+	if profile == "restart" {
+		if wrong != beforeRestart {
+			t.Fatalf("pending before restart %d, missing after restart %d", beforeRestart, wrong)
+		}
+		return
+	}
+	if profile == "persistent" {
 		if on && wrong != f.eligible/4 {
 			t.Fatalf("unexpected number of missing labels: %d", wrong)
 		}
