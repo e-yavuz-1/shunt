@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Set the minimum daemon log level with `SHUNT_LOG_LEVEL` or the Helm chart's
+  `config.logLevel` value. The default remains `info`.
+
 ## [0.13.0] - 2026-08-12
 
 ### Fixed

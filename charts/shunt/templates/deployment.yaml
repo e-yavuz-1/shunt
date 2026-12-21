@@ -67,6 +67,8 @@ spec:
             - name: SHUNT_STATE_PATH
               value: {{ .Values.config.statePath | quote }}
             {{- end }}
+            - name: SHUNT_LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
             - name: SHUNT_POLL_INTERVAL
               value: {{ .Values.config.pollInterval | quote }}
             {{- if .Values.config.publicUrl }}
