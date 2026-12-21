@@ -100,6 +100,7 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 		}
 		keep = append(keep, l)
 	}
+	var add []int64
 	var available map[string]label
 	for _, name := range want {
 		if slices.ContainsFunc(keep, func(l label) bool { return l.Name == name }) {
@@ -117,10 +118,13 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 			firstErr = errors.New("label missing or exclusive scope occupied")
 			continue
 		}
-		if err := c.do(ctx, http.MethodPost, path, map[string][]int64{"labels": {l.ID}}, nil); err != nil {
+		add = append(add, l.ID)
+		keep = append(keep, l)
+	}
+	if len(add) > 0 {
+		if err := c.do(ctx, http.MethodPost, path, map[string][]int64{"labels": add}, nil); err != nil {
 			return err
 		}
-		keep = append(keep, l)
 	}
 	return firstErr
 }

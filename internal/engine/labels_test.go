@@ -59,6 +59,26 @@ func TestQueueLabelLifecycle(t *testing.T) {
 	m.expect(t, "1 head-1 [done]")
 }
 
+func TestTestingLabelsFollowRequeueAndCancellation(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
+	m.runStatus = "running"
+	e := New(Config{
+		Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}},
+	}, m, m)
+	defer e.StopLabels()
+	drive(e, 1)
+	m.expect(t, "1 head-1 [testing]")
+	m.prs[1].Head.Sha = "next"
+	drive(e, 1)
+	m.expect(t, "1  [waiting]")
+	drive(e, 1)
+	m.expect(t, "1 next [testing]")
+	m.automerge[1] = false
+	drive(e, 1)
+	m.expect(t, "1  []")
+}
+
 func TestMergedLabelsAfterRestart(t *testing.T) {
 	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
 	cfg := Config{

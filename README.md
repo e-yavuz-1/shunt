@@ -142,7 +142,32 @@ The three PR label lists are optional and independent. For example,
 `SHUNT_MERGED_LABELS="merged,ready for release"` configures two names.
 Shunt trims surrounding whitespace, skips empty entries and keeps the
 first occurrence of each exact name per list. Lists can share names.
-This version reads the settings only. It does not change PR labels.
+
+Create the labels in each repository and allow the bot to edit issue
+labels. Shunt uses the repository's label names, never a fixed ID.
+
+```sh
+SHUNT_QUEUED_LABELS=queue/waiting
+SHUNT_TESTING_LABELS=queue/testing
+SHUNT_MERGED_LABELS=queue/merged,ready-for-release
+```
+
+Eligible PRs waiting for a batch use the queued list. A staged PR keeps
+the testing list while the gate runs and until its outcome is resolved.
+A split or retry can return it to queued. Only a forge-confirmed merge of
+the tested head released by Shunt qualifies for the merged list.
+
+Shunt manages only the configured names. It removes obsolete associations
+from the PR, keeps shared labels and skips additions that would displace
+an exclusive label. It never creates or deletes repository labels.
+Updates run in the background and may lag behind the queue. Failed updates
+are retried on later reconciles. Waiting PR discovery can add timeline and
+branch protection reads. Leave all three lists empty to disable this work.
+
+With only merged labels enabled, a durable checkpoint can resume a released
+PR after restart and confirm its merge. Shunt does not backfill closed PRs
+or infer a merge from a green check. Pending label writes are in memory.
+A restart after confirmation but before the write can miss that update.
 
 If `SHUNT_WEBHOOK_URL` is set, shunt uses the same admin token it already needs
 for branch protection to create or update a repository webhook for each managed

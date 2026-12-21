@@ -266,6 +266,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		return err
 	}
 	held, err := e.acquireLease(ctx)
+	if !held || err != nil {
+		e.StopLabels()
+	}
 	if err != nil {
 		if e.cfg.Metrics != nil {
 			e.cfg.Metrics.IncReconcileError(e.metricLabels())
@@ -396,6 +399,8 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) resetVolatileQueueState() {
+	e.StopLabels()
+	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil
 	e.active = nil
 	e.lingerSince = time.Time{}
