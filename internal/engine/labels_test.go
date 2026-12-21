@@ -109,6 +109,27 @@ func TestMergedLabelsAfterRestart(t *testing.T) {
 	m.expect(t, "1 head-1 [done release]")
 }
 
+func TestRestartRetriesUnacknowledgedMergedLabels(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string)}
+	cfg := Config{
+		Owner: "example", Repo: "project", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		Checkpoint:  &memoryCheckpointStore{},
+		QueueLabels: &QueueLabels{Merged: []string{"done"}},
+	}
+	e := New(cfg, m, m)
+	drive(e, 2)
+	m.advanceNative()
+	drive(e, 1)
+	// The unbuffered write cannot finish before shutdown. The active
+	// batch has already left the queue and cannot prove the merge again.
+	e.StopLabels()
+	restarted := &labelMock{m.mock, make(chan string, 1)}
+	resumed := New(cfg, restarted, restarted)
+	defer resumed.StopLabels()
+	drive(resumed, 1)
+	restarted.expect(t, "1 head-1 [done]")
+}
+
 func TestLabelWorkerDoesNotHoldMerge(t *testing.T) {
 	m := &labelMock{newMock(-1, 1), make(chan string)}
 	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", QueueLabels: &QueueLabels{}}
