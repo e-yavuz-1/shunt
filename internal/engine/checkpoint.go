@@ -187,58 +187,92 @@ func snapshotPRs(prs []forge.PullRequest) []checkpoint.PullRequestSnapshot {
 	return out
 }
 
-// refetchPRs re-reads each persisted PR so a resumed batch carries a full
-// PullRequest. With strict=false (a live active batch) a PR that closed or
-// merged during the downtime is dropped — land() observes the merge. With
-// strict=true (accepted / held-leaf evidence) any state or head change is an
-// error: the evidence was gathered against a PR that no longer exists as
-// tested, and this snapshot cannot be safely resumed.
-func (e *Engine) refetchPRs(ctx context.Context, snaps []checkpoint.PullRequestSnapshot, strict bool, what string) ([]forge.PullRequest, error) {
-	out := make([]forge.PullRequest, 0, len(snaps))
-	for _, ps := range snaps {
-		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, ps.Number)
-		if err != nil {
-			return nil, fmt.Errorf("resume %s PR #%d: %w", what, ps.Number, err)
+// Validate all in-flight evidence before installing any of it. Use each
+// response for both validation and restoration so a second read cannot
+// attach an earlier gate outcome to a different head.
+type restoredPRs map[int]forge.PullRequest
+
+func (r restoredPRs) batch(saved []checkpoint.PullRequestSnapshot) []forge.PullRequest {
+	out := make([]forge.PullRequest, 0, len(saved))
+	for _, ps := range saved {
+		if pr := r[ps.Number]; !pr.Merged {
+			out = append(out, pr)
 		}
-		if strict {
-			if pr.State != "open" || pr.Merged || pr.Head.Sha != ps.HeadSHA {
-				return nil, fmt.Errorf("resume %s PR #%d changed", what, ps.Number)
-			}
-		} else if pr.State != "open" || pr.Merged {
-			continue
-		}
-		out = append(out, pr)
 	}
-	return out, nil
+	return out
 }
 
-// applySnapshot restores queue state from a durable snapshot. Unlike the
-// previous behavior (which re-queued staged batches for fresh staging), it
-// RESUMES the staged branch: the staging branch, SHA, gate outcome and PR
-// identities are durable, so a restart mid-cycle continues landing the
-// already-gated batch instead of abandoning it (and orphaning the branch).
-// Each PR is re-fetched so the active batch carries a full PullRequest; PRs
-// that closed or merged during the downtime are dropped (a merged PR is
-// observed in land()), and a fully-drained branch is deleted.
+func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSnapshot) (restoredPRs, error) {
+	current := make(restoredPRs)
+	check := func(saved []checkpoint.PullRequestSnapshot, allowMerged bool) (bool, error) {
+		for _, ps := range saved {
+			pr, ok := current[ps.Number]
+			if !ok {
+				var err error
+				pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, ps.Number)
+				if err != nil {
+					return false, fmt.Errorf("check checkpoint PR #%d: %w", ps.Number, err)
+				}
+				if !pr.Merged {
+					state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, ps.Number)
+					if err != nil {
+						return false, fmt.Errorf("check checkpoint PR #%d auto-merge: %w", ps.Number, err)
+					}
+					if !state.Scheduled {
+						return false, nil
+					}
+				}
+				current[ps.Number] = pr
+			}
+			if pr.Head.Sha != ps.HeadSHA || pr.Base.Ref != e.cfg.Base || (pr.Merged && !allowMerged) || (!pr.Merged && pr.State != "open") {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	for _, batch := range snapshot.Active {
+		if !e.ownsStagingBranch(batch.StagingBranch) {
+			return nil, nil
+		}
+		if ok, err := check(batch.PRs, true); !ok {
+			return nil, err
+		}
+	}
+	for _, tree := range snapshot.Trees {
+		if ok, err := check(tree.Accepted, false); !ok {
+			return nil, err
+		}
+		for _, leaf := range tree.Held {
+			if !e.ownsStagingBranch(leaf.Batch.StagingBranch) {
+				return nil, nil
+			}
+			if ok, err := check(leaf.Batch.PRs, false); !ok {
+				return nil, err
+			}
+		}
+	}
+	return current, nil
+}
+
 func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSnapshot) error {
 	if snapshot.FormatVersion > checkpoint.CurrentFormatVersion {
 		// A newer engine wrote this. Refuse rather than mis-read it (rollback
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
-	if snapshot.FormatVersion < checkpoint.CurrentFormatVersion && (len(snapshot.Pending) > 0 || len(snapshot.Active) > 0) {
-		e.logger.Warn("discarding a legacy queue checkpoint with in-flight work", "format_version", snapshot.FormatVersion)
-		e.discardSnapshotBranches(ctx, snapshot)
-		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key}
+	var current restoredPRs
+	if snapshot.FormatVersion == checkpoint.CurrentFormatVersion {
+		var err error
+		current, err = e.checkpointPRs(ctx, snapshot)
+		if err != nil {
+			return err
+		}
 	}
-	stale, err := e.snapshotActiveStale(ctx, snapshot.Active)
-	if err != nil {
-		return err
-	}
-	if stale {
-		e.logger.Warn("discarding checkpoint with stale active evidence")
+	if current == nil {
+		e.logger.Warn("discarding stale or legacy checkpoint work", "format_version", snapshot.FormatVersion)
 		e.discardSnapshotBranches(ctx, snapshot)
-		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key}
+		// Terminal events describe completed work, independent of the frontier.
+		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key, TransitionOutbox: snapshot.TransitionOutbox}
 	}
 	e.pending = clonePending(snapshot.Pending)
 	e.lineage = map[int]string{}
@@ -257,10 +291,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 
 	active := make([]*activeBatch, 0, len(snapshot.Active))
 	for _, snap := range snapshot.Active {
-		prs, err := e.refetchPRs(ctx, snap.PRs, false, "staged batch")
-		if err != nil {
-			return err
-		}
+		prs := current.batch(snap.PRs)
 		if len(prs) == 0 {
 			e.deleteStagingBranch(ctx, snap.StagingBranch)
 			continue
@@ -279,16 +310,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			results[key] = outcome
 		}
 		tree := &bisectionTree{cursor: ts.Cursor, results: results}
-		accepted, err := e.refetchPRs(ctx, ts.Accepted, true, "accepted")
-		if err != nil {
-			return err
-		}
-		tree.accepted = accepted
+		tree.accepted = current.batch(ts.Accepted)
 		for _, held := range ts.Held {
-			prs, err := e.refetchPRs(ctx, held.Batch.PRs, true, "held leaf")
-			if err != nil {
-				return err
-			}
+			prs := current.batch(held.Batch.PRs)
 			tree.held = append(tree.held, heldLeaf{batch: e.restoreBatch(held.Batch, prs), outcome: held.Outcome})
 		}
 		e.trees[ts.RunID] = tree
@@ -313,36 +337,6 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		})
 	}
 	return nil
-}
-
-// phaseForOutcome derives the batch phase from a persisted gate outcome so a
-// resumed batch flows through checkActive correctly.
-func (e *Engine) snapshotActiveStale(ctx context.Context, active []checkpoint.ActiveBatchSnapshot) (bool, error) {
-	for _, batch := range active {
-		if !e.ownsStagingBranch(batch.StagingBranch) {
-			return true, nil
-		}
-		for _, saved := range batch.PRs {
-			pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, saved.Number)
-			if err != nil {
-				return false, fmt.Errorf("check checkpoint PR #%d: %w", saved.Number, err)
-			}
-			if pr.Merged {
-				continue
-			}
-			if pr.State != "open" || pr.Head.Sha != saved.HeadSHA {
-				return true, nil
-			}
-			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, saved.Number)
-			if err != nil {
-				return false, fmt.Errorf("check checkpoint PR #%d auto-merge: %w", saved.Number, err)
-			}
-			if !state.Scheduled {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
 }
 
 func (e *Engine) discardSnapshotBranches(ctx context.Context, snapshot checkpoint.QueueSnapshot) {
