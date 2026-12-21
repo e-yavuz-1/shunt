@@ -30,18 +30,23 @@ type repoSearchResp struct {
 
 // SearchReposByTopic returns non-archived repos carrying the given topic.
 func (c *Client) SearchReposByTopic(ctx context.Context, topic string) ([]RepoRef, error) {
-	var r repoSearchResp
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/search?q=%s&topic=true&limit=50", url.QueryEscape(topic)), nil, &r); err != nil {
-		return nil, err
-	}
+	const limit = 50
 	var out []RepoRef
-	for _, it := range r.Data {
-		if it.Archived {
-			continue
+	for page := 1; ; page++ {
+		var r repoSearchResp
+		path := fmt.Sprintf("/repos/search?q=%s&topic=true&limit=%d&page=%d", url.QueryEscape(topic), limit, page)
+		if err := c.do(ctx, http.MethodGet, path, nil, &r); err != nil {
+			return nil, err
 		}
-		out = append(out, RepoRef{Owner: it.Owner.Login, Name: it.Name, DefaultBranch: it.DefaultBranch})
+		for _, it := range r.Data {
+			if !it.Archived {
+				out = append(out, RepoRef{Owner: it.Owner.Login, Name: it.Name, DefaultBranch: it.DefaultBranch})
+			}
+		}
+		if len(r.Data) < limit {
+			return out, nil
+		}
 	}
-	return out, nil
 }
 
 // BranchProtection is the subset of a Forgejo branch-protection rule we manage.
