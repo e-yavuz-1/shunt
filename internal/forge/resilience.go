@@ -244,6 +244,11 @@ func (c *Client) allow(ctx context.Context) error {
 
 			c.outage.mu.Lock()
 			c.outage.probing = false
+			if err != nil && ctx.Err() != nil {
+				// Caller cancellation says nothing about forge health.
+				c.outage.mu.Unlock()
+				return ctx.Err()
+			}
 			if err != nil {
 				retryAt := c.openOutageLocked(time.Now())
 				c.outage.mu.Unlock()

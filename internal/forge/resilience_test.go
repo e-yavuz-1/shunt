@@ -197,6 +197,48 @@ func TestCircuitQuietsRequestsProbesAndRecovers(t *testing.T) {
 	}
 }
 
+func TestCancelledRecoveryProbeDoesNotExtendOutage(t *testing.T) {
+	resetProcessLimiter(t)
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/healthz" {
+			select {
+			case <-started:
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				close(started)
+				<-r.Context().Done()
+			}
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
+	c := newTestClient(t, srv.URL, cfg).LabelClient()
+	expireCircuit(c)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.OpenLabelPRs(ctx, "o", "r")
+		done <- err
+	}()
+	select {
+	case <-started:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("probe did not start")
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled probe: %v", err)
+	}
+	if _, err := c.OpenLabelPRs(t.Context(), "o", "r"); err != nil {
+		t.Fatalf("next scan blocked by cancelled probe: %v", err)
+	}
+}
+
 func TestHealthProbeUsesRootURLAndVersionFallback(t *testing.T) {
 	resetProcessLimiter(t)
 	var rootRequests, versionRequests int
