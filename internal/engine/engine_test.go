@@ -4127,3 +4127,48 @@ func TestLandSkipsPRThatBecameBlockedAndLandsRemainder(t *testing.T) {
 		t.Fatalf("staged after extra ticks = %s, want no new batch containing blocked PR 1", got)
 	}
 }
+
+type renewableLease struct {
+	*mock
+	renewed chan struct{}
+	keep    bool
+}
+
+func (l *renewableLease) AcquireLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (l *renewableLease) RenewLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	if l.keep {
+		select {
+		case l.renewed <- struct{}{}:
+		default:
+		}
+	}
+	return l.keep, nil
+}
+
+func (l *renewableLease) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-l.renewed:
+		return l.mock.ListOpenPRs(ctx, owner, repo, base)
+	}
+}
+
+func TestSlowScanRenewsLease(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		l := &renewableLease{mock: newMock(-1, 1), renewed: make(chan struct{}, 1), keep: keep}
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", Lease: l, LeaseHolderID: "one", LeaseTTL: 150 * time.Millisecond}, l, l)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		err := e.Reconcile(ctx)
+		cancel()
+		if keep && (err != nil || len(l.staged) != 1) {
+			t.Errorf("scan stopped despite renewal: %v", err)
+		}
+		if !keep && (err == nil || len(l.staged) != 0 || e.leaseHeld) {
+			t.Errorf("lost lease: held %v, staged %v, error %v", e.leaseHeld, l.staged, err)
+		}
+	}
+}
