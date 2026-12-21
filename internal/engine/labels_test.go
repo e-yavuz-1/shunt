@@ -444,6 +444,39 @@ func TestScanRepairsTrackedLabelsOnlyOnCurrentHead(t *testing.T) {
 	}
 }
 
+func TestScanLeavesFailedUpdateForNextReconcile(t *testing.T) {
+	var writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const pr = `{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}`
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			fmt.Fprint(w, "["+pr+"]")
+		case "/api/v1/repos/o/r/pulls/1":
+			fmt.Fprint(w, pr)
+		case "/api/v1/repos/o/r/labels":
+			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
+		case "/api/v1/repos/o/r/issues/1/labels":
+			if writes.Add(1) == 1 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+			}
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	e := New(cfg, forge.New(server.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	e.queueFirstSeen[1] = time.Now()
+	for i := range 2 {
+		e.syncLabels()
+		waitForScan(t, e.labels)
+		if writes.Load() != int32(i+1) || len(e.labels.failed) != 1-i {
+			t.Fatalf("pass %d: %d writes, %d failures pending", i+1, writes.Load(), len(e.labels.failed))
+		}
+	}
+}
+
 func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 	var scans atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

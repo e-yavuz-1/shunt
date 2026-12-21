@@ -815,6 +815,23 @@ func TestQueueStatusCommentsMarkCancelledAutomergeRequeued(t *testing.T) {
 	}
 }
 
+func TestQueueCommentsReuseAdmissionUntilNextReconcile(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", QueueComments: true, BatchLinger: time.Hour, BatchTarget: 2}, m, m)
+	for i, scheduled := range []bool{false, true, false} {
+		m.automerge[1] = scheduled
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if m.listCalls != i+1 {
+			t.Errorf("reconcile %d: listed PRs %d times in total, want %d", i+1, m.listCalls, i+1)
+		}
+		if _, ok := e.queueComments[1]; ok != scheduled {
+			t.Fatalf("cached queue comment = %t, scheduled = %t", ok, scheduled)
+		}
+	}
+}
+
 func TestBatchLingerWaitsWhileUnderTargetAndWindow(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging", BatchLinger: 10 * time.Second, BatchTarget: 3, QueueComments: true}, m, m)
