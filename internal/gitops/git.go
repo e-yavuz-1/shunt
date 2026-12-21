@@ -38,8 +38,9 @@ func NewStager(remoteURL, gitUser, gitToken, name, email string) *Stager {
 
 // MergedRef identifies a PR head to merge.
 type MergedRef struct {
-	PR  int
-	Ref string // e.g. refs/pull/12/head
+	PR          int
+	Ref         string // e.g. refs/pull/12/head
+	ExpectedSHA string // reject a ref that moved after admission
 }
 
 type gitAuth struct {
@@ -103,6 +104,15 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 	for _, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
 			return "", 0, fmt.Errorf("fetch pr %d (%s): %w: %s", r.PR, r.Ref, err, out)
+		}
+		if r.ExpectedSHA != "" {
+			got, err := run("rev-parse", "FETCH_HEAD")
+			if err != nil {
+				return "", 0, err
+			}
+			if got != r.ExpectedSHA {
+				return "", 0, fmt.Errorf("PR #%d changed during staging", r.PR)
+			}
 		}
 		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
 			files, checkErr := run("ls-files", "--unmerged")
