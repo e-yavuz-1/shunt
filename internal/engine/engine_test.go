@@ -1811,6 +1811,7 @@ func TestCheckpointPreservesMissingGateRetryMetadata(t *testing.T) {
 func TestMissingGateRetriesWithBackoffThenBounces(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatusSet = true // a staging ref that never triggered CI has no status.
+	m.protection.RuleName = "staging"
 	now := time.Unix(100, 0)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging"}, m, m)
 	e.now = func() time.Time { return now }
@@ -1837,14 +1838,15 @@ func TestMissingGateRetriesWithBackoffThenBounces(t *testing.T) {
 		if got := e.active[0].missingGateRetries; got != retry {
 			t.Fatalf("missing-gate retries = %d, want %d", got, retry)
 		}
-		found := false
-		for _, tr := range e.Transitions() {
-			if tr.Kind == "node_superseded" && tr.StagingBranch == m.stagingBranches[retry-1] {
-				found = true
-			}
+		old, next := m.stagingBranches[retry-1], m.stagingBranches[retry]
+		if next == old || retry == 1 && strings.Contains(fmt.Sprint(m.calls), "delete:"+old) {
+			t.Fatalf("retry reused or deleted protected branch %q", old)
 		}
-		if !found {
-			t.Fatalf("retry %d did not report the replaced staging attempt", retry)
+		m.protection.RuleName = ""
+		events := e.Transitions()
+		if len(events) != 2 || events[0].Kind != "node_superseded" || events[0].StagingBranch != old ||
+			events[1].Kind != "staged" || events[1].StagingBranch != next || events[0].RunID != events[1].RunID {
+			t.Fatalf("retry %d events: %+v", retry, events)
 		}
 	}
 	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:mq/main/staging") {
