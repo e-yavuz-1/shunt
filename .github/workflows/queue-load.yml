@@ -1,0 +1,67 @@
+name: Queue load
+on:
+  push:
+    branches: [perf/queue-request-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 8
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Exercise concurrent queue and label updates
+        run: |
+          base=bc31b69fc193aa4542aa9a4c8660a2f61b201a1c
+          git worktree add --detach "$RUNNER_TEMP/before" "$base"
+          git diff "$base" HEAD -- internal/engine/queue_load_linux_test.go | git -C "$RUNNER_TEMP/before" apply -
+          (cd "$RUNNER_TEMP/before" && go test -c -o "$RUNNER_TEMP/before.test" ./internal/engine)
+          go test -c -o "$RUNNER_TEMP/after.test" ./internal/engine
+          for pass in {1..10}; do
+            for variant in before after after before; do
+              echo "VARIANT $variant"
+              for profile in fault restart persistent missing; do
+                LOAD_PROFILE=$profile LOAD_LABELS=on "$RUNNER_TEMP/$variant.test" -test.run '^TestQueueLoad$' -test.timeout 2m
+              done
+            done
+          done
+
+  defaults:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ["before", "after"]
+        labels: ["off", "on"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VARIANT: ${{ matrix.variant }}
+      LOAD_LABELS: ${{ matrix.labels }}
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 8
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Measure queue traffic at the default API rate
+        run: |
+          if [[ "$VARIANT" = before ]]; then
+            base=bc31b69fc193aa4542aa9a4c8660a2f61b201a1c
+            git worktree add --detach "$RUNNER_TEMP/before" "$base"
+            git diff "$base" HEAD -- internal/engine/queue_load_linux_test.go | git -C "$RUNNER_TEMP/before" apply -
+            cd "$RUNNER_TEMP/before"
+          fi
+          LOAD_PROFILE=stock go test -v -run '^TestQueueLoad$' -count=1 -timeout 22m ./internal/engine
