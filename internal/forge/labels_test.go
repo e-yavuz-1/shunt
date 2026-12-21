@@ -33,6 +33,36 @@ func TestNoTestingLabelAfterMergeDuringLookup(t *testing.T) {
 	}
 }
 
+func TestLabelCatalogReuse(t *testing.T) {
+	var reads, writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			if writes.Add(1) == 2 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+			}
+		case strings.HasSuffix(r.URL.Path, "/labels"):
+			reads.Add(1)
+			fmt.Fprint(w, `[{"id":1,"name":"testing"}]`)
+		default:
+			fmt.Fprint(w, `{"state":"open","head":{"sha":"head"},"base":{"ref":"main"}}`)
+		}
+	}))
+	defer server.Close()
+	c := New(server.URL, "").LabelClient()
+	c.limiter = newTokenBucket(100, 100)
+	names := []string{"testing"}
+	for i, repo := range []string{"one", "one", "one", "two"} {
+		err := c.SyncPRLabels(t.Context(), "o", repo, "main", i+1, "head", false, names, names)
+		if (err != nil) != (i == 1) {
+			t.Fatalf("update %d: %v", i, err)
+		}
+		if got, want := reads.Load(), []int32{1, 1, 2, 3}[i]; got != want {
+			t.Fatalf("update %d: got %d catalog reads, want %d", i, got, want)
+		}
+	}
+}
+
 func TestSyncPRLabels(t *testing.T) {
 	for _, tc := range []struct {
 		name, head string
