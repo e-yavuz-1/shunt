@@ -860,7 +860,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					}
 					e.cleanupBatch(ctx, a)
 					for _, staged := range a.prs {
-					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no terminal CI result after 3 retries", "error", "")
+						e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no terminal CI result after 3 retries", "error", "")
 					}
 					e.logger.Error("staging batch abandoned after missing gate retries", "prs", numbersOf(a.prs))
 					return true, nil
