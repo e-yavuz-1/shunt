@@ -4,13 +4,67 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
+
 	"github.com/rbtr/shunt/internal/checkpoint"
 )
+
+func TestLeaseTakeoverPostgres(t *testing.T) {
+	if os.Getenv("SHUNT_TEST_POSTGRES") != "1" {
+		t.Skip("requires a disposable PostgreSQL cluster")
+	}
+	db, err := sql.Open("pgx", "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	store := New(db, "test")
+	if err := store.ApplyMigrations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"}
+	snap := checkpoint.QueueSnapshot{Key: key, Pending: [][]int{{1}}, FormatVersion: checkpoint.CurrentFormatVersion}
+	first := checkpoint.WithLeaseHolder(ctx, "first")
+	second := checkpoint.WithLeaseHolder(ctx, "second")
+	if ok, err := store.AcquireLease(ctx, key, "first", time.Minute); err != nil || !ok {
+		t.Fatalf("first lease: %v, %v", ok, err)
+	}
+	if err := store.SaveQueue(first, snap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_test SET expires_at = now() WHERE holder_id = 'first'"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.AcquireLease(ctx, key, "second", time.Minute); err != nil || !ok {
+		t.Fatalf("takeover: %v, %v", ok, err)
+	}
+	if ok, err := store.RenewLease(ctx, key, "first", time.Minute); err != nil || ok {
+		t.Fatalf("stale renewal: %v, %v", ok, err)
+	}
+	snap.Pending = [][]int{{2}}
+	if err := store.SaveQueue(first, snap); err == nil {
+		t.Fatal("stale owner overwrote the checkpoint")
+	}
+	if err := store.DeleteQueue(first, key); err == nil {
+		t.Fatal("stale owner removed the checkpoint")
+	}
+	if got, ok, err := store.LoadQueue(ctx, key); err != nil || !ok || !reflect.DeepEqual(got.Pending, [][]int{{1}}) {
+		t.Fatalf("checkpoint after takeover: %v, %v", got, err)
+	}
+	if err := store.SaveQueue(second, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteQueue(second, key); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestCheckpointWritesRequireLiveHolder(t *testing.T) {
 	db := &fakeDB{}
