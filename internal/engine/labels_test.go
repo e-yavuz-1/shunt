@@ -146,6 +146,45 @@ func (m *delayedLabelMock) SyncPRLabels(ctx context.Context, _, _, _ string, _ i
 	return ctx.Err()
 }
 
+func TestRenewalLossCancelsLabelsUntilReacquisition(t *testing.T) {
+	m := &delayedLabelMock{newMock(-1, 1), make(chan context.Context, 1)}
+	lease := &renewableLease{mock: m.mock}
+	e := New(Config{
+		Lease: lease, LeaseTTL: 150 * time.Millisecond, LeaseHolderID: "first",
+		QueueLabels: &QueueLabels{Queued: []string{"waiting"}},
+	}, m, m)
+	defer e.StopLabels()
+	acquire := func() {
+		if ok, err := e.acquireLease(t.Context()); err != nil || !ok {
+			t.Fatalf("acquire: %v, %v", ok, err)
+		}
+	}
+	acquire()
+	e.queueFirstSeen[1] = time.Now()
+	e.syncLabels()
+	var request context.Context
+	select {
+	case request = <-m.started:
+	case <-time.After(time.Second):
+		t.Fatal("label request did not start")
+	}
+	ctx, stop := e.keepLease(t.Context(), lease)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		stop()
+		t.Fatal("lease loss did not stop reconciliation")
+	}
+	stop()
+	if request.Err() == nil {
+		t.Fatal("former owner still has a live label request")
+	}
+	acquire()
+	if e.labels.ctx.Err() != nil {
+		t.Fatal("new owner inherited a cancelled worker")
+	}
+}
+
 func TestObsoleteLabelRequestIsCancelled(t *testing.T) {
 	for _, change := range []string{"release", "push", "withdraw"} {
 		t.Run(change, func(t *testing.T) {
