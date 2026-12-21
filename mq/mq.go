@@ -64,7 +64,12 @@ type PullRequest struct {
 	Title  string `json:"title"`
 	State  string `json:"state"`
 	Merged bool   `json:"merged"`
-	Head   struct {
+
+	// MergeParentSHA is the first parent of the reported merge commit.
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	MergeParentSHA string `json:"-"`
+
+	Head struct {
 		Sha string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"head"`
@@ -264,19 +269,7 @@ func (a *adapter) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]
 	}
 	out := make([]forge.PullRequest, len(prs))
 	for i, p := range prs {
-		out[i] = forge.PullRequest{
-			Number: p.Number,
-			Title:  p.Title,
-			State:  p.State,
-			Merged: p.Merged,
-			Head: struct {
-				Sha string `json:"sha"`
-				Ref string `json:"ref"`
-			}{Sha: p.Head.Sha, Ref: p.Head.Ref},
-			Base: struct {
-				Ref string `json:"ref"`
-			}{Ref: p.Base.Ref},
-		}
+		out[i] = forge.PullRequest(p)
 	}
 	return out, nil
 }
@@ -320,19 +313,7 @@ func (a *adapter) GetPR(ctx context.Context, owner, repo string, index int) (for
 	if err != nil {
 		return forge.PullRequest{}, err
 	}
-	return forge.PullRequest{
-		Number: pr.Number,
-		Title:  pr.Title,
-		State:  pr.State,
-		Merged: pr.Merged,
-		Head: struct {
-			Sha string `json:"sha"`
-			Ref string `json:"ref"`
-		}{Sha: pr.Head.Sha, Ref: pr.Head.Ref},
-		Base: struct {
-			Ref string `json:"ref"`
-		}{Ref: pr.Base.Ref},
-	}, nil
+	return forge.PullRequest(pr), nil
 }
 
 func (a *adapter) AutomergeState(ctx context.Context, owner, repo string, index int) (forge.AutomergeState, error) {

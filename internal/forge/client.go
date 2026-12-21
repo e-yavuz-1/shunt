@@ -128,7 +128,12 @@ type PullRequest struct {
 	Title  string `json:"title"`
 	State  string `json:"state"`
 	Merged bool   `json:"merged"`
-	Head   struct {
+
+	// MergeParentSHA is the first parent of the reported merge commit.
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	MergeParentSHA string `json:"-"`
+
+	Head struct {
 		Sha string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"head"`
@@ -271,7 +276,24 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil, &pr)
-	return pr, err
+	if err != nil || !pr.Merged || pr.MergeCommitSHA == "" {
+		return pr, err
+	}
+	// The branch may have advanced while native auto-merge was running.
+	// A tip match alone cannot tell us what the forge merged onto.
+	var commit struct {
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+	}
+	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(pr.MergeCommitSHA))
+	if err := c.do(ctx, http.MethodGet, path, nil, &commit); err != nil {
+		return PullRequest{}, fmt.Errorf("read merge commit for PR #%d: %w", index, err)
+	}
+	if len(commit.Parents) > 0 {
+		pr.MergeParentSHA = commit.Parents[0].SHA
+	}
+	return pr, nil
 }
 
 func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error) {

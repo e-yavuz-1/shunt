@@ -307,6 +307,9 @@ func (m *mock) advanceNative() {
 		m.merged = append(m.merged, n)
 		m.prs[n].State = "closed"
 		m.prs[n].Merged = true
+		m.prs[n].MergeParentSHA, _ = m.BranchHead(context.Background(), "", "", "main")
+		m.branchHead = fmt.Sprintf("merge-%d", n)
+		m.prs[n].MergeCommitSHA = m.branchHead
 	}
 }
 
@@ -1998,6 +2001,8 @@ func TestNativeMergeRequeuesSpeculativeBatchesFromOldBase(t *testing.T) {
 		stagingSHA:    "stage-later",
 		outcome:       "success",
 	}
+	first.runID = "first"
+	e.rootAnchor[first.runID] = "anchor-main"
 	e.active = []*activeBatch{first, later}
 
 	if err := e.Reconcile(context.Background()); err != nil {
@@ -2047,6 +2052,8 @@ func TestNativeMergeAdvancesBaseBeforeLaterLandingError(t *testing.T) {
 		stagingSHA: "stage-later",
 		outcome:    "success",
 	}
+	first.runID = "first"
+	e.rootAnchor[first.runID] = "anchor-main"
 	e.active = []*activeBatch{first, later}
 
 	if err := e.Reconcile(context.Background()); err != nil {

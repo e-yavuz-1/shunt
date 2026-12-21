@@ -111,6 +111,28 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	}
 }
 
+func TestGetPRReportsMergeParent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls/7":
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"abc"}`)
+		case "/api/v1/repos/o/r/git/commits/abc":
+			fmt.Fprint(w, `{"parents":[{"sha":"base"},{"sha":"topic"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.MergeCommitSHA != "abc" || pr.MergeParentSHA != "base" {
+		t.Fatalf("merge = %q, first parent = %q", pr.MergeCommitSHA, pr.MergeParentSHA)
+	}
+}
+
 func TestBranchHeadReturnsTipCommit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/branches/main" {
