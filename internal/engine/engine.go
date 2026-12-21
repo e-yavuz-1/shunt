@@ -1110,6 +1110,14 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 // rootID owns the current base. Inherited leaves keep their original run ID
 // for events even after their old root has been retired.
 func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resolved bool, merged int, err error) {
+	// Stop transient updates for the whole batch before native merge checks.
+	if q := e.labels; q != nil {
+		q.mu.Lock()
+		for _, pr := range a.prs {
+			q.supersede(pr.Number)
+		}
+		q.mu.Unlock()
+	}
 	var gate admissionGate
 	if len(a.prs) > 0 {
 		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)

@@ -35,6 +35,10 @@ type labelQueue struct {
 	running bool
 	scanned bool
 	waiting map[int]bool
+
+	// One worker serves this queue. Only transient updates can be superseded.
+	activePR int
+	cancel   context.CancelFunc
 }
 
 func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
@@ -60,6 +64,15 @@ func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
 func (e *Engine) StopLabels() {
 	if e.labels != nil {
 		e.labels.stop()
+	}
+}
+
+// supersede drops outstanding work for a PR. The caller holds q.mu.
+func (q *labelQueue) supersede(n int) {
+	delete(q.pending, n)
+	delete(q.failed, n)
+	if q.activePR == n && q.cancel != nil {
+		q.cancel()
 	}
 }
 
@@ -97,6 +110,7 @@ func (e *Engine) syncLabels() {
 	}
 	for n := range q.previous {
 		if _, ok := next[n]; !ok {
+			q.supersede(n)
 			q.pending[n] = labelTarget{}
 		}
 	}
@@ -104,12 +118,14 @@ func (e *Engine) syncLabels() {
 		delete(q.waiting, n)
 		prev, ok := q.previous[n]
 		if !ok || prev.sha != target.sha || !slices.Equal(prev.names, target.names) {
+			q.supersede(n)
 			q.pending[n] = target
 		}
 	}
 	q.previous = next
 	for n, sha := range q.landed {
 		delete(q.waiting, n)
+		q.supersede(n)
 		q.pending[n] = labelTarget{sha: sha, merged: true, names: labels.Merged}
 	}
 	scan := len(labels.Queued)+len(labels.Testing) > 0 && (!q.scanned || len(q.waiting) > 0 ||
@@ -144,12 +160,25 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool) {
 		}
 		for n, target := range q.pending {
 			delete(q.pending, n)
+			ctx := q.ctx
+			if !target.merged {
+				q.activePR = n
+				ctx, q.cancel = context.WithCancel(ctx)
+			}
 			q.mu.Unlock()
-			err := q.client.SyncPRLabels(q.ctx, cfg.Owner, cfg.Repo, cfg.Base, n, target.sha, target.merged, q.managed, target.names)
-			if err != nil && q.ctx.Err() == nil {
+			err := q.client.SyncPRLabels(ctx, cfg.Owner, cfg.Repo, cfg.Base, n, target.sha, target.merged, q.managed, target.names)
+			if err != nil && ctx.Err() == nil {
 				logger.Warn("PR label update failed", "event", "label_update_failed", "pr", n, "error", logging.Error(err))
 			}
 			q.mu.Lock()
+			if q.cancel != nil {
+				superseded := ctx.Err() != nil
+				q.cancel()
+				q.activePR, q.cancel = 0, nil
+				if superseded {
+					break
+				}
+			}
 			if target.merged && err == nil && q.landed[n] == target.sha {
 				delete(q.landed, n)
 				delete(q.pending, n)
