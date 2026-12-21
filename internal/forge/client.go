@@ -427,47 +427,20 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		return "", err
 	}
 
-	var runNumber int
-	var workflowID string
+	latest := make(map[string]int)
 	for _, task := range tasks {
 		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
-			if task.RunNumber > runNumber {
-				runNumber = task.RunNumber
-				workflowID = task.WorkflowID
-			}
+			latest[task.WorkflowID] = max(latest[task.WorkflowID], task.RunNumber)
 		}
 	}
-	if runNumber == 0 {
-		return "", nil
-	}
-
-	sawTerminal := false
-	pendingStatus := ""
+	var statuses []string
 	for _, task := range tasks {
-		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
-			continue
-		}
-		if task.RunNumber != runNumber || task.WorkflowID != workflowID {
-			continue
-		}
-		switch task.Status {
-		case "failure", "cancelled", "error":
-			return task.Status, nil
-		case "success", "skipped":
-			sawTerminal = true
-		default:
-			if pendingStatus == "" {
-				pendingStatus = task.Status
-			}
+		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) &&
+			task.RunNumber > 0 && task.RunNumber == latest[task.WorkflowID] {
+			statuses = append(statuses, task.Status)
 		}
 	}
-	if pendingStatus != "" {
-		return pendingStatus, nil
-	}
-	if sawTerminal {
-		return "success", nil
-	}
-	return "", nil
+	return gateStatus(statuses), nil
 }
 
 // RunTargetURL returns a browser/debug URL for the newest matching staging run
@@ -524,28 +497,34 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 			latest[key] = run
 		}
 	}
-	if len(latest) == 0 {
-		return ""
-	}
-	pending := ""
-	missing := false
+	statuses := make([]string, 0, len(latest))
 	for _, run := range latest {
-		switch run.Status {
+		statuses = append(statuses, run.Status)
+	}
+	return gateStatus(statuses)
+}
+
+// Skipped jobs are neutral. A gate needs at least one completed success.
+func gateStatus(statuses []string) string {
+	var pending string
+	var passed, missing bool
+	for _, status := range statuses {
+		switch status {
 		case "failure", "cancelled", "error":
-			return run.Status
-		case "success", "skipped":
+			return status
+		case "success":
+			passed = true
+		case "skipped":
 		case "":
 			missing = true
 		default:
-			if pending == "" {
-				pending = run.Status
-			}
+			pending = status
 		}
 	}
 	if missing {
 		return ""
 	}
-	if pending != "" {
+	if pending != "" || !passed {
 		return pending
 	}
 	return "success"
