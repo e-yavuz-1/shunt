@@ -56,6 +56,51 @@ func TestBatchLogEvents(t *testing.T) {
 	}
 }
 
+func TestBatchSplitAndRequeueLogs(t *testing.T) {
+	m := newMock(2, 1, 2)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", Logger: logger}, m, m)
+	drive(e, 2)
+	prs := []forge.PullRequest{*m.prs[1], *m.prs[2]}
+	if err := e.handleStagingConflict(t.Context(), "conflict", "r", prs, 2); err != nil {
+		t.Fatal(err)
+	}
+	m.prs[1].Head.Sha = "new-head"
+	e.bounce(t.Context(), "retry", 1, "head-1", "conflict", "error", "")
+
+	var splits, conflicts, retries int
+	dec := json.NewDecoder(&logs)
+	for dec.More() {
+		var entry map[string]any
+		if err := dec.Decode(&entry); err != nil {
+			t.Fatal(err)
+		}
+		switch entry["event"] {
+		case "bisected":
+			splits++
+			if entry["first_path"] != "r0" || entry["second_path"] != "r1" ||
+				entry["firstPath"] != entry["first_path"] || entry["secondPath"] != entry["second_path"] {
+				t.Errorf("missing split paths: %v", entry)
+			}
+		case "staging_conflict":
+			conflicts++
+			if entry["conflict_pr"] != float64(2) || entry["conflictPR"] != entry["conflict_pr"] ||
+				fmt.Sprint(entry["prefix"], entry["suffix"]) != "[1] [2]" {
+				t.Errorf("wrong conflict split: %v", entry)
+			}
+		case "batch_requeued":
+			retries++
+			if entry["run_id"] != "retry" || fmt.Sprint(entry["prs"]) != "[1]" || entry["reason"] == nil {
+				t.Errorf("wrong retry: %v", entry)
+			}
+		}
+	}
+	if splits != 1 || conflicts != 1 || retries != 1 {
+		t.Fatalf("got %d splits, %d conflicts, %d retries", splits, conflicts, retries)
+	}
+}
+
 func TestQueueRemovalLogsOnlySafeContext(t *testing.T) {
 	m := newMock(-1, 1)
 	m.cancelErr = errors.New("private-driver-output")
