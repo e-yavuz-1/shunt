@@ -1,0 +1,172 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+)
+
+type labelMock struct {
+	*mock
+	updates chan string
+}
+
+func (m *labelMock) SyncPRLabels(ctx context.Context, owner, repo, base string, num int, sha string, merged bool, managed, want []string) error {
+	select {
+	case m.updates <- fmt.Sprint(num, " ", sha, " ", want):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *labelMock) expect(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case got := <-m.updates:
+		if got != want {
+			t.Fatalf("label update = %q, want %q", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("missing label update %q", want)
+	}
+}
+
+func TestQueueLabelLifecycle(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
+	cfg := Config{
+		Owner: "example", Repo: "project", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		BatchLinger: time.Minute,
+		QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}, Merged: []string{"done"}},
+	}
+	e := New(cfg, m, m)
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	m.expect(t, "1  [waiting]")
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	m.expect(t, "1 head-1 [testing]")
+	drive(e, 1)
+	m.advanceNative()
+	drive(e, 1)
+	m.expect(t, "1 head-1 [done]")
+}
+
+func TestSplitReturnsBothHalvesToQueuedLabels(t *testing.T) {
+	m := &labelMock{newMock(2, 1, 2), make(chan string, 4)}
+	e := New(Config{
+		Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}},
+	}, m, m)
+	defer e.StopLabels()
+	drive(e, 2)
+	for _, n := range []int{1, 2} {
+		if got := e.labels.previous[n]; got.sha != "" || fmt.Sprint(got.names) != "[waiting]" {
+			t.Errorf("PR %d after split = %v", n, got)
+		}
+	}
+}
+
+func TestTestingLabelsFollowRequeueAndCancellation(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
+	m.runStatus = "running"
+	e := New(Config{
+		Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}},
+	}, m, m)
+	defer e.StopLabels()
+	drive(e, 1)
+	m.expect(t, "1 head-1 [testing]")
+	m.prs[1].Head.Sha = "next"
+	drive(e, 1)
+	// The new head is staged again in the same reconcile.
+	m.expect(t, "1 next [testing]")
+	m.automerge[1] = false
+	drive(e, 1)
+	m.expect(t, "1  []")
+}
+
+func TestMergedLabelsAfterRestart(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
+	cfg := Config{
+		Owner: "example", Repo: "project", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		Checkpoint:  &memoryCheckpointStore{},
+		QueueLabels: &QueueLabels{Merged: []string{"done", "release"}},
+	}
+	drive(New(cfg, m, m), 2)
+	if len(m.updates) != 0 {
+		t.Fatal("green gate labeled the PR before merge confirmation")
+	}
+	m.advanceNative()
+	drive(New(cfg, m, m), 1)
+	m.expect(t, "1 head-1 [done release]")
+}
+
+func TestLabelWorkerDoesNotHoldMerge(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string)}
+	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", QueueLabels: &QueueLabels{}}
+	if New(cfg, m, m).labels != nil {
+		t.Fatal("empty settings started label processing")
+	}
+	cfg.QueueLabels.Testing = []string{"testing"}
+	e := New(cfg, m, m)
+	defer e.StopLabels()
+	// An unbuffered channel holds the label request until cancellation.
+	done := make(chan struct{})
+	go func() {
+		drive(e, 2)
+		m.advanceNative()
+		drive(e, 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+		if len(m.merged) != 1 || len(e.active) != 0 {
+			t.Fatal("merge did not finish")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("label request held the queue")
+	}
+}
+
+func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			if r.URL.Query().Get("page") == "1" {
+				_ = json.NewEncoder(w).Encode(make([]forge.PullRequest, 50))
+				return
+			}
+			fmt.Fprint(w, `[{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}}]`)
+		case "/api/v1/repos/o/r/issues/51/timeline":
+			if r.URL.Query().Get("page") == "1" {
+				fmt.Fprint(w, `[{"type":"pull_scheduled_merge","id":1}]`)
+				return
+			}
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/branch_protections":
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", MaxBatch: 1, QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	c := forge.New(server.URL, "")
+	q := newLabelQueue(cfg.QueueLabels, c)
+	defer q.stop()
+	if err := q.discover(c, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.pending[51]; got.sha != "next" || fmt.Sprint(got.names) != "[waiting]" {
+		t.Fatalf("last page target = %v", got)
+	}
+}

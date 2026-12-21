@@ -93,6 +93,7 @@ type Client struct {
 	http         *http.Client
 	cfg          Config
 	limiter      *tokenBucket
+	background   bool
 	outage       outageCircuit
 }
 
@@ -245,12 +246,26 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
+	prs, err := openPRs[PullRequest](ctx, c, owner, repo)
+	if err != nil || base == "" {
+		return prs, err
+	}
+	var out []PullRequest
+	for _, p := range prs {
+		if p.Base.Ref == base {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func openPRs[T any](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
 	// Every page: a repository with more open pull requests than one page holds
 	// would otherwise leave the rest unseen, scheduled or not. Forgejo filters the
 	// pull list in its query, before paging, so a short page is the last one.
-	var prs []PullRequest
+	var prs []T
 	for page := 1; ; page++ {
-		var batch []PullRequest
+		var batch []T
 		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), issuePageLimit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
 			return nil, err
@@ -260,16 +275,7 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 			break
 		}
 	}
-	if base == "" {
-		return prs, nil
-	}
-	var out []PullRequest
-	for _, p := range prs {
-		if p.Base.Ref == base {
-			out = append(out, p)
-		}
-	}
-	return out, nil
+	return prs, nil
 }
 
 // GetPR fetches a single pull request.
