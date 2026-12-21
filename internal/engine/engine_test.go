@@ -3441,9 +3441,6 @@ func TestDeadlinePreservesEarlierReconcileError(t *testing.T) {
 	}
 }
 
-// TestPhaseTracking verifies that active batches expose correct phase labels
-// through the metrics collector and that bisection sub-batches are tagged
-// "bisecting" while fresh batches are tagged "waiting_gate".
 func TestHeldQueueDepth(t *testing.T) {
 	e, m := readyPrefix()
 	e.cfg.Metrics = metrics.New()
@@ -3464,6 +3461,9 @@ func TestHeldQueueDepth(t *testing.T) {
 	}
 }
 
+// TestPhaseTracking verifies that active batches expose correct phase labels
+// through the metrics collector and that bisection sub-batches are tagged
+// "bisecting" while fresh batches are tagged "waiting_gate".
 func TestPhaseTracking(t *testing.T) {
 	m := newMock(1, 1, 2) // PR 1 is "bad"
 	c := metrics.New()
