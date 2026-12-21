@@ -144,3 +144,21 @@ func TestTreeHasUnresolvedNode(t *testing.T) {
 		t.Fatal("a pending node for a different root must not count")
 	}
 }
+
+func TestSpeculativeConflictWaitsForEarlierGate(t *testing.T) {
+	m := newMock(1, 1, 2)
+	m.conflictPR, m.runStatus = 2, "running"
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage", BisectFanout: 2}, m, m)
+	e.trees["run"] = &bisectionTree{results: map[string]string{}, gateSHAs: map[string]string{}}
+	e.enqueue([]int{1}, []int{2})
+	e.markLineage("run", "r", e.pending...)
+	drive(e, 3)
+	if !m.automerge[2] || len(m.staged) != 2 || len(e.pending) != 1 {
+		t.Fatalf("pending %v, staged %v, bounced %v", e.pending, m.staged, m.bounced)
+	}
+	m.runStatus = ""
+	drive(e, 12)
+	if !m.bounced[1] || !m.prs[2].Merged {
+		t.Fatalf("merged %v, bounced %v", m.merged, m.bounced)
+	}
+}

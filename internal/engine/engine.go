@@ -58,6 +58,7 @@ type bisectionTree struct {
 	results  map[string]string
 	gateSHAs map[string]string
 	held     []heldLeaf
+	waitFor  int // conflicted candidate waiting for earlier nodes to finish
 	cursor   int
 }
 
@@ -626,14 +627,20 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
+	if len(cand) > 0 {
+		id := e.lineageRunID[cand[0]]
+		if tree := e.trees[id]; tree != nil && tree.waitFor == cand[0] && len(e.unresolvedEarlier(id, cand[0])) > 0 {
+			return false, nil
+		}
+	}
 	prs, err := e.resolve(ctx, cand)
 	if err != nil {
 		// Keep the candidate in e.pending so a transient API error cannot
 		// drop a requeued batch from state that is checkpointed on error.
 		return false, err
 	}
-	e.pending = e.pending[1:]
 	if len(prs) == 0 {
+		e.pending = e.pending[1:]
 		// Remove lineage when all PRs leave a candidate before staging.
 		// This lets its root continue finalization.
 		if len(cand) > 0 {
@@ -657,6 +664,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	refs, exactKey, speculative := e.stagingInputs(runID, anchor, prs)
 	if tree, ok := e.trees[runID]; ok {
 		if outcome, cached := tree.results[exactKey]; cached && tree.gateSHAs[exactKey] != "" {
+			e.dequeueCandidate()
 			e.active = append(e.active, &activeBatch{
 				prs: prs, stagingBranch: e.stagingBranchFor(runID, lineagePath), stagingSHA: tree.gateSHAs[exactKey],
 				outcome: outcome, phase: phaseForOutcome(outcome), phaseSince: e.now(), baseGen: e.baseGen,
@@ -670,6 +678,15 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, anchor, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 {
+			if speculative {
+				// The conflicting prefix may fail its own gate.
+				e.trees[runID].waitFor = cand[0]
+				return false, nil
+			}
+			if indexOfNum(numbersOf(prs), conflictPR) < 0 {
+				return false, err
+			}
+			e.dequeueCandidate()
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
@@ -677,6 +694,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
+	e.dequeueCandidate()
 	phase := "waiting_gate"
 	if e.bisectOrigins[cand[0]] {
 		phase = "bisecting"
@@ -799,7 +817,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				// A staging ref without any gate result cannot make progress. Back off
 				// re-staging attempts, then bounce rather than creating refs forever.
-				if e.now().Sub(a.phaseSince) < missingGateGrace(a.missingGateRetries) {
+				if !e.readyToResolve(a) || e.now().Sub(a.phaseSince) < missingGateGrace(a.missingGateRetries) {
 					continue
 				}
 				if a.missingGateRetries >= missingGateMaxRetries {
@@ -1777,15 +1795,18 @@ func (e *Engine) stagingBranchFor(runID, path string) string {
 	return fmt.Sprintf("%s-%s-%s", e.cfg.StagingBranch, runID, path)
 }
 
-// lineageFor returns the run and path for a candidate about to be staged,
-// consuming the entry recorded when it was split out of its parent. A
-// candidate with no recorded lineage is a new root: it starts a new run.
+// Keep pending work and its lineage intact until staging has a decision.
+func (e *Engine) dequeueCandidate() {
+	first := e.pending[0][0]
+	e.pending = e.pending[1:]
+	delete(e.lineage, first)
+	delete(e.lineageRunID, first)
+}
+
 func (e *Engine) lineageFor(cand []int) (string, string) {
 	if len(cand) > 0 {
 		if path, ok := e.lineage[cand[0]]; ok {
 			runID := e.lineageRunID[cand[0]]
-			delete(e.lineage, cand[0])
-			delete(e.lineageRunID, cand[0])
 			return runID, path
 		}
 	}
