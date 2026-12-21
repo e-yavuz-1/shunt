@@ -202,6 +202,40 @@ func TestLabelWorkerDoesNotHoldMerge(t *testing.T) {
 	}
 }
 
+func TestScanRepairsTrackedLabelsOnlyOnCurrentHead(t *testing.T) {
+	var writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}},
+				{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":"new"}},
+				{"number":3,"state":"open","base":{"ref":"main"},"head":{"sha":"b"},"labels":[{"id":1,"name":"testing"}]}]`)
+		case "/api/v1/repos/o/r/labels":
+			fmt.Fprint(w, `[{"id":1,"name":"testing"}]`)
+		case "/api/v1/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}`)
+		case "/api/v1/repos/o/r/issues/1/labels":
+			if r.Method == http.MethodPost {
+				writes.Add(1)
+			}
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}
+	q := newLabelQueue(cfg.QueueLabels, forge.New(server.URL, ""))
+	defer q.stop()
+	q.previous = make(map[int]labelTarget)
+	for i, sha := range []string{"a", "old", "b"} {
+		q.previous[i+1] = labelTarget{sha: sha, names: cfg.QueueLabels.Testing}
+	}
+	q.run(cfg, slog.Default(), true)
+	if got := writes.Load(); got != 1 {
+		t.Fatalf("got %d repair writes, want 1", got)
+	}
+}
+
 func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 	var scans atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
