@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,38 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestTickLogsStatusWithoutPrivateDetails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "private-response", http.StatusForbidden)
+	}))
+	defer srv.Close()
+	cfg := forge.DefaultConfig()
+	cfg.RatePerSecond, cfg.RateBurst = 1000, 100
+	client, err := forge.NewWithConfig(srv.URL, "test-token", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newTestManager(t, 1)
+	var logs bytes.Buffer
+	m.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	m.engines["queue"] = newManagedEngine(&fakeReconciler{fn: func(ctx context.Context) error {
+		_, err := client.GetPR(ctx, "example", "project", 1)
+		return fmt.Errorf("private-wrapper: %w", err)
+	}}, engine.Config{})
+	m.Tick(t.Context())
+
+	var record struct{ Msg, Queue, Error string }
+	if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Msg != "reconcile failed" || record.Queue != "queue" || !strings.Contains(record.Error, "403") {
+		t.Error("missing queue or HTTP status")
+	}
+	if strings.Contains(logs.String(), "private-") {
+		t.Error("logged a response body or wrapped error text")
+	}
+}
 
 func TestRefreshQuietlySkipsUnavailableForge(t *testing.T) {
 	var logs bytes.Buffer
