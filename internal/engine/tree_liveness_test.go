@@ -162,3 +162,32 @@ func TestSpeculativeConflictWaitsForEarlierGate(t *testing.T) {
 		t.Fatalf("merged %v, bounced %v", m.merged, m.bounced)
 	}
 }
+
+func TestBisectionPollChecksHeadsBeforeAndAfterGate(t *testing.T) {
+	const size = 32
+	m := newMock(1)
+	for n := 1; n <= 2*size; n++ {
+		m.addPR(n)
+	}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage"}, m, m)
+	drive(e, 3) // fail the root and stage the left half
+	if len(e.active) != 1 || len(e.active[0].prs) != size {
+		t.Fatal("expected one active half")
+	}
+	m.runStatus = "running"
+	reads := 0
+	m.beforeGetPR = func(int) { reads++ }
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 2*size {
+		t.Fatalf("%d GetPR calls for %d active PRs, want %d", reads, size, 2*size)
+	}
+	m.beforeRunStatus = func(string) { m.prs[1].Head.Sha = "updated" }
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.trees) != 0 {
+		t.Fatal("missed a push during the gate read")
+	}
+}
