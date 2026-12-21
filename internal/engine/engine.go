@@ -241,9 +241,15 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
 	e.transitions = nil
+	parent := ctx
+	renewer, renewable := e.cfg.Lease.(leaseRenewer)
 	if e.durableLease {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
+		budget := e.cfg.LeaseTTL / 2
+		if renewable {
+			budget = e.cfg.LeaseTTL / 4
+		}
+		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
 	if err := e.reconcileContextErr(ctx); err != nil {
@@ -259,6 +265,11 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if !held {
 		return nil
+	}
+	if renewable {
+		var stop func()
+		ctx, stop = e.keepLease(parent, renewer)
+		defer stop()
 	}
 	// Record reconcile duration only for the instance that holds the lease,
 	// to avoid standby instances skewing the histogram in HA deployments.

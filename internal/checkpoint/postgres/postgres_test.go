@@ -373,3 +373,16 @@ type fakeResult int64
 
 func (f fakeResult) LastInsertId() (int64, error) { return 0, nil }
 func (f fakeResult) RowsAffected() (int64, error) { return int64(f), nil }
+
+func TestRenewLeaseCannotTakeOver(t *testing.T) {
+	db := &fakeDB{}
+	store := &Store{db: db, stateTbl: "state", leaseTbl: "leases"}
+	ok, err := store.RenewLease(t.Context(), checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"}, "one", time.Minute)
+	if ok || err != nil {
+		t.Fatalf("missing lease: %v, %v", ok, err)
+	}
+	q := db.queries[0].query
+	if !strings.HasPrefix(q, "UPDATE leases") || !strings.Contains(q, "holder_id = $4 AND expires_at > clock_timestamp()") {
+		t.Fatalf("unexpected renewal statement: %s", q)
+	}
+}
