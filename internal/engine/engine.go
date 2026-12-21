@@ -677,6 +677,9 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	// Build each root child on the root's fixed base anchor.
 	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, anchor, stagingBranch, refs)
 	if err != nil {
+		if e.trees[runID] == nil {
+			delete(e.rootAnchor, runID)
+		}
 		if conflictPR > 0 {
 			if speculative {
 				// The conflicting prefix may fail its own gate.
@@ -1696,23 +1699,28 @@ func (e *Engine) bounce(ctx context.Context, runID string, num int, expectedHead
 // resulting Transition, when the caller has one (every caller does, except
 // the missing-gate-retries path which has already torn its batch down).
 func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
-	if pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num); err == nil && pr.State == "open" && !pr.Merged {
-		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
-			e.enqueueWithState("requeued after PR head changed", []int{num})
-			e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
+	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num)
+	if err == nil {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+			e.observeQueueExit(num, "dropped")
 			return false
 		}
-		e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
+		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
+			e.enqueueWithState("requeued after PR head changed", []int{num})
+			return false
+		}
+		_, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
 	}
+	if err != nil {
+		e.logger.Warn("could not confirm queue removal", "pr", num, "error", err)
+		e.enqueueWithState("rechecking queue membership after a forge error", []int{num})
+		return false
+	}
+	e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBounce(e.metricLabels())
 	}
 	e.observeQueueExit(num, "bounced")
-	if _, err := e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num); err != nil {
-		if !errors.Is(err, forge.ErrUnavailable) {
-			e.logger.Warn("cancel auto-merge failed", "pr", num, "error", err)
-		}
-	}
 	e.logger.Info("PR bounced", "pr", num, "reason", reason)
 	t := Transition{Kind: "bounced", PRs: []int{num}, StagingBranch: stagingBranch, Reason: reason, RunID: runID}
 	if runID != "" {
