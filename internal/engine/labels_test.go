@@ -72,7 +72,7 @@ func TestShortLivedLabelsGetTimeBeforeMergeBacklog(t *testing.T) {
 		e.active = append(e.active, &activeBatch{prs: []forge.PullRequest{pr}})
 	}
 	e.syncLabels()
-	q.run(e.cfg, e.logger, false)
+	q.run(e.cfg, e.logger, false, nil)
 	if len(m.updates) != 40 || len(q.landed) != 0 {
 		t.Fatal("worker did not finish both kinds of update")
 	}
@@ -118,7 +118,7 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	if got := timelines.Load(); got != 1 {
 		t.Errorf("read the same timeline %d times in one reconcile", got)
 	}
-	q.run(cfg, e.logger, true)
+	q.run(cfg, e.logger, true, nil)
 	if got := timelines.Load(); got != 2 {
 		t.Errorf("independent scan: got %d timeline reads in total, want 2", got)
 	}
@@ -353,7 +353,7 @@ func TestScanRepairsTrackedLabelsOnlyOnCurrentHead(t *testing.T) {
 	for i, sha := range []string{"a", "old", "b"} {
 		q.previous[i+1] = labelTarget{sha: sha, names: cfg.QueueLabels.Testing}
 	}
-	q.run(cfg, slog.Default(), true)
+	q.run(cfg, slog.Default(), true, nil)
 	if got := writes.Load(); got != 1 {
 		t.Fatalf("got %d repair writes, want 1", got)
 	}
@@ -432,7 +432,7 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	c := forge.New(server.URL, "")
 	q := newLabelQueue(cfg.QueueLabels, c)
 	defer q.stop()
-	q.run(cfg, slog.Default(), true)
+	q.run(cfg, slog.Default(), true, nil)
 	if !applied.Load() {
 		t.Fatal("missing waiting label on last page")
 	}
