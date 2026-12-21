@@ -13,6 +13,28 @@ import (
 	"time"
 )
 
+func TestTopicDiscoveryPagesPastArchivedRepos(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		var resp repoSearchResp
+		switch page {
+		case "", "1":
+			resp.Data = make([]repoSearchItem, 50)
+			for i := range resp.Data {
+				resp.Data[i].Archived = true
+			}
+		case "2":
+			resp.Data = []repoSearchItem{{Name: "last"}}
+		}
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+	repos, err := New(srv.URL, "token").SearchReposByTopic(t.Context(), "queue")
+	if err != nil || len(repos) != 1 || repos[0].Name != "last" {
+		t.Fatalf("repos %v, error %v", repos, err)
+	}
+}
+
 func TestScheduleAutomergeSendsQueuedMergeRequest(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
