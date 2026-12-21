@@ -32,6 +32,7 @@ type Config struct {
 	PublicURL     string // used for user-facing links (defaults to InstanceURL)
 	MaxBatch      int    // cap the initial rollup size (0 = unlimited)
 	BatchLinger   time.Duration
+	GateTimeout   time.Duration // maximum wait per nonterminal gate attempt (0 disables)
 	BatchTarget   int
 	BisectFanout  int // max concurrent bisection staging runs (0 = 1)
 	QueueComments bool
@@ -174,7 +175,7 @@ type Engine struct {
 	requeueStates         map[int]string
 	// mergeStrikes counts consecutive native-merge failures per PR head SHA
 	// so a never-mergeable PR is bounced instead of re-queued indefinitely.
-	mergeStrikes     map[string]int
+	mergeStrikes     map[int]mergeStrike
 	checkpointLoaded bool
 	checkpointExists bool
 	leaseHeld        bool
@@ -229,7 +230,7 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 		queueComments:         map[int]string{},
 		terminalQueueComments: map[int]string{},
 		requeueStates:         map[int]string{},
-		mergeStrikes:          map[string]int{},
+		mergeStrikes:          map[int]mergeStrike{},
 		lineage:               map[int]string{},
 		lineageRunID:          map[int]string{},
 		trees:                 map[string]*bisectionTree{},
@@ -361,6 +362,15 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 }
 
 func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
+	// A successful upsert alone cannot prove uninterrupted ownership.
+	if lease, ok := e.cfg.Lease.(leaseRenewer); ok && e.leaseHeld {
+		held, err := lease.RenewLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
+		if held || err != nil {
+			e.leaseHeld = held && err == nil
+			return held, err
+		}
+		e.leaseHeld = false
+	}
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
 		e.leaseHeld = false
@@ -389,15 +399,14 @@ func (e *Engine) resetVolatileQueueState() {
 	e.queueComments = map[int]string{}
 	e.terminalQueueComments = map[int]string{}
 	e.requeueStates = map[int]string{}
-	e.mergeStrikes = map[string]int{}
+	e.mergeStrikes = map[int]mergeStrike{}
 	e.outbox = nil
 	e.checkpointLoaded = false
 	e.checkpointExists = false
 }
 
-// readyNumbers lists open PRs targeting base that currently have auto-merge
-// scheduled, ordered FIFO, capped to MaxBatch.
-func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
+// readyPRs is read-only. A scheduling request here could undo a user's cancellation.
+func (e *Engine) readyPRs(ctx context.Context) ([]forge.PullRequest, error) {
 	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
 		return nil, err
@@ -411,8 +420,12 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 		return nil, err
 	}
 	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
-	var nums []int
+	var ready []forge.PullRequest
+	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for _, p := range prs {
+		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base {
+			continue
+		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
 		// or cancelled PR — skip without the admission gate.
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
@@ -424,10 +437,6 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		// Check the branch-protection gate before asking Forgejo to schedule:
-		// a PR blocked by review policy or a required status check on its head
-		// would never merge and must not consume a staging run (and needs no
-		// ScheduleAutomerge POST).
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
 			return nil, err
 		} else if blocked {
@@ -435,28 +444,12 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		// Admission gate: ask Forgejo to accept the PR into the merge queue.
-		// For PRs already scheduled, Forgejo returns 409 (already scheduled) → eligible.
-		// For new PRs, Forgejo validates merge requirements (e.g. approvals) and
-		// returns 422 if the PR doesn't meet them.
-		result, err := e.fc.ScheduleAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, p.Number, e.cfg.MergeStyle, p.Head.Sha)
-		if err != nil {
-			e.logger.Info("PR not eligible for merge queue", "pr", p.Number, "error", err)
-			e.observeQueueExit(p.Number, "ineligible")
-			continue
+		ready = append(ready, p)
+		if e.cfg.MaxBatch > 0 && len(ready) == e.cfg.MaxBatch {
+			break
 		}
-		if !result.Eligible {
-			e.logger.Info("PR rejected by forge for merge queue", "pr", p.Number)
-			e.observeQueueExit(p.Number, "ineligible")
-			continue
-		}
-		nums = append(nums, p.Number)
 	}
-	sort.Ints(nums)
-	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
-		nums = nums[:e.cfg.MaxBatch]
-	}
-	return nums, nil
+	return ready, nil
 }
 
 // admissionGate replicates the branch-protection review and status-check policy
@@ -614,14 +607,17 @@ func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bo
 }
 
 func (e *Engine) startNext(ctx context.Context) (bool, error) {
+	var prs []forge.PullRequest
+	var err error
 	if len(e.pending) == 0 {
 		if len(e.active) > 0 {
 			return false, nil
 		}
-		ready, err := e.readyNumbers(ctx)
+		prs, err = e.readyPRs(ctx)
 		if err != nil {
 			return false, err
 		}
+		ready := numbersOf(prs)
 		e.observeReady(ready)
 		if len(ready) == 0 {
 			e.lingerSince = time.Time{}
@@ -647,7 +643,11 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 	}
-	prs, err := e.resolve(ctx, cand)
+	// Fresh admissions already have a checked head. Git verifies it again
+	// on fetch. Only previously queued work needs a new admission pass.
+	if prs == nil {
+		prs, err = e.resolve(ctx, cand)
+	}
 	if err != nil {
 		// Keep the candidate in e.pending so a transient API error cannot
 		// drop a requeued batch from state that is checkpointed on error.
@@ -707,7 +707,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
-			return false, e.handleStagingConflict(ctx, prs, conflictPR)
+			return false, e.handleStagingConflict(ctx, runID, lineagePath, prs, conflictPR)
 		}
 		return false, err
 	}
@@ -827,6 +827,15 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			timedOut := e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
+			switch status {
+			case "success", "failure", "cancelled", "error":
+				// Terminal results win even on the deadline.
+			default:
+				if timedOut {
+					status = ""
+				}
+			}
 			switch status {
 			case "":
 				changed, err := e.invalidateStaleActive(ctx, a)
@@ -838,7 +847,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				// A staging ref without any gate result cannot make progress. Back off
 				// re-staging attempts, then bounce rather than creating refs forever.
-				if !e.readyToResolve(a) || e.now().Sub(a.phaseSince) < missingGateGrace(a.missingGateRetries) {
+				if !e.readyToResolve(a) || (!timedOut && e.now().Sub(a.phaseSince) < missingGateGrace(a.missingGateRetries)) {
 					continue
 				}
 				if a.missingGateRetries >= missingGateMaxRetries {
@@ -851,7 +860,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					}
 					e.cleanupBatch(ctx, a)
 					for _, staged := range a.prs {
-						e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no CI gate run after 3 retries", "error", "")
+						e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no terminal CI result after 3 retries", "error", "")
 					}
 					e.logger.Error("staging batch abandoned after missing gate retries", "prs", numbersOf(a.prs))
 					return true, nil
@@ -873,7 +882,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				e.markBatchSuperseded(a, "staging gate produced no result")
 				if err != nil {
 					e.cleanupBatch(ctx, a)
-					return false, e.handleStagingConflict(ctx, prs, conflictPR)
+					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR)
 				}
 				e.deleteStagingBranch(ctx, a.stagingBranch)
 				a.stagingBranch, a.stagingSHA = branch, sha
@@ -1424,19 +1433,19 @@ func (e *Engine) nativeMergeTimedOut(a *activeBatch, pr int, statusCreatedAt tim
 	return !e.now().Before(releasedAt.Add(nativeMergeTimeout))
 }
 
-// strikeMergeFailure records one more consecutive native-merge timeout for
-// the PR's current head SHA and reports whether mergeStrikeCap was reached.
-// A successful merge clears the strike via clearMergeFailure, so the counter
-// only accumulates across genuinely repeated failures on the same head.
-func (e *Engine) strikeMergeFailure(staged forge.PullRequest) bool {
-	e.mergeStrikes[staged.Head.Sha]++
-	return e.mergeStrikes[staged.Head.Sha] >= mergeStrikeCap
+type mergeStrike struct {
+	sha   string
+	count int
 }
 
-// clearMergeFailure forgets native-merge failure tracking for a head SHA
-// (called when the PR merges, so a later PR reusing the head isn't penalized).
-func (e *Engine) clearMergeFailure(headSHA string) {
-	delete(e.mergeStrikes, headSHA)
+func (e *Engine) strikeMergeFailure(staged forge.PullRequest) bool {
+	strike := e.mergeStrikes[staged.Number]
+	if strike.sha != staged.Head.Sha {
+		strike = mergeStrike{sha: staged.Head.Sha}
+	}
+	strike.count++
+	e.mergeStrikes[staged.Number] = strike
+	return strike.count >= mergeStrikeCap
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
@@ -1448,7 +1457,6 @@ func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncPRMerge(e.metricLabels())
 	}
-	e.clearMergeFailure(staged.Head.Sha)
 	e.observeQueueExit(staged.Number, "merged")
 	e.notifyPR(
 		ctx,
@@ -1487,14 +1495,17 @@ func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {
 	}
 }
 
-func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int) error {
+func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, prs []forge.PullRequest, conflictPR int) error {
 	nums := numbersOf(prs)
 	idx := indexOfNum(nums, conflictPR)
 	if idx < 0 {
 		return fmt.Errorf("stager reported conflict on PR #%d outside candidate %v", conflictPR, nums)
 	}
 	if idx == 0 {
-		e.bounce(ctx, "", conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
+		if e.trees[runID] != nil {
+			e.markLineage(runID, path, nil, nums[1:])
+		}
+		e.bounce(ctx, runID, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
 			e.enqueueWithState("retrying after staging conflict; testing a smaller batch", rest)
@@ -1505,6 +1516,9 @@ func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequ
 
 	prefix := append([]int(nil), nums[:idx]...)
 	suffix := append([]int(nil), nums[idx:]...)
+	if e.trees[runID] != nil {
+		e.markLineage(runID, path, prefix, suffix)
+	}
 	e.enqueueWithState("retrying after staging conflict; testing a smaller batch", prefix, suffix)
 	e.logger.Info("batch conflict split", "prs", nums, "conflictPR", conflictPR, "prefix", prefix, "suffix", suffix)
 	return nil
@@ -1722,7 +1736,12 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 			e.enqueueWithState("requeued after PR head changed", []int{num})
 			return false
 		}
-		_, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
+		var removed bool
+		removed, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
+		if err == nil && !removed {
+			e.observeQueueExit(num, "dropped")
+			return false
+		}
 	}
 	if err != nil {
 		e.logger.Warn("could not confirm queue removal", "pr", num, "error", err)
@@ -2434,9 +2453,8 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 				continue
 			}
 		}
-		if _, terminal := e.terminalQueueComments[num]; !terminal {
-			delete(e.queueComments, num)
-		}
+		delete(e.queueComments, num)
+		delete(e.terminalQueueComments, num)
 	}
 	return firstErr
 }
@@ -2477,11 +2495,12 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 	}
 	if len(states) == 0 && len(e.trees) == 0 {
-		ready, err := e.readyNumbers(ctx)
+		ready, err := e.readyPRs(ctx)
 		if err != nil {
 			return nil, err
 		}
-		for _, num := range ready {
+		for _, pr := range ready {
+			num := pr.Number
 			state := e.queuedState(num)
 			if e.cfg.BatchLinger > 0 && !e.lingerSince.IsZero() {
 				state += "; waiting for batch linger window"
@@ -2692,6 +2711,7 @@ func (e *Engine) observeReady(nums []int) {
 }
 
 func (e *Engine) observeQueueExit(num int, outcome string) {
+	delete(e.mergeStrikes, num)
 	delete(e.requeueStates, num)
 	if e.queueFirstSeen == nil {
 		return

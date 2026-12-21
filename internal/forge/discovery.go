@@ -195,8 +195,8 @@ func (c *Client) EnsureWebhook(ctx context.Context, owner, repo, targetURL, secr
 		return false, nil
 	}
 	path := repoPath(owner, repo)
-	var hooks []Hook
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/hooks", path), nil, &hooks); err != nil {
+	hooks, err := listPages[Hook](ctx, c, fmt.Sprintf("/repos/%s/hooks", path))
+	if err != nil {
 		return false, err
 	}
 	for _, hook := range hooks {

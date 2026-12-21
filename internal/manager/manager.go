@@ -32,6 +32,7 @@ type Config struct {
 	MergeStyle    string
 	MaxBatch      int
 	BatchLinger   time.Duration
+	GateTimeout   time.Duration
 	BatchTarget   int
 	BisectFanout  int
 	QueueComments bool
@@ -274,6 +275,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		PublicURL:     m.cfg.PublicURL,
 		MaxBatch:      settings.MaxBatch,
 		BatchLinger:   settings.BatchLinger,
+		GateTimeout:   m.cfg.GateTimeout,
 		BatchTarget:   settings.BatchTarget,
 		BisectFanout:  settings.BisectFanout,
 		QueueComments: m.cfg.QueueComments,
