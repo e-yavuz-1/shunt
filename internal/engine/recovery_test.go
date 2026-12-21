@@ -69,3 +69,24 @@ func TestRestoreRetriesTransientRead(t *testing.T) {
 		t.Fatalf("retry: %v", err)
 	}
 }
+
+func TestMissingGateRetryPreservesAcceptedPrefix(t *testing.T) {
+	m := newMock(2, 1, 2, 3)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+	for range 7 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(e.active) != 1 || len(m.staged) != 3 || len(m.staged[2]) != 2 {
+		t.Fatalf("unexpected frontier: %v", m.staged)
+	}
+	m.runStatusSet = true
+	e.active[0].phaseSince = e.now().Add(-missingGateGrace(0))
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.staged) != 4 || len(m.staged[3]) != 2 || m.staged[3][0] != 1 || m.staged[3][1] != 2 {
+		t.Fatalf("retry lost the tested prefix: %v", m.staged)
+	}
+}

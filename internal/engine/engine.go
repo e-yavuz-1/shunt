@@ -620,23 +620,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	stagedPRs := prs
-	speculative := false
-	if tree, ok := e.trees[runID]; ok {
-		baseline := append([]forge.PullRequest(nil), tree.accepted...)
-		// Include unresolved earlier nodes in a speculative staging attempt.
-		// checkActive replaces this attempt when its baseline is not valid.
-		if earlier := e.unresolvedEarlier(runID, cand[0]); len(earlier) > 0 {
-			baseline = append(baseline, earlier...)
-			speculative = true
-		}
-		stagedPRs = append(baseline, prs...)
-	}
-	refs := make([]gitops.MergedRef, len(stagedPRs))
-	for i, p := range stagedPRs {
-		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
-	}
-	exactKey := e.exactKey(anchor, stagedPRs)
+	refs, exactKey, speculative := e.stagingInputs(runID, anchor, prs)
 	if tree, ok := e.trees[runID]; ok {
 		if outcome, cached := tree.results[exactKey]; cached {
 			e.active = append(e.active, &activeBatch{prs: prs, stagingBranch: e.stagingBranchFor(runID, lineagePath), outcome: outcome, phase: phaseForOutcome(outcome), phaseSince: e.now(), runID: runID, lineagePath: lineagePath, exactKey: exactKey, speculative: speculative})
@@ -685,6 +669,28 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		RunID: a.runID, LineagePath: a.lineagePath,
 	})
 	return true, nil
+}
+
+// stagingInputs keeps first attempts and missing-gate retries on the same
+// ordered baseline. The key must describe every PR passed to the stager.
+func (e *Engine) stagingInputs(runID, anchor string, prs []forge.PullRequest) ([]gitops.MergedRef, string, bool) {
+	stagedPRs := prs
+	speculative := false
+	if tree, ok := e.trees[runID]; ok {
+		baseline := append([]forge.PullRequest(nil), tree.accepted...)
+		// Include unresolved earlier nodes in a speculative staging attempt.
+		// checkActive replaces this attempt when its baseline is not valid.
+		if earlier := e.unresolvedEarlier(runID, prs[0].Number); len(earlier) > 0 {
+			baseline = append(baseline, earlier...)
+			speculative = true
+		}
+		stagedPRs = append(baseline, prs...)
+	}
+	refs := make([]gitops.MergedRef, len(stagedPRs))
+	for i, p := range stagedPRs {
+		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+	}
+	return refs, e.exactKey(anchor, stagedPRs), speculative
 }
 
 func (e *Engine) linger(ready []int) bool {
@@ -775,12 +781,13 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 
 				prs := a.prs
+				refs, key, speculative := e.stagingInputs(a.runID, e.rootAnchor[a.runID], prs)
+				if a.exactKey != "" && key != a.exactKey {
+					e.supersedeSpeculative(ctx, a)
+					return true, nil
+				}
 				e.markBatchSuperseded(a, "staging gate produced no result")
 				e.cleanupBatch(ctx, a)
-				refs := make([]gitops.MergedRef, len(prs))
-				for i, pr := range prs {
-					refs[i] = gitops.MergedRef{PR: pr.Number, Ref: fmt.Sprintf("refs/pull/%d/head", pr.Number)}
-				}
 				// A missing-gate retry restages the SAME batch at the same
 				// point in the tree, so it keeps its run and path rather than
 				// becoming a new node. cleanupBatch above deleted the previous
@@ -804,7 +811,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					phase:              "waiting_gate",
 					phaseSince:         e.now(),
 					missingGateRetries: retry,
-					exactKey:           a.exactKey,
+					exactKey:           key,
+					speculative:        speculative,
 				})
 				e.logger.Warn("staging batch re-staged after no gate result",
 					"prs", numbersOf(prs), "stagingBranch", branch, "retry", retry)
