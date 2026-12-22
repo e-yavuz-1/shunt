@@ -2,6 +2,7 @@
 package hold
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -126,7 +127,8 @@ type Store struct {
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
 	// Notify runs after commit. Configure it once before serving requests.
-	Notify func(Event)
+	Notify   func(Event)
+	Dispatch func(context.Context, Queue, func()) error
 
 	ResetOnSuccess bool
 	Retention      time.Duration

@@ -228,7 +228,12 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
-	if e.cfg.Policy.Holds != nil {
+	if store := e.cfg.Policy.Holds; store != nil {
+		if store.Dispatch != nil {
+			if err := store.Dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
+				return false, err
+			}
+		}
 		if err := e.refreshHolds(ctx); err != nil {
 			return false, err
 		}

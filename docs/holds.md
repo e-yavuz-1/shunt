@@ -7,8 +7,7 @@ The shared store uses the existing checkpoint pool and queue lease.
 A replica without controls relinquishes a newly acquired queue with active
 shared holds. Upgrade every replica before enabling holds. Older binaries
 cannot enforce this check. After polling, standby replicas can read shared holds and receipts.
-Their batch list is null. Route commands to the queue owner. Standby
-replicas return HTTP 409 with `not_queue_owner`. Loss of storage stops
+Their batch list is null. Standbys pass authenticated commands through a single PostgreSQL slot per queue (`shunt_control_requests`). Only the queue owner rechecks permissions and applies the command on its next poll. No operator token is stored. Prefer direct routing for poll intervals over 25 seconds. HTTP 503 means busy or unconfirmed. Check the receipt and retry with the same ID. Expired slots are overwritten on reuse. Loss of storage stops
 new staging and native releases until ownership and holds can be read. The database user needs permission to
 create the shunt_holds table. Local files cannot be combined with
 PostgreSQL checkpoints. To migrate an existing hold file, stop the old daemon and all destination

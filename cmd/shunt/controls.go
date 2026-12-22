@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ type access struct {
 
 type controls struct {
 	store     *hold.Store
+	db        *sql.DB
 	client    *forge.Client
 	bot       string
 	workflows string
@@ -91,6 +93,9 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	h.client = client.BackgroundClient()
 	if shared {
 		h.store, err = hold.OpenPostgres(pg.db, holder, n)
+		if err == nil {
+			err = h.enableRouting(pg.db)
+		}
 	} else {
 		h.store, err = hold.Open(path, n)
 	}
@@ -173,10 +178,6 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		respond(w, 403, "forbidden")
 		return
 	}
-	if batches == nil && h.store.Shared() && c.Action != "status" {
-		respond(w, 409, "not_queue_owner")
-		return
-	}
 	if c.Action == "status" && op.History {
 		page, err := h.store.History(q, op.After)
 		if err != nil {
@@ -214,6 +215,15 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		respond(w, 400, "invalid_command")
 		return
 	}
+	if batches == nil && h.store.Shared() {
+		h.route(ctx, w, q, actor, c)
+		return
+	}
+	code, value := h.apply(ctx, q, actor, c)
+	respond(w, code, value)
+}
+
+func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold.Command) (int, any) {
 	var event hold.Event
 	var err error
 	if c.Run != 0 {
@@ -226,13 +236,13 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		if h.wake != nil {
 			h.wake()
 		}
-		respond(w, 200, event)
+		return 200, event
 	case errors.Is(err, hold.ErrInvalid):
-		respond(w, 400, "invalid_command")
+		return 400, "invalid_command"
 	case errors.Is(err, hold.ErrConflict), errors.Is(err, hold.ErrBatch), errors.Is(err, forge.ErrIneligibleRun):
-		respond(w, 409, "command_conflict")
+		return 409, "command_conflict"
 	default:
-		respond(w, 503, "operation_incomplete")
+		return 503, "operation_incomplete"
 	}
 }
 
