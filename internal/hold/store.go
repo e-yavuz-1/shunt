@@ -278,6 +278,11 @@ func (s *Store) Finish(e Event) error {
 			for i, pending := range state.Pending {
 				if pending.Actor == e.Actor && pending.ID == e.ID {
 					state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+					for j, h := range state.Holds {
+						if h.Actor == e.Actor && h.ID == e.ID {
+							state.Holds[j].Result = e.Result
+						}
+					}
 					if err := put(b, "state", state); err != nil {
 						return err
 					}
