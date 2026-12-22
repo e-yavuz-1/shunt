@@ -18,7 +18,7 @@ jobs:
             -e FORGEJO__security__INSTALL_LOCK=true \
             -e FORGEJO__server__ROOT_URL=http://127.0.0.1:3000/ \
             -e FORGEJO__service__DISABLE_REGISTRATION=true \
-            -e FORGEJO__actions__ENABLED=false \
+            -e FORGEJO__actions__ENABLED=true \
             -e FORGEJO__log__LEVEL=Warn \
             code.forgejo.org/forgejo/forgejo:17.0.4@sha256:e48e91547a2d7dcfc32e667d27a5b168e3e38d08e8d242dcfdc3d945d725ea66
           ADMIN_PW=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
@@ -115,7 +115,8 @@ jobs:
                   continue
               print(endpoint, status, list(data))
               for run in data.get("workflow_runs", []) if endpoint == "runs" else []:
-                  print("Action jobs", req("GET", root+"/actions/runs/"+str(run["id"])+"/jobs", token=token))
+                  print("Action jobs", req("GET", root+"/actions/runs/"+str(run["id"])+"/jobs?limit=1&page=1", token=token))
+                  print("Action next", req("GET", root+"/actions/runs/"+str(run["id"])+"/jobs?limit=1&page=2", token=token))
               for item in data.get("workflow_runs", []):
                   print({k:v for k,v in item.items() if isinstance(v, (str,int)) and len(str(v)) < 60})
           PY
