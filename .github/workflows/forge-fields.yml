@@ -123,6 +123,8 @@ jobs:
               for run in data.get("workflow_runs", []) if endpoint == "runs" else []:
                   url = root+"/actions/runs?head_sha="+run["commit_sha"]+"&limit=50&page=1"
                   print("Action runs count", req("GET", url, token=token)[1]["total_count"])
+                  print("Fields run",run["event"],run["trigger_event"],run["trigger_user"]["login"],run["status"])
+                  print("Fields cancel",list(schema["paths"]["/repos/{owner}/{repo}/actions/runs/{run_id}/cancel"]))
                   print("Action identifiers", run["id"], run["index_in_repo"])
                   for key in ("id", "index_in_repo"):
                       try:
