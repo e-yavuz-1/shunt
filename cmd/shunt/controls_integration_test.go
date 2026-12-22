@@ -127,7 +127,27 @@ func TestHoldImportPostgres(t *testing.T) {
 	standby.store.Publish(q, nil)
 	op := operation{Queue: q, Command: hold.Command{ID: "route", Action: "hold", Scope: "pr", PR: 7, Reason: "review"}}
 	w := httptest.NewRecorder()
-	standby.execute(t.Context(), w, "operator", op)
+	owner, err := openControls(client, "", "", nil, cp, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		standby.execute(t.Context(), w, "operator", op)
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		case <-time.After(50 * time.Millisecond):
+			if err := owner.store.Dispatch(t.Context(), q, func() {
+				owner.store.Publish(q, map[string]hold.Batch{})
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if w.Code != 200 {
 		t.Fatalf("standby command failed: %d %s", w.Code, w.Body)
 	}
