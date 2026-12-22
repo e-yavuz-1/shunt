@@ -448,6 +448,25 @@ func TestAutomergeStateReadsPastShortTimelinePage(t *testing.T) {
 	}
 }
 
+func TestCancellationAfterShortTimelinePage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+		case "2":
+			fmt.Fprint(w, `[{"id":2,"type":"pull_cancel_scheduled_merge"}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	state, err := c.AutomergeState(t.Context(), "o", "r", 1)
+	if err != nil || state.Scheduled {
+		t.Fatalf("expected cancellation, got %+v, %v", state, err)
+	}
+}
+
 func TestLatestCommitStatusPaginates(t *testing.T) {
 	wantTime := time.Date(2026, 7, 17, 10, 0, 0, 0, time.UTC)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

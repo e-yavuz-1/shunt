@@ -32,10 +32,10 @@ type repoSearchResp struct {
 func (c *Client) SearchReposByTopic(ctx context.Context, topic string) ([]RepoRef, error) {
 	const limit = 50
 	var out []RepoRef
-	for page := 1; ; page++ {
-		var r repoSearchResp
-		path := fmt.Sprintf("/repos/search?q=%s&topic=true&limit=%d&page=%d", url.QueryEscape(topic), limit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &r); err != nil {
+	next := pages[repoSearchResp](ctx, c, "/repos/search?q="+url.QueryEscape(topic)+"&topic=true", limit)
+	for {
+		r, err := next()
+		if err != nil {
 			return nil, err
 		}
 		for _, it := range r.Data {

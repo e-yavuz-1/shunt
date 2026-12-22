@@ -22,7 +22,7 @@ jobs:
           cache: false
       - name: Exercise concurrent queue and label updates
         run: |
-          go test ./internal/engine ./internal/forge -run '^(TestCancellationRequeuesEntireBatch|TestRepeatedFullPageStopsListing)$' -count=1
+          go test ./internal/engine ./internal/forge -run '^(TestCancellationRequeuesEntireBatch|TestRepeatedPageStopsListing|TestCancellationAfterShortTimelinePage)$' -count=1
           base=b2e245d6e51026313d52f61eb7e8539aa6d6b37a
           git worktree add --detach "$RUNNER_TEMP/before" "$base"
           git diff "$base" HEAD -- internal/engine/queue_load_linux_test.go | git -C "$RUNNER_TEMP/before" apply -
