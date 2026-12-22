@@ -169,3 +169,34 @@ func TestStaleCancellationBacklog(t *testing.T) {
 		}
 	}
 }
+
+func TestReclaimedStagingBranch(t *testing.T) {
+	started, stopped, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(stopped)
+		case <-finish:
+		}
+	}))
+	defer srv.Close()
+	defer close(finish)
+	cfg := Config{BotUser: "bot", StagingBranch: "stage", Policy: Policy{StaleWorkflows: "ci.yml"}}
+	e := New(cfg, forge.New(srv.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	a := &activeBatch{runID: "root", stagingBranch: "stage-root-1-r", stagingSHA: "abc"}
+	e.cancelStaleRuns(t.Context(), a)
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		t.Fatal("missing lookup")
+	}
+	e.active = []*activeBatch{a}
+	e.recordStaged(a)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("reclaimed branch still targeted by cancellation")
+	}
+}
