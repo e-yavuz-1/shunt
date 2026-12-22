@@ -29,6 +29,7 @@ config:
   requireScheduleHead: false
   cancelStaleWorkflows: ""
   strictPagination: false
+  verifyMergeTrees: false
   requiredWorkflows: ""
   requiredJobs: ""
   queuedLabels: ""

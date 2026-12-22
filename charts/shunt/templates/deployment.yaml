@@ -73,6 +73,8 @@ spec:
               value: {{ .Values.config.cancelStaleWorkflows | quote }}
             - name: SHUNT_STRICT_PAGINATION
               value: {{ .Values.config.strictPagination | quote }}
+            - name: SHUNT_VERIFY_MERGE_TREES
+              value: {{ .Values.config.verifyMergeTrees | quote }}
             - name: SHUNT_REQUIRED_WORKFLOWS
               value: {{ .Values.config.requiredWorkflows | quote }}
             - name: SHUNT_REQUIRED_JOBS

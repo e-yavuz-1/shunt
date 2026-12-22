@@ -27,6 +27,7 @@ type Policy struct {
 	RejectBouncedHeads bool
 	ExternalMerger     bool
 	StaleWorkflows     string
+	VerifyMergeTrees   bool
 }
 
 // QueueLabels lists the label names configured for each PR state.
@@ -82,6 +83,7 @@ type activeBatch struct {
 	prs                []forge.PullRequest
 	stagingBranch      string
 	stagingSHA         string
+	testedTrees        map[int]string
 	debugURL           string
 	baseGen            int
 	outcome            string
@@ -1141,6 +1143,19 @@ func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, cu
 // rootID owns the current base. Inherited leaves keep their original run ID
 // for events even after their old root has been retired.
 func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resolved bool, merged int, err error) {
+	if e.cfg.Policy.VerifyMergeTrees && a.testedTrees == nil && len(a.prs) > 0 {
+		reader, ok := e.fc.(interface {
+			StagingTrees(context.Context, string, string, string, []forge.PullRequest) (map[int]string, error)
+		})
+		if !ok {
+			return false, 0, errors.New("forge cannot read staging trees")
+		}
+		trees, err := reader.StagingTrees(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.prs)
+		if err != nil {
+			return false, 0, err
+		}
+		a.testedTrees = trees
+	}
 	var gate admissionGate
 	if len(a.prs) > 0 {
 		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
@@ -1438,13 +1453,22 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 		return false, err
 	}
 	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
-	if released && sameHead {
+	verified := released && sameHead
+	if verified && e.cfg.Policy.VerifyMergeTrees {
+		want := a.testedTrees[staged.Number]
+		if want == "" || current.MergeTreeSHA != want {
+			verified = false
+			e.batchLogger(a).Error("merge tree differs from staging", "event", "merge_tree_mismatch",
+				"pr", staged.Number, "tested_tree", want, "merged_tree", current.MergeTreeSHA)
+		}
+	}
+	if verified {
 		e.recordLanded(ctx, a, staged)
 	} else {
 		e.observeQueueExit(staged.Number, "dropped")
 	}
 	expected := e.rootAnchor[rootID]
-	if !released || !sameHead || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
+	if !verified || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
 		e.requeue(e.batchLogger(a), "requeued after an unexpected merge", numbersOf(a.prs[1:]))
 		e.markBatchSuperseded(a, "merge did not match the tested prefix")
 		e.cleanupBatch(ctx, a)
