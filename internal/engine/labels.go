@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/logging"
 )
 
@@ -28,6 +29,7 @@ type labelQueue struct {
 	ctx     context.Context
 	stop    context.CancelFunc
 
+	holds    hold.State
 	previous map[int]labelTarget
 	landed   map[int]string // confirmed heads awaiting label delivery, protected by mu
 
@@ -114,6 +116,18 @@ func (e *Engine) syncLabels() {
 				next[n] = labelTarget{names: labels.Queued}
 			}
 		}
+		// Pending entries only contain numbers. Let discovery resolve the
+		// live SHA before setting queued on a potentially held target.
+		for _, h := range e.holds.Holds {
+			if h.Scope == "queue" {
+				clear(next)
+				break
+			}
+			delete(next, h.PR)
+			for n := range h.Members {
+				delete(next, n)
+			}
+		}
 		testing := func(a *activeBatch) {
 			for i, pr := range a.prs {
 				next[pr.Number] = labelTarget{sha: pr.Head.Sha, names: labels.Testing, landing: i == 0 && a.outcome == "success"}
@@ -130,6 +144,12 @@ func (e *Engine) syncLabels() {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if !slices.EqualFunc(q.holds.Holds, e.holds.Holds, func(a, b hold.Event) bool {
+		return a.Actor == b.Actor && a.ID == b.ID
+	}) {
+		q.holds = e.holds
+		q.nextScan = time.Time{}
+	}
 	for n, target := range q.failed {
 		// Discovery owns waiting PRs. A retry must recheck scheduling
 		// because a withdrawal does not change the head SHA.
@@ -282,6 +302,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		}
 		open[n] = true
 		q.mu.Lock()
+		held := q.holds.Match(n, pr.Head.Sha).Held
 		target, tracked := q.previous[n]
 		pending := q.hasUpdate(n)
 		// Reuse the list response to detect drift. SyncPRLabels reads the
@@ -299,7 +320,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		// Never use a negative admission result to remove a label. A new
 		// head or an existing managed label needs fresh evidence.
 		skipped := pr.Head.Sha != "" && unscheduled[n] == pr.Head.Sha && !pr.NeedsLabels(q.managed, nil)
-		if len(cfg.QueueLabels.Queued) > 0 && !skipped {
+		if len(cfg.QueueLabels.Queued) > 0 && !skipped && !held {
 			// Interleave tracked updates with discovery so neither backlog blocks the other.
 			if checks == 3 {
 				q.mu.Lock()
@@ -332,7 +353,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 			}
 		}
 		q.mu.Lock()
-		if _, tracked := q.previous[n]; !tracked && !q.hasUpdate(n) {
+		if _, tracked := q.previous[n]; !tracked && !q.hasUpdate(n) && held == q.holds.Match(n, pr.Head.Sha).Held {
 			if len(want) > 0 {
 				q.waiting[n] = true
 			} else {
