@@ -496,3 +496,34 @@ func TestDrainKeepsAdmittedWork(t *testing.T) {
 		t.Fatalf("resume: %v", m.merged)
 	}
 }
+
+type infraForge struct{ *mock }
+
+func (infraForge) GatePolicy() string { return "signal" }
+
+func TestInfrastructureProbe(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.fc = infraForge{m}
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "infrastructure_error"
+	drive(e, 10)
+	state, err := s.Read(q)
+	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 2 ||
+		fmt.Sprint(m.staged) != "[[1 2] [1 2]]" || len(m.bounced) != 0 {
+		t.Fatalf("budget: %+v %v staged=%v bounced=%v", state, err, m.staged, m.bounced)
+	}
+	now = now.Add(time.Minute)
+	m.runStatus = "running"
+	drive(e, 3)
+	if len(m.staged) != 3 {
+		t.Fatalf("expected one probe: %v", m.staged)
+	}
+	m.runStatus = "success"
+	drive(e, 1)
+	if state, err := s.Read(q); err != nil || state.Outage != nil {
+		t.Fatalf("probe did not recover: %v %v", state, err)
+	}
+}

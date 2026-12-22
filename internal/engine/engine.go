@@ -763,7 +763,17 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	return out, nil
 }
 
+func (e *Engine) reserveProbe(ctx context.Context, branch string) (bool, error) {
+	if o := e.holds.Outage; o != nil && !o.Until.IsZero() {
+		return e.cfg.Policy.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
+	}
+	return true, nil
+}
+
 func (e *Engine) startNext(ctx context.Context) (bool, error) {
+	if o := e.holds.Outage; o != nil && !o.Until.IsZero() && (e.now().Before(o.Until) || len(e.active) != 0) {
+		return false, nil
+	}
 	var prs []forge.PullRequest
 	var err error
 	if len(e.pending) == 0 {
@@ -1069,6 +1079,27 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				return false, err
 			}
+			if status == "infrastructure_error" || status == "success" && e.holds.Outage != nil {
+				s := e.cfg.Policy.Holds
+				if s == nil {
+					return false, errors.New("infrastructure signal requires operator storage")
+				}
+				if _, err := s.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), a.stagingBranch, status, e.now()); err != nil {
+					return false, err
+				}
+				if status == "infrastructure_error" {
+					const reason = "infrastructure workflow error"
+					e.batchLogger(a).Warn(reason, "event", "infrastructure_error")
+					if tree := e.trees[a.runID]; tree != nil {
+						first := a.prs[0].Number
+						e.lineage[first], e.lineageRunID[first] = a.lineagePath, a.runID
+					}
+					e.markBatchSuperseded(a, reason)
+					e.cleanupBatch(ctx, a)
+					e.requeue(e.batchLogger(a), reason, numbersOf(a.prs))
+					return true, nil
+				}
+			}
 			switch status {
 			case "success", "failure", "cancelled", "error":
 				// Terminal results win even on the deadline.
@@ -1119,6 +1150,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				// The old ref may be protected. Keep the attempt live until its
 				// replacement exists, and keep the same logical run and path.
 				branch := e.stagingBranchFor(a.runID, a.lineagePath)
+				if ok, err := e.reserveProbe(ctx, branch); err != nil || !ok {
+					return false, err
+				}
 				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)
 				if err != nil && conflictPR == 0 {
 					return false, err

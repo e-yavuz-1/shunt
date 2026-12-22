@@ -93,6 +93,17 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	if workflow := strings.TrimSpace(os.Getenv("SHUNT_INFRA_WORKFLOW")); workflow != "" || os.Getenv("SHUNT_INFRA_THRESHOLD") != "" || os.Getenv("SHUNT_INFRA_COOLDOWN") != "" {
+		threshold, countErr := strconv.Atoi(env("SHUNT_INFRA_THRESHOLD", "3"))
+		cooldown, durationErr := time.ParseDuration(env("SHUNT_INFRA_COOLDOWN", "10m"))
+		if countErr != nil || durationErr != nil {
+			return cfg, errors.New("invalid infrastructure budget")
+		}
+		cfg.Required, err = cfg.Required.WithInfrastructure(workflow, threshold, cooldown)
+		if err != nil {
+			return cfg, err
+		}
+	}
 	cfg.RatePerSecond, err = strconv.ParseFloat(env("SHUNT_FORGE_RATE_PER_SECOND", strconv.FormatFloat(cfg.RatePerSecond, 'f', -1, 64)), 64)
 	if err != nil {
 		return cfg, errors.New("invalid SHUNT_FORGE_RATE_PER_SECOND")
@@ -195,7 +206,7 @@ func main() {
 				os.Exit(1)
 			}
 			return
-		case "drain", "resume", "run-now", "hold", "unhold", "holds", "cancel", "cancel-hold":
+		case "reset-budget", "drain", "resume", "run-now", "hold", "unhold", "holds", "cancel", "cancel-hold":
 			if err := runControl(os.Args[1:]); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
@@ -325,8 +336,14 @@ func main() {
 	if webhook.Comments && webhook.Controls == nil {
 		fatal(logger, "hold comments require a hold database")
 	}
+	if webhook.Controls == nil && forgeCfg.Required != nil && forgeCfg.Required.Threshold > 0 {
+		fatal(logger, "infrastructure budget requires operator storage")
+	}
 	if webhook.Controls != nil {
 		policy.Holds = webhook.Controls.store
+		if r := forgeCfg.Required; r != nil {
+			policy.Holds.InfraThreshold, policy.Holds.Cooldown = r.Threshold, r.Cooldown
+		}
 		defer policy.Holds.Close()
 		if err := configureHoldEvents(ctx, policy.Holds); err != nil {
 			fatal(logger, "invalid hold event configuration")

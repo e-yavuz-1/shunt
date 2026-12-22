@@ -31,6 +31,9 @@ config:
   requeueCancelled: false
   strictPagination: false
   verifyMergeTrees: false
+  infraWorkflow: ""
+  infraThreshold: 3
+  infraCooldown: 10m
   requiredWorkflows: ""
   requiredJobs: ""
   queuedLabels: ""

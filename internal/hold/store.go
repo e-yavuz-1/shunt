@@ -55,6 +55,7 @@ type Event struct {
 type Decision struct{ Held, Cancel bool }
 
 type State struct {
+	Outage  *Outage  `json:"outage,omitempty"`
 	Drain   *Event   `json:"drain,omitempty"`
 	Holds   []Event  `json:"holds"`
 	Release *Release `json:"release,omitempty"`
@@ -81,8 +82,8 @@ var (
 )
 
 func (c Command) Valid() bool {
-	if c.Action == "drain" || c.Action == "resume" {
-		if c.Scope != "queue" || c.Cancel || !c.Until.IsZero() || (c.Action == "resume") != (c.IfHold != "") {
+	if c.Action == "drain" || c.Action == "resume" || c.Action == "reset_budget" {
+		if c.Scope != "queue" || c.Cancel || !c.Until.IsZero() || (c.Action != "drain") != (c.IfHold != "") {
 			return false
 		}
 		c.Action, c.IfHold = "hold", ""
@@ -160,6 +161,8 @@ type backend struct {
 	Replay   func(Queue)
 	Dispatch func(context.Context, Queue, func()) error
 
+	InfraThreshold int
+	Cooldown       time.Duration
 	ResetOnSuccess bool
 	Retention      time.Duration
 }
@@ -496,6 +499,12 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			changed = true
 		}
 		switch e.Action {
+		case "reset_budget":
+			if state.Outage == nil || e.IfHold != state.Outage.ID {
+				return ErrConflict
+			}
+			state.Outage = nil
+			changed = true
 		case "drain":
 			if state.Drain != nil {
 				return ErrConflict
@@ -509,7 +518,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			state.Drain = nil
 			changed = true
 		}
-		if e.Action == "cancel" || e.Action == "run_now" || e.Action == "drain" || e.Action == "resume" {
+		if e.Action == "cancel" || e.Action == "run_now" || e.Action == "drain" || e.Action == "resume" || e.Action == "reset_budget" {
 			if err := put(b, "state", state); err != nil {
 				return err
 			}

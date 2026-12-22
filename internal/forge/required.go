@@ -8,12 +8,16 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 )
 
 // RequiredChecks binds job names to workflow IDs, never to unrelated runs.
 type RequiredChecks struct {
-	jobs   map[string][]string
-	policy string
+	jobs      map[string][]string
+	policy    string
+	signal    string
+	Threshold int
+	Cooldown  time.Duration
 }
 
 func ParseRequiredChecks(workflows, jobs string) (*RequiredChecks, error) {
@@ -55,6 +59,21 @@ func ParseRequiredChecks(workflows, jobs string) (*RequiredChecks, error) {
 	slices.Sort(names)
 	slices.Sort(pairs)
 	r.policy = fmt.Sprintf("%q:%q", strings.Join(names, ","), strings.Join(pairs, ","))
+	return r, nil
+}
+
+func (r *RequiredChecks) WithInfrastructure(signal string, threshold int, cooldown time.Duration) (*RequiredChecks, error) {
+	if signal == "" || strings.ContainsAny(signal, ",:") || threshold < 2 || cooldown <= 0 {
+		return nil, errors.New("invalid infrastructure workflow, threshold or cooldown")
+	}
+	if r == nil {
+		r = &RequiredChecks{jobs: make(map[string][]string)}
+	}
+	if _, ok := r.jobs[signal]; !ok {
+		r.jobs[signal] = nil
+	}
+	r.signal, r.Threshold, r.Cooldown = signal, threshold, cooldown
+	r.policy += fmt.Sprintf("|infra=%q", signal)
 	return r, nil
 }
 
@@ -104,6 +123,9 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 	}
 	latest := latestRuns(runs, sha, branch)
 	if status := aggregateStatus(latest); status != "success" {
+		if status == "error" && latest[c.cfg.Required.signal].Status == "error" {
+			return "infrastructure_error", nil
+		}
 		return status, nil
 	}
 	for workflow, names := range c.cfg.Required.jobs {

@@ -137,6 +137,14 @@ spec:
               value: {{ .Values.config.strictPagination | quote }}
             - name: SHUNT_VERIFY_MERGE_TREES
               value: {{ .Values.config.verifyMergeTrees | quote }}
+            {{- if .Values.config.infraWorkflow }}
+            - name: SHUNT_INFRA_WORKFLOW
+              value: {{ .Values.config.infraWorkflow | quote }}
+            - name: SHUNT_INFRA_THRESHOLD
+              value: {{ .Values.config.infraThreshold | quote }}
+            - name: SHUNT_INFRA_COOLDOWN
+              value: {{ .Values.config.infraCooldown | quote }}
+            {{- end }}
             - name: SHUNT_REQUIRED_WORKFLOWS
               value: {{ .Values.config.requiredWorkflows | quote }}
             - name: SHUNT_REQUIRED_JOBS
