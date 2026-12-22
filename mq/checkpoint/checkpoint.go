@@ -45,6 +45,8 @@ type QueueSnapshot struct {
 	PendingRejections map[string]string `json:"PendingRejections,omitempty"`
 	// PendingMergeLabels maps confirmed PRs to their tested heads until label delivery.
 	PendingMergeLabels map[int]string `json:"PendingMergeLabels,omitempty"`
+	// PendingCancellations maps retired staging branches to commit SHAs.
+	PendingCancellations map[string]string `json:"PendingCancellations,omitempty"`
 }
 
 // OutboxTransitionSnapshot is one pending terminal lifecycle record plus how
@@ -290,6 +292,7 @@ func (s QueueSnapshot) Clone() QueueSnapshot {
 		}
 	}
 	out.PendingRejections = maps.Clone(s.PendingRejections)
+	out.PendingCancellations = maps.Clone(s.PendingCancellations)
 	out.PendingMergeLabels = maps.Clone(s.PendingMergeLabels)
 	out.TransitionOutbox = make([]OutboxTransitionSnapshot, len(s.TransitionOutbox))
 	for i, ob := range s.TransitionOutbox {
