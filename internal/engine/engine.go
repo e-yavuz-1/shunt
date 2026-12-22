@@ -898,6 +898,9 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 	}
 	stagingBranch := e.stagingBranchFor(runID, lineagePath)
+	if ok, err := e.reserveProbe(ctx, stagingBranch); err != nil || !ok {
+		return false, err
+	}
 	// Build each root child on the root's fixed base anchor.
 	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, anchor, stagingBranch, refs)
 	if err != nil {
