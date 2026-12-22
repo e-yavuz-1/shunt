@@ -280,6 +280,9 @@ func TestQueueLoad(t *testing.T) {
 	cpu:=(end.Utime.Nano()+end.Stime.Nano()-start.Utime.Nano()-start.Stime.Nano())/1000
 	fmt.Println("LOAD",profile,mode,core.Microseconds(),elapsed.Microseconds(),cpu,end.Maxrss,after.TotalAlloc-before.TotalAlloc,after.Mallocs-before.Mallocs,f.count,first,last,f.merged,f.cancels,f.failures,f.writes,f.misses,f.stage[len(f.stage)/2],f.applied[1],f.applied[2],f.applied[3],f.late)
 	fmt.Println("COUNTS",profile,mode,f.routes)
+	if on && profile=="limited" && (f.applied[1]!=f.eligible/2 || f.applied[2]!=f.eligible || f.late!=0) {
+		t.Errorf("queued=%d/%d testing=%d/%d late=%d",f.applied[1],f.eligible/2,f.applied[2],f.eligible,f.late)
+	}
 	if profile=="stale"{
 		if f.merged!=0||has("cancel")!=(f.cancels==1){t.Fatal("stale outcome")}
 	} else if len(f.stage)!=f.eligible||f.merged!=f.eligible||f.misses!=0 || on && f.applied[3]!=f.eligible{t.Fatalf("stage %d delivered %d",len(f.stage),f.applied[3])}
