@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -12,6 +15,49 @@ type treeForge struct{ *mock }
 
 func (m treeForge) StagingTrees(context.Context, string, string, string, []forge.PullRequest) (map[int]string, error) {
 	return map[int]string{1: "tested", 2: "next"}, nil
+}
+
+type stagingReader struct {
+	*mock
+	client *forge.Client
+}
+
+func (s stagingReader) StagingTrees(ctx context.Context, owner, repo, sha string, prs []forge.PullRequest) (map[int]string, error) {
+	return s.client.StagingTrees(ctx, owner, repo, sha, prs)
+}
+
+func TestUnverifiableStagingHistory(t *testing.T) {
+	for _, code := range []int{200, 404, 403} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				fmt.Fprint(w, `{"sha":"wrong","parents":[]}`)
+			}))
+			defer srv.Close()
+			m := newMock(-1, 1, 2)
+			cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{VerifyMergeTrees: true}}
+			e := New(cfg, stagingReader{m, forge.New(srv.URL, "")}, m)
+			drive(e, 1)
+			err := e.Reconcile(t.Context())
+			if len(m.nativePending) != 0 || len(m.bounced) != 0 {
+				t.Fatal("unverified history decided a PR")
+			}
+			if code == 403 {
+				if err == nil || len(e.active) != 1 || len(e.pending) != 0 {
+					t.Fatal("permission error should preserve the attempt")
+				}
+				return
+			}
+			if len(e.active) != 0 || fmt.Sprint(e.pending) != "[[1 2]]" {
+				t.Fatalf("stuck on invalid history: pending=%v err=%v", e.pending, err)
+			}
+			e.fc = treeForge{m}
+			drive(e, 2)
+			if m.nativePending[1] == "" || len(m.staged) != 2 {
+				t.Fatal("no progress after staging a fresh batch")
+			}
+		})
+	}
 }
 
 func TestVerifyMergeTrees(t *testing.T) {
