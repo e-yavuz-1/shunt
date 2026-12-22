@@ -1,0 +1,39 @@
+name: Queue recovery
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exercise:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [enabled, disabled, outages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 8
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Exercise queue under the race detector
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          go test -race -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
+          export LOAD_LABELS=on
+          profiles=soak
+          if [ "$MODE" = disabled ]; then export LOAD_LABELS=off; fi
+          if [ "$MODE" = outages ]; then profiles="throttled outage extended lost timeout fault restart persistent missing slow"; fi
+          failed=0
+          for profile in $profiles; do
+            LOAD_PROFILE="$profile" "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 26m -test.v || failed=1
+          done
+          exit "$failed"
