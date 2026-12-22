@@ -275,6 +275,12 @@ func (c *Client) allow(ctx context.Context) error {
 				c.outage.mu.Unlock()
 				return unavailable(err, retryAt)
 			}
+			// A request already in flight may have opened a newer outage.
+			if c.outage.until.After(now) {
+				retryAt := c.outage.until
+				c.outage.mu.Unlock()
+				return unavailable(nil, retryAt)
+			}
 			c.outage.until = time.Time{}
 			c.outage.backoff = c.cfg.OutageInitial
 			if time.Now().Before(c.outage.rateLimited) {
@@ -339,6 +345,9 @@ func (c *Client) unavailableAfterFailure(cause error) error {
 
 func (c *Client) openOutageLocked(now time.Time) time.Time {
 	c.outage.until = now.Add(c.outage.backoff)
+	if c.outage.rateLimited.After(c.outage.until) {
+		c.outage.until = c.outage.rateLimited
+	}
 	if c.outage.backoff >= c.cfg.OutageMax/2 {
 		c.outage.backoff = c.cfg.OutageMax
 	} else {

@@ -170,6 +170,12 @@ follow the missing-gate retry policy. API errors stop that poll. If a gate read 
 deadline, Shunt requeues the work without rejecting the PRs.
 Changing requirements invalidates cached staging work on restart.
 
+When the runs or tasks API reports a positive `total_count`, Shunt reads
+through short pages until it has that many entries. An incomplete or
+changing count stops the check. If the server silently caps pages and
+omits the count, enable `SHUNT_STRICT_PAGINATION=true` so Shunt reads
+until an empty page. Verify that the server honors page numbers first.
+
 The three PR label lists are optional and independent. For example,
 `SHUNT_MERGED_LABELS="merged,ready for release"` configures two names.
 Shunt trims surrounding whitespace, skips empty entries and keeps the
@@ -207,7 +213,9 @@ still checks the live PR. Label additions share normal priority.
 All requests count against the same rate limit. A short-lived state can
 still expire before a write completes. Shunt reuses the label catalog for
 up to 30 seconds, even when a configured name is missing. A failed addition
-invalidates the catalog. Shunt scans waiting PRs at most once every 30 seconds.
+invalidates the catalog. Full scans of waiting PRs normally run at most
+once every 30 seconds. If a batch fills, Shunt also checks new or changed
+heads beyond the batch using the open PR list from admission.
 
 The next reconcile retries failed scans and tracked updates. For PRs
 found only by discovery, Shunt checks eligibility again on the next scan
@@ -477,9 +485,10 @@ comments link to a public-safe forge URL instead of private infrastructure names
 
 ## Status & roadmap
 
-v0.4 is functional but young. Known limitations (opt-in durable state, polling
-as a webhook backstop, single replica) and the plan to address them are tracked in
-[`ROADMAP.md`](ROADMAP.md).
+Shunt polls as a backstop for missed webhooks. Durable checkpoints are
+optional. Use PostgreSQL for multiple replicas. See the
+[roadmap](ROADMAP.md#current-limitations) for deployment limits and
+[validation coverage](ROADMAP.md#validation).
 
 ## License
 
