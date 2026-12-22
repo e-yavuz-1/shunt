@@ -44,11 +44,31 @@ func TestStaleCancellationDoesNotBlockCleanup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cleanup waited for the cancellation lookup")
 	}
+	if e.emptyCheckpoint() {
+		t.Fatal("unfinished cancellation was not checkpointed")
+	}
+	snapshot := e.snapshot()
 	e.StopLabels()
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):
 		t.Fatal("queue shutdown left the cancellation lookup running")
+	}
+	retried := make(chan struct{}, 1)
+	recovery := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		retried <- struct{}{}
+		fmt.Fprint(w, `{"workflow_runs":[]}`)
+	}))
+	defer recovery.Close()
+	restored := New(cfg, forge.New(recovery.URL, ""), newMock(-1))
+	defer restored.StopLabels()
+	if err := restored.applySnapshot(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-retried:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lost cleanup on restart")
 	}
 }
 
