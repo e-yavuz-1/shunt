@@ -157,6 +157,8 @@ func TestHoldSettingsRequireStorage(t *testing.T) {
 		"SHUNT_HOLD_ACL":                    `{"org/repo":{"roles":["write"]}}`,
 		"SHUNT_HOLD_EVENTS_URL":             "https://example.org/hook",
 		"SHUNT_HOLD_EVENTS_SECRET":          "unused",
+		"SHUNT_MAX_ACTIVE_TESTS":            "2",
+		"SHUNT_RETRY_BUDGET":                "1",
 		"SHUNT_QUARANTINE_FAILURES":         "2",
 		"SHUNT_QUARANTINE_RESET_ON_SUCCESS": "true",
 	} {
