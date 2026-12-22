@@ -1284,6 +1284,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		gate = e.admissionGate(protection, e.logger.With("phase", "release"))
 	}
 	for len(a.prs) > 0 {
+		if merged > 0 && e.holds.Match(0, "").Held {
+			return false, merged, nil
+		}
 		staged := a.prs[0]
 		// Later PRs can still receive their testing labels while this one lands.
 		if q := e.labels; q != nil {
@@ -1823,6 +1826,9 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		leaf := tree.held[tree.cursor]
+		if leaf.batch.releasedPR == 0 && e.holds.Match(0, "").Held {
+			continue
+		}
 		// A released PR may have just moved the base. Let land verify its
 		// merge before deciding whether the remaining evidence is stale.
 		if anchor := e.rootAnchor[runID]; anchor != "" && leaf.batch.releasedPR == 0 {

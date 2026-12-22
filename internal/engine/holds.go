@@ -173,6 +173,10 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 		}
 		e.requeue(e.batchLogger(a), "retest after hold", ready)
 	}
+	if e.holds.Match(0, "").Held {
+		// Keep the finalization cursor until an in-flight release is settled.
+		return true, nil
+	}
 	for id, tree := range e.trees {
 		for _, leaf := range tree.held[tree.cursor:] {
 			if e.heldBatch(leaf.batch).Held && leaf.batch.releasedPR == 0 {
@@ -190,7 +194,7 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	return e.holds.Match(0, "").Held, nil
+	return false, nil
 }
 
 func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
@@ -200,6 +204,9 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		}
 		if len(e.holds.Holds) > 0 {
 			if paused, err := e.reconcileHolds(ctx); paused || err != nil {
+				if err == nil && e.holds.Match(0, "").Held {
+					_, err = e.checkActive(ctx)
+				}
 				return paused, err
 			}
 		}
