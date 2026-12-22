@@ -367,3 +367,19 @@ func TestMergeRetryBudgetRestart(t *testing.T) {
 		t.Fatal("kept a strike after queue exit")
 	}
 }
+
+func TestDeferredConflictRestart(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	e.active = []*activeBatch{{runID: "root", stagingBranch: "stage-root-1-r", prs: []forge.PullRequest{*m.prs[1]}}}
+	e.pending = [][]int{{2}}
+	e.lineageRunID[2] = "root"
+	e.trees["root"] = &bisectionTree{waitFor: 2}
+	restarted := New(e.cfg, m, m)
+	if err := restarted.applySnapshot(t.Context(), e.snapshot().Clone()); err != nil {
+		t.Fatal(err)
+	}
+	if tree := restarted.trees["root"]; tree == nil || tree.waitFor != 2 || len(restarted.unresolvedEarlier("root", 2)) == 0 {
+		t.Fatal("lost pending conflict dependency")
+	}
+}
