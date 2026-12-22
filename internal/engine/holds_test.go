@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -561,5 +562,21 @@ func TestExplainReadsOnly(t *testing.T) {
 		rows[2].Code != "unscheduled" || rows[3].Code != "held" ||
 		before == "" || s.Window(q).ID != before || len(m.staged) != 0 {
 		t.Fatalf("unexpected explanation: %+v", rows)
+	}
+}
+
+func TestDeclaredDependency(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	// Exercise the public JSON shape, including a prerequisite with a higher PR number.
+	if err := json.Unmarshal([]byte(`{"body":"Depends-On: #2"}`), m.prs[1]); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if fmt.Sprint(m.staged) != "[[1 2]]" {
+		t.Fatal("disabled dependency policy changed admission")
+	}
+	if data, err := json.Marshal(m.prs[1]); err != nil || !strings.Contains(string(data), "Depends-On: #2") {
+		t.Fatal("lost the dependency declaration")
 	}
 }
