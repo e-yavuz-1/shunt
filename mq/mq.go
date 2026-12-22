@@ -269,6 +269,14 @@ type adapter struct {
 	fc ForgeClient
 }
 
+func internalPR(p PullRequest) forge.PullRequest {
+	return forge.PullRequest{
+		Number: p.Number, Title: p.Title, State: p.State, Merged: p.Merged,
+		MergeCommitSHA: p.MergeCommitSHA, MergeParentSHA: p.MergeParentSHA, MergeTreeSHA: p.MergeTreeSHA,
+		Head: p.Head, Base: p.Base,
+	}
+}
+
 func (a *adapter) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
 	prs, err := a.fc.ListOpenPRs(ctx, owner, repo, base)
 	if err != nil {
@@ -276,7 +284,7 @@ func (a *adapter) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]
 	}
 	out := make([]forge.PullRequest, len(prs))
 	for i, p := range prs {
-		out[i] = forge.PullRequest(p)
+		out[i] = internalPR(p)
 	}
 	return out, nil
 }
@@ -320,7 +328,7 @@ func (a *adapter) GetPR(ctx context.Context, owner, repo string, index int) (for
 	if err != nil {
 		return forge.PullRequest{}, err
 	}
-	return forge.PullRequest(pr), nil
+	return internalPR(pr), nil
 }
 
 func (a *adapter) AutomergeState(ctx context.Context, owner, repo string, index int) (forge.AutomergeState, error) {
