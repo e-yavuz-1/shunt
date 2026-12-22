@@ -4778,3 +4778,26 @@ func TestSlowScanRenewsLease(t *testing.T) {
 		}
 	}
 }
+
+func TestFreshReleaseChecksScheduleOnceAfterGate(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+		drive(e, 1)
+		checks := 0
+		m.beforeAutomergeState = func(n int) {
+			checks++
+			if m.statusReads == 0 {
+				t.Error("read the schedule before checking release status")
+			}
+			if cancel {
+				m.automerge[n] = false
+			}
+		}
+		a := e.active[0]
+		_, _, err := e.land(t.Context(), a.runID, a, true)
+		if err != nil || checks != 1 || (len(m.nativePending) != 0) == cancel {
+			t.Fatalf("cancel=%v checks=%d pending=%v err=%v", cancel, checks, m.nativePending, err)
+		}
+	}
+}

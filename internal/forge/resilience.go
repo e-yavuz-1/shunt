@@ -76,6 +76,9 @@ func (b *tokenBucket) wait(ctx context.Context, background bool) error {
 			b.tokens--
 			if background {
 				b.untilLabel = 10
+				if ctx.Value(transientLabel{}) != nil {
+					b.untilLabel = 3
+				}
 			} else if b.untilLabel > 0 {
 				b.untilLabel--
 			}
