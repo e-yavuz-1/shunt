@@ -71,7 +71,11 @@ func (h *controls) comment(ctx context.Context, w http.ResponseWriter, body []by
 
 func configureHoldEvents(ctx context.Context, s *hold.Store) error {
 	target, secret := os.Getenv("SHUNT_HOLD_EVENTS_URL"), os.Getenv("SHUNT_HOLD_EVENTS_SECRET")
-	if target == "" && secret == "" {
+	durable, err := envBool("SHUNT_HOLD_EVENTS_DURABLE", false)
+	if err != nil {
+		return err
+	}
+	if target == "" && secret == "" && !durable {
 		return nil
 	}
 	u, err := url.Parse(target)
@@ -82,7 +86,31 @@ func configureHoldEvents(ctx context.Context, s *hold.Store) error {
 		Timeout:       5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	s.Notify = holdEvents(ctx, client, target, secret)
+	if durable {
+		queues := make(chan hold.Queue, 64)
+		s.Replay = func(q hold.Queue) {
+			select {
+			case queues <- q:
+			default: // The next poll retries the queue.
+			}
+		}
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case q := <-queues:
+					if err := s.WithContext(ctx).Deliver(q, func(e hold.Event) bool {
+						return sendHoldEvent(ctx, client, target, secret, e)
+					}); err != nil {
+						slog.Warn("hold event delivery deferred", "event", "hold_delivery_deferred")
+					}
+				}
+			}
+		}()
+	} else {
+		s.Notify = holdEvents(ctx, client, target, secret)
+	}
 	return nil
 }
 

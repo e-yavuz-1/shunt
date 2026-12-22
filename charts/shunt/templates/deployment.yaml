@@ -112,7 +112,9 @@ spec:
             - name: SHUNT_QUARANTINE_RESET_ON_SUCCESS
               value: {{ .Values.holds.resetOnSuccess | quote }}
             {{- with .Values.holds.events }}
-            {{- if or .url .existingSecret }}
+            {{- if or .url .existingSecret .durable }}
+            - name: SHUNT_HOLD_EVENTS_DURABLE
+              value: {{ .durable | quote }}
             - name: SHUNT_HOLD_EVENTS_URL
               value: {{ required "hold events require a URL" .url | quote }}
             - name: SHUNT_HOLD_EVENTS_SECRET

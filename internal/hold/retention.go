@@ -13,7 +13,7 @@ import (
 const pageSize = 32
 
 // Read at most one page per poll, including receipts from earlier versions.
-func receipts(b bucket, after string) ([]Event, error) {
+func records(b bucket, prefix, after string) ([]Event, error) {
 	var events []Event
 	add := func(data []byte) error {
 		var e Event
@@ -26,7 +26,7 @@ func receipts(b bucket, after string) ([]Event, error) {
 	if pg, ok := b.(*pgBucket); ok {
 		rows, err := pg.tx.QueryContext(pg.ctx, `SELECT value FROM shunt_holds
 			WHERE queue=$1 AND name>$2 AND name<$3 ORDER BY name LIMIT $4`,
-			pg.key, []byte(max(after, "event:")), []byte("event;"), pageSize)
+			pg.key, []byte(max(after, prefix+":")), []byte(prefix+";"), pageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -43,7 +43,7 @@ func receipts(b bucket, after string) ([]Event, error) {
 		return events, rows.Err()
 	}
 	c := b.(*bolt.Bucket).Cursor()
-	for k, v := c.Seek([]byte(max(after, "event:"))); bytes.HasPrefix(k, []byte("event:")) && len(events) < pageSize; k, v = c.Next() {
+	for k, v := c.Seek([]byte(max(after, prefix+":"))); bytes.HasPrefix(k, []byte(prefix+":")) && len(events) < pageSize; k, v = c.Next() {
 		if string(k) != after {
 			if err := add(v); err != nil {
 				return nil, err
@@ -67,7 +67,7 @@ func (s *Store) prune(q Queue, cutoff time.Time) error {
 			active[receiptKey(e.Actor, e.ID)] = true
 		}
 		cursor := []byte("retention_cursor")
-		page, err := receipts(b, string(b.Get(cursor)))
+		page, err := records(b, "event", string(b.Get(cursor)))
 		if err != nil {
 			return err
 		}
@@ -119,7 +119,7 @@ func (s *Store) History(q Queue, after string) (Page, error) {
 			cursor = after
 		}
 		for {
-			events, err := receipts(b, cursor)
+			events, err := records(b, "event", cursor)
 			if err != nil {
 				return err
 			}

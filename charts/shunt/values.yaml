@@ -55,6 +55,7 @@ holds:
   resetOnSuccess: false
   requireIfHold: false
   events:
+    durable: false
     url: ""
     existingSecret: ""
     key: signing-secret

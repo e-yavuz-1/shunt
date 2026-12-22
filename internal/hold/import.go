@@ -78,6 +78,9 @@ func validRecord(q Queue, key string, data []byte) bool {
 		}
 		r := state.Release
 		return r == nil || r.PR > 0 && r.SHA != "" && !r.At.IsZero()
+	case strings.HasPrefix(key, "delivery:"):
+		var e Event
+		return json.Unmarshal(data, &e) == nil && key == deliveryKey(e) && validEvent(q, e)
 	case strings.HasPrefix(key, "event:"):
 		var e Event
 		return json.Unmarshal(data, &e) == nil && key == receiptKey(e.Actor, e.ID) && validEvent(q, e)
