@@ -483,6 +483,19 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Upgrading with checkpoints
+
+Stop all replicas and back up the checkpoint and hold stores together before
+starting the new version. Keep the previous binary and configuration. Avoid
+mixed versions. An older writer can drop newer fields in bbolt or leave a
+stale PostgreSQL snapshot. Shunt stops processing the affected queue if the
+snapshot conflicts with its queue columns.
+
+To roll back, stop all replicas and restore the pre-upgrade backup into
+separate storage. Keep the upgraded state for comparison. Reconcile merges,
+PR heads, running jobs and hold changes since the backup before resuming
+with the previous version. Restoring a database cannot undo forge operations.
+
 ## Status & roadmap
 
 Shunt polls as a backstop for missed webhooks. Durable checkpoints are

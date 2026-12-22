@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -314,19 +315,6 @@ WHERE owner = $1 AND repo = $2 AND base = $3
 	if err != nil {
 		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: load queue %s/%s@%s: %w", key.Owner, key.Repo, key.Base, err)
 	}
-	// Preferred path: the row carries the whole snapshot. Rows written before
-	// migration 004 have snapshot IS NULL and fall through to the columns.
-	if len(snapshotRaw) > 0 {
-		var snapshot checkpoint.QueueSnapshot
-		if err := json.Unmarshal(snapshotRaw, &snapshot); err != nil {
-			return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode snapshot: %w", err)
-		}
-		snapshot.Key = key
-		if err := snapshot.Validate(); err != nil {
-			return checkpoint.QueueSnapshot{}, false, err
-		}
-		return snapshot.Clone(), true, nil
-	}
 	var pending [][]int
 	if err := json.Unmarshal(pendingRaw, &pending); err != nil {
 		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode pending queue: %w", err)
@@ -335,16 +323,29 @@ WHERE owner = $1 AND repo = $2 AND base = $3
 	if err := json.Unmarshal(activeRaw, &activeJSON); err != nil {
 		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode active batches: %w", err)
 	}
-	snapshot := checkpoint.QueueSnapshot{
-		FormatVersion:   formatVersion,
-		Key:             key,
-		Pending:         pending,
-		Active:          activeFromJSON(activeJSON),
-		BaseGeneration:  baseGeneration,
-		StagingSequence: stagingSequence,
-	}
-	if linger.Valid {
-		snapshot.LingerSince = linger.Time
+	var snapshot checkpoint.QueueSnapshot
+	if len(snapshotRaw) > 0 {
+		if err := json.Unmarshal(snapshotRaw, &snapshot); err != nil {
+			return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode snapshot: %w", err)
+		}
+		// A pre-004 writer can update only the columns, leaving a stale snapshot.
+		// PostgreSQL timestamps have microsecond precision.
+		if snapshot.Key != key || snapshot.FormatVersion != formatVersion ||
+			snapshot.BaseGeneration != baseGeneration || snapshot.StagingSequence != stagingSequence ||
+			!snapshot.LingerSince.Truncate(time.Microsecond).Equal(linger.Time) ||
+			!reflect.DeepEqual(snapshot.Pending, pending) || !reflect.DeepEqual(activeToJSON(snapshot.Active), activeJSON) {
+			return checkpoint.QueueSnapshot{}, false, errors.New("state: snapshot conflicts with queue columns")
+		}
+	} else {
+		snapshot = checkpoint.QueueSnapshot{
+			FormatVersion:   formatVersion,
+			Key:             key,
+			Pending:         pending,
+			Active:          activeFromJSON(activeJSON),
+			BaseGeneration:  baseGeneration,
+			StagingSequence: stagingSequence,
+			LingerSince:     linger.Time,
+		}
 	}
 	if err := snapshot.Validate(); err != nil {
 		return checkpoint.QueueSnapshot{}, false, err

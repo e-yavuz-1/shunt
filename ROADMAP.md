@@ -152,7 +152,9 @@ welcome.
 ### Validation
 - The fork CI suite exercises PostgreSQL lease and hold takeover in disposable
   clusters. It tests admission, merge ancestry, labels, cleanup and hold
-  controls against a temporary Forgejo repository.
+  controls against a temporary Forgejo repository. These integration tests
+  also passed on Forgejo 15.0.14, 16.0.7 and 17.0.4 and Gitea 1.24.6 and
+  1.25.4 with forge Actions disabled.
 - ~~Local end-to-end burn-in through the engine and native git staging.~~
   Completed: the default test suite exercises a failed multi-PR batch, bisection,
   bad-PR bounce, and successful landing of the good PRs using a real temporary git
