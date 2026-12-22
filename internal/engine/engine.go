@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
@@ -183,6 +184,10 @@ type Engine struct {
 	// change what a cached outcome means. During landing it advances only
 	// to verified merge commits, never to an arbitrary observed tip.
 	rootAnchor map[string]string
+
+	staleMu     sync.Mutex
+	staleClient *forge.Client
+	staleRuns   map[string]context.CancelFunc
 
 	// bisectOrigins tracks the first PR number of each pending candidate that was
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
@@ -2486,13 +2491,34 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 		a.runID == "" || !e.ownsStagingBranch(a.stagingBranch) || !strings.HasPrefix(a.stagingBranch, cfg.StagingBranch+"-"+a.runID+"-") {
 		return
 	}
-	if c, ok := e.fc.(*forge.Client); ok {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if err := c.CancelStaleRuns(ctx, cfg.Owner, cfg.Repo, a.stagingBranch, a.stagingSHA, cfg.BotUser, cfg.Policy.StaleWorkflows); err != nil {
-			e.batchLogger(a).Warn("could not cancel stale runs", "event", "stale_cancel_failed", "error", logging.Error(err))
-		}
+	c, ok := e.fc.(*forge.Client)
+	if !ok {
+		return
 	}
+	branch, sha, logger := a.stagingBranch, a.stagingSHA, e.batchLogger(a)
+	e.staleMu.Lock()
+	defer e.staleMu.Unlock()
+	if ctx.Err() != nil || e.staleRuns[branch] != nil || len(e.staleRuns) >= e.activeLimit() {
+		logger.Debug("skipping stale run cancellation", "event", "stale_cancel_skipped")
+		return
+	}
+	if e.staleClient == nil {
+		e.staleClient = c.BackgroundClient()
+		e.staleRuns = make(map[string]context.CancelFunc)
+	}
+	// A poll ends before the request does. Queue removal and lease loss
+	// cancel outstanding work through StopLabels.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	e.staleRuns[branch] = cancel
+	go func() {
+		defer cancel()
+		if err := e.staleClient.CancelStaleRuns(ctx, cfg.Owner, cfg.Repo, branch, sha, cfg.BotUser, cfg.Policy.StaleWorkflows); err != nil {
+			logger.Warn("could not cancel stale runs", "event", "stale_cancel_failed", "error", logging.Error(err))
+		}
+		e.staleMu.Lock()
+		delete(e.staleRuns, branch)
+		e.staleMu.Unlock()
+	}()
 }
 
 // cleanupBatch removes a batch and its Shunt-owned staging branch.

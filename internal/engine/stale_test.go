@@ -14,9 +14,14 @@ import (
 
 func TestStaleCancellationDoesNotBlockCleanup(t *testing.T) {
 	started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	stopped := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
-		<-release
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			close(stopped)
+		}
 		fmt.Fprint(w, `{"workflow_runs":[]}`)
 	}))
 	defer srv.Close()
@@ -39,11 +44,18 @@ func TestStaleCancellationDoesNotBlockCleanup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cleanup waited for the cancellation lookup")
 	}
+	e.StopLabels()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("queue shutdown left the cancellation lookup running")
+	}
 }
 
 func TestCancelOnlyStaleStagingPush(t *testing.T) {
 	const run = `{"id":1,"workflow_id":"ci.yml","commit_sha":"abc","prettyref":"stage-root-1-r","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"waiting"}`
 	var cancelled atomic.Int32
+	done := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/o/r/") {
 		case "branch_protections":
@@ -65,6 +77,7 @@ func TestCancelOnlyStaleStagingPush(t *testing.T) {
 				t.Error("expected POST")
 			}
 			cancelled.Add(1)
+			done <- struct{}{}
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -81,6 +94,11 @@ func TestCancelOnlyStaleStagingPush(t *testing.T) {
 		if names == "" && cancelled.Load() != 0 {
 			t.Fatal("cancelled a run with the policy disabled")
 		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing cancellation")
 	}
 	if cancelled.Load() != 1 {
 		t.Fatalf("cancelled %d runs, want one", cancelled.Load())

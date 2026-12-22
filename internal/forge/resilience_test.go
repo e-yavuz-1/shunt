@@ -215,7 +215,7 @@ func TestCancelledRecoveryProbeDoesNotExtendOutage(t *testing.T) {
 	defer srv.Close()
 	cfg := testResilienceConfig()
 	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
-	c := newTestClient(t, srv.URL, cfg).LabelClient()
+	c := newTestClient(t, srv.URL, cfg).BackgroundClient()
 	expireCircuit(c)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
