@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1361,10 +1360,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// Later PRs can still receive their testing labels while this one lands.
 		if q := e.labels; q != nil {
 			q.mu.Lock()
-			if merged == 0 {
-				// Once landing starts, later PRs have more time left for a write.
-				slices.Reverse(q.testing)
-			}
 			q.supersede(staged.Number)
 			if target, ok := q.previous[staged.Number]; ok {
 				target.landing = true

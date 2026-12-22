@@ -246,7 +246,7 @@ func (q *labelQueue) step(cfg Config, logger *slog.Logger) bool {
 		return false
 	}
 	work := q.pending
-	if len(work) == 0 || len(q.confirmed) > 0 && q.transient >= 3 {
+	if len(work) == 0 || len(q.confirmed) > 0 && q.transient >= 3 && len(q.testing) == 0 {
 		work = q.confirmed
 		q.transient = 0
 	} else {
