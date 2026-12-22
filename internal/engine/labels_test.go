@@ -627,3 +627,26 @@ func TestLargeBatchHeadReads(t *testing.T) {
 		t.Fatal("missing list entry needs an individual check")
 	}
 }
+
+func TestSlowTestingLabelDoesNotBlockOtherHeads(t *testing.T) {
+	m := &delayedLabelMock{newMock(-1, 1, 2, 3), make(chan context.Context, 3)}
+	e := New(Config{Base: "main", StagingBranch: "stage", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}, m, m)
+	defer e.StopLabels()
+	drive(e, 1)
+	var requests []context.Context
+	for range 2 {
+		select {
+		case ctx := <-m.started:
+			requests = append(requests, ctx)
+		case <-time.After(time.Second):
+			t.Fatal("one slow testing label blocked unrelated heads")
+		}
+	}
+	e.StopLabels()
+	waitForScan(t, e.labels)
+	for _, ctx := range requests {
+		if ctx.Err() == nil {
+			t.Fatal("worker kept a request after shutdown")
+		}
+	}
+}

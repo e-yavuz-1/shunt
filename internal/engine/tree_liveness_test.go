@@ -175,13 +175,14 @@ func TestBisectionPollChecksHeadsBeforeAndAfterGate(t *testing.T) {
 		t.Fatal("expected one active half")
 	}
 	m.runStatus = "running"
+	lists := m.listCalls
 	reads := 0
 	m.beforeGetPR = func(int) { reads++ }
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if reads != 2*size {
-		t.Fatalf("%d GetPR calls for %d active PRs, want %d", reads, size, 2*size)
+	if reads != size || m.listCalls != lists+1 {
+		t.Fatalf("expected a root sweep and one batch check, got %d individual reads and %d lists", reads, m.listCalls-lists)
 	}
 	m.beforeRunStatus = func(string) { m.prs[1].Head.Sha = "updated" }
 	if err := e.Reconcile(t.Context()); err != nil {
