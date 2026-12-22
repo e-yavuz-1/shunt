@@ -52,6 +52,26 @@ func TestStaleCancellationDoesNotBlockCleanup(t *testing.T) {
 	}
 }
 
+func TestSharedAttemptIsNotCancelled(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{"workflow_runs":[]}`)
+	}))
+	defer srv.Close()
+	cfg := Config{BotUser: "bot", StagingBranch: "stage", Policy: Policy{StaleWorkflows: "ci.yml"}}
+	e := New(cfg, forge.New(srv.URL, ""), newMock(-1))
+	a := &activeBatch{runID: "root", stagingBranch: "stage-root-1-r", stagingSHA: "abc"}
+	other := *a
+	e.active = []*activeBatch{a, &other}
+	e.cancelStaleRuns(t.Context(), a)
+	e.staleMu.Lock()
+	defer e.staleMu.Unlock()
+	if len(e.staleRuns) != 0 || calls.Load() != 0 {
+		t.Fatal("started cancellation for a shared attempt")
+	}
+}
+
 func TestCancelOnlyStaleStagingPush(t *testing.T) {
 	const run = `{"id":1,"workflow_id":"ci.yml","commit_sha":"abc","prettyref":"stage-root-1-r","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"waiting"}`
 	var cancelled atomic.Int32

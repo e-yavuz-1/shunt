@@ -1678,6 +1678,23 @@ func TestTransitionsRecordFullBisectionLifecycle(t *testing.T) {
 	}
 }
 
+func TestCancelledGateDoesNotSplitOrBounce(t *testing.T) {
+	for _, nums := range [][]int{{1}, {1, 2}} {
+		m := newMock(-1, nums...)
+		m.runStatus = "cancelled"
+		e := New(Config{Base: "main", StagingBranch: "stage", Policy: Policy{StaleWorkflows: "test.yml"}}, m, m)
+		drive(e, 2)
+		if len(m.bounced) != 0 || len(e.trees) != 0 || len(e.pending) != 1 || fmt.Sprint(e.pending[0]) != fmt.Sprint(nums) {
+			t.Fatalf("cancelled %v: bounced=%v pending=%v", nums, m.bounced, e.pending)
+		}
+		m.runStatus = "success"
+		drive(e, 5)
+		if fmt.Sprint(m.merged) != fmt.Sprint(nums) {
+			t.Fatalf("recovery merged %v", m.merged)
+		}
+	}
+}
+
 func TestTerminalGateOutcomeStatusState(t *testing.T) {
 	for _, tc := range []struct {
 		outcome string

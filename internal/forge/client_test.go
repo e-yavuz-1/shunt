@@ -184,6 +184,12 @@ func TestGetPRReportsMergeParent(t *testing.T) {
 	}
 }
 
+func TestCancellationDoesNotMaskFailure(t *testing.T) {
+	if status := gateStatus([]string{"cancelled", "failure"}); status != "failure" {
+		t.Fatalf("lost failure: %s", status)
+	}
+}
+
 func TestStagingTreesFollowFirstParents(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/o/r/") {
