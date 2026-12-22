@@ -204,3 +204,33 @@ func TestHistoryPages(t *testing.T) {
 		t.Fatalf("last page: %v %v", last, err)
 	}
 }
+
+func TestFailureCounterRetention(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	s.Retention = time.Hour
+	for _, pr := range []int{1, 2} {
+		if _, err := s.Failure(q, pr, "head", "first"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := time.Now()
+	if _, err := s.Failure(q, 2, "head", "second"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Refresh(q, cutoff.Add(s.Retention), nil); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := s.Failure(q, 2, "head", "third"); err != nil || !held {
+		t.Fatalf("lost recent counter: %v %v", held, err)
+	}
+	for _, run := range []string{"second", "third"} {
+		if held, err := s.Failure(q, 1, "head", run); err != nil || held {
+			t.Fatalf("retained expired counter: %v %v", held, err)
+		}
+	}
+}
