@@ -1,0 +1,72 @@
+# Queue holds
+
+Holds are disabled unless `SHUNT_HOLD_DB` names a dedicated, persistent
+bbolt file. Use one daemon per file and one writer per queue. Never share
+the checkpoint file or enable separate hold files across replicas.
+Publish the control endpoint only behind HTTPS. The CLI accepts HTTP only
+on a loopback address. Use HTTPS to connect Shunt to Forgejo.
+
+Shunt resolves the caller with the configured Forgejo instance. Use a
+personal token that can read your identity. Keep it in
+`SHUNT_OPERATOR_TOKEN`, separate from the bot token. Set `SHUNT_API_URL`
+to the daemon URL. The bot needs permission to read repository roles and
+any configured team memberships. Only repository admins can operate by
+default. Optional grants are additive and scoped to an exact repository.
+
+```sh
+SHUNT_HOLD_ACL='{"example/project":{"users":["operator"],"teams":[42],"roles":["write"]}}'
+```
+
+Team IDs refer to the configured Forgejo instance. Supported permission
+levels are `admin`, `write` and `read`. Granting an operator role does not
+grant merge rights. Protect the database like other administrative audit
+data. Receipts include the reason, actor, time and target and have no
+automatic retention limit.
+
+## Commands
+
+```sh
+shunt holds '{"owner":"example","repo":"project","base":"main"}'
+shunt hold '{"owner":"example","repo":"project","base":"main","scope":"pr","pr":7,"reason":"Investigating a flaky test","id":"pause-7"}'
+shunt unhold '{"owner":"example","repo":"project","base":"main","scope":"pr","pr":7,"reason":"Resolved","id":"resume-7"}'
+```
+
+Send the same JSON with an `action` field to `POST /api/v1/holds` using
+`Authorization: Bearer <personal token>`. Use `status`, `hold`, `unhold`,
+`cancel` or `cancel_hold`. A GET with owner, repo and base query parameters
+returns the same JSON as status. The queue must have completed a poll.
+Use a fresh ID per decision. Reusing an ID with different input for the
+same user and queue returns HTTP 409. Errors have a stable `error` field.
+Changes take effect at polling boundaries. Already released native merges
+cannot be recalled.
+
+| Scope | Required target |
+| --- | --- |
+| queue | owner, repo and base |
+| pr | PR number in `pr` |
+| sha | `pr` and its full lowercase `sha` |
+| batch | active staging branch in `batch`. Captures the current PR heads |
+
+An unhold affects only that target. Other holds remain active. Omit
+`until` for manual release or set an RFC 3339 deadline. With `on_push`
+set to true, supply the original SHA for a PR or SHA hold. A new commit
+then retires the hold. A SHA hold only ever matches that exact commit.
+Set `SHUNT_QUARANTINE_FAILURES` to a positive integer to quarantine an
+individual head after that many distinct failed singleton attempts.
+Default zero disables quarantine. Failures can accumulate across
+reschedules. Group failures and cancellations do not count.
+
+By default in-flight checks may finish. Held work is excluded from
+retries and new groups. Set `cancel` to true on a hold to request
+best-effort cleanup of affected attempts. Configure
+`SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
+Never include release or independent CI workflows. Shunt checks the
+original bot push, branch, SHA and job attempts.
+
+For a single run use `shunt cancel` or `shunt cancel-hold`. Supply
+`scope: "sha"`, `pr`, `sha`, the active branch in `stage` and numeric
+Forgejo run ID in `run`, plus queue, ID and reason. Cancellation alone
+permits a fresh attempt. The combined operation records the hold before
+sending the cancellation. A sent request does not prove the runner has
+stopped. If delivery is uncertain, inspect the run before trying a new ID.
+The hold persists even when the cancellation response is lost.

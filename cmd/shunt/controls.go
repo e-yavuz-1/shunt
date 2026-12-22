@@ -1,0 +1,251 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+type access struct {
+	Users []string `json:"users"`
+	Teams []int    `json:"teams"`
+	Roles []string `json:"roles"`
+}
+
+type controls struct {
+	store     *hold.Store
+	client    *forge.Client
+	bot       string
+	workflows string
+	acl       map[string]access
+	wake      func()
+	cancelMu  sync.Mutex
+}
+
+type operation struct {
+	hold.Queue
+	hold.Command
+}
+
+func openControls(client *forge.Client, bot, workflows string, wake func()) (*controls, error) {
+	path := os.Getenv("SHUNT_HOLD_DB")
+	if path == "" {
+		return nil, nil
+	}
+	h := &controls{client: client.BackgroundClient(), bot: bot, workflows: workflows, wake: wake}
+	if err := json.Unmarshal([]byte(env("SHUNT_HOLD_ACL", "{}")), &h.acl); err != nil {
+		return nil, errors.New("invalid SHUNT_HOLD_ACL")
+	}
+	for _, rule := range h.acl {
+		for _, role := range rule.Roles {
+			switch role {
+			case "read", "write", "admin":
+			default:
+				return nil, errors.New("unsupported repository role")
+			}
+		}
+	}
+	n, err := strconv.Atoi(env("SHUNT_QUARANTINE_FAILURES", "0"))
+	if err != nil || n < 0 {
+		return nil, errors.New("invalid SHUNT_QUARANTINE_FAILURES")
+	}
+	h.store, err = hold.Open(path, n)
+	return h, err
+}
+
+func (h *controls) allowed(ctx context.Context, q hold.Queue, actor string) bool {
+	if actor == "" || actor == "." || actor == ".." || strings.ContainsAny(actor, "/\\:") {
+		return false
+	}
+	rule := h.acl[q.Owner+"/"+q.Repo]
+	if slices.Contains(rule.Users, actor) {
+		return true
+	}
+	for _, team := range rule.Teams {
+		if team > 0 && h.client.TeamMember(ctx, team, actor) {
+			return true
+		}
+	}
+	role, err := h.client.Role(ctx, q.Owner, q.Repo, actor)
+	return err == nil && (role == "admin" || slices.Contains(rule.Roles, role))
+}
+
+func respond(w http.ResponseWriter, code int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	if message, ok := value.(string); ok {
+		value = map[string]string{"error": message}
+	}
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func decodeOperation(r io.Reader) (operation, error) {
+	var op operation
+	d := json.NewDecoder(r)
+	d.DisallowUnknownFields()
+	if d.Decode(&op) != nil || d.Decode(new(any)) != io.EOF {
+		return op, hold.ErrInvalid
+	}
+	return op, nil
+}
+
+func (h *controls) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		respond(w, 405, "method_not_allowed")
+		return
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || strings.TrimSpace(token) == "" {
+		respond(w, 401, "identity_required")
+		return
+	}
+	actor, err := h.client.Operator(r.Context(), token)
+	if err != nil || actor == "" {
+		respond(w, 401, "identity_unverified")
+		return
+	}
+	var op operation
+	if r.Method == http.MethodGet {
+		q := r.URL.Query()
+		op.Owner, op.Repo, op.Base, op.Action = q.Get("owner"), q.Get("repo"), q.Get("base"), "status"
+	} else if op, err = decodeOperation(http.MaxBytesReader(w, r.Body, 8192)); err != nil {
+		respond(w, 400, "invalid_command")
+		return
+	}
+	h.execute(r.Context(), w, actor, op)
+}
+
+func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor string, op operation) {
+	q, c := op.Queue, op.Command
+	batches, ok := h.store.Batches(q)
+	if !ok || !h.allowed(ctx, q, actor) {
+		respond(w, 403, "forbidden")
+		return
+	}
+	if c.Action == "status" {
+		state, err := h.store.Read(q)
+		if err != nil {
+			respond(w, 503, "state_unavailable")
+			return
+		}
+		respond(w, 200, map[string]any{"holds": state.Holds, "batches": batches})
+		return
+	}
+	if !c.Valid() || c.Cancel && h.workflows == "" {
+		respond(w, 400, "invalid_command")
+		return
+	}
+	var event hold.Event
+	var err error
+	if c.Run != 0 {
+		event, err = h.cancel(ctx, q, actor, c)
+	} else {
+		event, err = h.store.Apply(q, actor, c)
+	}
+	switch {
+	case err == nil:
+		if h.wake != nil {
+			h.wake()
+		}
+		respond(w, 200, event)
+	case errors.Is(err, hold.ErrInvalid):
+		respond(w, 400, "invalid_command")
+	case errors.Is(err, hold.ErrConflict), errors.Is(err, hold.ErrBatch), errors.Is(err, forge.ErrIneligibleRun):
+		respond(w, 409, "command_conflict")
+	default:
+		respond(w, 503, "operation_incomplete")
+	}
+}
+
+func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hold.Command) (hold.Event, error) {
+	h.cancelMu.Lock()
+	defer h.cancelMu.Unlock()
+	e, err := h.store.Receipt(q, actor, c)
+	if err != nil || e.ID != "" {
+		if err == nil && e.Result != "sent" {
+			return e, errors.New("cancellation unconfirmed")
+		}
+		return e, err
+	}
+	batches, _ := h.store.Batches(q)
+	b := batches[c.Stage]
+	if b.SHA == "" || b.Members[c.PR] != c.SHA {
+		return e, hold.ErrBatch
+	}
+	err = h.client.CancelSelectedRun(ctx, q.Owner, q.Repo, c.Stage, b.SHA, h.bot, h.workflows, c.Run, func() error {
+		current, _ := h.store.Batches(q)
+		if current[c.Stage].SHA != b.SHA || current[c.Stage].Members[c.PR] != c.SHA {
+			return hold.ErrBatch
+		}
+		e, err = h.store.Apply(q, actor, c)
+		return err
+	})
+	if e.ID != "" {
+		e.Result = "sent"
+		if err != nil {
+			e.Result = "unconfirmed"
+		}
+		if saveErr := h.store.Finish(e); saveErr != nil {
+			return e, saveErr
+		}
+	}
+	return e, err
+}
+
+func runControl(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: shunt <hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
+	}
+	op, err := decodeOperation(strings.NewReader(args[1]))
+	if err != nil {
+		return err
+	}
+	op.Action = strings.ReplaceAll(args[0], "-", "_")
+	if op.Action == "holds" {
+		op.Action = "status"
+	}
+	base, err := url.Parse(os.Getenv("SHUNT_API_URL"))
+	token := os.Getenv("SHUNT_OPERATOR_TOKEN")
+	if err != nil || base.Host == "" || base.User != nil || token == "" ||
+		(base.Scheme != "https" && !(base.Scheme == "http" && (base.Hostname() == "127.0.0.1" || base.Hostname() == "::1"))) {
+		return errors.New("set SHUNT_API_URL (HTTPS or loopback) and SHUNT_OPERATOR_TOKEN")
+	}
+	data, err := json.Marshal(op)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, base.JoinPath("api/v1/holds").String(), bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(req)
+	if err != nil {
+		return errors.New("control request failed")
+	}
+	defer res.Body.Close()
+	if _, err := io.Copy(os.Stdout, res.Body); err != nil {
+		return err
+	}
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("control request returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}

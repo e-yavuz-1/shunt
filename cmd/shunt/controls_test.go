@@ -1,0 +1,92 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+func TestOperatorControls(t *testing.T) {
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path := strings.TrimPrefix(r.URL.Path, "/api/v1"); {
+		case path == "/user":
+			fmt.Fprintf(w, `{"login":%q}`, strings.TrimPrefix(r.Header.Get("Authorization"), "token "))
+		case path == "/repos/o/r/collaborators/admin/permission":
+			fmt.Fprint(w, `{"permission":"admin"}`)
+		case path == "/teams/42/members/member":
+			w.WriteHeader(204)
+		case strings.Contains(path, "/collaborators/"):
+			fmt.Fprint(w, `{"permission":"write"}`)
+		case path == "/repos/o/r/actions/runs":
+			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
+		case path == "/repos/o/r/actions/runs/42/jobs":
+			fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
+		case path == "/repos/o/r/actions/runs/42/cancel":
+			posts.Add(1)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	s, err := hold.Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cfg := forge.DefaultConfig()
+	cfg.RatePerSecond, cfg.RateBurst = 100, 100
+	fc, err := forge.NewWithConfig(srv.URL, "bot", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &controls{store: s, client: fc, bot: "bot", workflows: "test"}
+	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
+	sha := strings.Repeat("a", 40)
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{Action: "hold", Scope: "pr", PR: 1, Reason: "review", ID: "one"}
+	send := func(actor string, want int) {
+		t.Helper()
+		body, _ := json.Marshal(operation{Queue: q, Command: c})
+		req := httptest.NewRequest("POST", "/api/v1/holds", bytes.NewReader(body))
+		if actor != "" {
+			req.Header.Set("Authorization", "Bearer "+actor)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want || !json.Valid(w.Body.Bytes()) {
+			t.Fatalf("%s: %d %s", actor, w.Code, w.Body)
+		}
+	}
+	send("", 401)
+	send("writer", 403)
+	send("admin", 200)
+	send("admin", 200)
+	c.Reason = "changed"
+	send("admin", 409)
+	h.acl = map[string]access{"o/r": {Users: []string{"operator"}, Teams: []int{42}}}
+	send("member", 200)
+	send("operator", 200)
+	h.acl["o/r"] = access{Roles: []string{"write"}}
+	send("writer", 200)
+	c = hold.Command{ID: "two", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "investigate"}
+	send("admin", 200)
+	send("admin", 200)
+	state, err := s.Read(q)
+	if err != nil || posts.Load() != 1 || len(state.Holds) != 2 {
+		t.Fatalf("duplicate cancellation or missing hold: %d %+v %v", posts.Load(), state, err)
+	}
+	c.ID, c.Run = "three", 100
+	send("admin", 409)
+	c.ID, c.Reason = "four", ""
+	send("admin", 400)
+}

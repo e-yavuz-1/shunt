@@ -13,7 +13,7 @@ func (e *Engine) holdQueue() hold.Queue {
 }
 
 func (e *Engine) publishBatches() {
-	batches := make(map[string]map[int]string)
+	batches := make(map[string]hold.Batch)
 	for _, a := range e.active {
 		if a.releasedPR != 0 {
 			continue
@@ -22,7 +22,12 @@ func (e *Engine) publishBatches() {
 		for _, pr := range a.prs {
 			members[pr.Number] = pr.Head.Sha
 		}
-		batches[a.stagingBranch] = members
+		batch := hold.Batch{Members: members}
+		if a.outcome == "" && a.runID != "" && e.ownsStagingBranch(a.stagingBranch) &&
+			strings.HasPrefix(a.stagingBranch, e.cfg.StagingBranch+"-"+a.runID+"-") {
+			batch.SHA = a.stagingSHA
+		}
+		batches[a.stagingBranch] = batch
 	}
 	e.cfg.Policy.Holds.Publish(e.holdQueue(), batches)
 }
