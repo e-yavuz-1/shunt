@@ -77,6 +77,13 @@ func TestHeldBatchTakeoverPostgres(t *testing.T) {
 	if _, err := standby.ExecContext(ctx, "UPDATE shunt_queue_leases SET expires_at=now() WHERE holder_id='first'"); err != nil {
 		t.Fatal(err)
 	}
+	// A replica without the hold policy must not resume this checkpoint.
+	shared := second.cfg.Policy.Holds
+	second.cfg.Policy.Holds = nil
+	if err := second.Reconcile(ctx); err == nil || len(second.active) != 0 {
+		t.Fatal("replica without holds resumed protected work")
+	}
+	second.cfg.Policy.Holds = shared
 	m.runStatus = "cancelled"
 	poll(second)
 	m.runStatus = "success"
