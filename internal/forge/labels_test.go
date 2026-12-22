@@ -126,3 +126,30 @@ func TestSyncPRLabels(t *testing.T) {
 		})
 	}
 }
+
+func TestRepeatedFullPageStopsListing(t *testing.T) {
+	for _, kind := range []string{"labels", "comments"} {
+		t.Run(kind, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page") == "3" {
+					t.Error("requested another page after a repeat")
+					fmt.Fprint(w, "[]")
+					return
+				}
+				_ = json.NewEncoder(w).Encode(make([]struct{}, issuePageLimit))
+			}))
+			defer server.Close()
+			c := New(server.URL, "")
+			c.limiter = newTokenBucket(100, 100)
+			var err error
+			if kind == "labels" {
+				_, err = c.repoLabels(t.Context(), "/repos/o/r")
+			} else {
+				_, err = c.listIssueComments(t.Context(), "o", "r", 1)
+			}
+			if err == nil || !strings.Contains(err.Error(), "repeated page") {
+				t.Fatalf("expected pagination error, got %v", err)
+			}
+		})
+	}
+}
