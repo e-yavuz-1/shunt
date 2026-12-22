@@ -1537,7 +1537,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				return true, merged, nil
 			}
 		}
-		var finish func()
+		var finish func() error
 		if s := e.cfg.Policy.Holds; s != nil {
 			finish, err = s.BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
 			if finish == nil {
@@ -1554,8 +1554,8 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			landingSuccessDescription,
 			e.commitURL(a.stagingSHA),
 		)
-		if finish != nil {
-			finish()
+		if finish != nil && err == nil {
+			err = finish()
 		}
 		if err != nil {
 			e.batchLogger(a).Error("native merge release failed", "event", "merge_release_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
