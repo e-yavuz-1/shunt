@@ -1527,18 +1527,15 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 				"pr", staged.Number, "tested_tree", want, "merged_tree", current.MergeTreeSHA)
 		}
 	}
-	if verified {
-		e.recordLanded(ctx, a, staged)
-	} else {
-		e.observeQueueExit(staged.Number, "dropped")
-	}
 	expected := e.rootAnchor[rootID]
 	if !verified || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
+		e.observeQueueExit(staged.Number, "dropped")
 		e.requeue(e.batchLogger(a), "requeued after an unexpected merge", numbersOf(a.prs[1:]))
 		e.markBatchSuperseded(a, "merge did not match the tested prefix")
 		e.cleanupBatch(ctx, a)
 		return false, nil
 	}
+	e.recordLanded(ctx, a, staged)
 	e.rootAnchor[rootID] = current.MergeCommitSHA
 	a.prs = a.prs[1:]
 	a.releasedPR = 0
