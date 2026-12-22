@@ -22,6 +22,11 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+// Policy holds optional queue safeguards.
+type Policy struct {
+	RejectBouncedHeads bool
+}
+
 // QueueLabels lists the label names configured for each PR state.
 type QueueLabels struct {
 	Queued, Testing, Merged []string
@@ -41,6 +46,7 @@ type Config struct {
 	GateTimeout   time.Duration // maximum wait per nonterminal gate attempt (0 disables)
 	BatchTarget   int
 	BisectFanout  int // max concurrent bisection staging runs (0 = 1)
+	Policy        Policy
 	QueueComments bool
 	QueueLabels   *QueueLabels // immutable, shared across queues
 	BotUser       string

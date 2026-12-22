@@ -7,6 +7,23 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 )
 
+func TestRejectedHeadNeedsNewCommit(t *testing.T) {
+	m := newMock(-1, 1)
+	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{RejectBouncedHeads: true}}
+	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "failure", Description: "merge queue: PR rejected"}
+	e := New(cfg, m, m)
+	drive(e, 1)
+	if len(m.staged) != 0 {
+		t.Fatal("restaged the rejected head")
+	}
+	m.prs[1].Head.Sha = "replacement"
+	delete(m.latestStatus, 1) // No rejection on the replacement commit.
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatal("did not admit the replacement head")
+	}
+}
+
 func TestRestoreUsesValidatedHead(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging"}, m, m)
