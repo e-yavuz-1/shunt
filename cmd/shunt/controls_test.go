@@ -92,6 +92,17 @@ func TestOperatorControls(t *testing.T) {
 	if err != nil || posts.Load() != 1 || len(state.Holds) != 6 {
 		t.Fatalf("duplicate cancellation or missing hold: %d %+v %v", posts.Load(), state, err)
 	}
+	w := httptest.NewRecorder()
+	h.execute(t.Context(), w, "admin", operation{Queue: q, Command: hold.Command{Action: "status", ID: "two"}})
+	var receipt hold.Event
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Result != "sent" || receipt.Run != 42 || posts.Load() != 1 {
+		t.Fatalf("missing receipt: %d %s", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	h.execute(t.Context(), w, "operator", operation{Queue: q, Command: hold.Command{Action: "status", ID: "two"}})
+	if w.Code != 404 {
+		t.Fatalf("receipt crossed actors: %d", w.Code)
+	}
 	c.ID, c.Run = "three", 100
 	send("admin", 409)
 	c.ID, c.Reason = "four", ""
