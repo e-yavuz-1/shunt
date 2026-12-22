@@ -218,9 +218,7 @@ type workflowTask struct {
 	TargetURL  string `json:"target_url"`
 }
 
-type tasksResponse struct {
-	WorkflowRuns []workflowTask `json:"workflow_runs"`
-}
+type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
 	TriggerEvent string `json:"trigger_event"`
@@ -238,9 +236,11 @@ type workflowRun struct {
 	HTMLURL     string `json:"html_url"`
 }
 
-type runsResponse struct {
-	WorkflowRuns []workflowRun `json:"workflow_runs"`
-	TotalCount   int           `json:"total_count"`
+type runsResponse = actionPage[workflowRun]
+
+type actionPage[T any] struct {
+	WorkflowRuns []T `json:"workflow_runs"`
+	TotalCount   int `json:"total_count"`
 }
 
 const taskPageLimit = 100
@@ -490,7 +490,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
-	} else if !strings.Contains(err.Error(), "http 404") {
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
@@ -526,7 +526,7 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 				return run.HTMLURL, nil
 			}
 		}
-	} else if !strings.Contains(err.Error(), "http 404") {
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
@@ -648,41 +648,57 @@ func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
 }
 
 func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([]workflowRun, error) {
-	// Forgejo filters runs by commit (head_sha). Ask for the commit's runs first: walking
-	// every run in a busy repository costs one request per 50 runs on every poll. A forge
-	// that ignores the filter returns other commits' runs; then walk them all as before.
-	if sha != "" && !c.cfg.StrictPagination {
-		var rr runsResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&limit=%d", repoPath(owner, repo), url.QueryEscape(sha), runPageLimit), nil, &rr); err != nil {
-			return nil, err
-		}
-		filtered := len(rr.WorkflowRuns) < runPageLimit
-		for _, run := range rr.WorkflowRuns {
-			if run.CommitSHA != sha {
-				filtered = false
-				break
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
+	filter := ""
+	if sha != "" {
+		filter = "?head_sha=" + url.QueryEscape(sha)
+	}
+	next := pages[runsResponse](ctx, c, path+filter, runPageLimit)
+	return listActions(c, runPageLimit, func() (runsResponse, error) {
+		page, err := next()
+		if err == nil && filter != "" && !c.cfg.StrictPagination {
+			filter = ""
+			for _, run := range page.WorkflowRuns {
+				if run.CommitSHA != sha {
+					// Restart unfiltered before collecting any pages.
+					next = pages[runsResponse](ctx, c, path, runPageLimit)
+					return next()
+				}
 			}
 		}
-		if filtered {
-			return rr.WorkflowRuns, nil
-		}
-	}
-	var out []workflowRun
-	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
-	if c.cfg.StrictPagination && sha != "" {
-		path += "?head_sha=" + url.QueryEscape(sha)
-	}
-	next := pages[runsResponse](ctx, c, path, runPageLimit)
+		return page, err
+	})
+}
+
+// A server may cap the page size below the requested limit. Never accept a
+// partial result when it reports more entries than we have seen.
+func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)) ([]T, error) {
+	var out []T
+	total := 0
 	for {
-		rr, err := next()
+		page, err := next()
 		if err != nil {
+			if len(out) > 0 && errors.Is(err, ErrNotFound) {
+				return nil, errors.New("missing action page")
+			}
 			return nil, err
 		}
-		out = append(out, rr.WorkflowRuns...)
-		if c.cfg.StrictPagination && rr.WorkflowRuns == nil {
-			return nil, errors.New("missing workflow runs")
+		if c.cfg.StrictPagination && page.WorkflowRuns == nil {
+			return nil, errors.New("missing action entries")
 		}
-		if c.lastPage(len(rr.WorkflowRuns), runPageLimit) {
+		if len(out) == 0 {
+			total = page.TotalCount
+		}
+		out = append(out, page.WorkflowRuns...)
+		size := len(page.WorkflowRuns)
+		if total != page.TotalCount || total < 0 || total > 0 && (len(out) > total || size == 0 && len(out) < total) {
+			return nil, errors.New("inconsistent action count")
+		}
+		done := c.lastPage(size, limit)
+		if total > 0 && !c.cfg.StrictPagination {
+			done = len(out) == total
+		}
+		if done {
 			return out, nil
 		}
 	}
@@ -750,21 +766,8 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 }
 
 func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
-	var out []workflowTask
 	next := pages[tasksResponse](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks", taskPageLimit)
-	for {
-		tr, err := next()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, tr.WorkflowRuns...)
-		if c.cfg.StrictPagination && tr.WorkflowRuns == nil {
-			return nil, errors.New("missing workflow tasks")
-		}
-		if c.lastPage(len(tr.WorkflowRuns), taskPageLimit) {
-			return out, nil
-		}
-	}
+	return listActions(c, taskPageLimit, next)
 }
 
 func (c *Client) SetCommitStatus(ctx context.Context, owner, repo, sha, statusContext, state, desc, targetURL string) error {
