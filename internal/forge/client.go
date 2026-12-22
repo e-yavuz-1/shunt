@@ -196,6 +196,7 @@ type CommitStatus struct {
 }
 
 type timelineComment struct {
+	Body      string    `json:"body"`
 	ID        int64     `json:"id"`
 	Type      string    `json:"type"`
 	CreatedAt time.Time `json:"created_at"`
@@ -315,7 +316,7 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // AutomergeState returns the latest scheduled-auto-merge transition recorded in
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
-	var latest timelineComment
+	var latest, push timelineComment
 	next := pages[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit)
 	for {
 		comments, err := next()
@@ -323,6 +324,9 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			return AutomergeState{}, err
 		}
 		for _, comment := range comments {
+			if c.cfg.RequireScheduleHead && comment.Type == "pull_push" && comment.ID > push.ID {
+				push = comment
+			}
 			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
 				continue
 			}
@@ -337,10 +341,18 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			break
 		}
 	}
-	return AutomergeState{
-		Scheduled: latest.Type == "pull_scheduled_merge",
-		UpdatedAt: latest.CreatedAt,
-	}, nil
+	state := AutomergeState{Scheduled: latest.Type == "pull_scheduled_merge", UpdatedAt: latest.CreatedAt}
+	if state.Scheduled && c.cfg.RequireScheduleHead {
+		// Forgejo records commits oldest first. A subsequent push requires a new schedule.
+		var body struct {
+			Commits []string `json:"commit_ids"`
+		}
+		if push.ID > 0 && push.ID < latest.ID && json.Unmarshal([]byte(push.Body), &body) == nil && len(body.Commits) > 0 {
+			state.HeadSHA = body.Commits[len(body.Commits)-1]
+		}
+		state.Scheduled = state.HeadSHA != ""
+	}
+	return state, nil
 }
 
 func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, index int) (bool, error) {

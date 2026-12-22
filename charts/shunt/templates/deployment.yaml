@@ -67,6 +67,8 @@ spec:
               value: {{ .Values.config.rejectBouncedHeads | quote }}
             - name: SHUNT_EXTERNAL_MERGER
               value: {{ .Values.config.externalMerger | quote }}
+            - name: SHUNT_REQUIRE_SCHEDULE_HEAD
+              value: {{ .Values.config.requireScheduleHead | quote }}
             - name: SHUNT_REQUIRED_WORKFLOWS
               value: {{ .Values.config.requiredWorkflows | quote }}
             - name: SHUNT_REQUIRED_JOBS

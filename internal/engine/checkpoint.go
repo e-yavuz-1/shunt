@@ -257,7 +257,7 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 					if err != nil {
 						return false, fmt.Errorf("check checkpoint PR #%d auto-merge: %w", ps.Number, err)
 					}
-					if !state.Scheduled {
+					if !state.ForHead(pr.Head.Sha) {
 						return false, nil
 					}
 				}
