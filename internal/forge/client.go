@@ -686,12 +686,26 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 // CancelStaleRuns only targets the original bot push. A manual rerun can
 // retain the original event, so inspect job attempts before cancelling.
 func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string) error {
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, nil)
+}
+
+var ErrIneligibleRun = errors.New("not an active Shunt staging run")
+
+// CancelSelectedRun records the operator decision before sending the one allowed POST.
+func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
+	if id <= 0 || record == nil || bot == "" || sha == "" || branch == "" {
+		return ErrIneligibleRun
+	}
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, record)
+}
+
+func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err != nil {
 		return err
 	}
 	for _, run := range runs {
-		if run.ID <= 0 || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
+		if run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
 			run.Event != "push" || run.TriggerEvent != "push" || (run.Status != "waiting" && run.Status != "running" && run.Status != "queued") {
 			continue
 		}
@@ -712,12 +726,20 @@ func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, 
 				original = original && job.RunID == run.ID && job.Attempt == 1
 			}
 			if original {
-				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil {
+				if record != nil {
+					if err := record(); err != nil {
+						return err
+					}
+				}
+				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
 					return err
 				}
 			}
 			break
 		}
+	}
+	if id != 0 {
+		return ErrIneligibleRun
 	}
 	return nil
 }
