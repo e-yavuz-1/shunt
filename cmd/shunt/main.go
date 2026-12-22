@@ -220,6 +220,10 @@ func main() {
 	if err != nil {
 		fatal(logger, "config error", "error", err)
 	}
+	policy.ExternalMerger, err = envBool("SHUNT_EXTERNAL_MERGER", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	queueComments, err := envBool("SHUNT_QUEUE_COMMENTS", false)
 	if err != nil {
 		fatal(logger, "config error", "error", err)
