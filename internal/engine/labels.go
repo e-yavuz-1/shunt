@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
@@ -50,6 +51,7 @@ type labelQueue struct {
 	active    map[int]context.CancelFunc
 	idle      *sync.Cond
 	transient int
+	landing   atomic.Bool
 }
 
 func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
@@ -281,7 +283,7 @@ func (q *labelQueue) apply(cfg Config, logger *slog.Logger, n int, target labelT
 	}
 	if !target.merged {
 		if len(target.names) > 0 {
-			ctx = forge.WithTransientLabel(ctx)
+			ctx = forge.WithTransientLabel(ctx, &q.landing)
 		}
 		ctx, q.active[n] = context.WithCancel(ctx)
 	}
@@ -335,7 +337,7 @@ func (q *labelQueue) hasUpdate(n int) bool {
 // A busy queue may not run admission again until the active batch finishes.
 // Check the other open PRs against the same policy without changing admission.
 func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, unscheduled map[int]string) error {
-	ctx := forge.WithTransientLabel(q.ctx)
+	ctx := forge.WithTransientLabel(q.ctx, &q.landing)
 	prs, err := c.OpenLabelPRs(ctx, cfg.Owner, cfg.Repo)
 	if err != nil {
 		return err
