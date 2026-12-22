@@ -3010,7 +3010,7 @@ func TestActiveBatchRequeuesEligibleRemainderAfterDismissedApproval(t *testing.T
 	}
 }
 
-func TestActiveBatchRestacksChangedHeadBeforeGateStatus(t *testing.T) {
+func TestActiveBatchRestacksChangedHeadOnGateError(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatus = "running"
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
@@ -3075,6 +3075,29 @@ func TestActiveBatchDiscardsDismissedApproval(t *testing.T) {
 	}
 	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:"+m.stagingBranches[0]) {
 		t.Fatalf("calls = %s, want stale branch deleted", got)
+	}
+}
+
+func TestRunningGateReadsEachHeadOnce(t *testing.T) {
+	m := newMock(-1)
+	for n := 1; n <= 88; n++ {
+		m.addPR(n)
+	}
+	m.runStatus = "running"
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	drive(e, 1)
+	reads := 0
+	m.beforeGetPR = func(int) { reads++ }
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if reads != len(m.prs) {
+		t.Fatalf("read %d heads for %d staged PRs", reads, len(m.prs))
+	}
+	m.beforeRunStatus = func(string) { m.prs[88].Head.Sha = "new" }
+	drive(e, 1)
+	if len(m.staged) != 2 {
+		t.Fatal("missed a push during the gate read")
 	}
 }
 
@@ -3163,11 +3186,10 @@ func TestTerminalFailureRestacksIfHeadChangesWhileReadingRunURL(t *testing.T) {
 func TestTerminalFailureRestacksIfHeadChangesDuringBounce(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatus = "failure"
-	gets := 0
-	m.beforeGetPR = func(int) {
-		gets++
-		if gets == 3 {
-			m.prs[1].Head.Sha = "head-1-new"
+	m.beforeRunURL = func(string) {
+		// Let the post-gate check pass, then push during the bounce read.
+		m.beforeGetPR = func(int) {
+			m.beforeGetPR = func(int) { m.prs[1].Head.Sha = "head-1-new" }
 		}
 	}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
