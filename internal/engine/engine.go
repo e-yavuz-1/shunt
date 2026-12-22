@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -200,7 +201,7 @@ type Engine struct {
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
 	bisectOrigins map[int]bool
 
-	lastOpen              int // admission size hint for batch reads
+	lastOpen              int   // admission size hint for batch reads
 	commentReady          []int // non-nil after an idle or lingering admission this tick
 	queueComments         map[int]string
 	terminalQueueComments map[int]string
@@ -1360,6 +1361,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// Later PRs can still receive their testing labels while this one lands.
 		if q := e.labels; q != nil {
 			q.mu.Lock()
+			if merged == 0 {
+				// Once landing starts, later PRs have more time left for a write.
+				slices.Reverse(q.testing)
+			}
 			q.supersede(staged.Number)
 			if target, ok := q.previous[staged.Number]; ok {
 				target.landing = true
