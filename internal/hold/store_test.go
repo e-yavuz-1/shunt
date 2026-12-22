@@ -78,7 +78,7 @@ func TestBatchAndQueue(t *testing.T) {
 	if _, err := s.Apply(q, "user", c); err == nil {
 		t.Fatal("accepted unknown batch")
 	}
-	s.Publish(q, map[string]map[int]string{"stage": {1: "head"}})
+	s.Publish(q, map[string]Batch{"stage": {Members: map[int]string{1: "head"}}})
 	if _, err := s.Apply(q, "user", c); err != nil {
 		t.Fatal(err)
 	}

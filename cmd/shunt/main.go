@@ -182,6 +182,16 @@ func newLogger(w io.Writer) (*slog.Logger, error) {
 var version = "dev"
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "hold", "unhold", "holds", "cancel", "cancel-hold":
+			if err := runControl(os.Args[1:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
 		fmt.Println("shunt", version)
 		return
@@ -288,6 +298,14 @@ func main() {
 		fatal(logger, "bad SHUNT_MAX_CONCURRENT_RECONCILES: must be a positive integer")
 	}
 
+	webhook.Controls, err = openControls(fc, botUser, policy.StaleWorkflows, webhook.Wake)
+	if err != nil {
+		fatal(logger, "hold configuration failed", "error", logging.Error(err))
+	}
+	if webhook.Controls != nil {
+		policy.Holds = webhook.Controls.store
+		defer policy.Holds.Close()
+	}
 	queueLabels := queueLabelsFromEnv()
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
@@ -481,14 +499,18 @@ func newHTTPMux(metricsCollector *metrics.Collector, webhook webhookConfig) *htt
 	mux.Handle("/metrics", metricsCollector.Handler())
 	mux.Handle("/status", metricsCollector.StatusHandler())
 	mux.Handle("/status.html", metricsCollector.StatusPageHandler())
+	if webhook.Controls != nil {
+		mux.Handle("/api/v1/holds", webhook.Controls)
+	}
 	mux.HandleFunc("/webhook", webhook.handler)
 	return mux
 }
 
 type webhookConfig struct {
-	Secret string
-	Wake   func()
-	Logger *slog.Logger
+	Controls *controls
+	Secret   string
+	Wake     func()
+	Logger   *slog.Logger
 }
 
 func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {

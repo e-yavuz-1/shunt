@@ -76,6 +76,9 @@ func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
 
 // StopLabels stops background requests when a queue is removed or loses its lease.
 func (e *Engine) StopLabels() {
+	if e.cfg.Policy.Holds != nil {
+		e.cfg.Policy.Holds.Unpublish(e.holdQueue())
+	}
 	e.staleMu.Lock()
 	for _, cancel := range e.staleRuns {
 		cancel()

@@ -25,6 +25,8 @@ type Command struct {
 	Scope  string    `json:"scope"`
 	PR     int       `json:"pr,omitempty"`
 	SHA    string    `json:"sha,omitempty"`
+	Stage  string    `json:"stage,omitempty"`
+	Run    int64     `json:"run,omitempty"`
 	Batch  string    `json:"batch,omitempty"`
 	Reason string    `json:"reason"`
 	Until  time.Time `json:"until,omitzero"`
@@ -35,6 +37,7 @@ type Command struct {
 type Event struct {
 	Queue
 	Command
+	Result  string         `json:"result,omitempty"`
 	Actor   string         `json:"actor"`
 	At      time.Time      `json:"at"`
 	Members map[int]string `json:"members,omitempty"`
@@ -65,7 +68,16 @@ var (
 	fullSHA     = regexp.MustCompile("^[0-9a-f]{40}([0-9a-f]{24})?$")
 )
 
-func (c Command) valid() bool {
+func (c Command) Valid() bool {
+	if c.Action == "cancel" || c.Action == "cancel_hold" {
+		if c.Scope != "sha" || c.Run <= 0 || c.Stage == "" || len(c.Stage) > 512 || c.Cancel ||
+			(c.Action == "cancel" && (c.OnPush || !c.Until.IsZero())) {
+			return false
+		}
+		c.Action = "hold"
+	} else if c.Run != 0 || c.Stage != "" {
+		return false
+	}
 	if c.ID == "" || len(c.ID) > 200 || strings.TrimSpace(c.Reason) == "" || len(c.Reason) > 1024 ||
 		(c.Action != "hold" && c.Action != "unhold") || len(c.Batch) > 512 {
 		return false
@@ -84,11 +96,16 @@ func (c Command) valid() bool {
 	return false
 }
 
+type Batch struct {
+	SHA     string         `json:"staging_sha"`
+	Members map[int]string `json:"members"`
+}
+
 type Store struct {
 	db        *bolt.DB
 	threshold int
 	mu        sync.RWMutex
-	batches   map[Queue]map[string]map[int]string
+	batches   map[Queue]map[string]Batch
 	// Notify runs after commit. Configure it once before serving requests.
 	Notify func(Event)
 }
@@ -101,19 +118,25 @@ func Open(path string, threshold int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, threshold: threshold, batches: make(map[Queue]map[string]map[int]string)}, nil
+	return &Store{db: db, threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
 // Publish replaces an immutable snapshot of currently addressable batches.
-func (s *Store) Publish(q Queue, batches map[string]map[int]string) {
+func (s *Store) Publish(q Queue, batches map[string]Batch) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.batches[q] = batches
 }
 
-func (s *Store) Batches(q Queue) (map[string]map[int]string, bool) {
+func (s *Store) Unpublish(q Queue) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.batches, q)
+}
+
+func (s *Store) Batches(q Queue) (map[string]Batch, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b, ok := s.batches[q]
@@ -146,10 +169,47 @@ func put(b *bolt.Bucket, key string, v any) error {
 
 func (s *Store) Apply(q Queue, actor string, c Command) (Event, error) {
 	c.Until = c.Until.UTC()
-	if !c.valid() || actor == "" || strings.HasPrefix(actor, "system:") {
+	if !c.Valid() || actor == "" || strings.HasPrefix(actor, "system:") {
 		return Event{}, ErrInvalid
 	}
 	return s.apply(Event{Queue: q, Command: c, Actor: actor, At: time.Now().UTC()}, nil)
+}
+
+func receiptKey(actor, id string) string {
+	return fmt.Sprintf("event:%d:%s:%s", len(actor), actor, id)
+}
+
+func (s *Store) Receipt(q Queue, actor string, c Command) (Event, error) {
+	var e Event
+	err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(q.key())
+		if b == nil {
+			return nil
+		}
+		if data := b.Get([]byte(receiptKey(actor, c.ID))); data != nil {
+			if err := json.Unmarshal(data, &e); err != nil {
+				return err
+			}
+			c.Until = c.Until.UTC()
+			if e.Command != c {
+				return ErrConflict
+			}
+		}
+		return nil
+	})
+	return e, err
+}
+
+// Finish records the result separately from the hold, which remains in
+// effect even if the forge response was lost.
+func (s *Store) Finish(e Event) error {
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		return put(tx.Bucket(e.Queue.key()), receiptKey(e.Actor, e.ID), e)
+	})
+	if err == nil && s.Notify != nil {
+		s.Notify(e)
+	}
+	return err
 }
 
 func (s *Store) apply(e Event, previous *Event) (Event, error) {
@@ -159,7 +219,7 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 		if err != nil {
 			return err
 		}
-		key := fmt.Sprintf("event:%d:%s:%s", len(e.Actor), e.Actor, e.ID)
+		key := receiptKey(e.Actor, e.ID)
 		if data := b.Get([]byte(key)); data != nil {
 			var old Event
 			if err := json.Unmarshal(data, &old); err != nil {
@@ -197,17 +257,21 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 				return put(b, key, e)
 			}
 		}
-		if e.Action == "hold" {
+		if e.Action == "hold" || e.Action == "cancel_hold" {
 			if !e.Until.IsZero() && !e.Until.After(e.At) {
 				return ErrInvalid
 			}
 			if e.Scope == "batch" {
 				batches, _ := s.Batches(e.Queue)
-				e.Members = batches[e.Batch]
+				e.Members = batches[e.Batch].Members
 				if len(e.Members) == 0 {
 					return ErrBatch
 				}
 			}
+		}
+		if e.Action == "cancel" {
+			changed = true
+			return put(b, key, e)
 		}
 		for i, h := range state.Holds {
 			if h.Scope != e.Scope || h.Batch != e.Batch || h.PR != e.PR || (e.Scope == "sha" && h.SHA != e.SHA) {
@@ -220,7 +284,7 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 			changed = true
 			break
 		}
-		if e.Action == "hold" {
+		if e.Action == "hold" || e.Action == "cancel_hold" {
 			state.Holds = append(state.Holds, e)
 			changed = true
 		}
