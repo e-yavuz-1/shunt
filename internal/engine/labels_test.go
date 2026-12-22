@@ -91,6 +91,24 @@ func TestShortLivedLabelsGetTimeBeforeMergeBacklog(t *testing.T) {
 	}
 }
 
+func TestLandingKeepsTestingUpdatesForLaterPRs(t *testing.T) {
+	m := &labelMock{newMock(-1, 1, 2), make(chan string, 2)}
+	cfg := Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}
+	e := New(cfg, m, m)
+	defer e.StopLabels()
+	q := e.labels
+	q.running = true // Simulate a worker still busy when the gate passes.
+	drive(e, 2)
+	if _, ok := m.nativePending[1]; !ok {
+		t.Fatal("first PR was not released")
+	}
+	q.run(cfg, e.logger, false, nil)
+	if len(m.updates) != 1 {
+		t.Fatalf("got %d updates, want only the unreleased PR", len(m.updates))
+	}
+	m.expect(t, "2 head-2 [testing]")
+}
+
 func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	var timelines atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
