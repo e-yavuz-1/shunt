@@ -198,13 +198,13 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		respond(w, 403, "forbidden")
 		return
 	}
-	if c.Action == "explain" {
+	if c.Action == "explain" || c.Action == "dry_run" {
 		report := h.store.Report(q)
 		if report == nil {
 			respond(w, 503, "queue_owner_required")
 			return
 		}
-		value, err := report(ctx)
+		value, err := report(ctx, c.Action == "dry_run")
 		if err != nil {
 			respond(w, 503, "evidence_unavailable")
 			return
@@ -314,7 +314,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 
 func runControl(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: shunt <explain|reset-budget|drain|resume|run-now|hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
+		return errors.New("usage: shunt <dry-run|explain|reset-budget|drain|resume|run-now|hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
 	}
 	op, err := decodeOperation(strings.NewReader(args[1]))
 	if err != nil {

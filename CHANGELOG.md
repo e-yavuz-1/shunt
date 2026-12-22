@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Preview the next candidate batch and known mergeability without staging.
+
 - Optionally wait for same-branch PR dependencies before staging and release.
 
 - Explain queue eligibility and next steps on demand through the CLI or API.

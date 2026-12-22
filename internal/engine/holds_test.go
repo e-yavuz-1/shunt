@@ -552,7 +552,7 @@ func TestExplainReadsOnly(t *testing.T) {
 	}
 	drive(e, 1)
 	before := s.Window(q).ID
-	report, err := s.Report(q)(t.Context())
+	report, err := s.Report(q)(t.Context(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -595,5 +595,24 @@ func TestDependencyOrderAndCycle(t *testing.T) {
 	drive(e, 8)
 	if fmt.Sprint(m.merged) != "[2 1]" || fmt.Sprint(m.staged) != "[[2] [1]]" {
 		t.Fatalf("dependency order: %v %v", m.merged, m.staged)
+	}
+}
+
+func TestDryRunLeavesQueueUntouched(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.MaxBatch = 2
+	m.prs[1].Mergeable = new(bool)
+	e.publishBatches()
+	for range 2 {
+		report, err := s.Report(q)(t.Context(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := report.(preview)
+		if fmt.Sprint(out.Batch) != "[1 2]" || out.Rows[0].Mergeable == nil || out.Rows[1].Mergeable != nil ||
+			out.Combined != "unknown" || len(m.staged)+len(m.statuses)+len(e.pending)+len(e.active) != 0 {
+			t.Fatalf("preview: %+v", out)
+		}
 	}
 }

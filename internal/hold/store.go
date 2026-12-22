@@ -218,7 +218,7 @@ func (s *Store) SetWindow(q Queue, members map[int]string) {
 }
 
 // Report reads live evidence against an immutable engine snapshot.
-type Report func(context.Context) (any, error)
+type Report func(context.Context, bool) (any, error)
 
 func (s *Store) Report(q Queue) Report {
 	s.mu.RLock()

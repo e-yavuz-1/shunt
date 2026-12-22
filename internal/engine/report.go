@@ -7,7 +7,18 @@ import (
 	"sort"
 )
 
+type preview struct {
+	Rows      []explanation `json:"pull_requests"`
+	Batch     []int         `json:"candidate_batch"`
+	Checks    []string      `json:"required_contexts"`
+	Approvals int64         `json:"required_approvals"`
+	Gate      string        `json:"staging_policy"`
+	Combined  string        `json:"combined_mergeability"`
+}
+
 type explanation struct {
+	Mergeable *bool `json:"forge_mergeable"`
+
 	PR       int    `json:"pr"`
 	SHA      string `json:"sha"`
 	Eligible bool   `json:"eligible"`
@@ -28,17 +39,19 @@ func (e *Engine) publishReport() {
 			active[p.Number] = p.Head.Sha
 		}
 	}
-	for _, batch := range e.pending {
+	first := make(map[int]bool)
+	for i, batch := range e.pending {
 		for _, n := range batch {
 			order[n] = len(order) + 1
+			first[n] = i == 0
 		}
 	}
-	e.cfg.Policy.Holds.SetReport(e.holdQueue(), func(ctx context.Context) (any, error) {
-		return view.explain(ctx, order, active)
+	e.cfg.Policy.Holds.SetReport(e.holdQueue(), func(ctx context.Context, dry bool) (any, error) {
+		return view.explain(ctx, order, active, first, dry)
 	})
 }
 
-func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string) ([]explanation, error) {
+func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string, first map[int]bool, dry bool) (any, error) {
 	q := e.holdQueue()
 	state, err := e.cfg.Policy.Holds.WithContext(ctx).ReadOwned(q)
 	if err != nil {
@@ -67,7 +80,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			continue
 		}
 		n, sha := p.Number, p.Head.Sha
-		row := explanation{PR: n, SHA: sha, Code: "unknown", Next: "Retry after refreshing forge evidence"}
+		row := explanation{Mergeable: p.Mergeable, PR: n, SHA: sha, Code: "unknown", Next: "Retry after refreshing forge evidence"}
 		switch {
 		case sha == "":
 		case state.Match(n, sha).Held:
@@ -113,5 +126,19 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 		}
 		rows = append(rows, row)
 	}
-	return rows, ctx.Err()
+	if !dry {
+		return rows, ctx.Err()
+	}
+	out := preview{Rows: rows, Batch: []int{}, Checks: gate.requiredContexts(), Approvals: protection.RequiredApprovals,
+		Gate: e.gatePolicy(), Combined: "unknown"}
+	for _, row := range rows {
+		if row.Code == "unknown" {
+			out.Batch = nil
+			break
+		}
+		if row.Code == "ready" || row.Code == "linger" || row.Code == "pending" && first[row.PR] {
+			out.Batch = append(out.Batch, row.PR)
+		}
+	}
+	return out, ctx.Err()
 }
