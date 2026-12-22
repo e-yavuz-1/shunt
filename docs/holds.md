@@ -59,8 +59,10 @@ individual head after that many distinct failed singleton attempts.
 Default zero disables quarantine. Failures can accumulate across
 reschedules. Group failures and cancellations do not count.
 
-By default in-flight checks may finish. Held work is excluded from
-retries and new groups. Set `cancel` to true on a hold to request
+By default in-flight checks may finish. Head changes, missing checks and
+`SHUNT_GATE_TIMEOUT` still retire stale attempts. A zero timeout leaves
+running checks unbounded. Only eligible members are retested. Held work
+is excluded from retries and new groups. Set `cancel` to true on a hold to request
 best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the

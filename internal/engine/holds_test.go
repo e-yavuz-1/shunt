@@ -177,3 +177,70 @@ func TestUnavailableHoldHead(t *testing.T) {
 		t.Fatalf("hold did not recover on push: %v", err)
 	}
 }
+
+func TestHeldGateDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		timeout      time.Duration
+	}{
+		{"running", "running", time.Minute},
+		{"unreadable", "", time.Minute},
+		{"missing", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e, s, q := holdEngine(t, 0, m)
+			e.cfg.GateTimeout = tc.timeout
+			now := time.Now()
+			e.now = func() time.Time { return now }
+			drive(e, 1)
+			c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}
+			if _, err := s.Apply(q, "operator", c); err != nil {
+				t.Fatal(err)
+			}
+			m.runStatus, m.runStatusSet = tc.status, true
+			if tc.name == "unreadable" {
+				m.runStatusErr = fmt.Errorf("gate unavailable")
+			}
+			deadline := tc.timeout
+			if deadline == 0 {
+				deadline = missingGateGrace(0)
+			}
+			now = now.Add(deadline - time.Second)
+			drive(e, 1)
+			if len(e.active) != 1 || len(m.staged) != 1 {
+				t.Fatal("retired the held attempt too early")
+			}
+			now = now.Add(time.Second)
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatalf("held timeout: %v", err)
+			}
+			if len(e.active) != 1 || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
+				t.Fatalf("held timeout: staged=%v", m.staged)
+			}
+			m.runStatusErr, m.runStatus = nil, "success"
+			drive(e, 4)
+			if fmt.Sprint(m.staged) != "[[1 2] [2]]" || fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || len(e.trees) != 0 {
+				t.Fatalf("held timeout: staged=%v merged=%v bounced=%v", m.staged, m.merged, m.bounced)
+			}
+		})
+	}
+}
+
+func TestNewHeadSupersedesHeldAttempt(t *testing.T) {
+	m := newMock(-1, 1)
+	m.prs[1].Head.Sha = strings.Repeat("a", 40)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	c := hold.Command{ID: "pause", Action: "hold", Scope: "sha", PR: 1, SHA: m.prs[1].Head.Sha, Reason: "review"}
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	m.runStatus = "running"
+	drive(e, 1)
+	m.prs[1].Head.Sha = strings.Repeat("b", 40)
+	drive(e, 2)
+	if len(m.staged) != 2 || len(e.active) != 1 || e.active[0].prs[0].Head.Sha != m.prs[1].Head.Sha {
+		t.Fatalf("new head did not recover: staged=%v", m.staged)
+	}
+}
