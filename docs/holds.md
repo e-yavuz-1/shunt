@@ -155,9 +155,10 @@ immediate retry. Deduplicate by queue, actor, ID and result.
 
 Authorized operators can request `history=true` on status or pass
 `"history":true` to `shunt holds`. Pass the returned `next` as `after` until
-it is absent. This lists the latest retained receipt per command in key
-order, including reasons across actors. Restart at the first page to pick
-up concurrent changes. This is not a chronological event stream.
+it is absent. This lists the latest retained receipt per command in chronological
+order, oldest first. Ties use the receipt key. Restart at the first page
+to pick up concurrent changes. Older cursors finish in key order. Each
+history request scans retained receipts. Set retention to bound this cost.
 
 ## Helm
 
