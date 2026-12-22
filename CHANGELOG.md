@@ -43,6 +43,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Stop listing issue comments and repository labels if the forge returns
+  the same full page twice in a row.
 - Check PR heads once after both gate lookups. Defer failed label
   updates on tracked PRs to the next reconcile. Reuse the catalog for
   up to 30 seconds when a configured label is missing.

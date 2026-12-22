@@ -633,14 +633,6 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	return out, nil
 }
 
-func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bool, error) {
-	state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
-	if err != nil {
-		return false, err
-	}
-	return state.Scheduled, nil
-}
-
 func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	var prs []forge.PullRequest
 	var err error
@@ -1052,11 +1044,11 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
-		eligible, err := e.queueEligibility(ctx, current)
+		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, current.Number)
 		if err != nil {
 			return false, err
 		}
-		if !eligible {
+		if !state.Scheduled {
 			e.discardIneligibleActive(ctx, a, staged.Number, "auto-merge cancelled")
 			return true, nil
 		}
@@ -1099,6 +1091,22 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 		}
 	}
 	return false, nil
+}
+
+func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, current forge.PullRequest, reason string) {
+	staged := a.prs[0]
+	logger := e.batchLogger(a)
+	if e.strikeMergeFailure(staged) {
+		logger.Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
+		e.requeue(logger, "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
+		e.cleanupBatch(ctx, a)
+		e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
+		return
+	}
+	e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
+	e.requeue(logger, "requeued after auto-merge was cancelled", numbersOf(a.prs))
+	e.markBatchSuperseded(a, reason)
+	e.cleanupBatch(ctx, a)
 }
 
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
@@ -1170,22 +1178,12 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			return true, merged, nil
 		}
 
-		queued, err := e.queueEligibility(ctx, current)
+		schedule, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, current.Number)
 		if err != nil {
 			return false, merged, err
 		}
-		if !queued {
-			if e.strikeMergeFailure(staged) {
-				e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-				e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
-				e.cleanupBatch(ctx, a)
-				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
-				return true, merged, nil
-			}
-			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeue(e.batchLogger(a), "requeued after auto-merge was cancelled", numbersOf(a.prs))
-			e.markBatchSuperseded(a, "auto-merge was cancelled before landing")
-			e.cleanupBatch(ctx, a)
+		if !schedule.Scheduled {
+			e.handleMergeCancellation(ctx, a, current, "auto-merge was cancelled before landing")
 			return true, merged, nil
 		}
 
@@ -1207,38 +1205,32 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if err != nil {
 			return false, merged, err
 		}
-		if ok && status.Status == "success" && status.Description == landingSuccessDescription {
-			if !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
-				return false, merged, nil
+		released := ok && status.Status == "success" && status.Description == landingSuccessDescription
+		if released && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
+			return false, merged, nil
+		}
+
+		// Recheck the head and schedule before either release or recovery.
+		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if current.Merged || current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
+			continue
+		}
+		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if !state.Scheduled {
+			reason := "auto-merge was cancelled before release"
+			if released {
+				reason = "auto-merge was cancelled during recovery"
 			}
-			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-			if err != nil {
-				return false, merged, err
-			}
-			if current.Merged {
-				continue
-			}
-			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
-				continue
-			}
-			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-			if err != nil {
-				return false, merged, err
-			}
-			if !state.Scheduled {
-				if e.strikeMergeFailure(staged) {
-					e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-					e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
-					e.cleanupBatch(ctx, a)
-					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
-					return true, merged, nil
-				}
-				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-				e.requeue(e.batchLogger(a), "requeued after auto-merge was cancelled", numbersOf(a.prs))
-				e.markBatchSuperseded(a, "auto-merge was cancelled during recovery")
-				e.cleanupBatch(ctx, a)
-				return true, merged, nil
-			}
+			e.handleMergeCancellation(ctx, a, current, reason)
+			return true, merged, nil
+		}
+		if released {
 			recovery := e.batchLogger(a).With("pr", staged.Number, "head_sha", staged.Head.Sha)
 			recovery.Warn("native auto-merge timed out", "event", "merge_timeout", "timeout_ms", nativeMergeTimeout.Milliseconds())
 			failed := func(operation string, err error) {
@@ -1332,34 +1324,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				false,
 			)
 			recovery.Info("queue entry restored for a fresh test", "event", "merge_restored")
-			return true, merged, nil
-		}
-		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if current.Merged {
-			continue
-		}
-		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
-			continue
-		}
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if !state.Scheduled {
-			if e.strikeMergeFailure(staged) {
-				e.batchLogger(a).Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
-				e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
-				e.cleanupBatch(ctx, a)
-				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
-				return true, merged, nil
-			}
-			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeue(e.batchLogger(a), "requeued after auto-merge was cancelled", numbersOf(a.prs))
-			e.markBatchSuperseded(a, "auto-merge was cancelled before release")
-			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
 		// Recheck the base before each release, even within a single tick.
