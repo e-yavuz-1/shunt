@@ -176,6 +176,15 @@ func (h *controls) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.execute(r.Context(), w, actor, op)
 }
 
+func showResults(events ...hold.Event) []hold.Event {
+	for i, e := range events {
+		if e.Run != 0 && e.Result == "" {
+			events[i].Result = "unconfirmed"
+		}
+	}
+	return events
+}
+
 func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor string, op operation) {
 	q, c := op.Queue, op.Command
 	batches, ok := h.store.Batches(q)
@@ -189,6 +198,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 			respond(w, 503, "state_unavailable")
 			return
 		}
+		showResults(page.Events...)
 		respond(w, 200, page)
 		return
 	}
@@ -200,10 +210,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		case event.ID == "":
 			respond(w, 404, "unknown_command")
 		default:
-			if event.Run != 0 && event.Result == "" {
-				event.Result = "unconfirmed"
-			}
-			respond(w, 200, event)
+			respond(w, 200, showResults(event)[0])
 		}
 		return
 	}
@@ -213,7 +220,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 			respond(w, 503, "state_unavailable")
 			return
 		}
-		respond(w, 200, map[string]any{"holds": state.Holds, "batches": batches})
+		respond(w, 200, map[string]any{"holds": showResults(state.Holds...), "batches": batches})
 		return
 	}
 	if !c.Valid() || c.Cancel && h.workflows == "" {
