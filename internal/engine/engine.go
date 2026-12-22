@@ -520,11 +520,11 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		e.labels.scan.unscheduled = make(map[int]string)
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
-	admission := forge.WithAdmission(ctx)
-	for i, p := range prs {
-		if i == 50 {
-			admission = ctx
-		}
+	admission := ctx
+	if e.labels != nil {
+		admission = forge.WithAdmission(ctx)
+	}
+	for _, p := range prs {
 		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue
 		}
@@ -1370,7 +1370,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		gate = e.admissionGate(protection, e.logger.With("phase", "release"))
 	}
 	if q := e.labels; q != nil {
-		q.landing.Store(true)
 		defer q.landing.Store(false)
 	}
 	for len(a.prs) > 0 {
@@ -1381,6 +1380,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// Later PRs can still receive their testing labels while this one lands.
 		if q := e.labels; q != nil {
 			q.mu.Lock()
+			q.landing.Store(merged > 0)
 			q.supersede(staged.Number)
 			if target, ok := q.previous[staged.Number]; ok {
 				target.landing = true
