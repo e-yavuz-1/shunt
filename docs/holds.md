@@ -37,8 +37,9 @@ Send the same JSON with an `action` field to `POST /api/v1/holds` using
 returns the same JSON as status. The queue must have completed a poll.
 Use a fresh ID per decision. Reusing an ID with different input for the
 same user and queue returns HTTP 409. Errors have a stable `error` field.
-Changes take effect at polling boundaries. Already released native merges
-cannot be recalled.
+Shunt checks holds again just before releasing a native merge. A new hold
+covering a release in flight returns HTTP 409. Already released native merges
+cannot be recalled. Other changes take effect at polling boundaries.
 
 | Scope | Required target |
 | --- | --- |

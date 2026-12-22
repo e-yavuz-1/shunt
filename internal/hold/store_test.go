@@ -95,3 +95,28 @@ func TestBatchAndQueue(t *testing.T) {
 		t.Fatal("queue hold missed another PR")
 	}
 }
+
+func TestHoldDuringRelease(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	finish, err := s.BeginRelease(q, 1, "head")
+	if err != nil || finish == nil {
+		t.Fatalf("begin release: %v", err)
+	}
+	c := Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "review"}
+	if _, err := s.Apply(q, "user", c); err != ErrConflict {
+		t.Fatalf("overlapping hold: %v", err)
+	}
+	other := Command{ID: "other", Action: "hold", Scope: "pr", PR: 2, Reason: "review"}
+	if _, err := s.Apply(q, "user", other); err != nil {
+		t.Fatal(err)
+	}
+	finish()
+	if _, err := s.Apply(q, "user", c); err != nil {
+		t.Fatal(err)
+	}
+}
