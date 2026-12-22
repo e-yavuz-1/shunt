@@ -192,6 +192,7 @@ type Engine struct {
 	queueComments         map[int]string
 	terminalQueueComments map[int]string
 	requeueStates         map[int]string
+	pendingRejections     map[string]string
 	// mergeStrikes counts consecutive native-merge failures per PR head SHA
 	// so a never-mergeable PR is bounced instead of re-queued indefinitely.
 	mergeStrikes     map[int]mergeStrike
@@ -323,6 +324,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	// terminal transition forever.
 	e.applyPendingAcks()
 	e.ageOutbox()
+	e.retryRejections(ctx)
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
@@ -428,10 +430,34 @@ func (e *Engine) resetVolatileQueueState() {
 	e.queueComments = map[int]string{}
 	e.terminalQueueComments = map[int]string{}
 	e.requeueStates = map[int]string{}
+	e.pendingRejections = nil
 	e.mergeStrikes = map[int]mergeStrike{}
 	e.outbox = nil
 	e.checkpointLoaded = false
 	e.checkpointExists = false
+}
+
+// Retry only failed writes. A lost response may have hidden a successful write.
+func (e *Engine) retryRejections(ctx context.Context) {
+	for sha, state := range e.pendingRejections {
+		status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx)
+		if err != nil {
+			continue
+		}
+		if ok && isRejection(status) {
+			delete(e.pendingRejections, sha)
+			continue
+		}
+		if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx, state, rejectedHead, ""); err == nil {
+			delete(e.pendingRejections, sha)
+		} else if !errors.Is(err, forge.ErrUnavailable) {
+			e.logger.Warn("retry rejection failed", "event", "status_update_failed", "head_sha", sha, "error", logging.Error(err))
+		}
+	}
+}
+
+func isRejection(status forge.CommitStatus) bool {
+	return (status.Status == "error" || status.Status == "failure") && status.Description == rejectedHead
 }
 
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
@@ -448,7 +474,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
+	gate := e.admissionGate(protection, logger)
 	var ready []forge.PullRequest
 	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
 		e.labels.unscheduled = make(map[int]string)
@@ -491,10 +517,15 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 // cannot merge on its current head. The rule only blocks when it actually
 // requires something; a repo with no protection rule admits freely.
 type admissionGate struct {
+	pending    map[string]string
 	policy     Policy
 	protection forge.BranchProtection
 	statusCtx  string // shunt's own status context, never required before shunt runs
 	logger     *slog.Logger
+}
+
+func (e *Engine) admissionGate(protection forge.BranchProtection, logger *slog.Logger) admissionGate {
+	return admissionGate{pending: e.pendingRejections, policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
 }
 
 // requiredContexts lists the branch-protection status contexts other than
@@ -528,12 +559,15 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		logger.Info("PR blocked by branch protection", "event", "pr_blocked", "pr", num, "head_sha", headSHA, "reason", reason)
 		return true, reason, nil
 	}
+	if g.pending[headSHA] != "" {
+		return blocked(rejectedHead, "", "")
+	}
 	if g.policy.RejectBouncedHeads || g.policy.ExternalMerger {
 		status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, headSHA, g.statusCtx)
 		if err != nil {
 			return false, "", err
 		}
-		if ok && (status.Status == "error" || status.Status == "failure") && status.Description == rejectedHead {
+		if ok && isRejection(status) {
 			return blocked(rejectedHead, "", "")
 		}
 	}
@@ -618,7 +652,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "requeue")}
+	gate := e.admissionGate(protection, e.logger.With("phase", "requeue"))
 	var out []forge.PullRequest
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
@@ -1056,7 +1090,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 	if err != nil {
 		return false, err
 	}
-	gate := admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "staging")}
+	gate := e.admissionGate(protection, e.logger.With("phase", "staging"))
 	for _, staged := range a.prs {
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1163,7 +1197,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		if err != nil {
 			return false, merged, err
 		}
-		gate = admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "release")}
+		gate = e.admissionGate(protection, e.logger.With("phase", "release"))
 	}
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
@@ -2702,7 +2736,14 @@ func (e *Engine) queueCommentTerminalBody(title, detail, debugURL string) string
 
 func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title, detail, debugURL string, durableComment, terminal bool) {
 	if statusState != "" && sha != "" {
-		if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx, statusState, statusDescription(title), debugURL); err != nil {
+		description := statusDescription(title)
+		if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx, statusState, description, debugURL); err != nil {
+			if description == rejectedHead && (e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads) {
+				if e.pendingRejections == nil {
+					e.pendingRejections = make(map[string]string)
+				}
+				e.pendingRejections[sha] = statusState
+			}
 			if !errors.Is(err, forge.ErrUnavailable) {
 				e.logger.Warn("set source PR status failed", "event", "status_update_failed", "pr", num, "error", logging.Error(err))
 			}

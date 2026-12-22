@@ -167,6 +167,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		Trees:            trees,
 		TransitionOutbox: outbox,
 	}
+	snapshot.PendingRejections = maps.Clone(e.pendingRejections)
 	if e.labels != nil {
 		e.labels.mu.Lock()
 		snapshot.PendingMergeLabels = maps.Clone(e.labels.landed)
@@ -309,6 +310,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		if err != nil {
 			return err
 		}
+	}
+	if e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads {
+		e.pendingRejections = maps.Clone(snapshot.PendingRejections)
 	}
 	if e.labels != nil {
 		e.labels.mu.Lock()
