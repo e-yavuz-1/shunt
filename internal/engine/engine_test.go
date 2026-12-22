@@ -2754,6 +2754,15 @@ func TestCancellationRequeuesEntireBatch(t *testing.T) {
 			if err != nil || !done || merged != 0 || fmt.Sprint(e.pending) != "[[1 2]]" || fmt.Sprint(m.statuses) != "[head-1:error]" {
 				t.Fatalf("done=%t merged=%d pending=%v statuses=%v err=%v", done, merged, e.pending, m.statuses, err)
 			}
+			var reason string
+			for _, tr := range e.Transitions() {
+				if tr.Kind == "node_superseded" {
+					reason = tr.Reason
+				}
+			}
+			if !strings.HasSuffix(reason, " "+phase) {
+				t.Fatalf("wrong cancellation phase: %q", reason)
+			}
 		})
 	}
 }
