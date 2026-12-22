@@ -114,19 +114,24 @@ func sendHoldEvent(ctx context.Context, client *http.Client, target, secret stri
 	if err != nil {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
-	if err != nil {
-		return false
-	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(data)
-	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-	req.Header.Set("X-Shunt-Event", event.Action)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
+	for range 2 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
+		if err != nil || ctx.Err() != nil {
+			return false
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Shunt-Event", event.Action)
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode < 500 || resp.Header.Get("Retry-After") != "" {
+			return resp.StatusCode/100 == 2
+		}
 	}
-	defer resp.Body.Close()
-	return resp.StatusCode/100 == 2
+	return false
 }

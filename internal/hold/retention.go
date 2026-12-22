@@ -83,3 +83,25 @@ func (s *Store) prune(q Queue, cutoff time.Time) error {
 		return b.Put(cursor, []byte(last))
 	})
 }
+
+type Page struct {
+	Events []Event `json:"events"`
+	Next   string  `json:"next,omitempty"`
+}
+
+func (s *Store) History(q Queue, after string) (Page, error) {
+	page := Page{Events: []Event{}}
+	err := s.access(q, false, func(b bucket) error {
+		events, err := receipts(b, after)
+		if err != nil {
+			return err
+		}
+		page.Events = append(page.Events, events...)
+		if len(events) == pageSize {
+			last := events[len(events)-1]
+			page.Next = receiptKey(last.Actor, last.ID)
+		}
+		return nil
+	})
+	return page, err
+}

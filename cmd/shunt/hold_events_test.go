@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,8 +66,13 @@ func TestSignedHoldComments(t *testing.T) {
 }
 
 func TestSignedHoldEvents(t *testing.T) {
+	var attempts atomic.Int32
 	received := make(chan bool, 1)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		var event hold.Event
 		received <- json.Unmarshal(b, &event) == nil && event.ID == "one" &&
