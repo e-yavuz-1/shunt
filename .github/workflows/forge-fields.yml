@@ -145,6 +145,10 @@ jobs:
           call("POST", "/branch_protections", {"rule_name":"main","branch_name":"main","enable_status_check":True,"status_check_contexts":["queue"]})
           time.sleep(2)
           call("POST", "/pulls/1/merge", {"Do":"merge","head_commit_id":head,"merge_when_checks_succeed":True})
+          call("POST", "/contents/second", {"content":"Yg==", "branch":"change"})
+          time.sleep(2)
+          print("Fields latest",call("GET", "/pulls/1")["head"]["sha"])
           for item in call("GET","/issues/1/timeline"):
+              print("Fields push",item["type"],item["id"],str(item["body"])[:400])
               print("Fields event",item["type"], [key for key in item if item[key] == head], [key for key in item if item[key]])
           PY
