@@ -86,9 +86,14 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	if err != nil {
 		return nil, err
 	}
+	limit, limitErr := strconv.Atoi(env("SHUNT_MAX_ACTIVE_TESTS", "0"))
+	retries, retryErr := strconv.Atoi(env("SHUNT_RETRY_BUDGET", "0"))
+	if limitErr != nil || retryErr != nil || limit < 0 || retries < 0 || retries > 0 && limit == 0 {
+		return nil, errors.New("invalid staging capacity or retry budget")
+	}
 	if path == "" && !shared {
 		durable, err := envBool("SHUNT_HOLD_EVENTS_DURABLE", false)
-		if err != nil || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+		if err != nil || limit > 0 || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
 			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
 		}
 		return nil, nil
@@ -106,6 +111,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 		h.store, err = hold.Open(path, n)
 	}
 	if err == nil {
+		h.store.MaxTests, h.store.RetryBudget = limit, retries
 		h.store.Allowed = h.allowed
 		h.store.ResetOnSuccess = reset
 		h.store.Retention = retention

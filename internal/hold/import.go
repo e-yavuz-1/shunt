@@ -40,6 +40,14 @@ func (s *Store) Import(ctx context.Context, path string) error {
 	}
 	err = src.View(func(source *bolt.Tx) error {
 		return source.ForEach(func(key []byte, b *bolt.Bucket) error {
+			if string(key) == "staging-capacity" {
+				var c capacity
+				if json.Unmarshal(b.Get([]byte("slots")), &c) != nil || len(c.Active) > 0 {
+					return errors.New("drain active tests before importing capacity")
+				}
+				_, err := tx.ExecContext(ctx, "INSERT INTO shunt_holds (queue, name, value) VALUES ($1, $2, $3)", key, []byte("slots"), b.Get([]byte("slots")))
+				return err
+			}
 			var q Queue
 			if json.Unmarshal(key, &q) != nil || q.Owner == "" || q.Repo == "" || q.Base == "" {
 				return ErrInvalid

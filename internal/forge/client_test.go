@@ -1396,3 +1396,14 @@ func TestScheduleActorAndHead(t *testing.T) {
 		}
 	}
 }
+
+func TestMeasuredRuntimeExcludesQueueDelay(t *testing.T) {
+	var d time.Duration
+	measureRuns(WithRunTime(t.Context(), &d), map[string]workflowRun{
+		"done":    {Started: json.RawMessage(`"2025-01-01T00:01:00Z"`), Stopped: json.RawMessage(`"2025-01-01T00:01:07Z"`)},
+		"missing": {},
+	})
+	if d != 7*time.Second {
+		t.Fatal(d)
+	}
+}

@@ -499,6 +499,27 @@ Disabled by default. Finish dependent work before rollback. No migration.
 With operator storage enabled, [cancellation receipts](docs/holds.md#confirmation)
 survive restarts and prevent replacement staging until termination is confirmed.
 
+## Shared test capacity
+
+Set `SHUNT_MAX_ACTIVE_TESTS` (Helm `config.maxActiveTests`) to a positive
+number to cap staging attempts across queues using the same operator store.
+Use durable checkpoints. Each branch counts once, even with multiple jobs.
+An optional `SHUNT_RETRY_BUDGET` (`config.retryBudget`) limits additional
+reservations per identical ordered set of heads per hour. Both default to
+zero (off). Reservations include failed pushes. Queues waiting for slots
+take turns in request order. Unused waiting tickets expire after two minutes.
+
+Drain all queues before changing limits, removing queues, importing state or
+rolling back. Use identical settings on all replicas. Capacity is stored in
+the operator database. A removed queue with active reservations may need
+its owner restarted to reconcile them. This controls Shunt staging requests,
+not external jobs or processes still running after a lost forge response.
+
+`shunt_cost_seconds` reports queue wait before staging, summed workflow runtime
+when start and stop timestamps are available, elapsed time to observe a
+cancellation outcome and elapsed time of retired attempts. Retired time
+estimates wasted time and includes runner wait. It is not billed CPU time.
+
 ## Dry run
 
 Use `shunt dry-run '{"owner":"org","repo":"app","base":"main"}'` or the

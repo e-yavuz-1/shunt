@@ -60,6 +60,12 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 			if saveErr := s.Finish(pending); saveErr != nil {
 				return saveErr
 			}
+			if result == "cancelled" || result == "completed" {
+				e.capacityDirty = true
+				if e.cfg.Metrics != nil {
+					e.cfg.Metrics.ObserveCost(e.metricLabels(), "cancellation", e.now().Sub(pending.At))
+				}
+			}
 			if err != nil {
 				e.logger.Warn("cancellation reconciliation failed", "event", "cancel_check_failed", "error", logging.Error(err))
 			}

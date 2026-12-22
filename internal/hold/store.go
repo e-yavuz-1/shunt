@@ -164,6 +164,8 @@ type backend struct {
 	Replay   func(Queue)
 	Dispatch func(context.Context, Queue, func()) error
 
+	MaxTests       int
+	RetryBudget    int
 	InfraThreshold int
 	Cooldown       time.Duration
 	ResetOnSuccess bool

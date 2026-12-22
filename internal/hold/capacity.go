@@ -1,0 +1,120 @@
+package hold
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+type capacityEntry struct {
+	Queue
+	Branch string
+	At     time.Time
+}
+
+type capacity struct {
+	Limit   int
+	Retries map[string][]time.Time
+	Active  []capacityEntry
+	Waiting []capacityEntry
+}
+
+// Share a short transaction across all queues using the same operator store.
+// The caller's queue lease is locked by access before touching the global row.
+func (s *Store) Capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time) (bool, error) {
+	if s.MaxTests == 0 {
+		return true, nil
+	}
+	granted := false
+	err := s.access(q, true, func(local bucket) error {
+		state, err := readState(local)
+		if err != nil {
+			return err
+		}
+		for _, p := range state.Pending {
+			if p.Run != 0 {
+				live[p.Stage] = true
+			}
+		}
+		var global bucket
+		key := []byte("staging-capacity")
+		switch b := local.(type) {
+		case *bolt.Bucket:
+			row, err := b.Tx().CreateBucketIfNotExists(key)
+			if err != nil {
+				return err
+			}
+			global = row
+		case *pgBucket:
+			if _, err := b.tx.ExecContext(b.ctx, "SELECT pg_advisory_xact_lock(hashtext('shunt.staging.capacity'))"); err != nil {
+				return err
+			}
+			b.key = key
+			global = b
+		default:
+			return ErrInvalid
+		}
+		var c capacity
+		raw := global.Get([]byte("slots"))
+		if raw != nil {
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return err
+			}
+		}
+		if c.Limit != 0 && c.Limit != s.MaxTests && len(c.Active) > 0 {
+			return errors.New("inconsistent SHUNT_MAX_ACTIVE_TESTS")
+		}
+		c.Limit = s.MaxTests
+		c.Active = slices.DeleteFunc(c.Active, func(slot capacityEntry) bool {
+			return slot.Queue == q && !live[slot.Branch]
+		})
+		for name := range live {
+			if !slices.ContainsFunc(c.Active, func(slot capacityEntry) bool { return slot.Queue == q && slot.Branch == name }) {
+				c.Active = append(c.Active, capacityEntry{q, name, now})
+			}
+		}
+		c.Waiting = slices.DeleteFunc(c.Waiting, func(slot capacityEntry) bool {
+			return now.Sub(slot.At) > 2*time.Minute
+		})
+		if branch != "" && s.RetryBudget > 0 {
+			if c.Retries == nil {
+				c.Retries = make(map[string][]time.Time)
+			}
+			for key, times := range c.Retries {
+				times = slices.DeleteFunc(times, func(t time.Time) bool { return now.Sub(t) >= time.Hour })
+				if len(times) == 0 {
+					delete(c.Retries, key)
+				} else {
+					c.Retries[key] = times
+				}
+			}
+			if len(c.Retries[fingerprint]) > s.RetryBudget {
+				c.Waiting = slices.DeleteFunc(c.Waiting, func(slot capacityEntry) bool { return slot.Queue == q })
+				branch = ""
+			}
+		}
+		if branch != "" {
+			if !slices.ContainsFunc(c.Waiting, func(slot capacityEntry) bool { return slot.Queue == q }) {
+				c.Waiting = append(c.Waiting, capacityEntry{q, "", now})
+			}
+			if len(c.Active) < c.Limit && c.Waiting[0].Queue == q {
+				c.Waiting = c.Waiting[1:]
+				c.Active = append(c.Active, capacityEntry{q, branch, now})
+				if s.RetryBudget > 0 {
+					c.Retries[fingerprint] = append(c.Retries[fingerprint], now)
+				}
+				granted = true
+			}
+		}
+		data, err := json.Marshal(c)
+		if err != nil || bytes.Equal(data, raw) {
+			return err
+		}
+		return global.Put([]byte("slots"), data)
+	})
+	return granted, err
+}

@@ -228,6 +228,9 @@ type workflowTask struct {
 type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
+	Started json.RawMessage `json:"started_at,omitempty"`
+	Stopped json.RawMessage `json:"stopped_at,omitempty"`
+
 	Attempt      int    `json:"run_attempt,omitempty"`
 	TriggerEvent string `json:"trigger_event"`
 	TriggerUser  struct {
@@ -520,7 +523,9 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
-		return aggregateMatchingRuns(runs, sha, branch), nil
+		latest := latestRuns(runs, sha, branch)
+		measureRuns(ctx, latest)
+		return aggregateStatus(latest), nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
@@ -1112,4 +1117,25 @@ func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sh
 		}
 	}
 	return "unknown", nil
+}
+
+type timingKey struct{}
+
+// WithRunTime reports only observed workflow execution, excluding runner wait.
+func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
+	return context.WithValue(ctx, timingKey{}, d)
+}
+
+func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	d, _ := ctx.Value(timingKey{}).(*time.Duration)
+	if d == nil {
+		return
+	}
+	for _, run := range runs {
+		var start, stop time.Time
+		if json.Unmarshal(run.Started, &start) == nil && json.Unmarshal(run.Stopped, &stop) == nil &&
+			!start.IsZero() && stop.After(start) {
+			*d += stop.Sub(start)
+		}
+	}
 }

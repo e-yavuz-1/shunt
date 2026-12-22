@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Share staging slots, bound retries and report queue resource timings.
+
 - Preview the next candidate batch and known mergeability without staging.
 
 - Optionally wait for same-branch PR dependencies before staging and release.
