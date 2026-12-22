@@ -478,3 +478,63 @@ func TestListOpenPRsReadsEveryPage(t *testing.T) {
 		t.Fatalf("pages requested = %v, want [1 2]", pages)
 	}
 }
+
+func TestProbeCannotClearNewerOutage(t *testing.T) {
+	resetProcessLimiter(t)
+	started, finish := make(chan struct{}), make(chan struct{})
+	failed := make(chan error, 1)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/healthz" {
+			close(finish)
+			if err := <-failed; !errors.Is(err, ErrUnavailable) {
+				t.Errorf("overlapping request: %v", err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if requests.Add(1) == 1 {
+			close(started)
+			<-finish
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.RetryAttempts = 0
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
+	c := newTestClient(t, srv.URL, cfg)
+	go func() {
+		_, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+		failed <- err
+	}()
+	<-started
+	expireCircuit(c)
+	_, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+	if !errors.Is(err, ErrUnavailable) || requests.Load() != 1 {
+		t.Fatalf("stale probe reopened API: requests=%d err=%v", requests.Load(), err)
+	}
+}
+
+func TestProbeRespectsRetryAfter(t *testing.T) {
+	resetProcessLimiter(t)
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL, testResilienceConfig())
+	expireCircuit(c)
+	before := time.Now()
+	var outage *UnavailableError
+	if err := c.allow(t.Context()); !errors.As(err, &outage) || outage.RetryAt.Before(before.Add(time.Minute)) {
+		t.Fatalf("probe ignored Retry-After: %v", err)
+	}
+	if err := c.allow(t.Context()); !errors.Is(err, ErrUnavailable) || probes.Load() != 1 {
+		t.Fatalf("probed during cooldown: requests=%d err=%v", probes.Load(), err)
+	}
+}
