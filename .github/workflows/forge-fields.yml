@@ -132,4 +132,19 @@ jobs:
                           print("Action jobs", key, err.code)
               for item in data.get("workflow_runs", []):
                   print({k:v for k,v in item.items() if isinstance(v, (str,int)) and len(str(v)) < 60})
+          print("Fields", list(schema["definitions"]["TimelineComment"]["properties"]))
+          print("Fields", [k for k in schema["paths"] if "merge" in k and "pulls" in k])
+          repo = "/api/v1/repos/shuntadmin/shunt-live-int"
+          def call(method, path, body=None):
+              return req(method, repo+path, body, token)[1]
+          call("POST", "/branches", {"new_branch_name":"change", "old_branch_name":"main"})
+          call("POST", "/contents/sample", {"content":"YQ==", "branch":"change"})
+          pr = call("POST", "/pulls", {"base":"main", "head":"change", "title":"Sample"})
+          head = pr["head"]["sha"]
+          print("Fields tree", call("GET", "/git/commits/"+head)["commit"]["tree"]["sha"])
+          call("POST", "/branch_protections", {"rule_name":"main","branch_name":"main","enable_status_check":True,"status_check_contexts":["queue"]})
+          time.sleep(2)
+          call("POST", "/pulls/1/merge", {"Do":"merge","head_commit_id":head,"merge_when_checks_succeed":True})
+          for item in call("GET","/issues/1/timeline"):
+              print("Fields event",item["type"], [key for key in item if item[key] == head], [key for key in item if item[key]])
           PY
