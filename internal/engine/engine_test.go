@@ -2491,7 +2491,7 @@ func TestMergeStrikesArePerHeadSHA(t *testing.T) {
 
 	// One timeout records exactly one strike for head-1, not a bounce, and no
 	// fabricated strikes for other heads.
-	if got := e.mergeStrikes[1]; got.count != 1 || got.sha != "head-1" {
+	if got := e.mergeStrikes[1]; got.Count != 1 || got.SHA != "head-1" {
 		t.Fatalf("strike for PR 1 = %+v", got)
 	}
 	if got := len(e.mergeStrikes); got != 1 {
@@ -2552,7 +2552,7 @@ func TestNativeMergeLogs(t *testing.T) {
 			m.failStatusState, m.failStatusCount = tc.name, 1
 			m.scheduleRejected = tc.name == "rejected"
 			if tc.name == "limit" {
-				e.mergeStrikes[1] = mergeStrike{sha: "head-1", count: mergeStrikeCap - 1}
+				e.mergeStrikes[1] = mergeStrike{SHA: "head-1", Count: mergeStrikeCap - 1}
 			}
 			if err := e.Reconcile(t.Context()); (err != nil) != (tc.operation != "") {
 				t.Fatalf("unexpected recovery result: %v", err)

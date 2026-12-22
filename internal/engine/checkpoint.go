@@ -86,7 +86,7 @@ func (e *Engine) emptyCheckpoint() bool {
 	e.staleMu.Lock()
 	pending := len(e.staleRuns) > 0
 	e.staleMu.Unlock()
-	if pending || len(e.pendingRejections) > 0 {
+	if pending || len(e.pendingRejections) > 0 || len(e.mergeStrikes) > 0 {
 		return false
 	}
 	if e.labels != nil {
@@ -182,6 +182,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		}
 	}
 	e.staleMu.Unlock()
+	snapshot.MergeStrikes = maps.Clone(e.mergeStrikes)
 	snapshot.PendingRejections = maps.Clone(e.pendingRejections)
 	if e.labels != nil {
 		e.labels.mu.Lock()
@@ -344,6 +345,10 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		e.discardSnapshotBranches(ctx, snapshot)
 		// Terminal events describe completed work, independent of the frontier.
 		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key, TransitionOutbox: snapshot.TransitionOutbox}
+	}
+	for n, strike := range snapshot.MergeStrikes {
+		e.mergeStrikes[n] = strike
+		e.markQueued(n)
 	}
 	e.pending = clonePending(snapshot.Pending)
 	e.lineage = map[int]string{}
