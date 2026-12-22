@@ -237,10 +237,10 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, unscheduled
 	}
 }
 
-// Overlap at most two testing writes with discovery. The shared forge
+// Overlap at most four testing writes with discovery. The shared forge
 // limiter still governs every request.
 func (q *labelQueue) step(cfg Config, logger *slog.Logger) bool {
-	if len(q.active) >= 2 {
+	if len(q.active) >= 4 {
 		return false
 	}
 	work := q.pending
@@ -370,7 +370,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 			// Interleave tracked updates with discovery so neither backlog blocks the other.
 			if checked {
 				q.mu.Lock()
-				q.step(cfg, logger)
+				for q.step(cfg, logger) && len(q.testing) > 0 && len(q.active) > 0 {
+				}
 				q.mu.Unlock()
 			}
 			checked = true
