@@ -1268,3 +1268,22 @@ func TestTaskFallbackReadsReportedTotal(t *testing.T) {
 		t.Errorf("later failed task: status=%q err=%v", got, err)
 	}
 }
+
+func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path != "/api/v1/repos/o/r/actions/runs" {
+			t.Error("unexpected fallback to tasks")
+		}
+		_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success"},
+		}})
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "sha", "stage"); err == nil || got == "success" {
+		t.Fatalf("missing page: status=%q err=%v", got, err)
+	}
+}
