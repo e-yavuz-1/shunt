@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,35 +28,79 @@ func sharedLimiter(cfg Config) *tokenBucket {
 	return processLimiter
 }
 
+type admissionKey struct{}
+
+// WithAdmission reserves a bounded turn for schedule checks before staging.
+func WithAdmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, admissionKey{}, true)
+}
+
 type tokenBucket struct {
 	mu     sync.Mutex
 	rate   float64
 	burst  float64
 	tokens float64
 	last   time.Time
+
+	labelWaiters int
+	queueWaiters int
+	untilLabel   int
+	admission    int
 }
 
 func newTokenBucket(rate float64, burst int) *tokenBucket {
 	return &tokenBucket{
-		rate:   rate,
-		burst:  float64(burst),
-		tokens: float64(burst),
-		last:   time.Now(),
+		rate:       rate,
+		burst:      float64(burst),
+		tokens:     float64(burst),
+		last:       time.Now(),
+		untilLabel: 4, // Give the first label an early turn.
 	}
 }
 
-func (b *tokenBucket) wait(ctx context.Context) error {
+func (b *tokenBucket) wait(ctx context.Context, background bool) error {
+	// Count both kinds of waiter so even a single-token bucket can
+	// favor the queue without blocking labels when the queue is idle.
+	b.mu.Lock()
+	waiters := &b.queueWaiters
+	if background {
+		waiters = &b.labelWaiters
+	}
+	*waiters++
+	defer func() {
+		*waiters--
+		b.mu.Unlock()
+	}()
 	for {
-		b.mu.Lock()
 		now := time.Now()
 		b.tokens = min(b.burst, b.tokens+now.Sub(b.last).Seconds()*b.rate)
 		b.last = now
-		if b.tokens >= 1 {
+		labelTurn := b.labelWaiters > 0 && b.untilLabel == 0
+		threshold := 1.0
+		reserveForQueue := !labelTurn && (b.burst > 1 || b.queueWaiters > 0)
+		if background && reserveForQueue || !background && labelTurn {
+			threshold = 2
+		}
+		if b.tokens >= threshold {
 			b.tokens--
-			b.mu.Unlock()
+			if background {
+				b.untilLabel = 10
+				b.admission = 0
+				if landing, ok := ctx.Value(transientLabel{}).(*atomic.Bool); ok && landing.Load() {
+					b.untilLabel = 2
+				}
+			} else if b.untilLabel > 0 {
+				// Allow one page of schedules and their empty timeline pages.
+				if ctx.Value(admissionKey{}) != nil && b.admission < 2*issuePageLimit {
+					b.admission++
+				} else {
+					b.untilLabel--
+				}
+			}
 			return nil
 		}
-		wait := time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
+		missing := min(b.burst, threshold-b.tokens)
+		wait := time.Duration(missing / b.rate * float64(time.Second))
 		b.mu.Unlock()
 
 		timer := time.NewTimer(wait)
@@ -67,8 +112,10 @@ func (b *tokenBucket) wait(ctx context.Context) error {
 				default:
 				}
 			}
+			b.mu.Lock()
 			return ctx.Err()
 		case <-timer.C:
+			b.mu.Lock()
 		}
 	}
 }
@@ -95,7 +142,10 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 		if err := c.allow(ctx); err != nil {
 			return nil, 0, err
 		}
-		if err := c.limiter.wait(ctx); err != nil {
+		// Finish a label addition promptly after its low-priority head check.
+		// The write still consumes a token from the same process-wide limit.
+		background := c.background && !(method == http.MethodPost && strings.HasSuffix(path, "/labels"))
+		if err := c.limiter.wait(ctx, background); err != nil {
 			return nil, 0, err
 		}
 		if err := c.allow(ctx); err != nil {
@@ -215,10 +265,21 @@ func (c *Client) allow(ctx context.Context) error {
 
 			c.outage.mu.Lock()
 			c.outage.probing = false
+			if err != nil && ctx.Err() != nil {
+				// Caller cancellation says nothing about forge health.
+				c.outage.mu.Unlock()
+				return ctx.Err()
+			}
 			if err != nil {
 				retryAt := c.openOutageLocked(time.Now())
 				c.outage.mu.Unlock()
 				return unavailable(err, retryAt)
+			}
+			// A request already in flight may have opened a newer outage.
+			if c.outage.until.After(now) {
+				retryAt := c.outage.until
+				c.outage.mu.Unlock()
+				return unavailable(nil, retryAt)
 			}
 			c.outage.until = time.Time{}
 			c.outage.backoff = c.cfg.OutageInitial
@@ -241,7 +302,7 @@ func (c *Client) allow(ctx context.Context) error {
 }
 
 func (c *Client) probe(ctx context.Context) error {
-	if err := c.limiter.wait(ctx); err != nil {
+	if err := c.limiter.wait(ctx, c.background); err != nil {
 		return err
 	}
 	data, status, header, err := c.send(ctx, http.MethodGet, c.instanceBase+"/api/healthz", nil, false)
@@ -259,7 +320,7 @@ func (c *Client) probe(ctx context.Context) error {
 		return &httpStatusError{method: http.MethodGet, path: "/api/healthz", status: status, body: data}
 	}
 
-	if err := c.limiter.wait(ctx); err != nil {
+	if err := c.limiter.wait(ctx, c.background); err != nil {
 		return err
 	}
 	data, status, header, err = c.send(ctx, http.MethodGet, c.apiBase+"/version", nil, true)
@@ -284,6 +345,9 @@ func (c *Client) unavailableAfterFailure(cause error) error {
 
 func (c *Client) openOutageLocked(now time.Time) time.Time {
 	c.outage.until = now.Add(c.outage.backoff)
+	if c.outage.rateLimited.After(c.outage.until) {
+		c.outage.until = c.outage.rateLimited
+	}
 	if c.outage.backoff >= c.cfg.OutageMax/2 {
 		c.outage.backoff = c.cfg.OutageMax
 	} else {
@@ -322,8 +386,10 @@ type httpStatusError struct {
 	body   []byte
 }
 
+func (e *httpStatusError) HTTPStatus() int { return e.status }
+
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("%s %s: http %d: %s", e.method, e.path, e.status, strings.TrimSpace(string(e.body)))
+	return fmt.Sprintf("%s %s: http %d", e.method, e.path, e.status)
 }
 
 func (e *httpStatusError) Is(target error) bool {

@@ -24,10 +24,41 @@ config:
   batchTarget: "0"
   bisectFanout: "1"
   queueComments: "false"
+  rejectBouncedHeads: false
+  externalMerger: false
+  requireScheduleHead: false
+  cancelStaleWorkflows: ""
+  requeueCancelled: false
+  strictPagination: false
+  verifyMergeTrees: false
+  requiredWorkflows: ""
+  requiredJobs: ""
+  queuedLabels: ""
+  testingLabels: ""
+  mergedLabels: ""
   statePath: ""
+  logLevel: "info"
   pollInterval: "10s"
   listen: ":8080"
   webhookUrl: ""
+
+postgres:
+  existingSecret: ""
+  key: dsn
+
+holds:
+  enabled: false
+  acl: {}
+  comments: false
+  retention: "0"
+  quarantineFailures: 0
+  resetOnSuccess: false
+  requireIfHold: false
+  events:
+    durable: false
+    url: ""
+    existingSecret: ""
+    key: signing-secret
 
 token:
   existingSecret: shunt-bot

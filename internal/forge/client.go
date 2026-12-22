@@ -5,6 +5,7 @@ package forge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,6 +21,7 @@ var (
 	ErrNotFound    = errors.New("forge: not found")
 	ErrUnavailable = errors.New("forge: unavailable")
 	ErrRateLimited = errors.New("forge: rate limited")
+	ErrInvalidTree = errors.New("forge: invalid staging tree")
 )
 
 // UnavailableError reports that the client is temporarily quieting requests
@@ -51,6 +54,11 @@ type Config struct {
 	RetryAttempts int
 	OutageInitial time.Duration
 	OutageMax     time.Duration
+	Required      *RequiredChecks
+
+	RequireScheduleHead bool
+	StrictPagination    bool
+	HoldComments        bool
 }
 
 // DefaultConfig returns the forge client runtime defaults.
@@ -93,7 +101,9 @@ type Client struct {
 	http         *http.Client
 	cfg          Config
 	limiter      *tokenBucket
+	background   bool
 	outage       outageCircuit
+	catalog      atomic.Pointer[labelCatalog]
 }
 
 func New(instanceURL, token string) *Client {
@@ -128,7 +138,13 @@ type PullRequest struct {
 	Title  string `json:"title"`
 	State  string `json:"state"`
 	Merged bool   `json:"merged"`
-	Head   struct {
+
+	// MergeParentSHA is the first parent of the reported merge commit.
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	MergeParentSHA string `json:"-"`
+	MergeTreeSHA   string `json:"-"`
+
+	Head struct {
 		Sha string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"head"`
@@ -148,8 +164,13 @@ type IssueComment struct {
 }
 
 type AutomergeState struct {
+	HeadSHA   string
 	Scheduled bool
 	UpdatedAt time.Time
+}
+
+func (s AutomergeState) ForHead(sha string) bool {
+	return s.Scheduled && (s.HeadSHA == "" || s.HeadSHA == sha)
 }
 
 // Review is the subset of a pull-request review that shunt's admission gate
@@ -157,6 +178,7 @@ type AutomergeState struct {
 // or with write access when no rule exists); Stale marks a review made before
 // the head commit changed; Dismissed means an admin dismissed it.
 type Review struct {
+	ID        int64  `json:"id"`
 	State     string `json:"state"` // APPROVED | REQUEST_CHANGES | REQUEST_REVIEW | COMMENT | PENDING
 	Official  bool   `json:"official"`
 	Dismissed bool   `json:"dismissed"`
@@ -179,6 +201,7 @@ type CommitStatus struct {
 }
 
 type timelineComment struct {
+	Body      string    `json:"body"`
 	ID        int64     `json:"id"`
 	Type      string    `json:"type"`
 	CreatedAt time.Time `json:"created_at"`
@@ -195,11 +218,16 @@ type workflowTask struct {
 	TargetURL  string `json:"target_url"`
 }
 
-type tasksResponse struct {
-	WorkflowRuns []workflowTask `json:"workflow_runs"`
-}
+type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
+	TriggerEvent string `json:"trigger_event"`
+	TriggerUser  struct {
+		Login string `json:"login"`
+	} `json:"trigger_user"`
+
+	ID          int64  `json:"id"`
+	Event       string `json:"event"`
 	CommitSHA   string `json:"commit_sha"`
 	PrettyRef   string `json:"prettyref"`
 	IndexInRepo int    `json:"index_in_repo"`
@@ -208,8 +236,11 @@ type workflowRun struct {
 	HTMLURL     string `json:"html_url"`
 }
 
-type runsResponse struct {
-	WorkflowRuns []workflowRun `json:"workflow_runs"`
+type runsResponse = actionPage[workflowRun]
+
+type actionPage[T any] struct {
+	WorkflowRuns []T `json:"workflow_runs"`
+	TotalCount   int `json:"total_count"`
 }
 
 const taskPageLimit = 100
@@ -240,12 +271,9 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
-	var prs []PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?state=open&limit=50", repoPath(owner, repo)), nil, &prs); err != nil {
-		return nil, err
-	}
-	if base == "" {
-		return prs, nil
+	prs, err := openPRs[PullRequest](ctx, c, owner, repo)
+	if err != nil || base == "" {
+		return prs, err
 	}
 	var out []PullRequest
 	for _, p := range prs {
@@ -256,11 +284,86 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	return out, nil
 }
 
+func (pr PullRequest) prNumber() int { return pr.Number }
+
+func openPRs[T interface{ prNumber() int }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
+	prs, err := listPages[T](ctx, c, "/repos/"+repoPath(owner, repo)+"/pulls?state=open")
+	if err != nil || !c.cfg.StrictPagination {
+		return prs, err
+	}
+	seen := make(map[int]bool, len(prs))
+	for _, pr := range prs {
+		n := pr.prNumber()
+		if n <= 0 || seen[n] {
+			return nil, errors.New("missing or duplicate open PR number")
+		}
+		seen[n] = true
+	}
+	return prs, nil
+}
+
+type gitCommit struct {
+	SHA    string `json:"sha"`
+	Commit struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	} `json:"commit"`
+	Parents []struct {
+		SHA string `json:"sha"`
+	} `json:"parents"`
+}
+
+func (c *Client) gitCommit(ctx context.Context, owner, repo, sha string) (gitCommit, error) {
+	var commit gitCommit
+	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(sha))
+	data, err := c.doRaw(ctx, http.MethodGet, path, nil)
+	if err == nil {
+		err = json.Unmarshal(data, &commit)
+	}
+	return commit, err
+}
+
+// StagingTrees walks Shunt's --no-ff merges backwards. Each second parent
+// must be the tested PR head, even when the batch contains a prior prefix.
+func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs []PullRequest) (map[int]string, error) {
+	trees := make(map[int]string, len(prs))
+	for i := len(prs) - 1; i >= 0; i-- {
+		commit, err := c.gitCommit(ctx, owner, repo, sha)
+		if err != nil {
+			return nil, err
+		}
+		pr := prs[i]
+		if sha == "" || commit.SHA != sha || commit.Commit.Tree.SHA == "" || len(commit.Parents) != 2 ||
+			commit.Parents[0].SHA == "" || pr.Head.Sha == "" || commit.Parents[1].SHA != pr.Head.Sha {
+			return nil, fmt.Errorf("%w for PR #%d", ErrInvalidTree, pr.Number)
+		}
+		trees[pr.Number] = commit.Commit.Tree.SHA
+		sha = commit.Parents[0].SHA
+	}
+	return trees, nil
+}
+
 // GetPR fetches a single pull request.
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil, &pr)
-	return pr, err
+	if err != nil || !pr.Merged || pr.MergeCommitSHA == "" {
+		return pr, err
+	}
+	// The branch may have advanced while native auto-merge was running.
+	// A tip match alone cannot tell us what the forge merged onto.
+	commit, err := c.gitCommit(ctx, owner, repo, pr.MergeCommitSHA)
+	if err != nil {
+		return PullRequest{}, fmt.Errorf("read merge commit for PR #%d: %w", index, err)
+	}
+	if commit.SHA == pr.MergeCommitSHA {
+		pr.MergeTreeSHA = commit.Commit.Tree.SHA
+	}
+	if len(commit.Parents) > 0 {
+		pr.MergeParentSHA = commit.Parents[0].SHA
+	}
+	return pr, nil
 }
 
 func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error) {
@@ -274,14 +377,17 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // AutomergeState returns the latest scheduled-auto-merge transition recorded in
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
-	var latest timelineComment
-	for page := 1; ; page++ {
-		var comments []timelineComment
-		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
+	var latest, push timelineComment
+	next := pages[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit)
+	for {
+		comments, err := next()
+		if err != nil {
 			return AutomergeState{}, err
 		}
 		for _, comment := range comments {
+			if c.cfg.RequireScheduleHead && comment.Type == "pull_push" && comment.ID > push.ID {
+				push = comment
+			}
 			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
 				continue
 			}
@@ -289,14 +395,25 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 				latest = comment
 			}
 		}
-		if len(comments) < issuePageLimit {
+		// Forgejo drops entries the caller may not see (and those it cannot load) from a
+		// timeline page after paging, so a short page is not the last one: only an empty
+		// page ends the timeline.
+		if len(comments) == 0 {
 			break
 		}
 	}
-	return AutomergeState{
-		Scheduled: latest.Type == "pull_scheduled_merge",
-		UpdatedAt: latest.CreatedAt,
-	}, nil
+	state := AutomergeState{Scheduled: latest.Type == "pull_scheduled_merge", UpdatedAt: latest.CreatedAt}
+	if state.Scheduled && c.cfg.RequireScheduleHead {
+		// Forgejo records commits oldest first. A subsequent push requires a new schedule.
+		var body struct {
+			Commits []string `json:"commit_ids"`
+		}
+		if push.ID > 0 && push.ID < latest.ID && json.Unmarshal([]byte(push.Body), &body) == nil && len(body.Commits) > 0 {
+			state.HeadSHA = body.Commits[len(body.Commits)-1]
+		}
+		state.Scheduled = state.HeadSHA != ""
+	}
+	return state, nil
 }
 
 func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, index int) (bool, error) {
@@ -305,19 +422,13 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 }
 
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
-	for page := 1; ; page++ {
-		var statuses []CommitStatus
-		path := fmt.Sprintf(
-			"/repos/%s/commits/%s/statuses?limit=%d&page=%d",
-			repoPath(owner, repo),
-			url.PathEscape(sha),
-			issuePageLimit,
-			page,
-		)
-		if err := c.do(ctx, http.MethodGet, path, nil, &statuses); err != nil {
+	next := pages[[]CommitStatus](ctx, c, fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha)), issuePageLimit)
+	var latest CommitStatus
+	for {
+		statuses, err := next()
+		if err != nil {
 			return CommitStatus{}, false, err
 		}
-		var latest CommitStatus
 		for _, status := range statuses {
 			if status.Context != statusContext {
 				continue
@@ -326,24 +437,60 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 				latest = status
 			}
 		}
-		if latest.ID != 0 {
+		if latest.ID != 0 && !c.cfg.StrictPagination {
 			return latest, true, nil
 		}
-		if len(statuses) < issuePageLimit {
+		if c.lastPage(len(statuses), issuePageLimit) {
 			break
 		}
 	}
-	return CommitStatus{}, false, nil
+	return latest, latest.ID != 0, nil
+}
+
+// CommitStatuses returns the latest commit status per context on sha. It reads
+// the status list with explicit pages and picks the newest status per context
+// client-side: the combined status endpoint slices to a default page of 30
+// without a defined order, which can hide a required check on busy commits.
+func (c *Client) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	byContext := map[string]CommitStatus{}
+	next := pages[[]CommitStatus](ctx, c, fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha)), issuePageLimit)
+	for {
+		statuses, err := next()
+		if err != nil {
+			return nil, err
+		}
+		for _, status := range statuses {
+			cur, ok := byContext[status.Context]
+			newer := status.ID > cur.ID
+			if !ok || status.ID == 0 || cur.ID == 0 {
+				newer = later(status.ID, status.CreatedAt, cur.ID, cur.CreatedAt)
+			}
+			if !ok || newer {
+				byContext[status.Context] = status
+			}
+		}
+		if c.lastPage(len(statuses), issuePageLimit) {
+			break
+		}
+	}
+	out := make([]CommitStatus, 0, len(byContext))
+	for _, s := range byContext {
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 // RunStatus returns the aggregate gate workflow status for (sha, branch), or ""
 // if no run exists yet. Prefer Forgejo's run-level status because dependent task
 // rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	if c.cfg.Required != nil {
+		return c.requiredStatus(ctx, owner, repo, sha, branch)
+	}
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
-	} else if !strings.Contains(err.Error(), "http 404") {
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
@@ -352,61 +499,34 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		return "", err
 	}
 
-	var runNumber int
-	var workflowID string
+	latest := make(map[string]int)
 	for _, task := range tasks {
 		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
-			if task.RunNumber > runNumber {
-				runNumber = task.RunNumber
-				workflowID = task.WorkflowID
-			}
+			latest[task.WorkflowID] = max(latest[task.WorkflowID], task.RunNumber)
 		}
 	}
-	if runNumber == 0 {
-		return "", nil
-	}
-
-	sawTerminal := false
-	pendingStatus := ""
+	var statuses []string
 	for _, task := range tasks {
-		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
-			continue
-		}
-		if task.RunNumber != runNumber || task.WorkflowID != workflowID {
-			continue
-		}
-		switch task.Status {
-		case "failure", "cancelled", "error":
-			return task.Status, nil
-		case "success", "skipped":
-			sawTerminal = true
-		default:
-			if pendingStatus == "" {
-				pendingStatus = task.Status
-			}
+		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) &&
+			task.RunNumber > 0 && task.RunNumber == latest[task.WorkflowID] {
+			statuses = append(statuses, task.Status)
 		}
 	}
-	if pendingStatus != "" {
-		return pendingStatus, nil
-	}
-	if sawTerminal {
-		return "success", nil
-	}
-	return "", nil
+	return gateStatus(statuses), nil
 }
 
 // RunTargetURL returns a browser/debug URL for the newest matching staging run
 // when Forgejo/Gitea exposes one. Not every version includes this in the task
 // payload, so an empty URL is a valid "not available" result.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
 		if run := latestMatchingRun(runs, sha, branch); run != nil {
 			if run.HTMLURL != "" {
 				return run.HTMLURL, nil
 			}
 		}
-	} else if !strings.Contains(err.Error(), "http 404") {
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
@@ -435,7 +555,7 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 	return "", nil
 }
 
-func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
@@ -449,28 +569,51 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 			latest[key] = run
 		}
 	}
-	if len(latest) == 0 {
-		return ""
-	}
-	pending := ""
-	missing := false
+	return latest
+}
+
+func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+	return aggregateStatus(latestRuns(runs, sha, branch))
+}
+
+func aggregateStatus(latest map[string]workflowRun) string {
+	statuses := make([]string, 0, len(latest))
 	for _, run := range latest {
-		switch run.Status {
-		case "failure", "cancelled", "error":
-			return run.Status
-		case "success", "skipped":
+		statuses = append(statuses, run.Status)
+	}
+	return gateStatus(statuses)
+}
+
+// Skipped jobs are neutral. A gate needs at least one completed success.
+func gateStatus(statuses []string) string {
+	var pending, terminal string
+	var passed, missing bool
+	for _, status := range statuses {
+		switch status {
+		case "failure":
+			return status
+		case "error":
+			terminal = status
+		case "cancelled":
+			if terminal == "" {
+				terminal = status
+			}
+		case "success":
+			passed = true
+		case "skipped":
 		case "":
 			missing = true
 		default:
-			if pending == "" {
-				pending = run.Status
-			}
+			pending = status
 		}
+	}
+	if terminal != "" {
+		return terminal
 	}
 	if missing {
 		return ""
 	}
-	if pending != "" {
+	if pending != "" || !passed {
 		return pending
 	}
 	return "success"
@@ -504,32 +647,127 @@ func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
 	return runNumber, workflowID
 }
 
-func (c *Client) listActionRuns(ctx context.Context, owner, repo string) ([]workflowRun, error) {
-	var out []workflowRun
-	for page := 1; ; page++ {
-		var rr runsResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs?limit=%d&page=%d", repoPath(owner, repo), runPageLimit, page), nil, &rr); err != nil {
+func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([]workflowRun, error) {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
+	filter := ""
+	if sha != "" {
+		filter = "?head_sha=" + url.QueryEscape(sha)
+	}
+	next := pages[runsResponse](ctx, c, path+filter, runPageLimit)
+	return listActions(c, runPageLimit, func() (runsResponse, error) {
+		page, err := next()
+		if err == nil && filter != "" && !c.cfg.StrictPagination {
+			filter = ""
+			for _, run := range page.WorkflowRuns {
+				if run.CommitSHA != sha {
+					// Restart unfiltered before collecting any pages.
+					next = pages[runsResponse](ctx, c, path, runPageLimit)
+					return next()
+				}
+			}
+		}
+		return page, err
+	})
+}
+
+// A server may cap the page size below the requested limit. Never accept a
+// partial result when it reports more entries than we have seen.
+func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)) ([]T, error) {
+	var out []T
+	total := 0
+	for {
+		page, err := next()
+		if err != nil {
+			if len(out) > 0 && errors.Is(err, ErrNotFound) {
+				return nil, errors.New("missing action page")
+			}
 			return nil, err
 		}
-		out = append(out, rr.WorkflowRuns...)
-		if len(rr.WorkflowRuns) < runPageLimit {
+		if c.cfg.StrictPagination && page.WorkflowRuns == nil {
+			return nil, errors.New("missing action entries")
+		}
+		if len(out) == 0 {
+			total = page.TotalCount
+		}
+		out = append(out, page.WorkflowRuns...)
+		size := len(page.WorkflowRuns)
+		if total != page.TotalCount || total < 0 || total > 0 && (len(out) > total || size == 0 && len(out) < total) {
+			return nil, errors.New("inconsistent action count")
+		}
+		done := c.lastPage(size, limit)
+		if total > 0 && !c.cfg.StrictPagination {
+			done = len(out) == total
+		}
+		if done {
 			return out, nil
 		}
 	}
 }
 
-func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
-	var out []workflowTask
-	for page := 1; ; page++ {
-		var tr tasksResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/tasks?limit=%d&page=%d", repoPath(owner, repo), taskPageLimit, page), nil, &tr); err != nil {
-			return nil, err
+// CancelStaleRuns only targets the original bot push. A manual rerun can
+// retain the original event, so inspect job attempts before cancelling.
+func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func() error) error {
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, check)
+}
+
+var ErrIneligibleRun = errors.New("not an active Shunt staging run")
+
+// CancelSelectedRun records the operator decision before sending the one allowed POST.
+func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
+	if id <= 0 || record == nil || bot == "" || sha == "" || branch == "" {
+		return ErrIneligibleRun
+	}
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, record)
+}
+
+func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
+	if err != nil {
+		return err
+	}
+	for _, run := range runs {
+		if run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
+			run.Event != "push" || run.TriggerEvent != "push" || (run.Status != "waiting" && run.Status != "running" && run.Status != "queued") {
+			continue
 		}
-		out = append(out, tr.WorkflowRuns...)
-		if len(tr.WorkflowRuns) < taskPageLimit {
-			return out, nil
+		for name := range strings.SplitSeq(workflows, ",") {
+			if run.WorkflowID == "" || run.WorkflowID != strings.TrimSpace(name) {
+				continue
+			}
+			path := fmt.Sprintf("/repos/%s/actions/runs/%d", repoPath(owner, repo), run.ID)
+			var jobs []struct {
+				RunID   int64 `json:"run_id"`
+				Attempt int   `json:"attempt"`
+			}
+			if err := c.do(ctx, http.MethodGet, path+"/jobs", nil, &jobs); err != nil {
+				return err
+			}
+			original := len(jobs) > 0
+			for _, job := range jobs {
+				original = original && job.RunID == run.ID && job.Attempt == 1
+			}
+			if original {
+				if record != nil {
+					if err := record(); err != nil {
+						return err
+					}
+				}
+				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
+					return err
+				}
+			}
+			break
 		}
 	}
+	if id != 0 {
+		return ErrIneligibleRun
+	}
+	return nil
+}
+
+func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
+	next := pages[tasksResponse](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks", taskPageLimit)
+	return listActions(c, taskPageLimit, next)
 }
 
 func (c *Client) SetCommitStatus(ctx context.Context, owner, repo, sha, statusContext, state, desc, targetURL string) error {
@@ -561,30 +799,182 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 	return ScheduleAutomergeResult{Eligible: true}, nil
 }
 
-// ListReviews returns the reviews posted on a pull request, newest first.
+// Keep one digest per response so a forge that cycles through pages cannot
+// trap a worker. Each endpoint still decides when its listing is complete.
+func pages[T any](ctx context.Context, c *Client, path string, limit int) func() (T, error) {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	seen := make(map[[sha256.Size]byte]bool)
+	page := 0
+	return func() (T, error) {
+		var batch T
+		page++
+		u := fmt.Sprintf("%s%slimit=%d&page=%d", path, sep, limit, page)
+		data, status, err := c.request(ctx, http.MethodGet, u, nil)
+		if status == http.StatusNotFound {
+			return batch, fmt.Errorf("%w: %w", ErrNotFound, err)
+		}
+		if err != nil {
+			return batch, err
+		}
+		if c.cfg.StrictPagination && strings.TrimSpace(string(data)) == "null" {
+			return batch, errors.New("null collection page")
+		}
+		key := sha256.Sum256(data)
+		if seen[key] {
+			return batch, fmt.Errorf("repeated page for %s", path)
+		}
+		seen[key] = true
+		err = json.Unmarshal(data, &batch)
+		return batch, err
+	}
+}
+
+// Some servers silently cap the requested page size.
+func (c *Client) lastPage(size, limit int) bool {
+	return size == 0 || !c.cfg.StrictPagination && size < limit
+}
+
+func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) {
+	next := pages[[]T](ctx, c, path, issuePageLimit)
+	var all []T
+	for {
+		batch, err := next()
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if c.lastPage(len(batch), issuePageLimit) {
+			return all, nil
+		}
+	}
+}
+
 func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error) {
-	var reviews []Review
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index), nil, &reviews); err != nil {
-		return nil, err
+	reviews, err := listPages[Review](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index))
+	if err != nil || !c.cfg.StrictPagination {
+		return reviews, err
+	}
+	seen := make(map[int64]bool, len(reviews))
+	for _, review := range reviews {
+		if review.ID <= 0 || seen[review.ID] {
+			return nil, errors.New("missing or duplicate review ID")
+		}
+		seen[review.ID] = true
 	}
 	return reviews, nil
 }
 
-// ProtectedBranch returns the branch-protection rule for branch, or
+// ProtectedBranch returns the first branch-protection rule matching branch, or
 // (zero-value, nil) when the branch has no protection rule (not blocked).
+// Forgejo's list endpoint returns every rule in merge-gate priority order and
+// ignores page/limit, so one request suffices. The path
+// /branches/{branch}/protection is parsed as branch "{branch}/protection" and
+// 404s, which would silently disable the admission gate. A list or rule-match
+// error is returned rather than treated as an unprotected branch.
 func (c *Client) ProtectedBranch(ctx context.Context, owner, repo, branch string) (BranchProtection, error) {
-	data, err := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", repoPath(owner, repo), url.PathEscape(branch)), nil)
-	if errors.Is(err, ErrNotFound) {
-		return BranchProtection{}, nil
+	var rules []BranchProtection
+	path := fmt.Sprintf("/repos/%s/branch_protections", repoPath(owner, repo))
+	if err := c.do(ctx, http.MethodGet, path, nil, &rules); err != nil {
+		return BranchProtection{}, err
 	}
+	for _, p := range rules {
+		ok, err := matchBranchRule(p.RuleName, branch)
+		if err != nil {
+			return BranchProtection{}, err
+		}
+		if ok {
+			return p, nil
+		}
+	}
+	return BranchProtection{}, nil
+}
+
+// matchBranchRule mirrors Forgejo's ProtectedBranch.Match for plain names
+// (case-insensitive) and '*'/'?' glob rules ('/' is a separator, so neither '*'
+// nor '?' crosses it). Character classes, alternation, and escapes fail closed
+// via an error rather than risking selection of the wrong protection rule.
+func matchBranchRule(pattern, branch string) (bool, error) {
+	if strings.ContainsAny(pattern, `*?\[]{}`) {
+		if strings.ContainsAny(pattern, `\[]{}`) || strings.Contains(pattern, "**") {
+			return false, fmt.Errorf("unsupported special syntax in branch-protection rule %q", pattern)
+		}
+		return matchRuneGlob(pattern, branch, '/'), nil
+	}
+	return strings.EqualFold(pattern, branch), nil
+}
+
+// MatchGlob matches a status-context glob pattern: '*' matches any run of
+// characters including '/' and '?' matches one character (any rune).
+func MatchGlob(pattern, s string) bool {
+	return matchRuneGlob(pattern, s, 0)
+}
+
+// matchRuneGlob matches an iterative '*'/'?' pattern over runes. When sep is
+// non-zero neither '*' nor '?' may consume it.
+func matchRuneGlob(pattern, s string, sep rune) bool {
+	p := []rune(pattern)
+	str := []rune(s)
+	star := -1
+	starMatch := 0
+	i, j := 0, 0
+	for j < len(str) {
+		if i < len(p) {
+			if p[i] == '?' && (sep == 0 || str[j] != sep) {
+				i++
+				j++
+				continue
+			}
+			if p[i] != '*' && p[i] == str[j] {
+				i++
+				j++
+				continue
+			}
+		}
+		if i < len(p) && p[i] == '*' {
+			star = i
+			starMatch = j
+			i++
+			continue
+		}
+		if star != -1 && starMatch < len(str) && (sep == 0 || str[starMatch] != sep) {
+			starMatch++
+			j = starMatch
+			i = star + 1
+			continue
+		}
+		return false
+	}
+	for i < len(p) && p[i] == '*' {
+		i++
+	}
+	return i == len(p)
+}
+
+// BranchHead returns the commit SHA at the tip of branch. The merge queue
+// pins this once when it opens a bisection root so every staged integration
+// and every exact test key is anchored to the same base, and so a later
+// external advance of the live branch can be detected as invalidation.
+func (c *Client) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	data, err := c.doRaw(ctx, http.MethodGet,
+		fmt.Sprintf("/repos/%s/branches/%s", repoPath(owner, repo), url.PathEscape(branch)), nil)
 	if err != nil {
-		return BranchProtection{}, err
+		return "", err
 	}
-	var p BranchProtection
-	if err := json.Unmarshal(data, &p); err != nil {
-		return BranchProtection{}, err
+	var b struct {
+		Commit struct {
+			ID string `json:"id"`
+		} `json:"commit"`
 	}
-	return p, nil
+	if err := json.Unmarshal(data, &b); err != nil {
+		return "", err
+	}
+	if b.Commit.ID == "" {
+		return "", fmt.Errorf("branch %q has no commit id", branch)
+	}
+	return b.Commit.ID, nil
 }
 
 // CancelAutomerge reports whether a live scheduled merge was removed.
@@ -638,18 +1028,7 @@ func (c *Client) UpsertComment(ctx context.Context, owner, repo string, index in
 }
 
 func (c *Client) listIssueComments(ctx context.Context, owner, repo string, index int) ([]IssueComment, error) {
-	var out []IssueComment
-	for page := 1; ; page++ {
-		var comments []IssueComment
-		path := fmt.Sprintf("/repos/%s/issues/%d/comments?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
-			return nil, err
-		}
-		out = append(out, comments...)
-		if len(comments) < issuePageLimit {
-			return out, nil
-		}
-	}
+	return listPages[IssueComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/comments", repoPath(owner, repo), index))
 }
 
 func repoPath(owner, repo string) string {
@@ -681,4 +1060,25 @@ type API interface {
 	Comment(ctx context.Context, owner, repo string, index int, body string) error
 	UpsertComment(ctx context.Context, owner, repo string, index int, marker, botUser, body string) error
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
+}
+
+// CancellationResult inspects the selected attempt without repeating a POST.
+func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
+	if err != nil {
+		return "", err
+	}
+	for _, run := range runs {
+		if run.ID == id && run.CommitSHA == sha && run.PrettyRef == branch {
+			switch run.Status {
+			case "cancelled":
+				return "cancelled", nil
+			case "success", "failure", "error", "skipped":
+				return "completed", nil
+			default:
+				return "active", nil
+			}
+		}
+	}
+	return "unknown", nil
 }

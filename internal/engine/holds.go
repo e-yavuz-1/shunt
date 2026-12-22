@@ -1,0 +1,259 @@
+package engine
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
+	"github.com/rbtr/shunt/internal/logging"
+)
+
+func (e *Engine) holdQueue() hold.Queue {
+	return hold.Queue{Owner: e.cfg.Owner, Repo: e.cfg.Repo, Base: e.cfg.Base}
+}
+
+func (e *Engine) publishBatches() {
+	batches := make(map[string]hold.Batch)
+	for _, a := range e.active {
+		if a.releasedPR != 0 {
+			continue
+		}
+		members := make(map[int]string)
+		for _, pr := range a.prs {
+			members[pr.Number] = pr.Head.Sha
+		}
+		batch := hold.Batch{Members: members}
+		if a.outcome == "" && a.runID != "" && e.ownsStagingBranch(a.stagingBranch) &&
+			strings.HasPrefix(a.stagingBranch, e.cfg.StagingBranch+"-"+a.runID+"-") {
+			batch.SHA = a.stagingSHA
+		}
+		batches[a.stagingBranch] = batch
+	}
+	e.cfg.Policy.Holds.Publish(e.holdQueue(), batches)
+}
+
+func (e *Engine) refreshHolds(ctx context.Context) error {
+	s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
+	state, err := s.ReadOwned(q)
+	if err != nil {
+		return err
+	}
+	if client, ok := e.fc.(interface {
+		CancellationResult(context.Context, string, string, string, string, int64) (string, error)
+	}); ok {
+		for _, pending := range state.Pending {
+			if e.now().Sub(pending.At) < 30*time.Second {
+				continue
+			}
+			result, err := client.CancellationResult(ctx, q.Owner, q.Repo, pending.Stage, pending.StagingSHA, pending.Run)
+			if err == nil {
+				pending.Result = result
+				err = s.Finish(pending)
+			}
+			if err != nil {
+				e.logger.Warn("cancellation reconciliation failed", "event", "cancel_check_failed", "error", logging.Error(err))
+			}
+		}
+	}
+	if r := state.Release; r != nil {
+		status, ok, err := e.fc.LatestCommitStatus(ctx, q.Owner, q.Repo, r.SHA, e.cfg.StatusCtx)
+		if err != nil {
+			return err
+		}
+		confirmed := ok && status.Status == "success" && status.Description == landingSuccessDescription && !status.CreatedAt.Before(r.At)
+		if !confirmed && e.now().Before(r.At.Add(nativeMergeTimeout)) {
+			return hold.ErrConflict
+		}
+		if err := s.EndRelease(q, *r); err != nil {
+			return err
+		}
+		state.Release = nil
+	}
+	if len(state.Holds) > 0 || s.Retention > 0 || s.Replay != nil {
+		now := e.now()
+		heads := make(map[int]string)
+		for _, h := range state.Holds {
+			if _, seen := heads[h.PR]; seen || !h.OnPush || (!h.Until.IsZero() && !now.Before(h.Until)) {
+				continue
+			}
+			pr, err := e.fc.GetPR(ctx, q.Owner, q.Repo, h.PR)
+			if err != nil {
+				// An unknown head cannot lift a hold. Still process deadlines.
+				heads[h.PR] = ""
+				if ctx.Err() != nil {
+					break
+				}
+				e.logger.Warn("could not refresh held PR", "event", "hold_refresh_failed", "pr", h.PR, "error", logging.Error(err))
+				continue
+			}
+			heads[h.PR] = pr.Head.Sha
+		}
+		state, err = s.RefreshState(q, state, e.now(), heads)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	e.holds = state
+	return err
+}
+
+// Check the complete staging input, including any speculative prefix.
+func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, error) {
+	if store := e.cfg.Policy.Holds; store != nil {
+		state, err := store.WithContext(ctx).ReadOwned(e.holdQueue())
+		if err != nil {
+			return false, err
+		}
+		for _, ref := range refs {
+			if state.Match(ref.PR, ref.ExpectedSHA).Held {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (e *Engine) heldBatch(a *activeBatch) hold.Decision {
+	var result hold.Decision
+	for _, pr := range a.prs {
+		if d := e.holds.Match(pr.Number, pr.Head.Sha); d.Held {
+			result.Held = true
+			result.Cancel = result.Cancel || d.Cancel
+		}
+	}
+	return result
+}
+
+// A held PR can also be in the tested prefix of a speculative sibling.
+// Only invalidate attempts in that root whose exact key contains its head.
+func (e *Engine) heldAttempt(a *activeBatch) hold.Decision {
+	d := e.heldBatch(a)
+	if tree := e.trees[a.runID]; tree != nil {
+		check := func(prs []forge.PullRequest) {
+			for _, pr := range prs {
+				h := e.holds.Match(pr.Number, pr.Head.Sha)
+				if h.Held && strings.Contains(a.exactKey+"\x1f", "\x1f"+pr.Head.Sha+"\x1f") {
+					d.Held = true
+					d.Cancel = d.Cancel || h.Cancel
+				}
+			}
+		}
+		check(tree.accepted)
+		for _, earlier := range e.active {
+			if earlier.runID == a.runID && firstPR(earlier.prs) < firstPR(a.prs) {
+				check(earlier.prs)
+			}
+		}
+	}
+	return d
+}
+
+// Retire dependent attempts before their baseline. Keep independent roots
+// intact and never feed an interrupted attempt into failure bisection.
+func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
+	for i := len(e.active) - 1; i >= 0; i-- {
+		a := e.active[i]
+		d := e.heldAttempt(a)
+		if !d.Held || a.releasedPR != 0 {
+			continue
+		}
+		if a.outcome == "" {
+			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			elapsed := e.now().Sub(a.phaseSince)
+			timedOut := e.cfg.GateTimeout > 0 && elapsed >= e.cfg.GateTimeout
+			switch {
+			case err != nil:
+				e.batchLogger(a).Warn("could not read held gate", "event", "held_gate_unavailable", "error", logging.Error(err))
+			case status == "failure", status == "error", status == "cancelled", status == "success":
+				if err := e.observeGate(ctx, a, status); err != nil {
+					return false, err
+				}
+			case status == "" && elapsed >= missingGateGrace(a.missingGateRetries):
+				timedOut = true
+			}
+			if !d.Cancel && a.outcome == "" && !timedOut {
+				// Tree candidates are checked together by checkActive.
+				if e.trees[a.runID] == nil {
+					if _, err := e.invalidateStaleActive(ctx, a); err != nil {
+						e.batchLogger(a).Warn("could not check held candidates", "event", "held_candidates_unavailable", "error", logging.Error(err))
+					}
+				}
+				continue
+			}
+		}
+		if tree := e.trees[a.runID]; tree != nil {
+			delete(tree.results, a.exactKey)
+			delete(tree.gateSHAs, a.exactKey)
+		}
+		e.markBatchSuperseded(a, "operator hold")
+		e.cleanupBatch(ctx, a)
+		var ready []int
+		for _, pr := range a.prs {
+			if !e.holds.Match(pr.Number, pr.Head.Sha).Held {
+				ready = append(ready, pr.Number)
+			}
+		}
+		if tree := e.trees[a.runID]; tree != nil && len(ready) > 0 {
+			e.lineage[ready[0]], e.lineageRunID[ready[0]] = a.lineagePath, a.runID
+		}
+		e.requeue(e.batchLogger(a), "retest after hold", ready)
+	}
+	if e.holds.Match(0, "").Held {
+		// Keep the finalization cursor until an in-flight release is settled.
+		return true, nil
+	}
+	for id, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			if e.heldBatch(leaf.batch).Held && leaf.batch.releasedPR == 0 {
+				if e.treeHasUnresolvedNode(id) {
+					for _, a := range e.active {
+						if a.runID == id {
+							return false, nil
+						}
+					}
+					e.tearDownAndRequeueRoot(ctx, id, "operator hold", "retest after hold")
+					return true, nil
+				}
+				e.reRootFinalizationSuffix(ctx, id, tree, "operator hold")
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
+	if store := e.cfg.Policy.Holds; store != nil {
+		if store.Dispatch != nil {
+			if err := store.Dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
+				return false, err
+			}
+		}
+		if err := e.refreshHolds(ctx); err != nil {
+			return false, err
+		}
+		if len(e.holds.Holds) > 0 {
+			if paused, err := e.reconcileHolds(ctx); paused || err != nil {
+				if err == nil && e.holds.Match(0, "").Held {
+					_, err = e.checkActive(ctx)
+				}
+				return paused, err
+			}
+		}
+	}
+	return e.checkActive(ctx)
+}
+
+func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string) (bool, error) {
+	if e.cfg.Policy.Holds == nil || outcome != "failure" || len(a.prs) != 1 {
+		return false, nil
+	}
+	pr := a.prs[0]
+	return e.cfg.Policy.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
+}

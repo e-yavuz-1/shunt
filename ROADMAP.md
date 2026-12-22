@@ -49,24 +49,23 @@ welcome.
 
 ## Current limitations
 
-- **Durable state is opt-in.** By default, shunt still runs with in-memory state.
-  Set `SHUNT_STATE_PATH` to enable the built-in bbolt checkpoint store so pending
-  candidates, active batch metadata, linger state, and bisection counters survive
-  restarts. Restored active batches are re-staged before landing. A crash
-  mid-landing can still merge part of a batch and re-queue the rest next cycle.
+- **Durable state is opt-in.** In-memory queues lose their state on restart.
+  Configure `SHUNT_STATE_PATH` for local bbolt checkpoints or
+  `SHUNT_POSTGRES_DSN` for shared PostgreSQL checkpoints. Shunt checks
+  restored staging evidence before resuming. A crash during native merge
+  can leave part of a batch merged and the remainder awaiting a fresh test.
 - **Polling backstop.** shunt still reconciles on a timer (default 10s) to
   tolerate missed webhooks, so there is some steady API traffic even when webhook
   wakeups are configured.
-- **Single replica.** One queue manager, no HA. If it's down, PRs simply wait.
-  Same-host file locks are intentionally not supported as a leadership scheme;
-  safe multi-replica operation needs a durable external lease/lock.
+- **Replica coordination requires PostgreSQL.** Each queue has one lease
+  holder. A new holder reloads its checkpoint before acting. Run a single
+  process when using bbolt or in-memory state.
 - **Serial initial batches.** One rollup batch is seeded at a time per
   `(repo, base)`. Bisection can fan out, but shunt still avoids speculative
   parallel batches from fresh queue entries.
-- **No automated live-forge burn-in.** The default test suite now includes a
-  local engine + native-git burn-in for bisection and landing, and the forge
-  client has an env-gated live integration harness, but disposable-repo and
-  busy-repo live queue burn-in are still manual.
+- **Live workload coverage.** CI uses a disposable Forgejo repository for
+  selected integration tests. Sustained queue operation with concurrent
+  contributors and real CI jobs still needs separate validation.
 - **Process-local observability only.** Prometheus text metrics, JSON status, and
   optional sticky PR queue-status comments cover process-local queue depth,
   active/pending PR numbers, oldest queued PR age, time-in-queue histograms, and
@@ -79,8 +78,8 @@ welcome.
 - ~~Engine checkpoint/resume boundary and default local store: load and save the
   per-`(repo, base)` work queue, active batch metadata, linger timestamp, and
   bisection counters through a pluggable store.~~ Completed with an opt-in bbolt
-  implementation via `SHUNT_STATE_PATH`; restored active batches are re-staged
-  on restart.
+  implementation via `SHUNT_STATE_PATH`. Restart recovery checks active
+  batches before deciding whether to resume or re-stage.
 - ~~Postgres checkpoint store: schema plus a tested implementation of the engine
   checkpoint boundary can persist the per-`(repo, base)` work queue, active batch
   metadata, linger timestamp, and bisection counters.~~ Completed with runtime
@@ -147,10 +146,15 @@ welcome.
   preserve operational history across restarts.
 - ~~Protected immutable staging branches.~~ Completed: staging attempts use fresh
   `mq/<base>/staging-*` refs protected with bot-only push access.
-- Optional leader-elected HA backed by a durable external lease/lock; same-host
-  file-lock standby is not a supported HA mode.
+- ~~Coordinate queue ownership across replicas.~~ PostgreSQL leases support
+  takeover per queue. Same-host file locks do not coordinate replicas.
 
 ### Validation
+- The fork CI suite exercises PostgreSQL lease and hold takeover in disposable
+  clusters. It tests admission, merge ancestry, labels, cleanup and hold
+  controls against a temporary Forgejo repository. These integration tests
+  also passed on Forgejo 15.0.14, 16.0.7 and 17.0.4 and Gitea 1.24.6 and
+  1.25.4 with forge Actions disabled.
 - ~~Local end-to-end burn-in through the engine and native git staging.~~
   Completed: the default test suite exercises a failed multi-PR batch, bisection,
   bad-PR bounce, and successful landing of the good PRs using a real temporary git

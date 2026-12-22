@@ -28,6 +28,8 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/manager"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
@@ -38,6 +40,26 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func queueLabelsFromEnv() engine.QueueLabels {
+	labels := func(key string) []string {
+		var names []string
+		seen := make(map[string]bool)
+		for name := range strings.SplitSeq(os.Getenv(key), ",") {
+			name = strings.TrimSpace(name)
+			if name != "" && !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		return names
+	}
+	return engine.QueueLabels{
+		Queued:  labels("SHUNT_QUEUED_LABELS"),
+		Testing: labels("SHUNT_TESTING_LABELS"),
+		Merged:  labels("SHUNT_MERGED_LABELS"),
+	}
 }
 
 func envBool(k string, def bool) (bool, error) {
@@ -59,33 +81,45 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	cfg := forge.DefaultConfig()
 	var err error
 
+	cfg.RequireScheduleHead, err = envBool("SHUNT_REQUIRE_SCHEDULE_HEAD", false)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.StrictPagination, err = envBool("SHUNT_STRICT_PAGINATION", false)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.Required, err = forge.ParseRequiredChecks(os.Getenv("SHUNT_REQUIRED_WORKFLOWS"), os.Getenv("SHUNT_REQUIRED_JOBS"))
+	if err != nil {
+		return cfg, err
+	}
 	cfg.RatePerSecond, err = strconv.ParseFloat(env("SHUNT_FORGE_RATE_PER_SECOND", strconv.FormatFloat(cfg.RatePerSecond, 'f', -1, 64)), 64)
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RATE_PER_SECOND: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RATE_PER_SECOND")
 	}
 	cfg.RateBurst, err = strconv.Atoi(env("SHUNT_FORGE_RATE_BURST", strconv.Itoa(cfg.RateBurst)))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RATE_BURST: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RATE_BURST")
 	}
 	cfg.RetryInitial, err = time.ParseDuration(env("SHUNT_FORGE_RETRY_INITIAL", cfg.RetryInitial.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RETRY_INITIAL: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RETRY_INITIAL")
 	}
 	cfg.RetryMax, err = time.ParseDuration(env("SHUNT_FORGE_RETRY_MAX", cfg.RetryMax.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RETRY_MAX: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RETRY_MAX")
 	}
 	cfg.RetryAttempts, err = strconv.Atoi(env("SHUNT_FORGE_RETRY_ATTEMPTS", strconv.Itoa(cfg.RetryAttempts)))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RETRY_ATTEMPTS: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RETRY_ATTEMPTS")
 	}
 	cfg.OutageInitial, err = time.ParseDuration(env("SHUNT_FORGE_OUTAGE_INITIAL", cfg.OutageInitial.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_OUTAGE_INITIAL: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_OUTAGE_INITIAL")
 	}
 	cfg.OutageMax, err = time.ParseDuration(env("SHUNT_FORGE_OUTAGE_MAX", cfg.OutageMax.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_OUTAGE_MAX: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_OUTAGE_MAX")
 	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
@@ -93,10 +127,26 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	return cfg, nil
 }
 
+func queueLimits() (int, time.Duration, time.Duration, error) {
+	batch, err := strconv.Atoi(env("SHUNT_MAX_BATCH", "0"))
+	if err != nil || batch < 0 {
+		return 0, 0, 0, errors.New("SHUNT_MAX_BATCH must be a nonnegative integer")
+	}
+	poll, err := time.ParseDuration(env("SHUNT_POLL_INTERVAL", "10s"))
+	if err != nil || poll <= 0 {
+		return 0, 0, 0, errors.New("SHUNT_POLL_INTERVAL must be positive")
+	}
+	timeout, err := time.ParseDuration(env("SHUNT_GATE_TIMEOUT", "0"))
+	if err != nil || timeout < 0 {
+		return 0, 0, 0, errors.New("SHUNT_GATE_TIMEOUT must be a nonnegative duration")
+	}
+	return batch, poll, timeout, nil
+}
+
 func queueLeaseTTLFromEnv() (time.Duration, error) {
 	ttl, err := time.ParseDuration(env("SHUNT_QUEUE_LEASE_TTL", "45s"))
 	if err != nil {
-		return 0, fmt.Errorf("parse SHUNT_QUEUE_LEASE_TTL: %w", err)
+		return 0, errors.New("invalid SHUNT_QUEUE_LEASE_TTL")
 	}
 	if ttl < time.Microsecond {
 		return 0, errors.New("SHUNT_QUEUE_LEASE_TTL must be at least one microsecond")
@@ -112,10 +162,57 @@ func newLeaseHolderID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+func newLogger(w io.Writer) (*slog.Logger, error) {
+	level := slog.LevelInfo
+	var err error
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SHUNT_LOG_LEVEL"))) {
+	case "", "info":
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		err = errors.New("SHUNT_LOG_LEVEL must be debug, info, warn, or error")
+	}
+	// Keep a working JSON logger for startup errors.
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), err
+}
+
+var version = "dev"
+
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	baseLogger := slog.Default()
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "import-holds":
+			if len(os.Args) != 3 || strings.TrimSpace(os.Getenv("SHUNT_POSTGRES_DSN")) == "" {
+				fmt.Fprintln(os.Stderr, "usage: set SHUNT_POSTGRES_DSN and run shunt import-holds <file>")
+				os.Exit(1)
+			}
+			if err := importHolds(context.Background(), os.Args[2]); err != nil {
+				fmt.Fprintln(os.Stderr, "hold import failed:", logging.Error(err))
+				os.Exit(1)
+			}
+			return
+		case "hold", "unhold", "holds", "cancel", "cancel-hold":
+			if err := runControl(os.Args[1:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("shunt", version)
+		return
+	}
+	baseLogger, err := newLogger(os.Stdout)
+	slog.SetDefault(baseLogger)
 	logger := baseLogger.With("component", "main")
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -135,7 +232,10 @@ func main() {
 	if err != nil {
 		fatal(logger, "config error", "error", err)
 	}
-	maxBatch, _ := strconv.Atoi(env("SHUNT_MAX_BATCH", "0"))
+	maxBatch, interval, gateTimeout, err := queueLimits()
+	if err != nil {
+		fatal(logger, "bad queue limits", "error", err)
+	}
 	batchTarget, err := strconv.Atoi(env("SHUNT_BATCH_TARGET", "0"))
 	if err != nil || batchTarget < 0 {
 		fatal(logger, "bad SHUNT_BATCH_TARGET")
@@ -144,16 +244,30 @@ func main() {
 	if err != nil || bisectFanout < 1 {
 		fatal(logger, "bad SHUNT_BISECT_FANOUT")
 	}
+	var policy engine.Policy
+	policy.StaleWorkflows = strings.TrimSpace(os.Getenv("SHUNT_CANCEL_STALE_WORKFLOWS"))
+	policy.RequeueCancelled, err = envBool("SHUNT_REQUEUE_CANCELLED", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
+	policy.RejectBouncedHeads, err = envBool("SHUNT_REJECT_BOUNCED_HEADS", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
+	policy.ExternalMerger, err = envBool("SHUNT_EXTERNAL_MERGER", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
+	policy.VerifyMergeTrees, err = envBool("SHUNT_VERIFY_MERGE_TREES", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	queueComments, err := envBool("SHUNT_QUEUE_COMMENTS", false)
 	if err != nil {
 		fatal(logger, "config error", "error", err)
 	}
 	webhookURL := strings.TrimSpace(os.Getenv("SHUNT_WEBHOOK_URL"))
 	webhookSecret := os.Getenv("SHUNT_WEBHOOK_SECRET")
-	interval, err := time.ParseDuration(env("SHUNT_POLL_INTERVAL", "10s"))
-	if err != nil {
-		fatal(logger, "bad SHUNT_POLL_INTERVAL", "error", err)
-	}
 	batchLinger, err := time.ParseDuration(env("SHUNT_BATCH_LINGER", "0"))
 	if err != nil || batchLinger < 0 {
 		fatal(logger, "bad SHUNT_BATCH_LINGER")
@@ -168,13 +282,13 @@ func main() {
 	}
 	leaseHolderID, err := newLeaseHolderID()
 	if err != nil {
-		fatal(logger, "queue lease setup error", "error", err)
+		fatal(logger, "queue lease setup error", "error", logging.Error(err))
 	}
 
 	metricsCollector := metrics.New()
 	checkpointStore, err := openCheckpointStore(ctx, logger)
 	if err != nil {
-		fatal(logger, "checkpoint store error", "error", err)
+		fatal(logger, "checkpoint store error", "error", logging.Error(err))
 	}
 	if checkpointStore != nil {
 		defer checkpointStore.Close()
@@ -190,6 +304,11 @@ func main() {
 		Logger: baseLogger.With("component", "webhook"),
 	}
 
+	webhook.Comments, err = envBool("SHUNT_HOLD_COMMENTS", false)
+	if err != nil || webhook.Comments && webhook.Secret == "" {
+		fatal(logger, "hold comments require a hold database and signed webhooks")
+	}
+	forgeCfg.HoldComments = webhook.Comments
 	fc, err := forge.NewWithConfig(instance, token, forgeCfg)
 	if err != nil {
 		fatal(logger, "forge client config error", "error", err)
@@ -199,24 +318,41 @@ func main() {
 		fatal(logger, "bad SHUNT_MAX_CONCURRENT_RECONCILES: must be a positive integer")
 	}
 
+	webhook.Controls, err = openControls(fc, botUser, policy.StaleWorkflows, webhook.Wake, checkpointStore, leaseHolderID)
+	if err != nil {
+		fatal(logger, "hold configuration failed", "error", logging.Error(err))
+	}
+	if webhook.Comments && webhook.Controls == nil {
+		fatal(logger, "hold comments require a hold database")
+	}
+	if webhook.Controls != nil {
+		policy.Holds = webhook.Controls.store
+		defer policy.Holds.Close()
+		if err := configureHoldEvents(ctx, policy.Holds); err != nil {
+			fatal(logger, "invalid hold event configuration")
+		}
+	}
+	queueLabels := queueLabelsFromEnv()
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
 			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments,
-			WebhookURL: webhookURL, WebhookSecret: webhookSecret,
+			Policy:      policy,
+			QueueLabels: &queueLabels,
+			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
-			Logger:                  baseLogger.With("component", "manager"),
-			EngineLogger:            baseLogger.With("component", "engine"),
+			Logger:                  baseLogger,
+			EngineLogger:            baseLogger,
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		})
-		logger.Info("multi-repo mode", "topic", topic, "interval", interval)
+		logger.Info("multi-repo mode", "event", "startup", "topic", topic, "interval", interval)
 		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
 			if err := mgr.Refresh(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
-				logger.Error("discovery failed", "error", err)
+				logger.Error("discovery failed", "event", "discovery_failed", "error", logging.Error(err))
 			}
 			mgr.Tick(ctx)
 		}); err != nil {
-			fatal(logger, "daemon failed", "error", err)
+			fatal(logger, "daemon failed", "error", logging.Error(err))
 		}
 		return
 	}
@@ -235,44 +371,48 @@ func main() {
 	if data, err := fc.ReadFile(ctx, owner, repo, base, repoconfig.FileName); errors.Is(err, forge.ErrNotFound) {
 		// No per-repo config; keep global defaults.
 	} else if err != nil {
-		fatal(logger, "repo config read failed", "owner", owner, "repo", repo, "path", repoconfig.FileName, "error", err)
+		fatal(logger, "repo config read failed", "owner", owner, "repo", repo, "path", repoconfig.FileName, "error", logging.Error(err))
 	} else if settings, err = repoconfig.Apply(data, settings); err != nil {
-		fatal(logger, "repo config invalid", "owner", owner, "repo", repo, "path", repoconfig.FileName, "error", err)
+		fatal(logger, "repo config invalid", "owner", owner, "repo", repo, "path", repoconfig.FileName, "error", logging.Error(err))
 	} else {
 		configSource = "repo"
 	}
 	base = settings.Base
 	queueLogger := logger.With("owner", owner, "repo", repo, "base", base)
 	if changed, err := fc.EnsureStagingBranchProtection(ctx, owner, repo, base, botUser); err != nil {
-		fatal(queueLogger, "ensure staging branch protection failed", "error", err)
+		fatal(queueLogger, "ensure staging branch protection failed", "error", logging.Error(err))
 	} else if changed {
-		queueLogger.Info("staging branch protection configured")
+		queueLogger.Info("staging branch protection configured", "event", "staging_protection_configured")
 	}
 	if changed, err := fc.EnsureWebhook(ctx, owner, repo, webhookURL, webhookSecret); err != nil {
-		fatal(queueLogger, "ensure webhook failed", "error", err)
+		fatal(queueLogger, "ensure webhook failed", "error", logging.Error(err))
 	} else if changed {
-		queueLogger.Info("webhook configured")
+		queueLogger.Info("webhook configured", "event", "webhook_configured")
 	}
 	cloneURL := strings.TrimRight(instance, "/") + "/" + owner + "/" + repo + ".git"
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
+		Policy:        policy,
+		QueueLabels:   &queueLabels,
+		GateTimeout:   gateTimeout,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
-		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger.With("component", "engine"),
+		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger,
 	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
-	queueLogger.Info("single-repo mode", "interval", interval)
+	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
+	defer eng.StopLabels()
 	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
-			queueLogger.Error("reconcile failed", "error", err)
+			queueLogger.Error("reconcile failed", "event", "reconcile_failed", "error", logging.Error(err))
 		}
 	}); err != nil {
-		fatal(logger, "daemon failed", "error", err)
+		fatal(logger, "daemon failed", "error", logging.Error(err))
 	}
 }
 
 func fatal(logger *slog.Logger, msg string, args ...any) {
-	logger.Error(msg, args...)
+	logger.With("event", "fatal").Error(msg, args...)
 	os.Exit(1)
 }
 
@@ -291,6 +431,19 @@ func (s *postgresCheckpointStore) Close() error {
 		return nil
 	}
 	return s.db.Close()
+}
+
+func importHolds(ctx context.Context, path string) error {
+	cp, err := openCheckpointStore(ctx, slog.Default())
+	if err != nil {
+		return err
+	}
+	defer cp.Close()
+	dst, err := hold.OpenPostgres(cp.(*postgresCheckpointStore).db, "offline-import", 0)
+	if err != nil {
+		return err
+	}
+	return dst.Import(ctx, path)
 }
 
 func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointStoreCloser, error) {
@@ -319,14 +472,14 @@ func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointSt
 			_ = db.Close()
 			return nil, err
 		}
-		logger.Info("using postgres queue state")
+		logger.Info("using postgres queue state", "event", "checkpoint_store_opened")
 		return &postgresCheckpointStore{Store: store, db: db}, nil
 	}
 	store, err := checkpointbolt.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open SHUNT_STATE_PATH: %w", err)
 	}
-	logger.Info("using bbolt queue state", "path", path)
+	logger.Info("using bbolt queue state", "event", "checkpoint_store_opened")
 	return store, nil
 }
 
@@ -363,11 +516,11 @@ func serveHealth(ctx context.Context, logger *slog.Logger, addr string, metricsC
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("HTTP shutdown failed", "error", err)
+			logger.Warn("HTTP shutdown failed", "event", "http_shutdown_failed", "error", logging.Error(err))
 		}
 	}()
 
-	logger.Info("HTTP listener started", "addr", addr)
+	logger.Info("HTTP listener started", "event", "http_started", "addr", addr)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", err)
 	}
@@ -385,14 +538,19 @@ func newHTTPMux(metricsCollector *metrics.Collector, webhook webhookConfig) *htt
 	mux.Handle("/metrics", metricsCollector.Handler())
 	mux.Handle("/status", metricsCollector.StatusHandler())
 	mux.Handle("/status.html", metricsCollector.StatusPageHandler())
+	if webhook.Controls != nil {
+		mux.Handle("/api/v1/holds", webhook.Controls)
+	}
 	mux.HandleFunc("/webhook", webhook.handler)
 	return mux
 }
 
 type webhookConfig struct {
-	Secret string
-	Wake   func()
-	Logger *slog.Logger
+	Comments bool
+	Controls *controls
+	Secret   string
+	Wake     func()
+	Logger   *slog.Logger
 }
 
 func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
@@ -417,8 +575,12 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing webhook event header", http.StatusBadRequest)
 		return
 	}
+	if event == "issue_comment" && c.Comments && c.Controls != nil && c.Secret != "" {
+		c.Controls.comment(r.Context(), w, body)
+		return
+	}
 	if !webhookWakes(event) {
-		c.logger().Debug("webhook ignored", "event", event)
+		c.logger().Debug("webhook ignored", "event", "webhook_ignored")
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte("ignored\n"))
 		return
@@ -428,7 +590,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Wake()
-	c.logger().Info("webhook wake requested", "event", event)
+	c.logger().Info("webhook wake requested", "event", "webhook_received", "webhook_event", event)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("wake\n"))
 }
@@ -538,6 +700,6 @@ func normalizeMergeStyle(style string) (string, error) {
 	case "rebase":
 		return "rebase", nil
 	default:
-		return "", fmt.Errorf("unsupported SHUNT_MERGE_STYLE %q: use merge, squash, or rebase", style)
+		return "", errors.New("unsupported SHUNT_MERGE_STYLE: use merge, squash, or rebase")
 	}
 }

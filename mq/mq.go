@@ -14,13 +14,14 @@ package mq
 
 import (
 	"context"
-	"github.com/rbtr/shunt/mq/checkpoint"
+	"crypto/rand"
 	"log/slog"
 	"time"
 
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/mq/checkpoint"
 )
 
 // Config holds the configuration for a single merge queue instance.
@@ -44,6 +45,7 @@ type Config struct {
 	PublicURL     string        // public URL for user-facing links (defaults to InstanceURL)
 	MaxBatch      int           // initial rollup cap (0 = unlimited)
 	BatchLinger   time.Duration // wait before starting batch (0 = no linger)
+	GateTimeout   time.Duration // optional deadline for each CI attempt
 	BatchTarget   int           // batch size at which to stop lingering
 	BisectFanout  int           // max concurrent bisection staging runs (0 = 1)
 	QueueComments bool          // post sticky queue-status comments on PRs
@@ -64,7 +66,13 @@ type PullRequest struct {
 	Title  string `json:"title"`
 	State  string `json:"state"`
 	Merged bool   `json:"merged"`
-	Head   struct {
+
+	// MergeParentSHA is the first parent of the reported merge commit.
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	MergeParentSHA string `json:"-"`
+	MergeTreeSHA   string `json:"-"`
+
+	Head struct {
 		Sha string `json:"sha"`
 		Ref string `json:"ref"`
 	} `json:"head"`
@@ -90,12 +98,15 @@ type Review struct {
 // BranchProtection is the subset of a base-branch protection rule the
 // admission gate needs. Absent fields mean the rule does not gate on them.
 type BranchProtection struct {
-	RequiredApprovals             int64 `json:"required_approvals"`
-	EnableApprovalsWhitelist      bool  `json:"enable_approvals_whitelist"`
-	BlockOnRejectedReviews        bool  `json:"block_on_rejected_reviews"`
-	BlockOnOfficialReviewRequests bool  `json:"block_on_official_review_requests"`
-	IgnoreStaleApprovals          bool  `json:"ignore_stale_approvals"`
-	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
+	RuleName                      string   `json:"rule_name"`
+	EnableStatusCheck             bool     `json:"enable_status_check"`
+	StatusCheckContexts           []string `json:"status_check_contexts"`
+	RequiredApprovals             int64    `json:"required_approvals"`
+	EnableApprovalsWhitelist      bool     `json:"enable_approvals_whitelist"`
+	BlockOnRejectedReviews        bool     `json:"block_on_rejected_reviews"`
+	BlockOnOfficialReviewRequests bool     `json:"block_on_official_review_requests"`
+	IgnoreStaleApprovals          bool     `json:"ignore_stale_approvals"`
+	DismissStaleApprovals         bool     `json:"dismiss_stale_approvals"`
 }
 
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
@@ -114,8 +125,9 @@ type ScheduleAutomergeResult struct {
 
 // MergedRef represents a commit from a PR that needs to be included in the batch.
 type MergedRef struct {
-	PR  int
-	Ref string // e.g. refs/pull/12/head
+	PR          int
+	Ref         string // e.g. refs/pull/12/head
+	ExpectedSHA string // reject a ref that moved after admission
 }
 
 // New creates a merge queue engine.
@@ -141,12 +153,14 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		PublicURL:     cfg.PublicURL,
 		MaxBatch:      cfg.MaxBatch,
 		BatchLinger:   cfg.BatchLinger,
+		GateTimeout:   cfg.GateTimeout,
 		BatchTarget:   cfg.BatchTarget,
 		BisectFanout:  cfg.BisectFanout,
 		QueueComments: cfg.QueueComments,
 		BotUser:       cfg.BotUser,
 		Logger:        mqLogger(cfg),
 		Checkpoint:    cfg.Checkpoint,
+		LeaseTTL:      cfg.LeaseTTL,
 	}
 
 	// Apply defaults
@@ -159,8 +173,9 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 	if eCfg.StagingBranch == "" {
 		eCfg.StagingBranch = "mq/" + eCfg.Base + "/staging"
 	}
-	if eCfg.LeaseTTL == 0 {
-		eCfg.LeaseTTL = 45 * time.Second
+	if lease, ok := cfg.Checkpoint.(engine.QueueLease); ok {
+		eCfg.Lease = lease
+		eCfg.LeaseHolderID = rand.Text()
 	}
 	if eCfg.BisectFanout == 0 {
 		eCfg.BisectFanout = 1
@@ -196,6 +211,28 @@ func (eng *Engine) Reconcile(ctx context.Context) error {
 	return eng.e.Reconcile(ctx)
 }
 
+// Transition is a structured record of one merge-queue lifecycle event
+// (a batch staged, its gate passed, it bisected, a staging attempt was
+// superseded, a PR bounced, or a PR landed) recorded during a Reconcile call.
+// See LastTransitions.
+type Transition = engine.Transition
+
+// LastTransitions returns the transitions recorded during the most
+// recently completed Reconcile call, so a caller can persist what actually
+// happened without parsing log text. Safe to call after Reconcile returns;
+// the slice is replaced, not appended to, on the next call.
+func (eng *Engine) LastTransitions() []Transition {
+	return eng.e.Transitions()
+}
+
+// AckTransitions tells the engine which terminal lifecycle records the caller
+// has durably persisted, so it stops re-carrying them on the reconcile
+// response. Call before Reconcile with the event ids from the last response
+// the caller fully applied.
+func (eng *Engine) AckTransitions(eventIDs []string) {
+	eng.e.AckTransitions(eventIDs)
+}
+
 // ForgeClient is the interface that a forge client must satisfy to be used
 // with mq.New.
 type ForgeClient interface {
@@ -204,7 +241,9 @@ type ForgeClient interface {
 	AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error)
 	ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error)
 	ProtectedBranch(ctx context.Context, owner, repo, branch string) (BranchProtection, error)
+	BranchHead(ctx context.Context, owner, repo, branch string) (string, error)
 	LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error)
+	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error)
 	RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	SetCommitStatus(ctx context.Context, owner, repo, sha, context, state, desc, targetURL string) error
@@ -216,8 +255,13 @@ type ForgeClient interface {
 
 // Stager is the interface that a staging implementation must satisfy to be used
 // with mq.New.
+//
+// baseAnchor, when non-empty, is an immutable commit SHA the integration must
+// be built on instead of the live tip of base. The merge queue pins it once
+// per bisection root so main moving mid-tree cannot change what a staged
+// result means.
 type Stager interface {
-	BuildStaging(ctx context.Context, base, stagingBranch string, refs []MergedRef) (sha string, conflictPR int, err error)
+	BuildStaging(ctx context.Context, base, baseAnchor, stagingBranch string, refs []MergedRef) (sha string, conflictPR int, err error)
 }
 
 // adapter wraps a mq.ForgeClient to satisfy engine.ForgeAPI.
@@ -232,19 +276,7 @@ func (a *adapter) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]
 	}
 	out := make([]forge.PullRequest, len(prs))
 	for i, p := range prs {
-		out[i] = forge.PullRequest{
-			Number: p.Number,
-			Title:  p.Title,
-			State:  p.State,
-			Merged: p.Merged,
-			Head: struct {
-				Sha string `json:"sha"`
-				Ref string `json:"ref"`
-			}{Sha: p.Head.Sha, Ref: p.Head.Ref},
-			Base: struct {
-				Ref string `json:"ref"`
-			}{Ref: p.Base.Ref},
-		}
+		out[i] = forge.PullRequest(p)
 	}
 	return out, nil
 }
@@ -267,6 +299,9 @@ func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch strin
 		return forge.BranchProtection{}, err
 	}
 	return forge.BranchProtection{
+		RuleName:                      p.RuleName,
+		EnableStatusCheck:             p.EnableStatusCheck,
+		StatusCheckContexts:           p.StatusCheckContexts,
 		RequiredApprovals:             p.RequiredApprovals,
 		EnableApprovalsWhitelist:      p.EnableApprovalsWhitelist,
 		BlockOnRejectedReviews:        p.BlockOnRejectedReviews,
@@ -276,24 +311,16 @@ func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch strin
 	}, nil
 }
 
+func (a *adapter) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	return a.fc.BranchHead(ctx, owner, repo, branch)
+}
+
 func (a *adapter) GetPR(ctx context.Context, owner, repo string, index int) (forge.PullRequest, error) {
 	pr, err := a.fc.GetPR(ctx, owner, repo, index)
 	if err != nil {
 		return forge.PullRequest{}, err
 	}
-	return forge.PullRequest{
-		Number: pr.Number,
-		Title:  pr.Title,
-		State:  pr.State,
-		Merged: pr.Merged,
-		Head: struct {
-			Sha string `json:"sha"`
-			Ref string `json:"ref"`
-		}{Sha: pr.Head.Sha, Ref: pr.Head.Ref},
-		Base: struct {
-			Ref string `json:"ref"`
-		}{Ref: pr.Base.Ref},
-	}, nil
+	return forge.PullRequest(pr), nil
 }
 
 func (a *adapter) AutomergeState(ctx context.Context, owner, repo string, index int) (forge.AutomergeState, error) {
@@ -319,6 +346,24 @@ func (a *adapter) LatestCommitStatus(ctx context.Context, owner, repo, sha, stat
 		Context:     cs.Context,
 		CreatedAt:   cs.CreatedAt,
 	}, found, nil
+}
+
+func (a *adapter) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]forge.CommitStatus, error) {
+	list, err := a.fc.CommitStatuses(ctx, owner, repo, sha)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]forge.CommitStatus, len(list))
+	for i, cs := range list {
+		out[i] = forge.CommitStatus{
+			ID:          cs.ID,
+			Status:      cs.Status,
+			Description: cs.Description,
+			Context:     cs.Context,
+			CreatedAt:   cs.CreatedAt,
+		}
+	}
+	return out, nil
 }
 
 func (a *adapter) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
@@ -358,10 +403,10 @@ type stagerAdapter struct {
 	st Stager
 }
 
-func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (s *stagerAdapter) BuildStaging(ctx context.Context, base, baseAnchor, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
 	refs2 := make([]MergedRef, len(refs))
 	for i, r := range refs {
-		refs2[i] = MergedRef{PR: r.PR, Ref: r.Ref}
+		refs2[i] = MergedRef(r)
 	}
-	return s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	return s.st.BuildStaging(ctx, base, baseAnchor, stagingBranch, refs2)
 }

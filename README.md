@@ -104,6 +104,7 @@ is discovered and managed automatically. For a single repo, set
 |----------|---------|-------------|
 | `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
+| `SHUNT_LOG_LEVEL` | `info` | Minimum log level for all daemon components. Accepts `debug`, `info`, `warn`, or `error` (case-insensitive). Invalid levels stop startup. |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
 | `SHUNT_BASE` | `main` | Protected base branch (single-repo mode) |
@@ -115,12 +116,29 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BATCH_LINGER` | `0` | Optional duration to wait before forming the first batch, allowing more ready PRs to accumulate (0 = disabled) |
 | `SHUNT_BATCH_TARGET` | `0` | Start a lingering batch early once this many ready PRs are present (0 = wait the full linger window). |
 | `SHUNT_BISECT_FANOUT` | `1` | Maximum concurrent bisection staging runs per queue. `1` preserves serial bisection. |
+| `SHUNT_HOLD_DB` | — | Dedicated bbolt file for optional [hold, quarantine and cancellation controls](docs/holds.md). Single-writer deployments only. |
+| `SHUNT_HOLD_POSTGRES` | `false` | Share holds through the checkpoint database. Enable on every replica with `SHUNT_POSTGRES_DSN`. See [migration instructions](docs/holds.md). |
+| `SHUNT_REQUIRE_IF_HOLD` | `false` | Require the observed hold identity on manual unhold commands. |
+| `SHUNT_HOLD_EVENTS_DURABLE` | `false` | Persist signed operator events until acknowledged. Requires a configured [event receiver](docs/holds.md). |
+| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. Failed rejection writes are retried on the next poll in either rejection mode. Configure durable checkpoints to preserve pending writes across restarts. |
+| `SHUNT_EXTERNAL_MERGER` | `false` | Leave schedule creation and cancellation to the external merger. Shunt still sets queue statuses and ignores rejected heads until the commit changes. |
+| `SHUNT_REQUIRE_SCHEDULE_HEAD` | `false` | Require the last Forgejo pull_push event to precede scheduling and end at the current head. Missing or unreadable commit evidence blocks admission. Reschedule after a push. |
+| `SHUNT_REQUEUE_CANCELLED` | `false` | Requeue cancelled staging checks without splitting or rejecting PRs. Automatic with holds or stale workflow cancellation. Otherwise the default retains legacy gate handling. Does not request any workflow cancellations. |
+| `SHUNT_CANCEL_STALE_WORKFLOWS` | — | Comma-separated IDs of dedicated staging workflows. On retirement of unfinished attempts, try to cancel original bot push runs matching the exact branch and SHA. Background requests are limited to the queue fanout with up to 64 more pending per queue. Requires run/job read and cancellation permissions. Leave empty to disable. |
+| `SHUNT_STRICT_PAGINATION` | `false` | Read paginated collections through an empty page when servers cap page size. Reject missing or duplicate open PR numbers and review IDs. Requires servers that honor page numbers and can add one read per list. |
+| `SHUNT_VERIFY_MERGE_TREES` | `false` | Read the staging merge chain before release and compare each native merge tree with its tested prefix. Missing staging commits or invalid parent chains trigger a fresh test. A native tree mismatch logs merge_tree_mismatch and requeues the remaining PRs. This cannot undo an existing merge. |
 | `SHUNT_QUEUE_COMMENTS` | `false` | When true, maintain one sticky queue-status comment on each queued PR. Disabled by default to avoid extra write traffic. |
+| `SHUNT_QUEUED_LABELS` | — | Comma-separated label names for queued PRs. |
+| `SHUNT_TESTING_LABELS` | — | Comma-separated label names for PRs under test. |
+| `SHUNT_MERGED_LABELS` | — | Comma-separated label names for merged PRs. |
 | `SHUNT_MAX_CONCURRENT_RECONCILES` | `1` | Maximum number of managed repos reconciled concurrently within a single poll tick. `1` (the default) preserves serial per-repo behaviour exactly and is safe for all deployments. Values greater than `1` improve throughput when many repos are managed and their reconciles are I/O-bound, but increase peak forge API usage proportionally. |
-| `SHUNT_STATE_PATH` | — | Optional path to a local bbolt database for durable queue checkpoints. Leave empty for in-memory state. |
-| `SHUNT_POSTGRES_DSN` | — | Optional Postgres DSN for durable queue checkpoints and replica coordination. Mutually exclusive with `SHUNT_STATE_PATH`; migrations are applied at startup. |
-| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`); renewed once per reconciliation tick, whose work is bounded to half this duration. |
+| `SHUNT_STATE_PATH` | — | Recommended path to a local bbolt database for durable queue checkpoints. Leave empty for in-memory state. |
+| `SHUNT_POSTGRES_DSN` | — | Supported Postgres DSN for durable queue checkpoints and replica coordination. Do not set it with `SHUNT_STATE_PATH`. Shunt applies migrations at startup. |
+| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`). Long reconciliations renew every third of the lease and stop if renewal fails. |
 | `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
+| `SHUNT_REQUIRED_WORKFLOWS` | — | Comma-separated workflow IDs required on every staging push. |
+| `SHUNT_REQUIRED_JOBS` | — | Comma-separated `workflow:job` pairs. Each job also requires its workflow. |
+| `SHUNT_GATE_TIMEOUT` | `0` | Optional deadline per staging attempt (for example `2h`). A nonterminal result at the deadline uses the missing-gate retry policy. Zero leaves running jobs unbounded. |
 | `SHUNT_PUBLIC_URL` | = `SHUNT_INSTANCE` | Base URL for the links written into PR comments (set when the bot reaches the forge over an internal URL) |
 | `SHUNT_LISTEN` | `:8080` | Address for the `/healthz`, `/metrics`, `/status`, and `/webhook` endpoints |
 | `SHUNT_WEBHOOK_URL` | — | Public URL Forgejo/Gitea should call, usually `https://shunt.example.com/webhook`. When set, shunt creates/updates a repository webhook for each managed repo. |
@@ -132,6 +150,91 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_FORGE_RETRY_ATTEMPTS` | `3` | Retries after the initial attempt for safe Forge API reads |
 | `SHUNT_FORGE_OUTAGE_INITIAL` | `15s` | Initial quiet period after an unavailable Forge API |
 | `SHUNT_FORGE_OUTAGE_MAX` | `5m` | Maximum Forge API outage quiet period |
+
+For example, to require two workflows and two jobs in the first one:
+
+```sh
+SHUNT_REQUIRED_WORKFLOWS=ci.yml,lint.yml
+SHUNT_REQUIRED_JOBS="ci.yml:build,ci.yml:unit tests"
+```
+
+Use exact workflow filenames and job display names from Forgejo. These
+daemon-wide settings apply to every managed queue. Leave both empty for
+the existing run and task behavior. With either set, Shunt requires the
+Actions runs API with run counts and push events on the exact staging
+branch and SHA. A task-only server cannot establish this evidence.
+Job checks also require the full job array for a run, as in Forgejo 17.
+Shunt fetches jobs only after the run checks pass. All matching jobs must
+succeed, including duplicate names. Missing or skipped required checks
+follow the missing-gate retry policy. API errors stop that poll. If a gate read fails at the configured
+deadline, Shunt requeues the work without rejecting the PRs.
+Changing requirements invalidates cached staging work on restart.
+
+When the runs or tasks API reports a positive `total_count`, Shunt reads
+through short pages until it has that many entries. An incomplete or
+changing count stops the check. If the server silently caps pages and
+omits the count, enable `SHUNT_STRICT_PAGINATION=true` so Shunt reads
+until an empty page. Verify that the server honors page numbers first.
+
+The three PR label lists are optional and independent. For example,
+`SHUNT_MERGED_LABELS="merged,ready for release"` configures two names.
+Shunt trims surrounding whitespace, skips empty entries and keeps the
+first occurrence of each exact name per list. Lists can share names.
+
+Create the labels in each repository and allow the bot to edit issue
+labels. Shunt uses the repository's label names, never a fixed ID.
+
+```sh
+SHUNT_QUEUED_LABELS=queue/waiting
+SHUNT_TESTING_LABELS=queue/testing
+SHUNT_MERGED_LABELS=queue/merged,ready-for-release
+```
+
+Eligible PRs waiting for a batch use the queued list. A staged PR keeps
+the testing list while the gate runs and until its outcome is resolved.
+A split or retry can return it to queued. Only a forge-confirmed merge of
+the tested head released by Shunt qualifies for the merged list.
+
+Shunt manages only the configured names. It removes obsolete associations
+from the PR, keeps shared labels and skips additions that would displace
+an exclusive label. It never creates or deletes repository labels.
+Updates run in the background. Shunt processes testing labels in release
+order and cancels obsolete work when a PR reaches the front for merge.
+With spare API capacity it can update up to four PRs concurrently. When
+capacity runs low it starts testing updates one at a time.
+
+Under sustained contention, the first background read gets a turn after
+four queue requests. Subsequent turns normally follow ten queue requests.
+After the first merge in a batch, waiting and testing updates get a turn
+every two requests. When merged labels are pending, up to 100 schedule
+requests for the next batch can take priority between background turns.
+Discovery can reuse the admission list from the same pass. Each write
+still checks the live PR. Label additions share normal priority.
+All requests count against the same rate limit. A short-lived state can
+still expire before a write completes. Shunt reuses the label catalog for
+up to 30 seconds, even when a configured name is missing. A failed addition
+invalidates the catalog. Full scans of waiting PRs normally run at most
+once every 30 seconds. If a batch fills, Shunt also checks new or changed
+heads beyond the batch using the open PR list from admission.
+
+The next reconcile retries failed scans and tracked updates. For PRs
+found only by discovery, Shunt checks eligibility again on the next scan
+before retrying a waiting label. Changes to tracked PRs take precedence
+over older scan results. Leave all three lists empty to disable this work.
+
+With only merged labels enabled, a durable checkpoint can resume a released
+PR after restart and confirm its merge. Shunt does not backfill closed PRs
+or infer a merge from a green check. A durable checkpoint retains the
+confirmed PR number and tested head until label delivery succeeds. A
+restart may repeat a read, but labels already present are not added again.
+
+While a PR is tracked, a later scan can restore a missing managed label.
+Shunt checks the current head again before applying a head-specific change.
+A write already accepted by the forge can still complete after cancellation.
+If updates keep failing, check the `label_update_failed` and
+`label_scan_failed` events, repository label names, exclusive scopes and
+issue write permissions. Fix persistent errors at the source. Repeated
+retries alone cannot resolve a missing label or a permission denial.
 
 If `SHUNT_WEBHOOK_URL` is set, shunt uses the same admin token it already needs
 for branch protection to create or update a repository webhook for each managed
@@ -161,13 +264,14 @@ choosing the managed base; in single-repo mode, it reads from `SHUNT_BASE`.
 Missing files keep the global defaults. Invalid files are logged/rejected without
 applying partial settings.
 
-Set `SHUNT_STATE_PATH` to persist queue checkpoints in a local bbolt database, or
-set `SHUNT_POSTGRES_DSN` to use Postgres. Leave both empty for in-memory state;
-do not set both. Durable stores preserve pending candidates, active batch
-metadata, linger state, and bisection counters across restarts. Active batches
-are re-staged after restore rather than landed from pre-restart CI results. In
-Kubernetes, mount a bbolt path on a persistent volume; an `emptyDir` path only
-survives container restarts within the same pod lifetime. Keep Postgres DSNs in a
+Set `SHUNT_STATE_PATH` to use the recommended local bbolt store. Set
+`SHUNT_POSTGRES_DSN` to use the supported shared store. Leave both empty to use
+in-memory state. Do not set both values. Durable stores save pending candidates,
+active batch metadata, linger state, and bisection state. On restart, Shunt
+checks active evidence before it resumes a staging attempt. Shunt derives fresh
+work when the evidence is not valid. In Kubernetes, mount the bbolt path on a
+persistent volume. An `emptyDir` path survives only container restarts in one
+pod. Keep Postgres DSNs in a
 runtime secret store. Only Postgres coordinates queue ownership across replicas:
 each `(owner, repo, base)` has one lease holder, and a new holder reloads its
 checkpoint before acting. bbolt and in-memory state are single-process options;
@@ -198,6 +302,8 @@ Forgejo/Gitea events and wakes reconciliation promptly.
 - `shunt_batches_started_total`, `shunt_pr_merges_total`,
   `shunt_bounces_total`, `shunt_staging_conflicts_total`, and
   `shunt_reconcile_errors_total`.
+- `shunt_speculative_started_total`, `shunt_speculative_promoted_total`, and
+  `shunt_speculative_superseded_total` for speculative bisection attempts.
 - `shunt_gate_outcomes_total{outcome="success|failure|cancelled|error"}` for
   terminal gate results.
 - `shunt_time_in_queue_seconds_bucket/_sum/_count{outcome="merged|bounced|dropped"}`
@@ -211,8 +317,45 @@ Forgejo/Gitea events and wakes reconciliation promptly.
   forge auto-merge worker until the merge was observed.
 - `shunt_reconcile_seconds` — histogram of per-queue `Reconcile` call duration.
 
-Logs are structured JSON on stdout, with stable fields such as `component`,
-`owner`, `repo`, and `base` where they apply. Metrics are process-local and
+Logs are structured JSON on stdout. Filter by `event` instead of matching
+`msg` text. Use `component`, `owner`, `repo`, and `base` to narrow the search.
+A successful batch normally logs `staged`, `gate_success`, then
+`merge_released` and `landed` for each PR. Only `landed` confirms a merge.
+
+When the release time is known, `duration_ms` on `landed` measures the time
+from release until Shunt observes the merge. A failed release logs
+`merge_release_failed`. If a scheduled merge exceeds `timeout_ms`,
+Shunt logs `merge_timeout` at warning level before attempting recovery.
+`merge_restored` means the PR is queued for a fresh test.
+`merge_recovery_failed` identifies the failed `operation` (`block`,
+`check_schedule`, `schedule` or `pending`). `merge_recovery_exhausted`
+indicates that the retry limit was reached.
+
+Filter by `pr` and `head_sha` to follow admission. `pr_queued` records entry
+into the queue. `pr_blocked` includes the reason and phase (admission,
+requeue, staging or release). For required CI, `check` names the blocking
+check and `status` gives its state. A missing report uses the required
+pattern and `missing`. An empty state is `unknown`. Debug logging adds
+`required_check` for passing checks and `pr_skipped` for unscheduled PRs
+during admission scans.
+
+Follow a batch by `run_id` and its position in a split by `lineage_path`.
+For a failed gate, `bisected` pairs `first` and `second` with their child
+paths `first_path` and `second_path`. A `staging_conflict` identifies
+`conflict_pr` and the resulting `prefix` and `suffix` when split.
+For a retry without a split, `batch_requeued` lists the returning `prs`
+and the `reason`.
+Each staging attempt has its own `staging_branch` and reports `staging_sha`.
+Use `pr` for individual decisions and `prs` for groups. For `webhook_received`,
+`webhook_event` identifies the incoming event, such as `push`.
+
+With durable state enabled, `checkpoint_restored` reports active and
+pending batch counts, bisection trees and undelivered events after a
+restart or ownership change. `checkpoint_discarded` identifies stale or
+legacy work. `checkpoint_failed` names the failed operation. Debug logs
+also show missing, saved and deleted checkpoints.
+
+Metrics are process-local and
 restart when the process restarts; queue-age and time-in-queue observations
 start when the current process first sees a PR, and persisted history remains
 a roadmap item. Forge API rate limiting and health circuits are also
@@ -252,6 +395,24 @@ source-head status, auto-merge is cancelled, and the outcome comment includes th
 rejection reason and a staging run/commit link when one exists. PRs skipped before
 landing because their head changed, auto-merge was cancelled, or the forge did not
 complete its scheduled merge receive an error status and an explanatory outcome.
+
+## Revision builds
+
+`REVISION` records the next fork build without the leading `v`. For example,
+`0.13.0-r1` uses the 0.13.0 upstream baseline. Increment the revision for
+another release on that baseline. Start again at `r1` after updating the
+baseline and the changelog. Use exact tags because SemVer treats the
+revision suffix as a prerelease and sorts it lexically.
+
+Fork CI checks the binary, image and chart on pull requests and pushes to
+`develop`. Use `shunt --version` to inspect a binary without configuration
+or a forge connection. A plain local build reports `dev`.
+
+A release requires a separate tag push. Check the reviewed commit and CI
+results first. The fork release workflow accepts only the tag matching
+`v` followed by the contents of `REVISION`. The image and chart use the
+same version without the leading `v`. Replace the upstream image and chart
+paths below with the fork registry paths when installing a revision.
 
 ## Deploy
 
@@ -322,11 +483,25 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Upgrading with checkpoints
+
+Stop all replicas and back up the checkpoint and hold stores together before
+starting the new version. Keep the previous binary and configuration. Avoid
+mixed versions. An older writer can drop newer fields in bbolt or leave a
+stale PostgreSQL snapshot. Shunt stops processing the affected queue if the
+snapshot conflicts with its queue columns.
+
+To roll back, stop all replicas and restore the pre-upgrade backup into
+separate storage. Keep the upgraded state for comparison. Reconcile merges,
+PR heads, running jobs and hold changes since the backup before resuming
+with the previous version. Restoring a database cannot undo forge operations.
+
 ## Status & roadmap
 
-v0.4 is functional but young. Known limitations (opt-in durable state, polling
-as a webhook backstop, single replica) and the plan to address them are tracked in
-[`ROADMAP.md`](ROADMAP.md).
+Shunt polls as a backstop for missed webhooks. Durable checkpoints are
+optional. Use PostgreSQL for multiple replicas. See the
+[roadmap](ROADMAP.md#current-limitations) for deployment limits and
+[validation coverage](ROADMAP.md#validation).
 
 ## License
 

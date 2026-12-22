@@ -5,16 +5,210 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestRequiredChecks(t *testing.T) {
+	const run = `{"id":42,"workflow_id":"ci.yml","index_in_repo":7,"commit_sha":"abc","prettyref":"stage","event":"push","status":"success"}`
+	const job = `{"run_id":42,"name":"build","attempt":1,"status":"success"}`
+	for _, tc := range []struct {
+		name, workflows, jobs, runs, results string
+		pass                                 bool
+	}{
+		{"default", "", "", run, "", true},
+		{"present", "ci.yml", "ci.yml:build", run, job, true},
+		{"later failure", "ci.yml", "", run, "", false},
+		{"workflow only", " ci.yml ", "", run, "", true},
+		{"job only", "", "ci.yml:build", run, job, true},
+		{"skipped workflow", "ci.yml", "", strings.Replace(run, "success", "skipped", 1), "", false},
+		{"newer job failed", "", "ci.yml:build", run, job + "," + strings.NewReplacer("success", "failure", "attempt\":1", "attempt\":2").Replace(job), false},
+		{"missing workflow", "ci.yml,lint.yml", "", run, "", false},
+		{"missing job", "", "ci.yml:build,ci.yml:test", run, job, false},
+		{"skipped", "", "ci.yml:build", run, strings.Replace(job, "success", "skipped", 1), false},
+		{"other run", "", "ci.yml:build", run, strings.Replace(job, "42", "41", 1), false},
+		{"another event", "ci.yml", "", strings.Replace(run, "push", "release", 1), "", false},
+		{"other branch", "ci.yml", "", strings.Replace(run, "stage", "other", 1), "", false},
+		{"other commit", "ci.yml", "", strings.Replace(run, "abc", "old", 1), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SHUNT_REQUIRED_WORKFLOWS", tc.workflows)
+			t.Setenv("SHUNT_REQUIRED_JOBS", tc.jobs)
+			t.Setenv("SHUNT_FORGE_RATE_PER_SECOND", "1000")
+			cfg, err := forgeConfigFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/repos/o/r/actions/runs":
+					if tc.name == "later failure" {
+						row := run
+						if r.URL.Query().Get("page") == "2" {
+							row = strings.NewReplacer("42", "43", "7", "8", "success", "failure").Replace(run)
+						}
+						io.WriteString(w, `{"workflow_runs":[`+row+`],"total_count":2}`)
+						return
+					}
+					io.WriteString(w, `{"workflow_runs":[`+tc.runs+`],"total_count":1}`)
+				case "/api/v1/repos/o/r/actions/runs/42/jobs":
+					if tc.jobs == "" {
+						t.Error("unexpected job lookup")
+					}
+					io.WriteString(w, "["+tc.results+"]")
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			c, err := forge.NewWithConfig(server.URL, "", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := c.RunStatus(t.Context(), "o", "r", "abc", "stage")
+			if err != nil || (status == "success") != tc.pass {
+				t.Fatalf("status %q, error %v, want success=%v", status, err, tc.pass)
+			}
+		})
+	}
+}
+
+func TestInvalidRequiredChecks(t *testing.T) {
+	for _, jobs := range []string{"build", "ci.yml:", ":build", "ci.yml:build,"} {
+		t.Setenv("SHUNT_REQUIRED_JOBS", jobs)
+		if _, err := forgeConfigFromEnv(); err == nil {
+			t.Fatalf("accepted %q", jobs)
+		}
+	}
+}
+
+func TestQueueLabelsFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name, queued, testing, merged string
+		want                          engine.QueueLabels
+	}{
+		{"disabled", "", " ,\t, ", ",,", engine.QueueLabels{}},
+		{"queued only", "waiting", "", "", engine.QueueLabels{Queued: []string{"waiting"}}},
+		{"testing only", "", "in progress", "", engine.QueueLabels{Testing: []string{"in progress"}}},
+		{"merged only", "", "", "done, release", engine.QueueLabels{Merged: []string{"done", "release"}}},
+		{"shared labels", " queue/wait, shared,queue/wait ", "shared, ,CI,shared", " done,shared,done,", engine.QueueLabels{
+			Queued:  []string{"queue/wait", "shared"},
+			Testing: []string{"shared", "CI"},
+			Merged:  []string{"done", "shared"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SHUNT_QUEUED_LABELS", tc.queued)
+			t.Setenv("SHUNT_TESTING_LABELS", tc.testing)
+			t.Setenv("SHUNT_MERGED_LABELS", tc.merged)
+			if got := queueLabelsFromEnv(); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("labels = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLogLevel(t *testing.T) {
+	for value, minimum := range map[string]slog.Level{
+		"":       slog.LevelInfo,
+		"debug":  slog.LevelDebug,
+		"info":   slog.LevelInfo,
+		" WARN ": slog.LevelWarn,
+		"error":  slog.LevelError,
+	} {
+		t.Setenv("SHUNT_LOG_LEVEL", value)
+		logger, err := newLogger(io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := logger.With("component", "engine")
+		for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError} {
+			if child.Enabled(t.Context(), level) != (level >= minimum) {
+				t.Errorf("SHUNT_LOG_LEVEL=%q: unexpected threshold for %s", value, level)
+			}
+		}
+	}
+}
+
+func TestInvalidLogLevel(t *testing.T) {
+	for _, value := range []string{"private-input", "INFO+1"} {
+		t.Setenv("SHUNT_LOG_LEVEL", value)
+		var logs strings.Builder
+		logger, err := newLogger(&logs)
+		if err == nil {
+			t.Error("accepted invalid log level")
+			continue
+		}
+		logger.Error("config error", "error", err)
+		if !strings.Contains(logs.String(), "SHUNT_LOG_LEVEL") || strings.Contains(logs.String(), value) {
+			t.Error("expected the setting name without its value")
+		}
+	}
+}
+
+func TestIgnoredWebhookDoesNotLogInput(t *testing.T) {
+	var logs strings.Builder
+	t.Setenv("SHUNT_LOG_LEVEL", "debug")
+	logger, err := newLogger(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger})
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader("private-body"))
+	req.Header.Set("X-Forgejo-Event", "private-event")
+	req.Header.Set("Authorization", "private-auth")
+	mux.ServeHTTP(httptest.NewRecorder(), req)
+	if !strings.Contains(logs.String(), "webhook ignored") || strings.Contains(logs.String(), "private-") {
+		t.Error("expected a debug message without request data")
+	}
+}
+
+func TestInvalidSettingsDoNotEchoValues(t *testing.T) {
+	const input = "private-setting"
+	t.Setenv("SHUNT_FORGE_RATE_PER_SECOND", input)
+	t.Setenv("SHUNT_QUEUE_LEASE_TTL", input)
+	_, rateErr := forgeConfigFromEnv()
+	_, ttlErr := queueLeaseTTLFromEnv()
+	_, styleErr := normalizeMergeStyle(input)
+	for _, err := range []error{rateErr, ttlErr, styleErr} {
+		if err == nil || strings.Contains(err.Error(), input) || !strings.Contains(err.Error(), "SHUNT_") {
+			t.Error("expected a setting name without its value")
+		}
+	}
+}
+
+func TestQueueLimits(t *testing.T) {
+	for _, value := range []string{"bad", "-1"} {
+		t.Setenv("SHUNT_MAX_BATCH", value)
+		if _, _, _, err := queueLimits(); err == nil {
+			t.Errorf("accepted batch limit %q", value)
+		}
+	}
+	t.Setenv("SHUNT_MAX_BATCH", "0")
+	for _, value := range []string{"0s", "-1s"} {
+		t.Setenv("SHUNT_POLL_INTERVAL", value)
+		if _, _, _, err := queueLimits(); err == nil {
+			t.Errorf("accepted poll interval %q", value)
+		}
+	}
+	t.Setenv("SHUNT_POLL_INTERVAL", "1s")
+	t.Setenv("SHUNT_GATE_TIMEOUT", "-1s")
+	if _, _, _, err := queueLimits(); err == nil {
+		t.Fatal("accepted negative gate timeout")
+	}
+}
 
 func TestForgeConfigFromEnv(t *testing.T) {
 	for _, name := range []string{
@@ -138,13 +332,22 @@ func TestWebhookWakesForRelevantEvents(t *testing.T) {
 	for _, event := range []string{"push", "pull_request", "pull_request_sync"} {
 		t.Run(event, func(t *testing.T) {
 			wakes := 0
-			mux := newHTTPMux(metrics.New(), webhookConfig{Wake: func() { wakes++ }})
+			var logs strings.Builder
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger, Wake: func() { wakes++ }})
 
 			resp := httptest.NewRecorder()
 			req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{"ref":"refs/heads/main"}`))
 			req.Header.Set("X-Gitea-Event", event)
 			mux.ServeHTTP(resp, req)
 
+			var record map[string]any
+			if err := json.Unmarshal([]byte(logs.String()), &record); err != nil {
+				t.Fatal(err)
+			}
+			if record["event"] != "webhook_received" || record["webhook_event"] != event {
+				t.Error("expected separate log and webhook event names")
+			}
 			if resp.Code != 202 {
 				t.Fatalf("/webhook status = %d, want 202", resp.Code)
 			}

@@ -1,0 +1,416 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+func holdEngine(t *testing.T, threshold int, m *mock) (*Engine, *hold.Store, hold.Queue) {
+	t.Helper()
+	s, err := hold.Open(filepath.Join(t.TempDir(), "holds.db"), threshold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
+	cfg := Config{Owner: q.Owner, Repo: q.Repo, Base: q.Base, StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{Holds: s}}
+	return New(cfg, m, m), s, q
+}
+
+func TestHoldActiveHead(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		sha := strings.Repeat("a", 40)
+		m.prs[1].Head.Sha = sha
+		e, s, q := holdEngine(t, 0, m)
+		m.runStatus = "running"
+		drive(e, 1)
+		c := hold.Command{ID: "hold", Action: "hold", Scope: "sha", PR: 1, SHA: sha, Reason: "investigate", Cancel: cancel}
+		if _, err := s.Apply(q, "alice", c); err != nil {
+			t.Fatal(err)
+		}
+		drive(e, 1)
+		if !cancel && (len(e.active) != 1 || len(m.staged) != 1) {
+			t.Fatal("interrupted an active run by default")
+		}
+		m.runStatus = "cancelled"
+		if !cancel {
+			drive(e, 1)
+		}
+		m.runStatus = "success"
+		drive(e, 5)
+		if fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || len(e.trees) != 0 || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
+			t.Fatalf("cancel=%v merged=%v staged=%v", cancel, m.merged, m.staged)
+		}
+		m.prs[1].Head.Sha = strings.Repeat("b", 40)
+		drive(e, 3)
+		if fmt.Sprint(m.merged) != "[2 1]" {
+			t.Fatalf("new head stayed blocked: %v", m.merged)
+		}
+	}
+}
+
+func TestHoldDuringAdmission(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	m.beforeAutomergeState = func(int) {
+		m.beforeAutomergeState = nil
+		if _, err := s.Apply(q, "operator", hold.Command{ID: "one", Action: "hold", Scope: "pr", PR: 1, Reason: "check"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drive(e, 2)
+	if fmt.Sprint(m.staged) != "[[2]]" {
+		t.Fatalf("staged a newly held PR: %v", m.staged)
+	}
+}
+
+func TestHoldDuringGateRead(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	first := e.active[0]
+	m.addPR(3)
+	other := &activeBatch{runID: "independent", stagingBranch: "stage-independent-1-r", stagingSHA: "other", prs: []forge.PullRequest{*m.prs[3]}}
+	e.active = append(e.active, other)
+	m.runStatus = "failure"
+	m.beforeRunStatus = func(sha string) {
+		if sha == first.stagingSHA {
+			m.beforeRunStatus = nil
+			_, err := s.Apply(q, "operator", hold.Command{ID: "one", Action: "hold", Scope: "pr", PR: 1, Reason: "investigate"})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.trees) != 0 || len(e.active) != 1 || e.active[0] != other || fmt.Sprint(e.pending) != "[[2]]" {
+		t.Fatalf("unexpected split or retirement: active=%d trees=%d pending=%v", len(e.active), len(e.trees), e.pending)
+	}
+}
+
+func TestQueuePauseAndQuarantine(t *testing.T) {
+	m := newMock(1, 1)
+	m.prs[1].Head.Sha = strings.Repeat("a", 40)
+	e, s, q := holdEngine(t, 1, m)
+	c := hold.Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "pause"}
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 3)
+	if len(m.staged) != 0 {
+		t.Fatal("started a paused queue")
+	}
+	c.Action, c.ID = "unhold", "resume"
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 5)
+	state, err := s.Read(q)
+	if err != nil || !state.Match(1, m.prs[1].Head.Sha).Held || len(m.staged) != 1 || m.bounced[1] {
+		t.Fatalf("quarantine: %+v attempts=%v err=%v", state, m.staged, err)
+	}
+}
+
+type holdingForge struct {
+	*mock
+	onBaseRead func()
+}
+
+func (f holdingForge) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	f.onBaseRead()
+	return f.mock.BranchHead(ctx, owner, repo, branch)
+}
+
+func TestHoldDuringFinalBaseRead(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	a := e.active[0]
+	e.fc = holdingForge{m, func() {
+		_, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}}
+	_, _, err := e.land(t.Context(), a.runID, a, true)
+	if err != nil || a.releasedPR != 0 || len(m.merged) != 0 {
+		t.Fatalf("release after hold: released=%d merged=%v err=%v", a.releasedPR, m.merged, err)
+	}
+}
+
+func TestUnavailableHoldHead(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, s, q := holdEngine(t, 0, m)
+	until := time.Now().Add(time.Hour)
+	e.now = func() time.Time { return until }
+	for _, n := range []int{1, 2} {
+		m.prs[n].Head.Sha = strings.Repeat("a", 40)
+		c := hold.Command{ID: fmt.Sprint(n), Action: "hold", Scope: "pr", PR: n, SHA: m.prs[n].Head.Sha, OnPush: true, Reason: "review"}
+		if n == 2 {
+			c.Until = until
+		}
+		if _, err := s.Apply(q, "operator", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.getPRErrors[1] = 10
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Errorf("unavailable head blocked queue: %v", err)
+	}
+	state, err := s.Read(q)
+	if err != nil || !state.Match(1, "").Held || state.Match(2, "").Held || fmt.Sprint(m.staged) != "[[2 3]]" {
+		t.Fatalf("expired hold or unrelated work blocked: holds=%v staged=%v err=%v", state.Holds, m.staged, err)
+	}
+	m.getPRErrors[1] = 0
+	m.prs[1].Head.Sha = strings.Repeat("b", 40)
+	if err := e.refreshHolds(t.Context()); err != nil || e.holds.Match(1, "").Held {
+		t.Fatalf("hold did not recover on push: %v", err)
+	}
+}
+
+func TestHeldGateDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		timeout      time.Duration
+	}{
+		{"running", "running", time.Minute},
+		{"unreadable", "", time.Minute},
+		{"missing", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e, s, q := holdEngine(t, 0, m)
+			e.cfg.GateTimeout = tc.timeout
+			now := time.Now()
+			e.now = func() time.Time { return now }
+			drive(e, 1)
+			c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}
+			if _, err := s.Apply(q, "operator", c); err != nil {
+				t.Fatal(err)
+			}
+			m.runStatus, m.runStatusSet = tc.status, true
+			if tc.name == "unreadable" {
+				m.runStatusErr = fmt.Errorf("gate unavailable")
+			}
+			deadline := tc.timeout
+			if deadline == 0 {
+				deadline = missingGateGrace(0)
+			}
+			now = now.Add(deadline - time.Second)
+			drive(e, 1)
+			if len(e.active) != 1 || len(m.staged) != 1 {
+				t.Fatal("retired the held attempt too early")
+			}
+			now = now.Add(time.Second)
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatalf("held timeout: %v", err)
+			}
+			if len(e.active) != 1 || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
+				t.Fatalf("held timeout: staged=%v", m.staged)
+			}
+			m.runStatusErr, m.runStatus = nil, "success"
+			drive(e, 4)
+			if fmt.Sprint(m.staged) != "[[1 2] [2]]" || fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || len(e.trees) != 0 {
+				t.Fatalf("held timeout: staged=%v merged=%v bounced=%v", m.staged, m.merged, m.bounced)
+			}
+		})
+	}
+}
+
+func TestNewHeadSupersedesHeldAttempt(t *testing.T) {
+	m := newMock(-1, 1)
+	m.prs[1].Head.Sha = strings.Repeat("a", 40)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	c := hold.Command{ID: "pause", Action: "hold", Scope: "sha", PR: 1, SHA: m.prs[1].Head.Sha, Reason: "review"}
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	m.runStatus = "running"
+	drive(e, 1)
+	m.prs[1].Head.Sha = strings.Repeat("b", 40)
+	drive(e, 2)
+	if len(m.staged) != 2 || len(e.active) != 1 || e.active[0].prs[0].Head.Sha != m.prs[1].Head.Sha {
+		t.Fatalf("new head did not recover: staged=%v", m.staged)
+	}
+}
+
+func TestWithdrawRetiredAttempt(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	a := e.active[0]
+	before, _ := s.Batches(q)
+	e.cleanupBatch(t.Context(), a)
+	after, ok := s.Batches(q)
+	if !ok || before[a.stagingBranch].SHA == "" || after[a.stagingBranch].SHA != "" {
+		t.Fatalf("retired attempt still selectable: before=%v after=%v", before, after)
+	}
+}
+
+func TestQueueHoldTracksReleasedMerge(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 2)
+	a := e.active[0]
+	if a.releasedPR != 1 || !m.prs[1].Merged {
+		t.Fatal("expected one native merge awaiting confirmation")
+	}
+	c := hold.Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "review"}
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 2)
+	if a.releasedPR != 0 || len(a.prs) != 1 || a.prs[0].Number != 2 || fmt.Sprint(m.statuses) != "[head-1:success]" {
+		t.Fatalf("paused release=%d remaining=%v statuses=%v", a.releasedPR, numbersOf(a.prs), m.statuses)
+	}
+	c.Action, c.ID = "unhold", "resume"
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 5)
+	if fmt.Sprint(m.merged) != "[1 2]" {
+		t.Fatalf("resume: %v", m.merged)
+	}
+}
+
+func TestHeldFailureRecordedOnce(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e, s, q := holdEngine(t, 0, m)
+		var logs strings.Builder
+		e.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+		drive(e, 1)
+		c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review", Cancel: cancel}
+		if _, err := s.Apply(q, "operator", c); err != nil {
+			t.Fatal(err)
+		}
+		m.runStatus = "failure"
+		drive(e, 1)
+		m.runStatus = "success"
+		drive(e, 4)
+		if strings.Count(logs.String(), `"event":"gate_failure"`) != 1 || len(e.trees) != 0 || len(m.bounced) != 0 || fmt.Sprint(m.merged) != "[2]" {
+			t.Fatalf("held failure lost or used for rejection: cancel=%v logs=%s", cancel, logs.String())
+		}
+	}
+}
+
+func TestQuarantineResetOnSuccess(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, q := holdEngine(t, 2, m)
+		s.ResetOnSuccess = reset
+		sha := strings.Repeat("a", 40)
+		m.prs[1].Head.Sha = sha
+		if held, err := s.Failure(q, 1, sha, "first"); err != nil || held {
+			t.Fatalf("first failure: %v %v", held, err)
+		}
+		drive(e, 1)
+		e.observeGate(t.Context(), e.active[0], "success")
+		if held, err := s.Failure(q, 1, sha, "second"); err != nil || held == reset {
+			t.Fatalf("reset=%v held=%v err=%v", reset, held, err)
+		}
+	}
+}
+
+func TestUnavailableHoldStorageStopsAdmissionAndRelease(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, _ := holdEngine(t, 0, m)
+		if staged {
+			drive(e, 1)
+		}
+		before := len(m.staged)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != before || len(m.statuses) != 0 {
+			t.Fatalf("advanced without holds: staged=%v statuses=%v err=%v", m.staged, m.statuses, err)
+		}
+	}
+}
+
+func TestHoldReplacementDuringRefresh(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	m.prs[1].Head.Sha = strings.Repeat("a", 40)
+	c := hold.Command{ID: "first", Action: "hold", Scope: "pr", PR: 1, Reason: "review", OnPush: true, SHA: m.prs[1].Head.Sha}
+	apply := func() {
+		t.Helper()
+		if _, err := s.Apply(q, "operator", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply()
+	m.beforeGetPR = func(int) {
+		c.ID, c.Action, c.OnPush, c.SHA = "resume", "unhold", false, ""
+		apply()
+		c.ID, c.Action, c.OnPush, c.SHA = "second", "hold", true, strings.Repeat("b", 40)
+		apply()
+	}
+	if err := e.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Read(q)
+	if err != nil || len(state.Holds) != 1 || state.Holds[0].ID != "second" {
+		t.Fatalf("stale lookup released replacement: %v %v", state, err)
+	}
+}
+
+func (m *mock) CancellationResult(_ context.Context, _, _, branch, sha string, run int64) (string, error) {
+	if branch != "stage" || sha != "tip" || run != 42 {
+		return "", fmt.Errorf("wrong cancellation target")
+	}
+	return "cancelled", nil
+}
+
+func TestInterruptedCancellation(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	sha := strings.Repeat("a", 40)
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{ID: "stop", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
+	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	restored := New(e.cfg, m, m)
+	restored.now = func() time.Time { return time.Now().Add(time.Minute) }
+	if err := restored.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Receipt(q, "operator", c)
+	if err != nil || got.Result != "cancelled" || !restored.holds.Match(1, sha).Held {
+		t.Fatalf("unresolved cancellation: %+v %v", got, err)
+	}
+}
+
+func TestQuarantineResetStorageFailure(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, q := holdEngine(t, 2, m)
+		s.ResetOnSuccess = true
+		drive(e, 1)
+		if held {
+			if _, err := s.Apply(q, "operator", hold.Command{ID: "hold", Action: "hold", Scope: "queue", Reason: "review"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := e.active[0]
+		m.runStatus = "success"
+		m.beforeRunStatus = func(string) { s.Close() }
+		if err := e.Reconcile(t.Context()); err == nil || a.outcome != "" || len(e.active) != 1 {
+			t.Fatalf("advanced before reset: held=%v outcome=%q err=%v", held, a.outcome, err)
+		}
+	}
+}

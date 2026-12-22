@@ -6,6 +6,75 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Queue comments reuse admission results while the queue is idle or
+  waiting for a batch. Monitor `queue_comment_sync_failed` for acknowledgement
+  errors previously logged as `queue_ack_failed`.
+- Structured logs identify events and staging attempts. Webhook consumers
+  should read the incoming event type from `webhook_event` instead of `event`,
+  which now identifies the Shunt event (`webhook_received`).
+- **Go API migration** for applications using `mq`. Implement
+  `ForgeClient.BranchHead` and `ForgeClient.CommitStatuses`, and supply
+  the merge commit and its first parent in `GetPR`. Add `baseAnchor`
+  between `base` and `stagingBranch` in `Stager.BuildStaging`. Build on
+  the supplied anchor when present and check each fetched head against
+  `MergedRef.ExpectedSHA`. Use keyed literals for the extended structs.
+- Back up queue state before upgrading. PostgreSQL stores the full queue
+  snapshot and reads older rows from the existing columns. Shunt can
+  restage work when saved evidence is stale or from an older format.
+
+### Added
+
+- Pause queues, batches, PRs or exact heads through the API, CLI or
+  signed PR comments. Configure access, expiry, quarantine and signed
+  notifications with [operator controls](docs/holds.md). All are opt-in.
+- Store holds in a dedicated local file or share them through PostgreSQL.
+  Upgrade every replica before enabling shared controls. Stop all writers
+  before importing local decisions. Back up the original file and database
+  before upgrading. Older versions cannot read timestamped failure counters.
+- Restrict staging cancellations to selected workflows. Operators can
+  cancel a specific run with a reason and optionally hold its head.
+- Optionally guard rejected heads, check merge trees and handle external merges.
+- Require successful staging workflows and named jobs with
+  `SHUNT_REQUIRED_WORKFLOWS` and `SHUNT_REQUIRED_JOBS`. Both default to off.
+- Set the minimum daemon log level with `SHUNT_LOG_LEVEL` or the Helm chart's
+  `config.logLevel` value. The default remains `info`.
+- Log PR admission decisions with the head SHA and any blocking CI check.
+  Unscheduled PRs found during admission scans now log at debug level.
+- Log retry reasons and affected PRs. Add `first_path`, `second_path` and
+  `conflict_pr` alongside existing batch split fields.
+- Report native merge duration when available. Log timeouts at warning level
+  before recovery and distinguish restoration, failure and retry exhaustion.
+- Log restored queue counts, checkpoint discard reasons and failed operations.
+- Optionally label waiting, testing and confirmed merged PRs. Set
+  `SHUNT_QUEUED_LABELS`, `SHUNT_TESTING_LABELS` or `SHUNT_MERGED_LABELS`
+  to comma-separated names of existing repository labels.
+- Print the build revision with `shunt --version` before reading configuration.
+  Fork builds use the upstream version followed by a revision such as `-r1`.
+
+### Fixed
+
+- Preserve pending cancellations, merge retry budgets and deferred conflicts
+  across restarts. Check ownership before sending obsolete-run cancellations.
+- Recover interrupted releases and operator cancellations on takeover.
+  Require a matching hold identity with `SHUNT_REQUIRE_IF_HOLD=true`.
+- Keep equivalent required checks stable across configuration changes.
+  A checkpoint with an older, noncanonical policy may restage once.
+- Stop paginated forge reads when a response body repeats, including
+  cycles across several pages. Report an error instead of using partial data.
+- Check PR heads once after both gate lookups. Defer failed label
+  updates on tracked PRs to the next reconcile. Reuse the catalog for
+  up to 30 seconds when a configured label is missing.
+- Give waiting and testing labels priority under sustained load while
+  reserving capacity for confirmed merges. Ignore obsolete scan results
+  after a merge and recheck withdrawals before retrying waiting labels.
+- Recheck staged heads and required checks before releasing a PR. Recover
+  ordered bisection work across restarts and renew ownership during slow scans.
+- Keep confirmed merge labels pending until delivery. Reconcile label drift
+  on tracked PRs and cancel obsolete updates when a lease renewal fails.
+- Allow recovery after a cancelled health probe without extending the outage.
+
 ## [0.13.0] - 2026-08-12
 
 ### Fixed

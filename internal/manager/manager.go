@@ -15,6 +15,7 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
 )
@@ -32,9 +33,12 @@ type Config struct {
 	MergeStyle    string
 	MaxBatch      int
 	BatchLinger   time.Duration
+	GateTimeout   time.Duration
 	BatchTarget   int
 	BisectFanout  int
+	Policy        engine.Policy
 	QueueComments bool
+	QueueLabels   *engine.QueueLabels
 	WebhookURL    string
 	WebhookSecret string
 	InstanceURL   string
@@ -89,28 +93,35 @@ func newManagedEngine(eng reconciler, cfg engine.Config) *managedEngine {
 // a prompt exit signal) and then waits for the call to return.
 // Must be called before replacing or removing this engine from the map.
 func (me *managedEngine) drain() {
-	me.stop()      // signal Reconcile to exit at its next ctx.Err() check
-	me.mu.Lock()   // block until any in-flight Reconcile has returned
+	me.stop()    // signal Reconcile to exit at its next ctx.Err() check
+	me.mu.Lock() // block until any in-flight Reconcile has returned
+	if eng, ok := me.engine.(*engine.Engine); ok {
+		eng.StopLabels()
+	}
 	me.mu.Unlock() //nolint:staticcheck
 }
 
 func New(fc *forge.Client, cfg Config) *Manager {
 	logger := cfg.Logger
 	if logger == nil {
-		logger = slog.Default().With("component", "manager")
+		logger = slog.Default()
 	}
 	engineLogger := cfg.EngineLogger
 	if engineLogger == nil {
-		engineLogger = slog.Default().With("component", "engine")
+		engineLogger = slog.Default()
 	}
 	maxConcurrent := cfg.MaxConcurrentReconciles
 	if maxConcurrent <= 0 {
 		maxConcurrent = 1
 	}
 	return &Manager{
-		fc: fc, cfg: cfg, logger: logger, engineLogger: engineLogger,
+		fc: fc, cfg: cfg, logger: logger.With("component", "manager"), engineLogger: engineLogger,
 		engines: map[string]*managedEngine{}, maxConcurrent: maxConcurrent,
 	}
+}
+
+func (m *Manager) queueLogger(cfg engine.Config) *slog.Logger {
+	return m.logger.With("owner", cfg.Owner, "repo", cfg.Repo, "base", cfg.Base)
 }
 
 func keyOf(owner, repo, base string) string { return owner + "/" + repo + "@" + base }
@@ -133,7 +144,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 				m.keepExistingRepo(seen, r.Owner, r.Name)
 				continue
 			}
-			m.logger.Warn("repo config skipped", "owner", r.Owner, "repo", r.Name, "path", repoconfig.FileName, "error", err)
+			m.logger.Warn("repo config skipped", "event", "repo_config_skipped", "owner", r.Owner, "repo", r.Name, "path", repoconfig.FileName, "error", logging.Error(err))
 			m.keepExistingRepo(seen, r.Owner, r.Name)
 			continue
 		}
@@ -143,30 +154,30 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		if existing, ok := m.engines[k]; ok && sameEngineConfig(existing.cfg, cfg) {
 			continue
 		}
-		queueLogger := m.logger.With("owner", r.Owner, "repo", r.Name, "base", settings.Base)
+		queueLogger := m.queueLogger(cfg)
 		if changed, err := m.fc.EnsureBranchProtection(ctx, r.Owner, r.Name, settings.Base, settings.StatusCtx, m.cfg.BotUser); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				queueLogger.Warn("ensure branch protection failed", "error", err)
+				queueLogger.Warn("ensure branch protection failed", "event", "branch_protection_failed", "error", logging.Error(err))
 			}
 			continue
 		} else if changed {
-			queueLogger.Info("branch protection configured")
+			queueLogger.Info("branch protection configured", "event", "branch_protection_configured")
 		}
 		if changed, err := m.fc.EnsureStagingBranchProtection(ctx, r.Owner, r.Name, settings.Base, m.cfg.BotUser); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				queueLogger.Warn("ensure staging branch protection failed", "error", err)
+				queueLogger.Warn("ensure staging branch protection failed", "event", "staging_protection_failed", "error", logging.Error(err))
 			}
 			continue
 		} else if changed {
-			queueLogger.Info("staging branch protection configured")
+			queueLogger.Info("staging branch protection configured", "event", "staging_protection_configured")
 		}
 		if changed, err := m.fc.EnsureWebhook(ctx, r.Owner, r.Name, m.cfg.WebhookURL, m.cfg.WebhookSecret); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
-				queueLogger.Warn("ensure webhook failed", "error", err)
+				queueLogger.Warn("ensure webhook failed", "event", "webhook_config_failed", "error", logging.Error(err))
 			}
 			continue
 		} else if changed {
-			queueLogger.Info("webhook configured")
+			queueLogger.Info("webhook configured", "event", "webhook_configured")
 		}
 		st := gitops.NewStager(cloneURL(m.cfg.InstanceURL, r.Owner, r.Name), m.cfg.BotUser, m.cfg.Token, m.cfg.BotUser, m.cfg.BotEmail)
 		// Drain before replacement: cancel any in-flight Reconcile on the old engine
@@ -176,14 +187,14 @@ func (m *Manager) Refresh(ctx context.Context) error {
 			old.drain()
 		}
 		m.engines[k] = newManagedEngine(engine.New(cfg, m.fc, st), cfg)
-		queueLogger.Info("repo managed")
+		queueLogger.Info("repo managed", "event", "repo_discovered")
 	}
-	for k := range m.engines {
+	for k, managed := range m.engines {
 		if !seen[k] {
-			m.engines[k].drain() // wait for any in-flight Reconcile before removing
+			managed.drain() // wait for any in-flight Reconcile before removing
 			delete(m.engines, k)
 			m.cfg.Metrics.ForgetQueue(labelsOfKey(k))
-			m.logger.Info("repo no longer managed", "queue", k)
+			m.queueLogger(managed.cfg).Info("repo no longer managed", "event", "repo_removed", "queue", k)
 		}
 	}
 	return nil
@@ -211,7 +222,7 @@ func (m *Manager) Tick(ctx context.Context) {
 			// actual reconcile duration, or Tick is being called concurrently
 			// (unsupported).
 			if !e.mu.TryLock() {
-				m.logger.Warn("engine tick skipped: previous reconcile still in flight", "queue", k)
+				m.queueLogger(e.cfg).Warn("engine tick skipped: previous reconcile still in flight", "event", "tick_skipped", "queue", k)
 				return nil
 			}
 			defer e.mu.Unlock()
@@ -225,7 +236,7 @@ func (m *Manager) Tick(ctx context.Context) {
 			defer stop()
 			if err := e.engine.Reconcile(rctx); err != nil {
 				if !errors.Is(err, forge.ErrUnavailable) {
-					m.logger.Error("reconcile failed", "queue", k, "error", err)
+					m.queueLogger(e.cfg).Error("reconcile failed", "event", "reconcile_failed", "queue", k, "error", logging.Error(err))
 				}
 			}
 			return nil
@@ -274,9 +285,12 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		PublicURL:     m.cfg.PublicURL,
 		MaxBatch:      settings.MaxBatch,
 		BatchLinger:   settings.BatchLinger,
+		GateTimeout:   m.cfg.GateTimeout,
 		BatchTarget:   settings.BatchTarget,
 		BisectFanout:  settings.BisectFanout,
+		Policy:        m.cfg.Policy,
 		QueueComments: m.cfg.QueueComments,
+		QueueLabels:   m.cfg.QueueLabels,
 		BotUser:       m.cfg.BotUser,
 		ConfigSource:  configSource,
 		Metrics:       m.cfg.Metrics,

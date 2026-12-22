@@ -13,6 +13,57 @@ import (
 	"time"
 )
 
+func TestReviewAndHookPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected write: %s", r.Method)
+			http.Error(w, "unexpected", 400)
+			return
+		}
+		if r.URL.Query().Get("page") == "1" {
+			_ = json.NewEncoder(w).Encode(make([]struct{}, issuePageLimit))
+		} else if strings.HasSuffix(r.URL.Path, "/reviews") {
+			_ = json.NewEncoder(w).Encode([]Review{{State: "REQUEST_CHANGES"}})
+		} else {
+			_ = json.NewEncoder(w).Encode([]Hook{{
+				Type: "gitea", Active: true, Events: shuntWebhookEvents,
+				Config: map[string]string{"url": "target", "content_type": "json"},
+			}})
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "token")
+	reviews, err := c.ListReviews(t.Context(), "o", "r", 1)
+	if err != nil || len(reviews) != issuePageLimit+1 || reviews[issuePageLimit].State != "REQUEST_CHANGES" {
+		t.Errorf("reviews %v, error %v", reviews, err)
+	}
+	if changed, err := c.EnsureWebhook(t.Context(), "o", "r", "target", ""); err != nil || changed {
+		t.Fatalf("missed existing hook: %v, %v", changed, err)
+	}
+}
+
+func TestTopicDiscoveryPagesPastArchivedRepos(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		var resp repoSearchResp
+		switch page {
+		case "", "1":
+			resp.Data = make([]repoSearchItem, 50)
+			for i := range resp.Data {
+				resp.Data[i].Archived = true
+			}
+		case "2":
+			resp.Data = []repoSearchItem{{Name: "last"}}
+		}
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+	repos, err := New(srv.URL, "token").SearchReposByTopic(t.Context(), "queue")
+	if err != nil || len(repos) != 1 || repos[0].Name != "last" {
+		t.Fatalf("repos %v, error %v", repos, err)
+	}
+}
+
 func TestScheduleAutomergeSendsQueuedMergeRequest(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,13 +162,74 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	}
 }
 
-func TestProtectedBranchParsesRequirementsAnd404MeansNoRule(t *testing.T) {
-	var path string
+func TestGetPRReportsMergeParent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path = r.URL.Path
-		if r.URL.Path == "/api/v1/repos/o/r/branch_protections/main" {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls/7":
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"abc"}`)
+		case "/api/v1/repos/o/r/git/commits/abc":
+			fmt.Fprint(w, `{"parents":[{"sha":"base"},{"sha":"topic"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.MergeCommitSHA != "abc" || pr.MergeParentSHA != "base" {
+		t.Fatalf("merge = %q, first parent = %q", pr.MergeCommitSHA, pr.MergeParentSHA)
+	}
+}
+
+func TestCancellationDoesNotMaskFailure(t *testing.T) {
+	if status := gateStatus([]string{"cancelled", "failure"}); status != "failure" {
+		t.Fatalf("lost failure: %s", status)
+	}
+}
+
+func TestStagingTreesFollowFirstParents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/o/r/") {
+		case "git/commits/tip":
+			fmt.Fprint(w, `{"sha":"tip","commit":{"tree":{"sha":"t2"}},"parents":[{"sha":"first"},{"sha":"h2"}]}`)
+		case "git/commits/first":
+			fmt.Fprint(w, `{"sha":"first","commit":{"tree":{"sha":"t1"}},"parents":[{"sha":"base"},{"sha":"h1"}]}`)
+		case "pulls/1":
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"landed"}`)
+		case "git/commits/landed":
+			fmt.Fprint(w, `{"sha":"landed","commit":{"tree":{"sha":"t1"}},"parents":[{"sha":"base"}]}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	c.limiter = newTokenBucket(100, 100)
+	prs := []PullRequest{{Number: 1}, {Number: 2}}
+	prs[0].Head.Sha, prs[1].Head.Sha = "h1", "h2"
+	trees, err := c.StagingTrees(t.Context(), "o", "r", "tip", prs)
+	if err != nil || trees[1] != "t1" || trees[2] != "t2" {
+		t.Fatalf("trees %v, error %v", trees, err)
+	}
+	pr, err := c.GetPR(t.Context(), "o", "r", 1)
+	if err != nil || pr.MergeTreeSHA != trees[1] {
+		t.Fatalf("native tree %q, error %v", pr.MergeTreeSHA, err)
+	}
+	prs[0].Head.Sha = "other"
+	if _, err := c.StagingTrees(t.Context(), "o", "r", "tip", prs); err == nil {
+		t.Fatal("accepted a different staged head")
+	}
+}
+
+func TestBranchHeadReturnsTipCommit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/branches/main" {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"required_approvals":2,"block_on_rejected_reviews":true,"block_on_official_review_requests":true,"ignore_stale_approvals":true}`)
+			fmt.Fprint(w, `{"name":"main","commit":{"id":"abc123def456","message":"x"}}`)
 			return
 		}
 		http.NotFound(w, r)
@@ -125,24 +237,175 @@ func TestProtectedBranchParsesRequirementsAnd404MeansNoRule(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, "token")
+	sha, err := c.BranchHead(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("BranchHead: %v", err)
+	}
+	if sha != "abc123def456" {
+		t.Fatalf("BranchHead = %q, want abc123def456", sha)
+	}
+	if _, err := c.BranchHead(context.Background(), "o", "r", "gone"); err == nil {
+		t.Fatal("BranchHead on a missing branch returned no error")
+	}
+}
+
+func TestProtectedBranchMatchesFirstRuleFromListAndFailsClosed(t *testing.T) {
+	rules := `[
+		{"rule_name":"Main","required_approvals":2,"block_on_rejected_reviews":true,"ignore_stale_approvals":true},
+		{"rule_name":"release/*","required_approvals":0},
+		{"rule_name":"release/team/*","required_approvals":3}
+	]`
+	mode := "ok"
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/api/v1/repos/o/r/branch_protections" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.RawQuery != "" {
+			t.Errorf("unexpected query %q: list endpoint is unpaginated", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if mode == "error" {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"forbidden"}`)
+			return
+		}
+		fmt.Fprint(w, rules)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token")
+	// Plain rule names match case-insensitively.
 	p, err := c.ProtectedBranch(context.Background(), "o", "r", "main")
 	if err != nil {
 		t.Fatalf("ProtectedBranch: %v", err)
 	}
-	if p.RequiredApprovals != 2 || !p.BlockOnRejectedReviews || !p.BlockOnOfficialReviewRequests || !p.IgnoreStaleApprovals {
-		t.Fatalf("protection = %+v", p)
-	}
-	if !strings.Contains(path, "branch_protections/main") {
-		t.Fatalf("path = %s, want Forgejo branch-protection endpoint", path)
+	if p.RuleName != "Main" || p.RequiredApprovals != 2 || !p.IgnoreStaleApprovals {
+		t.Fatalf("protection = %+v, want plain Main rule via EqualFold", p)
 	}
 
-	// A branch with no rule returns a zero-value rule, not an error.
-	p, err = c.ProtectedBranch(context.Background(), "o", "r", "other")
+	// 'release/*' does not cross '/': release/team/1.2 must match release/team/*,
+	// not the earlier release/* rule.
+	p, err = c.ProtectedBranch(context.Background(), "o", "r", "release/team/1.2")
 	if err != nil {
-		t.Fatalf("ProtectedBranch (no rule): %v", err)
+		t.Fatalf("ProtectedBranch (nested glob): %v", err)
 	}
-	if p.RequiredApprovals != 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests || p.IgnoreStaleApprovals {
-		t.Fatalf("protection (no rule) = %+v, want zero value", p)
+	if p.RuleName != "release/team/*" || p.RequiredApprovals != 3 {
+		t.Fatalf("nested protection = %+v, want release/team/* rule", p)
+	}
+
+	// A 403 listing error must fail closed, never read as an unprotected branch.
+	mode = "error"
+	if _, err := c.ProtectedBranch(context.Background(), "o", "r", "main"); err == nil {
+		t.Fatalf("ProtectedBranch (403) returned nil error, want fail-closed error")
+	}
+}
+
+func TestProtectedBranchNoMatchSingleRequestAndUnsupportedGlobFailsClosed(t *testing.T) {
+	calls := 0
+	body := "[]"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	defer srv.Close()
+
+	var rows []string
+	for i := 0; i < 60; i++ {
+		rows = append(rows, fmt.Sprintf(`{"rule_name":"other-%d","required_approvals":1}`, i))
+	}
+	body = "[" + strings.Join(rows, ",") + "]"
+	p, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("ProtectedBranch (60 non-matching rules): %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("requests = %d, want exactly 1 (list endpoint is unpaginated)", calls)
+	}
+	if p.RuleName != "" || p.RequiredApprovals != 0 {
+		t.Fatalf("protection (no match) = %+v, want zero value", p)
+	}
+
+	body = `[{"rule_name":"main-[0-9]","required_approvals":1}]`
+	if _, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "main-1"); err == nil {
+		t.Fatalf("character-class rule returned nil error, want fail-closed error")
+	}
+
+	body = `[{"rule_name":"release/**","required_approvals":1}]`
+	if _, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "release/team/1.2"); err == nil {
+		t.Fatalf("'**' super-glob rule returned nil error, want fail-closed error")
+	}
+}
+
+func TestCommitStatusesPaginatesAndPicksLatestPerContext(t *testing.T) {
+	base := time.Date(2026, 7, 17, 10, 0, 0, 0, time.UTC)
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/o/r/commits/abc123/statuses" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		pages = append(pages, r.URL.Query().Get("page"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") == "1" {
+			rows := make([]string, 0, 50)
+			rows = append(rows, fmt.Sprintf(`{"id":11,"context":"ci / unit","status":"failure","created_at":%q}`, base.Add(time.Minute).Format(time.RFC3339)))
+			for i := 0; i < 49; i++ {
+				rows = append(rows, fmt.Sprintf(`{"id":%d,"context":"other-%d","status":"success","created_at":%q}`, 20+i, i, base.Format(time.RFC3339)))
+			}
+			fmt.Fprintf(w, `[%s]`, strings.Join(rows, ","))
+			return
+		}
+		// Higher index wins even if its created_at timestamp is earlier.
+		fmt.Fprintf(w, `[{"id":12,"context":"ci / unit","status":"success","created_at":%q}]`, base.Format(time.RFC3339))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token")
+	statuses, err := c.CommitStatuses(context.Background(), "o", "r", "abc123")
+	if err != nil {
+		t.Fatalf("CommitStatuses: %v", err)
+	}
+	if strings.Join(pages, ",") != "1,2" {
+		t.Fatalf("pages fetched = %v, want [1 2]", pages)
+	}
+	if len(statuses) != 50 {
+		t.Fatalf("len(statuses) = %d, want 50 distinct contexts", len(statuses))
+	}
+	for _, s := range statuses {
+		if s.Context == "ci / unit" && s.Status != "success" {
+			t.Fatalf("ci / unit status = %+v, want highest-index success", s)
+		}
+	}
+}
+
+func TestMatchGlob(t *testing.T) {
+	cases := []struct {
+		pattern, s string
+		want       bool
+	}{
+		{"ci / unit", "ci / unit", true},
+		{"ci / unit", "ci / unit extra", false},
+		{"checks / pre-commit *", "checks / pre-commit (pull_request)", true},
+		{"checks / pre-commit *", "checks / c4 (pull_request)", false},
+		{"*", "checks / c4 (pull_request)", true},
+		{"release/*", "release/1.2/notes", true},
+		{"ci/*/unit*", "ci/amd64/unit/matrix", true},
+		{"a?c", "abc", true},
+		{"?", "é", true},
+		{"??", "é", false},
+		{"a*b*c", "aXbYc", true},
+		{"a*b*c", "abcX", false},
+	}
+	for _, tc := range cases {
+		if got := MatchGlob(tc.pattern, tc.s); got != tc.want {
+			t.Errorf("MatchGlob(%q, %q) = %v, want %v", tc.pattern, tc.s, got, tc.want)
+		}
 	}
 }
 
@@ -171,6 +434,10 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+		case "3":
+			if err := json.NewEncoder(w).Encode([]timelineComment{}); err != nil {
+				t.Fatal(err)
+			}
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
@@ -184,6 +451,166 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 	}
 	if state.Scheduled || !state.UpdatedAt.Equal(cancelledAt) {
 		t.Fatalf("state = %#v, want latest cancellation", state)
+	}
+}
+
+// Forgejo filters a timeline page after paging, so page 1 of a long timeline can hold
+// fewer than limit entries while the schedule sits on page 2 (zeta-reticuli/platform#1195:
+// 49 entries on page 1, its pull_scheduled_merge on page 2).
+func TestStrictPagination(t *testing.T) {
+	for _, size := range []int{0, 1, 49, 50, 51, 100, 101, 500, 1000, 10000} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var page int
+				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				var rows []string
+				for i := (page - 1) * 25; i < min(page*25, size); i++ {
+					rows = append(rows, fmt.Sprintf(`{"number":%d}`, i+1))
+				}
+				fmt.Fprint(w, "["+strings.Join(rows, ",")+"]")
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "")
+			c.cfg.StrictPagination = true
+			c.limiter = newTokenBucket(1000, 1000)
+			prs, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+			if err != nil || len(prs) != size || size > 0 && prs[size-1].Number != size {
+				t.Fatalf("listed %d of %d PRs, error %v", len(prs), size, err)
+			}
+		})
+	}
+}
+
+func TestStrictReviewPages(t *testing.T) {
+	for _, id := range []int{0, 1, 2} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("page") {
+			case "1":
+				fmt.Fprint(w, `[{"id":1,"state":"APPROVED","official":true}]`)
+			case "2":
+				fmt.Fprintf(w, `[{"id":%d,"state":"APPROVED","official":true},{"id":3,"state":"COMMENT"}]`, id)
+			default:
+				fmt.Fprint(w, "[]")
+			}
+		}))
+		c := New(srv.URL, "")
+		c.cfg.StrictPagination = true
+		c.limiter = newTokenBucket(100, 100)
+		reviews, err := c.ListReviews(t.Context(), "o", "r", 1)
+		srv.Close()
+		if id == 2 {
+			if err != nil || len(reviews) != 3 {
+				t.Fatalf("distinct reviews: %v, %v", reviews, err)
+			}
+		} else if err == nil || reviews != nil {
+			t.Errorf("accepted ambiguous review ID %d: %v", id, reviews)
+		}
+	}
+}
+
+func TestStrictPaginationRejectsPartialLists(t *testing.T) {
+	for _, last := range []string{`[{"number":2},{"number":3}]`, "null", "["} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("page") {
+			case "1":
+				fmt.Fprint(w, `[{"number":1},{"number":2}]`)
+			case "2":
+				fmt.Fprint(w, last)
+			default:
+				fmt.Fprint(w, "[]")
+			}
+		}))
+		c := New(srv.URL, "")
+		c.cfg.StrictPagination = true
+		c.limiter = newTokenBucket(100, 100)
+		prs, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+		srv.Close()
+		if err == nil || prs != nil {
+			t.Errorf("accepted incomplete list ending with %s", last)
+		}
+	}
+}
+
+func TestScheduleHead(t *testing.T) {
+	const push = `{"id":1,"type":"pull_push","body":"{\"commit_ids\":[\"first\",\"head\"]}"}`
+	const schedule = `{"id":2,"type":"pull_scheduled_merge"}`
+	for _, tc := range []struct {
+		name, events, head string
+		want               bool
+	}{
+		{"latest", schedule + "," + push, "head", true},
+		{"wrong head", push + "," + schedule, "first", false},
+		{"no evidence", schedule, "head", false},
+		{"later push", schedule + "," + strings.Replace(push, "1", "3", 1), "head", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page") == "1" {
+					fmt.Fprint(w, "["+tc.events+"]")
+					return
+				}
+				fmt.Fprint(w, "[]")
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "")
+			c.limiter = newTokenBucket(100, 100)
+			c.cfg.RequireScheduleHead = true
+			s, err := c.AutomergeState(t.Context(), "o", "r", 1)
+			if err != nil || s.ForHead(tc.head) != tc.want {
+				t.Fatalf("schedule %+v, error %v, want eligible=%v", s, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAutomergeStateReadsPastShortTimelinePage(t *testing.T) {
+	scheduledAt := time.Date(2026, 12, 20, 19, 25, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var comments []timelineComment
+		switch r.URL.Query().Get("page") {
+		case "1":
+			comments = make([]timelineComment, issuePageLimit-1)
+			for i := range comments {
+				comments[i] = timelineComment{ID: int64(i + 1), Type: "comment"}
+			}
+		case "2":
+			comments = []timelineComment{{ID: 62, Type: "pull_scheduled_merge", CreatedAt: scheduledAt}}
+		case "3":
+			comments = []timelineComment{}
+		default:
+			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
+		}
+		if err := json.NewEncoder(w).Encode(comments); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	defer srv.Close()
+
+	state, err := New(srv.URL, "token").AutomergeState(context.Background(), "o", "r", 7)
+	if err != nil {
+		t.Fatalf("AutomergeState: %v", err)
+	}
+	if !state.Scheduled || !state.UpdatedAt.Equal(scheduledAt) {
+		t.Fatalf("state = %#v, want the schedule on page 2", state)
+	}
+}
+
+func TestCancellationAfterShortTimelinePage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+		case "2":
+			fmt.Fprint(w, `[{"id":2,"type":"pull_cancel_scheduled_merge"}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	state, err := c.AutomergeState(t.Context(), "o", "r", 1)
+	if err != nil || state.Scheduled {
+		t.Fatalf("expected cancellation, got %+v, %v", state, err)
 	}
 }
 
@@ -705,4 +1132,158 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 	}))
 	t.Cleanup(srv.Close)
 	return New(srv.URL, "token")
+}
+
+func TestRunStatusAsksForTheCommitsRunsOnly(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/o/r/actions/runs" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		requests++
+		if got := r.URL.Query().Get("head_sha"); got != "sha" {
+			t.Fatalf("head_sha = %q, want sha", got)
+		}
+		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 7, WorkflowID: "ci.yaml", Status: "failure"},
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "token")
+
+	status, err := c.RunStatus(context.Background(), "o", "r", "sha", "mq/main/staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "success" || requests != 1 {
+		t.Fatalf("RunStatus = %q after %d requests, want success after 1", status, requests)
+	}
+}
+
+func TestRunStatusWalksAllRunsWhenTheForgeIgnoresTheFilter(t *testing.T) {
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.RawQuery)
+		runs := []workflowRun{{CommitSHA: "other", PrettyRef: "mq/main/staging", IndexInRepo: 9, Status: "running"}}
+		if r.URL.Query().Get("page") == "1" {
+			runs = append(runs, workflowRun{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, Status: "success"})
+		}
+		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: runs})
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "token")
+
+	status, err := c.RunStatus(context.Background(), "o", "r", "sha", "mq/main/staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "success" || len(pages) != 2 {
+		t.Fatalf("RunStatus = %q after requests %v, want success after the filtered try and one page", status, pages)
+	}
+}
+
+func TestGateNeedsAnActualSuccess(t *testing.T) {
+	run := workflowRun{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Status: "skipped"}
+	if got := aggregateMatchingRuns([]workflowRun{run}, "sha", "stage"); got == "success" {
+		t.Error("skipped workflow released staging")
+	}
+	tasks := []workflowTask{{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: "skipped"}}
+	c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: tasks})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got == "success" {
+		t.Errorf("skipped task: %q, %v", got, err)
+	}
+	tasks[0].Status = "success"
+	tasks = append(tasks, workflowTask{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "lint", RunNumber: 1, Status: "failure"})
+	c = newRunStatusTestClient(t, tasksResponse{WorkflowRuns: tasks})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
+		t.Errorf("failed sibling workflow: %q, %v", got, err)
+	}
+}
+
+func TestGateFailurePrecedence(t *testing.T) {
+	for _, statuses := range [][]string{{"error", "failure"}, {"failure", "error"}, {"cancelled", "error", "failure"}} {
+		if got := gateStatus(statuses); got != "failure" {
+			t.Fatalf("gateStatus(%v) = %q", statuses, got)
+		}
+	}
+	if got := gateStatus([]string{"cancelled", "error"}); got != "error" {
+		t.Fatalf("error masked by cancellation: %q", got)
+	}
+}
+
+func TestRequiredPolicyEquivalence(t *testing.T) {
+	policy := func(workflows, jobs string) string {
+		t.Helper()
+		r, err := ParseRequiredChecks(workflows, jobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.policy
+	}
+	base := policy("lint,build", "build:test,build:vet")
+	if base != policy("build, lint,lint", "build:vet, build: test,build:test") || base != policy("lint", "build:test,build:vet") {
+		t.Fatal("equivalent requirements invalidate the checkpoint")
+	}
+	if base == policy("lint,build", "lint:test,build:vet") {
+		t.Fatal("changed workflow accepted")
+	}
+}
+
+func TestGateReadsShortPagesWithReportedTotal(t *testing.T) {
+	first := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success"},
+	}}
+	second := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{ID: 2, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 2, WorkflowID: "build", Status: "failure"},
+	}}
+	c := newRunStatusPagedDualEndpointClient(t, []runsResponse{first, second}, tasksResponse{})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
+		t.Errorf("later failure: status=%q err=%v", got, err)
+	}
+	for _, last := range []runsResponse{{}, {TotalCount: 1, WorkflowRuns: second.WorkflowRuns}} {
+		c := newRunStatusPagedDualEndpointClient(t, []runsResponse{first, last}, tasksResponse{})
+		if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err == nil || got == "success" {
+			t.Errorf("incomplete run list: status=%q err=%v", got, err)
+		}
+	}
+}
+
+func TestTaskFallbackReadsReportedTotal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		status := "success"
+		if r.URL.Query().Get("page") == "2" {
+			status = "failure"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 2, "workflow_runs": []workflowTask{
+			{HeadSHA: "sha", HeadBranch: "stage", RunNumber: 1, WorkflowID: "build", Status: status},
+		}})
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
+		t.Errorf("later failed task: status=%q err=%v", got, err)
+	}
+}
+
+func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path != "/api/v1/repos/o/r/actions/runs" {
+			t.Error("unexpected fallback to tasks")
+		}
+		_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success"},
+		}})
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "sha", "stage"); err == nil || got == "success" {
+		t.Fatalf("missing page: status=%q err=%v", got, err)
+	}
 }

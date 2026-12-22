@@ -3,13 +3,23 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
+	"strings"
+	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/logging"
 )
 
 // CheckpointStore persists queue snapshots for one engine-managed queue.
 // Alias of the public mq/checkpoint.Store so hosts can implement it.
 type CheckpointStore = checkpoint.Store
+
+func (e *Engine) checkpointError(operation string, err error) error {
+	e.logger.Error("queue checkpoint failed", "event", "checkpoint_failed", "operation", operation, "error", logging.Error(err))
+	return err
+}
 
 func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if e.checkpointLoaded {
@@ -21,19 +31,22 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	}
 	snapshot, ok, err := e.cfg.Checkpoint.LoadQueue(ctx, e.queueKey())
 	if err != nil {
-		return fmt.Errorf("load queue checkpoint: %w", err)
+		return e.checkpointError("load", fmt.Errorf("load queue checkpoint: %w", err))
 	}
 	if !ok {
+		e.logger.Debug("no queue checkpoint found", "event", "checkpoint_missing")
 		e.checkpointLoaded = true
 		return nil
 	}
 	if err := snapshot.Validate(); err != nil {
-		return err
+		return e.checkpointError("validate_load", err)
 	}
 	if snapshot.Key != e.queueKey() {
-		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
+		return e.checkpointError("validate_key", fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base))
 	}
-	e.applySnapshot(snapshot)
+	if err := e.applySnapshot(ctx, snapshot); err != nil {
+		return e.checkpointError("restore", err)
+	}
 	e.checkpointLoaded = true
 	e.checkpointExists = true
 	return nil
@@ -43,73 +56,401 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 	if e.cfg.Checkpoint == nil || !e.checkpointLoaded {
 		return nil
 	}
+	if e.durableLease {
+		ctx = checkpoint.WithLeaseHolder(ctx, e.cfg.LeaseHolderID)
+	}
 	if e.emptyCheckpoint() {
 		if !e.checkpointExists {
 			return nil
 		}
 		if err := e.cfg.Checkpoint.DeleteQueue(ctx, e.queueKey()); err != nil {
-			return fmt.Errorf("delete queue checkpoint: %w", err)
+			return e.checkpointError("delete", fmt.Errorf("delete queue checkpoint: %w", err))
 		}
 		e.checkpointExists = false
+		e.logger.Debug("empty queue checkpoint deleted", "event", "checkpoint_deleted")
 		return nil
 	}
 	snapshot := e.snapshot()
 	if err := snapshot.Validate(); err != nil {
-		return err
+		return e.checkpointError("validate_save", err)
 	}
 	if err := e.cfg.Checkpoint.SaveQueue(ctx, snapshot); err != nil {
-		return fmt.Errorf("save queue checkpoint: %w", err)
+		return e.checkpointError("save", fmt.Errorf("save queue checkpoint: %w", err))
 	}
 	e.checkpointExists = true
+	e.logger.Debug("queue checkpoint saved", "event", "checkpoint_saved")
 	return nil
 }
 
 func (e *Engine) emptyCheckpoint() bool {
-	return len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
+	e.staleMu.Lock()
+	pending := len(e.staleRuns) > 0
+	e.staleMu.Unlock()
+	if pending || len(e.pendingRejections) > 0 || len(e.mergeStrikes) > 0 {
+		return false
+	}
+	if e.labels != nil {
+		e.labels.mu.Lock()
+		defer e.labels.mu.Unlock()
+		if len(e.labels.landed) > 0 {
+			return false
+		}
+	}
+	return len(e.pending) == 0 && len(e.active) == 0 && len(e.trees) == 0 &&
+		len(e.outbox) == 0 && e.lingerSince.IsZero()
 }
 
 func (e *Engine) queueKey() checkpoint.QueueKey {
 	return checkpoint.QueueKey{Owner: e.cfg.Owner, Repo: e.cfg.Repo, Base: e.cfg.Base}
 }
 
+func (e *Engine) gatePolicy() string {
+	if c, ok := e.fc.(interface{ GatePolicy() string }); ok {
+		return c.GatePolicy()
+	}
+	return ""
+}
+
 func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	active := make([]checkpoint.ActiveBatchSnapshot, len(e.active))
 	for i, a := range e.active {
-		prs := make([]checkpoint.PullRequestSnapshot, len(a.prs))
-		for j, pr := range a.prs {
-			prs[j] = checkpoint.PullRequestSnapshot{Number: pr.Number, HeadSHA: pr.Head.Sha}
-		}
-		active[i] = checkpoint.ActiveBatchSnapshot{
-			PRs:            prs,
-			StagingBranch:  a.stagingBranch,
-			StagingSHA:     a.stagingSHA,
-			BaseGeneration: a.baseGen,
-			Outcome:        a.outcome,
+		active[i] = e.snapshotBatch(a)
+	}
+	pendingNodes := make([]checkpoint.PendingNodeSnapshot, len(e.pending))
+	for i, candidate := range e.pending {
+		pendingNodes[i] = checkpoint.PendingNodeSnapshot{
+			PRs:   append([]int(nil), candidate...),
+			RunID: e.lineageRunID[candidate[0]],
+			Path:  e.lineage[candidate[0]],
 		}
 	}
-	return checkpoint.QueueSnapshot{
-		Key:             e.queueKey(),
-		Pending:         clonePending(e.pending),
-		Active:          active,
-		LingerSince:     e.lingerSince,
-		BaseGeneration:  e.baseGen,
-		StagingSequence: e.stagingSeq,
+	trees := make([]checkpoint.BisectionTreeSnapshot, 0, len(e.trees))
+	for runID, tree := range e.trees {
+		ts := checkpoint.BisectionTreeSnapshot{
+			RunID:   runID,
+			Anchor:  e.rootAnchor[runID],
+			WaitFor: tree.waitFor,
+			// Open is derived on load from the restored active/pending nodes
+			// (treeHasUnresolvedNode); it is persisted only as an at-a-glance
+			// count for anyone inspecting the checkpoint.
+			Open: e.unresolvedNodeCount(runID),
+		}
+		if ts.Open > 0 {
+			ts.Accepted = snapshotPRs(tree.accepted)
+			ts.Results, ts.GateSHAs = tree.results, tree.gateSHAs
+		}
+		// The anchor already includes confirmed merges. Resume at the
+		// first outstanding leaf, without replaying completed actions.
+		for _, leaf := range tree.held[tree.cursor:] {
+			ts.Held = append(ts.Held, checkpoint.HeldLeafSnapshot{
+				Batch:   e.snapshotBatch(leaf.batch),
+				Outcome: leaf.outcome,
+			})
+		}
+		trees = append(trees, ts)
+	}
+	outbox := make([]checkpoint.OutboxTransitionSnapshot, len(e.outbox))
+	for i, entry := range e.outbox {
+		outbox[i] = checkpoint.OutboxTransitionSnapshot{
+			Kind:          entry.t.Kind,
+			PRs:           append([]int(nil), entry.t.PRs...),
+			StagingBranch: entry.t.StagingBranch,
+			RunID:         entry.t.RunID,
+			LineagePath:   entry.t.LineagePath,
+			Reason:        entry.t.Reason,
+			EventID:       entry.t.EventID,
+			Attempts:      entry.attempts,
+		}
+	}
+	snapshot := checkpoint.QueueSnapshot{
+		FormatVersion:    checkpoint.CurrentFormatVersion,
+		Key:              e.queueKey(),
+		GatePolicy:       e.gatePolicy(),
+		Pending:          clonePending(e.pending),
+		PendingNodes:     pendingNodes,
+		Active:           active,
+		LingerSince:      e.lingerSince,
+		BaseGeneration:   e.baseGen,
+		StagingSequence:  e.stagingSeq,
+		Trees:            trees,
+		TransitionOutbox: outbox,
+	}
+	e.staleMu.Lock()
+	if len(e.staleRuns) > 0 {
+		snapshot.PendingCancellations = make(map[string]string, len(e.staleRuns))
+		for branch, request := range e.staleRuns {
+			snapshot.PendingCancellations[branch] = request.sha
+		}
+	}
+	e.staleMu.Unlock()
+	snapshot.MergeStrikes = maps.Clone(e.mergeStrikes)
+	snapshot.PendingRejections = maps.Clone(e.pendingRejections)
+	if e.labels != nil {
+		e.labels.mu.Lock()
+		snapshot.PendingMergeLabels = maps.Clone(e.labels.landed)
+		e.labels.mu.Unlock()
+	}
+	return snapshot
+}
+
+// snapshotBatch is the single place an in-memory activeBatch is projected into
+// its durable shape — used for both the live active list and a tree's held
+// leaves, so a new field is added in exactly one spot.
+func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
+	return checkpoint.ActiveBatchSnapshot{
+		PRs:                snapshotPRs(a.prs),
+		StagingBranch:      a.stagingBranch,
+		StagingSHA:         a.stagingSHA,
+		BaseGeneration:     a.baseGen,
+		Outcome:            a.outcome,
+		PhaseSince:         a.phaseSince,
+		ReleasedPR:         a.releasedPR,
+		ReleasedAt:         a.releasedAt,
+		MissingGateRetries: a.missingGateRetries,
+		RunID:              a.runID,
+		LineagePath:        a.lineagePath,
+		ExactKey:           a.exactKey,
+		BaseAnchor:         e.rootAnchor[a.runID],
+		DebugURL:           a.debugURL,
+		Speculative:        a.speculative,
 	}
 }
 
-func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
-	e.pending = clonePending(snapshot.Pending)
-	for _, active := range snapshot.Active {
-		nums := make([]int, len(active.PRs))
-		for i, pr := range active.PRs {
-			nums[i] = pr.Number
-		}
-		e.pending = append(e.pending, nums)
+// restoreBatch is the inverse of snapshotBatch: the field mapping only, with
+// the caller supplying the re-fetched PRs.
+func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.PullRequest) *activeBatch {
+	return &activeBatch{
+		prs:                prs,
+		stagingBranch:      snap.StagingBranch,
+		stagingSHA:         snap.StagingSHA,
+		baseGen:            snap.BaseGeneration,
+		outcome:            snap.Outcome,
+		phase:              phaseForOutcome(snap.Outcome),
+		phaseSince:         orNow(snap.PhaseSince, e.now()),
+		releasedPR:         snap.ReleasedPR,
+		releasedAt:         snap.ReleasedAt,
+		missingGateRetries: snap.MissingGateRetries,
+		runID:              snap.RunID,
+		lineagePath:        snap.LineagePath,
+		exactKey:           snap.ExactKey,
+		debugURL:           snap.DebugURL,
+		speculative:        snap.Speculative,
 	}
-	e.active = nil
+}
+
+func snapshotPRs(prs []forge.PullRequest) []checkpoint.PullRequestSnapshot {
+	out := make([]checkpoint.PullRequestSnapshot, len(prs))
+	for i, pr := range prs {
+		out[i] = checkpoint.PullRequestSnapshot{Number: pr.Number, HeadSHA: pr.Head.Sha}
+	}
+	return out
+}
+
+// Validate all in-flight evidence before installing any of it. Use each
+// response for both validation and restoration so a second read cannot
+// attach an earlier gate outcome to a different head.
+type restoredPRs map[int]forge.PullRequest
+
+func (r restoredPRs) batch(saved []checkpoint.PullRequestSnapshot) []forge.PullRequest {
+	out := make([]forge.PullRequest, 0, len(saved))
+	for _, ps := range saved {
+		out = append(out, r[ps.Number])
+	}
+	return out
+}
+
+func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSnapshot) (restoredPRs, error) {
+	current := make(restoredPRs)
+	check := func(saved []checkpoint.PullRequestSnapshot, released int) (bool, error) {
+		for i, ps := range saved {
+			pr, ok := current[ps.Number]
+			if !ok {
+				var err error
+				pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, ps.Number)
+				if err != nil {
+					return false, fmt.Errorf("check checkpoint PR #%d: %w", ps.Number, err)
+				}
+				if !pr.Merged {
+					state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, ps.Number)
+					if err != nil {
+						return false, fmt.Errorf("check checkpoint PR #%d auto-merge: %w", ps.Number, err)
+					}
+					if !state.ForHead(pr.Head.Sha) {
+						return false, nil
+					}
+				}
+				current[ps.Number] = pr
+			}
+			// Only the first released PR can be confirmed by land after restart.
+			if pr.Head.Sha != ps.HeadSHA || pr.Base.Ref != e.cfg.Base ||
+				(pr.Merged && (i != 0 || ps.Number != released)) || (!pr.Merged && pr.State != "open") {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	for _, batch := range snapshot.Active {
+		if !e.ownsStagingBranch(batch.StagingBranch) {
+			return nil, nil
+		}
+		if ok, err := check(batch.PRs, batch.ReleasedPR); !ok {
+			return nil, err
+		}
+	}
+	for _, tree := range snapshot.Trees {
+		if ok, err := check(tree.Accepted, 0); !ok {
+			return nil, err
+		}
+		for _, leaf := range tree.Held {
+			if !e.ownsStagingBranch(leaf.Batch.StagingBranch) {
+				return nil, nil
+			}
+			if ok, err := check(leaf.Batch.PRs, leaf.Batch.ReleasedPR); !ok {
+				return nil, err
+			}
+		}
+	}
+	return current, nil
+}
+
+func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSnapshot) error {
+	if snapshot.FormatVersion > checkpoint.CurrentFormatVersion {
+		// A newer engine wrote this. Refuse rather than mis-read it (rollback
+		// protection). Validate() normally catches this first.
+		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
+	}
+	cleanup := snapshot.PendingCancellations
+	var current restoredPRs
+	// A cached pass cannot satisfy checks introduced after the restart.
+	if snapshot.FormatVersion == checkpoint.CurrentFormatVersion && snapshot.GatePolicy == e.gatePolicy() {
+		var err error
+		current, err = e.checkpointPRs(ctx, snapshot)
+		if err != nil {
+			return err
+		}
+	}
+	if e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads {
+		e.pendingRejections = maps.Clone(snapshot.PendingRejections)
+	}
+	if e.labels != nil {
+		e.labels.mu.Lock()
+		maps.Copy(e.labels.landed, snapshot.PendingMergeLabels)
+		e.labels.mu.Unlock()
+	}
+	if current == nil {
+		reason := "stale"
+		if snapshot.FormatVersion != checkpoint.CurrentFormatVersion {
+			reason = "legacy"
+		}
+		e.logger.Warn("discarding stale or legacy checkpoint work", "event", "checkpoint_discarded", "format_version", snapshot.FormatVersion, "reason", reason)
+		e.discardSnapshotBranches(ctx, snapshot)
+		// Terminal events describe completed work, independent of the frontier.
+		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key, TransitionOutbox: snapshot.TransitionOutbox}
+	}
+	for n, strike := range snapshot.MergeStrikes {
+		e.mergeStrikes[n] = strike
+		e.markQueued(n)
+	}
+	e.pending = clonePending(snapshot.Pending)
+	e.lineage = map[int]string{}
+	e.lineageRunID = map[int]string{}
+	e.rootAnchor = map[string]string{}
+	for _, node := range snapshot.PendingNodes {
+		if node.RunID == "" {
+			continue
+		}
+		e.lineage[node.PRs[0]] = node.Path
+		e.lineageRunID[node.PRs[0]] = node.RunID
+	}
 	e.lingerSince = snapshot.LingerSince
 	e.baseGen = snapshot.BaseGeneration
 	e.stagingSeq = snapshot.StagingSequence
+
+	active := make([]*activeBatch, 0, len(snapshot.Active))
+	for _, snap := range snapshot.Active {
+		prs := current.batch(snap.PRs)
+		if len(prs) == 0 {
+			e.deleteStagingBranch(ctx, snap.StagingBranch)
+			continue
+		}
+		active = append(active, e.restoreBatch(snap, prs))
+		if snap.RunID != "" && snap.BaseAnchor != "" {
+			e.rootAnchor[snap.RunID] = snap.BaseAnchor
+		}
+	}
+	e.active = active
+
+	e.trees = map[string]*bisectionTree{}
+	for _, ts := range snapshot.Trees {
+		tree := &bisectionTree{cursor: ts.Cursor, waitFor: ts.WaitFor, results: map[string]string{}, gateSHAs: map[string]string{}}
+		maps.Copy(tree.results, ts.Results)
+		maps.Copy(tree.gateSHAs, ts.GateSHAs)
+		tree.accepted = current.batch(ts.Accepted)
+		for _, held := range ts.Held {
+			prs := current.batch(held.Batch.PRs)
+			tree.held = append(tree.held, heldLeaf{batch: e.restoreBatch(held.Batch, prs), outcome: held.Outcome})
+		}
+		e.trees[ts.RunID] = tree
+		if ts.Anchor != "" {
+			e.rootAnchor[ts.RunID] = ts.Anchor
+		}
+	}
+
+	for branch, sha := range cleanup {
+		suffix, ok := strings.CutPrefix(branch, e.cfg.StagingBranch+"-")
+		if run, _, found := strings.Cut(suffix, "-"); ok && found {
+			e.cancelStaleRuns(ctx, &activeBatch{runID: run, stagingBranch: branch, stagingSHA: sha})
+		}
+	}
+	e.outbox = e.outbox[:0]
+	for _, ob := range snapshot.TransitionOutbox {
+		e.outbox = append(e.outbox, outboxEntry{
+			t: Transition{
+				Kind:          ob.Kind,
+				PRs:           append([]int(nil), ob.PRs...),
+				StagingBranch: ob.StagingBranch,
+				RunID:         ob.RunID,
+				LineagePath:   ob.LineagePath,
+				Reason:        ob.Reason,
+				EventID:       ob.EventID,
+			},
+			attempts: ob.Attempts,
+		})
+	}
+	if current != nil {
+		e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "format_version", snapshot.FormatVersion,
+			"active_batches", len(e.active), "pending_batches", len(e.pending), "trees", len(e.trees), "outbox_events", len(e.outbox))
+	}
+	return nil
+}
+
+func (e *Engine) discardSnapshotBranches(ctx context.Context, snapshot checkpoint.QueueSnapshot) {
+	for _, batch := range snapshot.Active {
+		e.deleteStagingBranch(ctx, batch.StagingBranch)
+	}
+	for _, tree := range snapshot.Trees {
+		for _, leaf := range tree.Held {
+			e.deleteStagingBranch(ctx, leaf.Batch.StagingBranch)
+		}
+	}
+}
+
+func orNow(t, fallback time.Time) time.Time {
+	if t.IsZero() {
+		return fallback
+	}
+	return t
+}
+
+func phaseForOutcome(outcome string) string {
+	switch outcome {
+	case "success":
+		return "waiting_merge"
+	case "failure", "cancelled", "error":
+		return "bisecting"
+	default:
+		return "waiting_gate"
+	}
 }
 
 func clonePending(in [][]int) [][]int {

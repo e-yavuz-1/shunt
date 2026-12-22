@@ -37,7 +37,10 @@ func TestBurnInBisectionWithRealGitStaging(t *testing.T) {
 		BisectFanout:  1,
 	}, burn, gitops.NewStager(repoDir, "bot", "unused-token", "bot", "bot@example.invalid"))
 
-	for i := 0; i < 12 && (len(burn.merged) < 2 || !burn.bounced[2]); i++ {
+	// Root finalization waits for every leaf before beginning ordered native
+	// merges, so this proof needs room for the held-leaf barrier as well as
+	// bisection and Forge completion.
+	for i := 0; i < 20 && (len(burn.merged) < 2 || !burn.bounced[2]); i++ {
 		if err := eng.Reconcile(ctx); err != nil {
 			t.Fatalf("reconcile %d: %v", i, err)
 		}
@@ -130,6 +133,10 @@ func (b *burnInForge) GetPR(_ context.Context, _, _ string, index int) (forge.Pu
 	return *b.prs[index], nil
 }
 
+func (b *burnInForge) BranchHead(_ context.Context, _, _, _ string) (string, error) {
+	return gitOutput(b.t, b.repoDir, "rev-parse", "main"), nil
+}
+
 func (b *burnInForge) AutomergeState(_ context.Context, _, _ string, index int) (forge.AutomergeState, error) {
 	return forge.AutomergeState{Scheduled: b.automerge[index]}, nil
 }
@@ -140,6 +147,10 @@ func (b *burnInForge) ListReviews(_ context.Context, _, _ string, _ int) ([]forg
 
 func (b *burnInForge) ProtectedBranch(_ context.Context, _, _, _ string) (forge.BranchProtection, error) {
 	return forge.BranchProtection{}, nil
+}
+
+func (b *burnInForge) CommitStatuses(_ context.Context, _, _, _ string) ([]forge.CommitStatus, error) {
+	return nil, nil
 }
 
 func (b *burnInForge) LatestCommitStatus(_ context.Context, _, _, _, _ string) (forge.CommitStatus, bool, error) {
@@ -219,6 +230,8 @@ func (b *burnInForge) advanceNative() {
 		git(b.t, b.repoDir, "merge", "--no-ff", "-m", fmt.Sprintf("merge PR %d", n), fmt.Sprintf("refs/pull/%d/head", n))
 		pr.State = "closed"
 		pr.Merged = true
+		pr.MergeCommitSHA = gitOutput(b.t, b.repoDir, "rev-parse", "main")
+		pr.MergeParentSHA = gitOutput(b.t, b.repoDir, "rev-parse", "main^1")
 		b.automerge[n] = false
 		b.merged = append(b.merged, n)
 	}
@@ -302,4 +315,35 @@ func equalInts(got, want []int) bool {
 		}
 	}
 	return true
+}
+
+func TestStagingConflictRequiresUnmergedFiles(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	burn := newBurnInForge(t, dir, 1, 2)
+	burn.addPRRef(t, 1, map[string]string{"README.md": "one\n"})
+	burn.addPRRef(t, 2, map[string]string{"README.md": "two\n"})
+	stager := gitops.NewStager(dir, "bot", "", "bot", "bot@example.invalid")
+	refs := []gitops.MergedRef{{PR: 1, Ref: "refs/pull/1/head"}, {PR: 2, Ref: "refs/pull/2/head"}}
+	if _, pr, err := stager.BuildStaging(t.Context(), "main", "", "stage", refs); err == nil || pr != 2 {
+		t.Fatalf("conflicting changes: PR %d, error %v", pr, err)
+	}
+	refs[0].Ref = "refs/pull/99/head"
+	if _, pr, err := stager.BuildStaging(t.Context(), "main", "", "stage", refs); err == nil || pr != 0 {
+		t.Fatalf("missing ref: PR %d, error %v", pr, err)
+	}
+}
+
+func TestStagingRejectsMovedRef(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	b := newBurnInForge(t, dir, 1)
+	b.addPRRef(t, 1, map[string]string{"file": "first"})
+	st := gitops.NewStager(dir, "bot", "", "bot", "bot@example.invalid")
+	e := New(Config{Base: "main"}, b, st)
+	refs, _, _ := e.stagingInputs("run", "", []forge.PullRequest{*b.prs[1]})
+	b.addPRRef(t, 1, map[string]string{"file": "second"})
+	if _, conflict, err := st.BuildStaging(t.Context(), "main", "", "stage", refs); err == nil || conflict != 0 {
+		t.Fatalf("moved ref: conflict %d, error %v", conflict, err)
+	}
 }

@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 // PostgresMigrationV1 creates the queue-state table used by Postgres.
@@ -24,6 +26,17 @@ var PostgresMigrationV1 string
 //go:embed migrations/002_queue_leases.sql
 var PostgresMigrationV2 string
 
+// PostgresMigrationV3 adds the checkpoint format version column.
+//
+//go:embed migrations/003_format_version.sql
+var PostgresMigrationV3 string
+
+// PostgresMigrationV4 adds the full-snapshot JSON column so no QueueSnapshot
+// field can be silently dropped by a store that predates it.
+//
+//go:embed migrations/004_snapshot_blob.sql
+var PostgresMigrationV4 string
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -34,11 +47,13 @@ type sqlExecutor interface {
 }
 
 type activeBatchJSON struct {
-	PRs            []pullRequestJSON `json:"prs"`
-	StagingBranch  string            `json:"staging_branch"`
-	StagingSHA     string            `json:"staging_sha"`
-	BaseGeneration int               `json:"base_generation"`
-	Outcome        string            `json:"outcome,omitempty"`
+	PRs                []pullRequestJSON `json:"prs"`
+	StagingBranch      string            `json:"staging_branch"`
+	StagingSHA         string            `json:"staging_sha"`
+	BaseGeneration     int               `json:"base_generation"`
+	Outcome            string            `json:"outcome,omitempty"`
+	PhaseSince         time.Time         `json:"phase_since,omitempty"`
+	MissingGateRetries int               `json:"missing_gate_retries,omitempty"`
 }
 
 type pullRequestJSON struct {
@@ -100,7 +115,7 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 	if err := p.ready(); err != nil {
 		return err
 	}
-	for _, migration := range []string{PostgresMigrationV1, PostgresMigrationV2} {
+	for _, migration := range []string{PostgresMigrationV1, PostgresMigrationV2, PostgresMigrationV3, PostgresMigrationV4} {
 		m := strings.ReplaceAll(migration, "shunt_queue_state", p.stateTbl)
 		m = strings.ReplaceAll(m, "shunt_queue_leases", p.leaseTbl)
 		if _, err := p.db.ExecContext(ctx, m); err != nil {
@@ -114,6 +129,52 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 // nil when another holder has an unexpired lease. A holder can renew its own
 // lease, and a different holder can take over after expiry.
 func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error) {
+	return p.lease(ctx, key, holderID, ttl, false)
+}
+
+// CheckUnmanaged rejects a newly acquired queue if this worker cannot
+// enforce its holds. Only the default namespace supports shared controls.
+func (p *Store) CheckUnmanaged(ctx context.Context, key checkpoint.QueueKey, holder string) error {
+	if p.leaseTbl != "shunt_queue_leases" {
+		return nil
+	}
+	var installed bool
+	if err := p.db.QueryRowContext(ctx, "SELECT to_regclass('shunt_holds') IS NOT NULL").Scan(&installed); err != nil || !installed {
+		return err
+	}
+	q, err := json.Marshal(hold.Queue{Owner: key.Owner, Repo: key.Repo, Base: key.Base})
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	err = p.db.QueryRowContext(ctx, "SELECT value FROM shunt_holds WHERE queue=$1 AND name=$2", q, []byte("state")).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var state hold.State
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return err
+	}
+	if len(state.Holds) == 0 && state.Release == nil {
+		return nil
+	}
+	_, err = p.db.ExecContext(ctx, `UPDATE shunt_queue_leases SET expires_at=clock_timestamp()
+		WHERE owner=$1 AND repo=$2 AND base=$3 AND holder_id=$4`, key.Owner, key.Repo, key.Base, holder)
+	if err != nil {
+		return err
+	}
+	return errors.New("active holds require shared hold storage")
+}
+
+// RenewLease extends only a live lease belonging to this worker.
+func (p *Store) RenewLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error) {
+	return p.lease(ctx, key, holderID, ttl, true)
+}
+
+func (p *Store) lease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration, renew bool) (bool, error) {
 	if err := p.ready(); err != nil {
 		return false, err
 	}
@@ -127,8 +188,7 @@ func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holde
 		return false, errors.New("state: queue lease TTL must be at least one microsecond")
 	}
 
-	var expiresAt time.Time
-	err := p.db.QueryRowContext(ctx, fmt.Sprintf(`
+	query := fmt.Sprintf(`
 INSERT INTO %s (owner, repo, base, holder_id, expires_at)
 VALUES ($1, $2, $3, $4, now() + $5 * interval '1 microsecond')
 ON CONFLICT (owner, repo, base) DO UPDATE SET
@@ -137,7 +197,14 @@ ON CONFLICT (owner, repo, base) DO UPDATE SET
 WHERE %s.holder_id = EXCLUDED.holder_id
    OR %s.expires_at <= now()
 RETURNING expires_at
-`, p.leaseTbl, p.leaseTbl, p.leaseTbl), key.Owner, key.Repo, key.Base, holderID, ttl.Microseconds()).Scan(&expiresAt)
+`, p.leaseTbl, p.leaseTbl, p.leaseTbl)
+	if renew {
+		query = fmt.Sprintf(`UPDATE %s SET expires_at = clock_timestamp() + $5 * interval '1 microsecond'
+WHERE owner = $1 AND repo = $2 AND base = $3 AND holder_id = $4 AND expires_at > clock_timestamp()
+RETURNING expires_at`, p.leaseTbl)
+	}
+	var expiresAt time.Time
+	err := p.db.QueryRowContext(ctx, query, key.Owner, key.Repo, key.Base, holderID, ttl.Microseconds()).Scan(&expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -164,24 +231,63 @@ func (p *Store) SaveQueue(ctx context.Context, snapshot checkpoint.QueueSnapshot
 	if err != nil {
 		return fmt.Errorf("state: marshal active batches: %w", err)
 	}
+	// The whole snapshot, verbatim. This is the source of truth on load; the
+	// individual columns above are kept for external queries and the
+	// updated_at index but never lose a field the way hand-picked columns do.
+	full, err := json.Marshal(snapshot)
+	if err != nil {
+		return fmt.Errorf("state: marshal snapshot: %w", err)
+	}
 	var linger any
 	if !snapshot.LingerSince.IsZero() {
 		linger = snapshot.LingerSince.UTC()
 	}
-	_, err = p.db.ExecContext(ctx, fmt.Sprintf(`
+	guard, holder := p.writeGuard(ctx, 11)
+	args := []any{snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence, snapshot.FormatVersion, string(full)}
+	if guard != "" {
+		args = append(args, holder)
+	}
+	result, err := p.db.ExecContext(ctx, fmt.Sprintf(`
 INSERT INTO %s (
-    owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, updated_at
-) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, now())
+    owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, format_version, snapshot, updated_at
+) SELECT $1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10::jsonb, now() WHERE TRUE %s
 ON CONFLICT (owner, repo, base) DO UPDATE SET
     pending = EXCLUDED.pending,
     active = EXCLUDED.active,
     linger_since = EXCLUDED.linger_since,
     base_generation = EXCLUDED.base_generation,
     staging_sequence = EXCLUDED.staging_sequence,
+    format_version = EXCLUDED.format_version,
+    snapshot = EXCLUDED.snapshot,
     updated_at = now()
-`, p.stateTbl), snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence)
+`, p.stateTbl, guard), args...)
 	if err != nil {
 		return fmt.Errorf("state: save queue %s/%s@%s: %w", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, err)
+	}
+	return checkLeaseWrite(result, guard)
+}
+
+// Lock the matching lease row until the checkpoint statement commits.
+// Standalone store users without a lease retain the original API.
+func (p *Store) writeGuard(ctx context.Context, param int) (string, string) {
+	holder, ok := checkpoint.LeaseHolder(ctx)
+	if !ok {
+		return "", ""
+	}
+	return fmt.Sprintf(`AND EXISTS (SELECT 1 FROM %s
+WHERE owner = $1 AND repo = $2 AND base = $3 AND holder_id = $%d
+AND expires_at > clock_timestamp() FOR UPDATE)`, p.leaseTbl, param), holder
+}
+
+func checkLeaseWrite(result sql.Result, guard string) error {
+	if guard != "" {
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("state: no checkpoint written under the current lease")
+		}
 	}
 	return nil
 }
@@ -195,14 +301,14 @@ func (p *Store) LoadQueue(ctx context.Context, key checkpoint.QueueKey) (checkpo
 	if err := key.Validate(); err != nil {
 		return checkpoint.QueueSnapshot{}, false, err
 	}
-	var pendingRaw, activeRaw []byte
+	var pendingRaw, activeRaw, snapshotRaw []byte
 	var linger sql.NullTime
-	var baseGeneration, stagingSequence int
+	var baseGeneration, stagingSequence, formatVersion int
 	err := p.db.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT pending, active, linger_since, base_generation, staging_sequence
+SELECT pending, active, linger_since, base_generation, staging_sequence, format_version, snapshot
 FROM %s
 WHERE owner = $1 AND repo = $2 AND base = $3
-`, p.stateTbl), key.Owner, key.Repo, key.Base).Scan(&pendingRaw, &activeRaw, &linger, &baseGeneration, &stagingSequence)
+`, p.stateTbl), key.Owner, key.Repo, key.Base).Scan(&pendingRaw, &activeRaw, &linger, &baseGeneration, &stagingSequence, &formatVersion, &snapshotRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return checkpoint.QueueSnapshot{}, false, nil
 	}
@@ -217,15 +323,29 @@ WHERE owner = $1 AND repo = $2 AND base = $3
 	if err := json.Unmarshal(activeRaw, &activeJSON); err != nil {
 		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode active batches: %w", err)
 	}
-	snapshot := checkpoint.QueueSnapshot{
-		Key:             key,
-		Pending:         pending,
-		Active:          activeFromJSON(activeJSON),
-		BaseGeneration:  baseGeneration,
-		StagingSequence: stagingSequence,
-	}
-	if linger.Valid {
-		snapshot.LingerSince = linger.Time
+	var snapshot checkpoint.QueueSnapshot
+	if len(snapshotRaw) > 0 {
+		if err := json.Unmarshal(snapshotRaw, &snapshot); err != nil {
+			return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode snapshot: %w", err)
+		}
+		// A pre-004 writer can update only the columns, leaving a stale snapshot.
+		// PostgreSQL timestamps have microsecond precision.
+		if snapshot.Key != key || snapshot.FormatVersion != formatVersion ||
+			snapshot.BaseGeneration != baseGeneration || snapshot.StagingSequence != stagingSequence ||
+			!snapshot.LingerSince.Truncate(time.Microsecond).Equal(linger.Time) ||
+			!reflect.DeepEqual(snapshot.Pending, pending) || !reflect.DeepEqual(activeToJSON(snapshot.Active), activeJSON) {
+			return checkpoint.QueueSnapshot{}, false, errors.New("state: snapshot conflicts with queue columns")
+		}
+	} else {
+		snapshot = checkpoint.QueueSnapshot{
+			FormatVersion:   formatVersion,
+			Key:             key,
+			Pending:         pending,
+			Active:          activeFromJSON(activeJSON),
+			BaseGeneration:  baseGeneration,
+			StagingSequence: stagingSequence,
+			LingerSince:     linger.Time,
+		}
 	}
 	if err := snapshot.Validate(); err != nil {
 		return checkpoint.QueueSnapshot{}, false, err
@@ -241,14 +361,18 @@ func (p *Store) DeleteQueue(ctx context.Context, key checkpoint.QueueKey) error 
 	if err := key.Validate(); err != nil {
 		return err
 	}
-	_, err := p.db.ExecContext(ctx, fmt.Sprintf(`
-DELETE FROM %s
-WHERE owner = $1 AND repo = $2 AND base = $3
-`, p.stateTbl), key.Owner, key.Repo, key.Base)
+	guard, holder := p.writeGuard(ctx, 4)
+	args := []any{key.Owner, key.Repo, key.Base}
+	if guard != "" {
+		args = append(args, holder)
+	}
+	result, err := p.db.ExecContext(ctx, fmt.Sprintf(`
+DELETE FROM %s WHERE owner = $1 AND repo = $2 AND base = $3 %s
+`, p.stateTbl, guard), args...)
 	if err != nil {
 		return fmt.Errorf("state: delete queue %s/%s@%s: %w", key.Owner, key.Repo, key.Base, err)
 	}
-	return nil
+	return checkLeaseWrite(result, guard)
 }
 
 func (p *Store) ready() error {
@@ -269,11 +393,13 @@ func activeToJSON(in []checkpoint.ActiveBatchSnapshot) []activeBatchJSON {
 			prs[j] = pullRequestJSON{Number: pr.Number, HeadSHA: pr.HeadSHA}
 		}
 		out[i] = activeBatchJSON{
-			PRs:            prs,
-			StagingBranch:  active.StagingBranch,
-			StagingSHA:     active.StagingSHA,
-			BaseGeneration: active.BaseGeneration,
-			Outcome:        active.Outcome,
+			PRs:                prs,
+			StagingBranch:      active.StagingBranch,
+			StagingSHA:         active.StagingSHA,
+			BaseGeneration:     active.BaseGeneration,
+			Outcome:            active.Outcome,
+			PhaseSince:         active.PhaseSince,
+			MissingGateRetries: active.MissingGateRetries,
 		}
 	}
 	return out
@@ -290,11 +416,13 @@ func activeFromJSON(in []activeBatchJSON) []checkpoint.ActiveBatchSnapshot {
 			prs[j] = checkpoint.PullRequestSnapshot{Number: pr.Number, HeadSHA: pr.HeadSHA}
 		}
 		out[i] = checkpoint.ActiveBatchSnapshot{
-			PRs:            prs,
-			StagingBranch:  active.StagingBranch,
-			StagingSHA:     active.StagingSHA,
-			BaseGeneration: active.BaseGeneration,
-			Outcome:        active.Outcome,
+			PRs:                prs,
+			StagingBranch:      active.StagingBranch,
+			StagingSHA:         active.StagingSHA,
+			BaseGeneration:     active.BaseGeneration,
+			Outcome:            active.Outcome,
+			PhaseSince:         active.PhaseSince,
+			MissingGateRetries: active.MissingGateRetries,
 		}
 	}
 	return out

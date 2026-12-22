@@ -3,12 +3,120 @@ package forge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestTransientLabelBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var landing atomic.Bool
+		ctx := WithTransientLabel(t.Context(), &landing)
+		b := newTokenBucket(1, 4)
+		c := &Client{limiter: b}
+		for i, want := range []int{10, 2, 10} {
+			landing.Store(i > 0)
+			if i == 2 {
+				ctx = t.Context() // confirmed merge
+			}
+			if err := b.wait(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			if b.untilLabel != want || c.LabelCapacity() != (i < 2) {
+				t.Fatalf("step %d: interval=%d spare=%v", i, b.untilLabel, c.LabelCapacity())
+			}
+		}
+		time.Sleep(time.Second)
+		if !c.LabelCapacity() {
+			t.Fatal("refilled bucket still serializes labels")
+		}
+	})
+}
+
+func TestAdmissionYieldsToLabels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTokenBucket(1, 1)
+		ctx := WithAdmission(t.Context())
+		budget := 2*issuePageLimit + b.untilLabel
+		for i := 1; i <= budget; i++ {
+			if err := b.wait(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			if (b.untilLabel == 0) != (i == budget) {
+				t.Fatalf("unexpected label turn after %d requests", i)
+			}
+		}
+	})
+}
+
+func TestLabelProgressUnderContinuousQueueTraffic(t *testing.T) {
+	for _, burst := range []int{1, 4} {
+		t.Run(fmt.Sprintf("burst=%d", burst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTokenBucket(1, burst)
+				b.tokens = 0
+				start := time.Now()
+				done := make(chan time.Duration, 1)
+				go func() {
+					if err := b.wait(t.Context(), true); err != nil {
+						t.Error(err)
+					}
+					done <- time.Since(start)
+				}()
+				synctest.Wait()
+				for range 8 {
+					if err := b.wait(t.Context(), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if elapsed := <-done; elapsed > 5*time.Second {
+					t.Errorf("label waited %s under sustained traffic", elapsed)
+				}
+				if elapsed := time.Since(start); elapsed != 9*time.Second {
+					t.Errorf("nine requests at 1/s took %s", elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestQueueBudgetUnderSustainedLabelTraffic(t *testing.T) {
+	for _, burst := range []int{1, 4} {
+		t.Run(fmt.Sprintf("burst=%d", burst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTokenBucket(1, burst)
+				b.tokens = 0
+				start := time.Now()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for range 20 {
+						if err := b.wait(t.Context(), true); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}()
+				synctest.Wait()
+				for range 120 {
+					if err := b.wait(t.Context(), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Reserve ten queue grants per label under contention.
+				if elapsed := time.Since(start); elapsed != 132*time.Second {
+					t.Errorf("120 queue requests at 1/s took %s with labels pending", elapsed)
+				}
+				<-done
+			})
+		})
+	}
+}
 
 func TestReadRetriesRetryableServerFailure(t *testing.T) {
 	resetProcessLimiter(t)
@@ -127,6 +235,48 @@ func TestCircuitQuietsRequestsProbesAndRecovers(t *testing.T) {
 	}
 	if apiRequests != 2 {
 		t.Fatalf("API requests = %d, want 2", apiRequests)
+	}
+}
+
+func TestCancelledRecoveryProbeDoesNotExtendOutage(t *testing.T) {
+	resetProcessLimiter(t)
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/healthz" {
+			select {
+			case <-started:
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				close(started)
+				<-r.Context().Done()
+			}
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
+	c := newTestClient(t, srv.URL, cfg).BackgroundClient()
+	expireCircuit(c)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.OpenLabelPRs(ctx, "o", "r")
+		done <- err
+	}()
+	select {
+	case <-started:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("probe did not start")
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled probe: %v", err)
+	}
+	if _, err := c.OpenLabelPRs(t.Context(), "o", "r"); err != nil {
+		t.Fatalf("next scan blocked by cancelled probe: %v", err)
 	}
 }
 
@@ -288,4 +438,103 @@ func resetProcessLimiter(t *testing.T) {
 		processLimiter = previous
 		processLimiterMu.Unlock()
 	})
+}
+
+func TestListOpenPRsReadsEveryPage(t *testing.T) {
+	resetProcessLimiter(t)
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		var n, first int
+		switch page {
+		case "1":
+			n, first = issuePageLimit, 1
+		case "2":
+			n, first = 3, issuePageLimit+1
+		default:
+			t.Fatalf("unexpected page %q", page)
+		}
+		body := "["
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				body += ","
+			}
+			body += fmt.Sprintf(`{"number":%d,"base":{"ref":"main"}}`, first+i)
+		}
+		_, _ = w.Write([]byte(body + "]"))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv.URL, testResilienceConfig())
+	prs, err := client.ListOpenPRs(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("ListOpenPRs: %v", err)
+	}
+	if len(prs) != issuePageLimit+3 {
+		t.Fatalf("got %d pull requests, want %d", len(prs), issuePageLimit+3)
+	}
+	if len(pages) != 2 {
+		t.Fatalf("pages requested = %v, want [1 2]", pages)
+	}
+}
+
+func TestProbeCannotClearNewerOutage(t *testing.T) {
+	resetProcessLimiter(t)
+	started, finish := make(chan struct{}), make(chan struct{})
+	failed := make(chan error, 1)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/healthz" {
+			close(finish)
+			if err := <-failed; !errors.Is(err, ErrUnavailable) {
+				t.Errorf("overlapping request: %v", err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if requests.Add(1) == 1 {
+			close(started)
+			<-finish
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.RetryAttempts = 0
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
+	c := newTestClient(t, srv.URL, cfg)
+	go func() {
+		_, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+		failed <- err
+	}()
+	<-started
+	expireCircuit(c)
+	_, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+	if !errors.Is(err, ErrUnavailable) || requests.Load() != 1 {
+		t.Fatalf("stale probe reopened API: requests=%d err=%v", requests.Load(), err)
+	}
+}
+
+func TestProbeRespectsRetryAfter(t *testing.T) {
+	resetProcessLimiter(t)
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL, testResilienceConfig())
+	expireCircuit(c)
+	before := time.Now()
+	var outage *UnavailableError
+	if err := c.allow(t.Context()); !errors.As(err, &outage) || outage.RetryAt.Before(before.Add(time.Minute)) {
+		t.Fatalf("probe ignored Retry-After: %v", err)
+	}
+	if err := c.allow(t.Context()); !errors.Is(err, ErrUnavailable) || probes.Load() != 1 {
+		t.Fatalf("probed during cooldown: requests=%d err=%v", probes.Load(), err)
+	}
 }

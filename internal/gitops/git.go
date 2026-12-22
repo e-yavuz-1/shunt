@@ -38,8 +38,9 @@ func NewStager(remoteURL, gitUser, gitToken, name, email string) *Stager {
 
 // MergedRef identifies a PR head to merge.
 type MergedRef struct {
-	PR  int
-	Ref string // e.g. refs/pull/12/head
+	PR          int
+	Ref         string // e.g. refs/pull/12/head
+	ExpectedSHA string // reject a ref that moved after admission
 }
 
 type gitAuth struct {
@@ -52,7 +53,7 @@ type gitAuth struct {
 // it, and returns the resulting SHA. The caller must pass a fresh branch name for
 // each attempt. On a merge conflict it returns the offending PR number
 // (conflictPR > 0) with an error.
-func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, refs []MergedRef) (sha string, conflictPR int, err error) {
+func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBranch string, refs []MergedRef) (sha string, conflictPR int, err error) {
 	parent, err := os.MkdirTemp("", "shunt-stage-")
 	if err != nil {
 		return "", 0, err
@@ -93,16 +94,32 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	if _, err := run("config", "user.email", s.authorEmail); err != nil {
 		return "", 0, err
 	}
-	if out, err := run("checkout", "-B", stagingBranch, "origin/"+base); err != nil {
-		return "", 0, fmt.Errorf("checkout base %q: %v: %s", base, err, out)
+	startPoint := "origin/" + base
+	if baseAnchor != "" {
+		startPoint = baseAnchor // pin to the root's immutable base commit
+	}
+	if out, err := run("checkout", "-B", stagingBranch, startPoint); err != nil {
+		return "", 0, fmt.Errorf("checkout base %q: %v: %s", startPoint, err, out)
 	}
 	for _, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
-			return "", r.PR, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
+			return "", 0, fmt.Errorf("fetch pr %d (%s): %w: %s", r.PR, r.Ref, err, out)
+		}
+		if r.ExpectedSHA != "" {
+			got, err := run("rev-parse", "FETCH_HEAD")
+			if err != nil {
+				return "", 0, err
+			}
+			if got != r.ExpectedSHA {
+				return "", 0, fmt.Errorf("PR #%d changed during staging", r.PR)
+			}
 		}
 		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
-			_, _ = run("merge", "--abort")
-			return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
+			files, checkErr := run("ls-files", "--unmerged")
+			if checkErr == nil && files != "" {
+				return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
+			}
+			return "", 0, fmt.Errorf("merge pr %d: %w: %s", r.PR, err, out)
 		}
 	}
 	sha, err = run("rev-parse", "HEAD")
