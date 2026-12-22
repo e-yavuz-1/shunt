@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
@@ -144,5 +145,35 @@ func TestHoldDuringFinalBaseRead(t *testing.T) {
 	_, _, err := e.land(t.Context(), a.runID, a, true)
 	if err != nil || a.releasedPR != 0 || len(m.merged) != 0 {
 		t.Fatalf("release after hold: released=%d merged=%v err=%v", a.releasedPR, m.merged, err)
+	}
+}
+
+func TestUnavailableHoldHead(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, s, q := holdEngine(t, 0, m)
+	until := time.Now().Add(time.Hour)
+	e.now = func() time.Time { return until }
+	for _, n := range []int{1, 2} {
+		m.prs[n].Head.Sha = strings.Repeat("a", 40)
+		c := hold.Command{ID: fmt.Sprint(n), Action: "hold", Scope: "pr", PR: n, SHA: m.prs[n].Head.Sha, OnPush: true, Reason: "review"}
+		if n == 2 {
+			c.Until = until
+		}
+		if _, err := s.Apply(q, "operator", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.getPRErrors[1] = 10
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Errorf("unavailable head blocked queue: %v", err)
+	}
+	state, err := s.Read(q)
+	if err != nil || !state.Match(1, "").Held || state.Match(2, "").Held || fmt.Sprint(m.staged) != "[[2 3]]" {
+		t.Fatalf("expired hold or unrelated work blocked: holds=%v staged=%v err=%v", state.Holds, m.staged, err)
+	}
+	m.getPRErrors[1] = 0
+	m.prs[1].Head.Sha = strings.Repeat("b", 40)
+	if err := e.refreshHolds(t.Context()); err != nil || e.holds.Match(1, "").Held {
+		t.Fatalf("hold did not recover on push: %v", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
+	"github.com/rbtr/shunt/internal/logging"
 )
 
 func (e *Engine) holdQueue() hold.Queue {
@@ -40,17 +41,28 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		return err
 	}
 	if len(state.Holds) > 0 {
+		now := e.now()
 		heads := make(map[int]string)
 		for _, h := range state.Holds {
-			if h.OnPush && heads[h.PR] == "" {
-				pr, err := e.fc.GetPR(ctx, q.Owner, q.Repo, h.PR)
-				if err != nil {
-					return err
-				}
-				heads[h.PR] = pr.Head.Sha
+			if _, seen := heads[h.PR]; seen || !h.OnPush || (!h.Until.IsZero() && !now.Before(h.Until)) {
+				continue
 			}
+			pr, err := e.fc.GetPR(ctx, q.Owner, q.Repo, h.PR)
+			if err != nil {
+				// An unknown head cannot lift a hold. Still process deadlines.
+				heads[h.PR] = ""
+				if ctx.Err() != nil {
+					break
+				}
+				e.logger.Warn("could not refresh held PR", "event", "hold_refresh_failed", "pr", h.PR, "error", logging.Error(err))
+				continue
+			}
+			heads[h.PR] = pr.Head.Sha
 		}
 		if err := s.Refresh(q, e.now(), heads); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		state, err = s.Read(q)
