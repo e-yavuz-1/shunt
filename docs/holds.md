@@ -1,8 +1,14 @@
 # Queue holds
 
-Holds are disabled unless `SHUNT_HOLD_DB` names a dedicated, persistent
-bbolt file. Use one daemon per file and one writer per queue. Never share
-the checkpoint file or enable separate hold files across replicas.
+Holds are optional. For one daemon, set `SHUNT_HOLD_DB` to a dedicated
+persistent bbolt file separate from the checkpoint file. For PostgreSQL
+checkpoints, set `SHUNT_HOLD_POSTGRES=true` on every replica instead.
+The shared store uses the existing checkpoint pool and queue lease.
+Only the current owner can serve operations. Route commands to that
+owner after a successful poll. The database user needs permission to
+create the shunt_holds table. Local files cannot be combined with
+PostgreSQL checkpoints. There is no automatic migration. Before changing
+backends, settle active holds and preserve the original audit records.
 Publish the control endpoint only behind HTTPS. The CLI accepts HTTP only
 on a loopback address. Use HTTPS to connect Shunt to Forgejo.
 

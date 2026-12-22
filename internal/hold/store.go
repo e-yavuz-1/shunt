@@ -2,6 +2,7 @@
 package hold
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,6 +117,8 @@ type Store struct {
 	releaseMu sync.Mutex
 	releasing map[Queue]release
 	db        *bolt.DB
+	pg        *sql.DB
+	holder    string
 	threshold int
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
@@ -134,7 +137,12 @@ func Open(path string, threshold int) (*Store, error) {
 	return &Store{db: db, releasing: make(map[Queue]release), threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.db != nil {
+		return s.db.Close()
+	}
+	return nil
+}
 
 // Publish replaces an immutable snapshot of currently addressable batches.
 func (s *Store) Publish(q Queue, batches map[string]Batch) {
@@ -174,16 +182,16 @@ func (q Queue) key() []byte {
 
 func (s *Store) Read(q Queue) (State, error) {
 	state := State{Holds: []Event{}}
-	err := s.db.View(func(tx *bolt.Tx) error {
-		if b := tx.Bucket(q.key()); b != nil && b.Get([]byte("state")) != nil {
-			return json.Unmarshal(b.Get([]byte("state")), &state)
+	err := s.access(q, false, func(b bucket) error {
+		if data := b.Get([]byte("state")); data != nil {
+			return json.Unmarshal(data, &state)
 		}
 		return nil
 	})
 	return state, err
 }
 
-func put(b *bolt.Bucket, key string, v any) error {
+func put(b bucket, key string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -218,11 +226,7 @@ func (s *Store) Receipt(q Queue, actor string, c Command) (Event, error) {
 
 func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 	var e Event
-	err := s.db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket(q.key())
-		if b == nil {
-			return nil
-		}
+	err := s.access(q, false, func(b bucket) error {
 		if data := b.Get([]byte(receiptKey(actor, id))); data != nil {
 			if err := json.Unmarshal(data, &e); err != nil {
 				return err
@@ -236,8 +240,8 @@ func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 // Finish records the result separately from the hold, which remains in
 // effect even if the forge response was lost.
 func (s *Store) Finish(e Event) error {
-	err := s.db.Update(func(tx *bolt.Tx) error {
-		return put(tx.Bucket(e.Queue.key()), receiptKey(e.Actor, e.ID), e)
+	err := s.access(e.Queue, true, func(b bucket) error {
+		return put(b, receiptKey(e.Actor, e.ID), e)
 	})
 	if err == nil && s.Notify != nil {
 		s.Notify(e)
@@ -281,11 +285,7 @@ func (c Command) canRelease(h Event) bool {
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
 	changed := false
 	s.releaseMu.Lock()
-	err := s.db.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists(e.Queue.key())
-		if err != nil {
-			return err
-		}
+	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		if data := b.Get([]byte(key)); data != nil {
 			var old Event

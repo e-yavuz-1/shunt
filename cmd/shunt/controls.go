@@ -42,9 +42,14 @@ type operation struct {
 	ReceiptID string `json:"receipt_id,omitempty"`
 }
 
-func openControls(client *forge.Client, bot, workflows string, wake func()) (*controls, error) {
+func openControls(client *forge.Client, bot, workflows string, wake func(), checkpoints checkpointStoreCloser, holder string) (*controls, error) {
 	path := os.Getenv("SHUNT_HOLD_DB")
-	if path == "" {
+	shared, err := envBool("SHUNT_HOLD_POSTGRES", false)
+	pg, _ := checkpoints.(*postgresCheckpointStore)
+	if err != nil || shared && pg == nil || path != "" && (shared || strings.TrimSpace(os.Getenv("SHUNT_POSTGRES_DSN")) != "") {
+		return nil, errors.New("use SHUNT_HOLD_POSTGRES with PostgreSQL checkpoints and SHUNT_HOLD_DB only with local queues")
+	}
+	if path == "" && !shared {
 		return nil, nil
 	}
 	h := &controls{client: client.BackgroundClient(), bot: bot, workflows: workflows, wake: wake}
@@ -64,7 +69,11 @@ func openControls(client *forge.Client, bot, workflows string, wake func()) (*co
 	if err != nil || n < 0 {
 		return nil, errors.New("invalid SHUNT_QUARANTINE_FAILURES")
 	}
-	h.store, err = hold.Open(path, n)
+	if shared {
+		h.store, err = hold.OpenPostgres(pg.db, holder, n)
+	} else {
+		h.store, err = hold.Open(path, n)
+	}
 	return h, err
 }
 

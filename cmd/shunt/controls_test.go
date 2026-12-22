@@ -108,3 +108,15 @@ func TestOperatorControls(t *testing.T) {
 	c.ID, c.Reason = "four", ""
 	send("admin", 400)
 }
+
+func TestRejectReplicaLocalHolds(t *testing.T) {
+	t.Setenv("SHUNT_POSTGRES_DSN", "sslmode=disable")
+	t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
+	h, err := openControls(forge.New("https://example.org", ""), "", "", nil, nil, "")
+	if err == nil {
+		if h != nil {
+			h.store.Close()
+		}
+		t.Fatal("replicas could silently diverge on local holds")
+	}
+}

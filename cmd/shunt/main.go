@@ -290,7 +290,7 @@ func main() {
 	}
 
 	webhook.Comments, err = envBool("SHUNT_HOLD_COMMENTS", false)
-	if err != nil || webhook.Comments && (webhook.Secret == "" || os.Getenv("SHUNT_HOLD_DB") == "") {
+	if err != nil || webhook.Comments && webhook.Secret == "" {
 		fatal(logger, "hold comments require a hold database and signed webhooks")
 	}
 	forgeCfg.HoldComments = webhook.Comments
@@ -303,9 +303,12 @@ func main() {
 		fatal(logger, "bad SHUNT_MAX_CONCURRENT_RECONCILES: must be a positive integer")
 	}
 
-	webhook.Controls, err = openControls(fc, botUser, policy.StaleWorkflows, webhook.Wake)
+	webhook.Controls, err = openControls(fc, botUser, policy.StaleWorkflows, webhook.Wake, checkpointStore, leaseHolderID)
 	if err != nil {
 		fatal(logger, "hold configuration failed", "error", logging.Error(err))
+	}
+	if webhook.Comments && webhook.Controls == nil {
+		fatal(logger, "hold comments require a hold database")
 	}
 	if webhook.Controls != nil {
 		policy.Holds = webhook.Controls.store
