@@ -127,8 +127,9 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	trees := make([]checkpoint.BisectionTreeSnapshot, 0, len(e.trees))
 	for runID, tree := range e.trees {
 		ts := checkpoint.BisectionTreeSnapshot{
-			RunID:  runID,
-			Anchor: e.rootAnchor[runID],
+			RunID:   runID,
+			Anchor:  e.rootAnchor[runID],
+			WaitFor: tree.waitFor,
 			// Open is derived on load from the restored active/pending nodes
 			// (treeHasUnresolvedNode); it is persisted only as an at-a-glance
 			// count for anyone inspecting the checkpoint.
@@ -381,7 +382,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 
 	e.trees = map[string]*bisectionTree{}
 	for _, ts := range snapshot.Trees {
-		tree := &bisectionTree{cursor: ts.Cursor, results: map[string]string{}, gateSHAs: map[string]string{}}
+		tree := &bisectionTree{cursor: ts.Cursor, waitFor: ts.WaitFor, results: map[string]string{}, gateSHAs: map[string]string{}}
 		maps.Copy(tree.results, ts.Results)
 		maps.Copy(tree.gateSHAs, ts.GateSHAs)
 		tree.accepted = current.batch(ts.Accepted)
