@@ -935,6 +935,12 @@ func missingGateGrace(retries int) time.Duration {
 }
 
 func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string) {
+	if s := e.cfg.Policy.Holds; s != nil && status == "success" && len(a.prs) == 1 {
+		pr := a.prs[0]
+		if err := s.Success(e.holdQueue(), pr.Number, pr.Head.Sha); err != nil {
+			e.batchLogger(a).Warn("could not reset failure count", "event", "quarantine_reset_failed", "pr", pr.Number, "error", logging.Error(err))
+		}
+	}
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncGateOutcome(e.metricLabels(), status)
 		e.cfg.Metrics.ObserveGateDuration(e.metricLabels(), status, e.now().Sub(a.phaseSince))

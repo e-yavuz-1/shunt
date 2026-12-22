@@ -310,7 +310,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			}
 		}
 		if e.Actor == "system:quarantine" {
-			counter := fmt.Sprintf("failures:%d:%s", e.PR, e.SHA)
+			counter := failureKey(e.PR, e.SHA)
 			var count int
 			if data := b.Get([]byte(counter)); data != nil {
 				if err := json.Unmarshal(data, &count); err != nil {
@@ -408,6 +408,24 @@ func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
 		}
 	}
 	return nil
+}
+
+func failureKey(pr int, sha string) string {
+	return fmt.Sprintf("failures:%d:%s", pr, sha)
+}
+
+// Success only clears existing failure counts, never a hold or its receipt.
+func (s *Store) Success(q Queue, pr int, sha string) error {
+	if !s.ResetOnSuccess || s.threshold < 2 {
+		return nil
+	}
+	return s.access(q, true, func(b bucket) error {
+		key := failureKey(pr, sha)
+		if count := b.Get([]byte(key)); count == nil || string(count) == "0" {
+			return nil
+		}
+		return put(b, key, 0)
+	})
 }
 
 // Failure counts distinct failed singleton attempts on one exact head.
