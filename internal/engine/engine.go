@@ -1025,6 +1025,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					e.cleanupBatch(ctx, a)
 					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR)
 				}
+				e.withdrawAttempt(a)
 				e.cancelStaleRuns(ctx, a)
 				e.deleteStagingBranch(ctx, a.stagingBranch)
 				a.stagingBranch, a.stagingSHA = branch, sha
@@ -1045,6 +1046,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if changed {
 					return false, nil
 				}
+				e.withdrawAttempt(a)
 				a.outcome = status
 				a.debugURL = debugURL
 				if tree, ok := e.trees[a.runID]; ok {
@@ -2618,7 +2620,14 @@ func (e *Engine) sharedAttempt(a *activeBatch) bool {
 }
 
 // cleanupBatch removes a batch and its Shunt-owned staging branch.
+func (e *Engine) withdrawAttempt(a *activeBatch) {
+	if s := e.cfg.Policy.Holds; s != nil {
+		s.Retire(e.holdQueue(), a.stagingBranch)
+	}
+}
+
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
+	e.withdrawAttempt(a)
 	e.cancelStaleRuns(ctx, a)
 	e.removeActive(a)
 	if e.sharedAttempt(a) {

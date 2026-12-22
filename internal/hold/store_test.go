@@ -139,7 +139,11 @@ func TestHoldConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Action, c.Run, c.Stage, c.Until = "cancel_hold", 7, "stage", time.Now().Add(time.Hour)
-	if _, err := s.Apply(q, "bob", c); err != ErrConflict {
+	s.Publish(q, map[string]Batch{"stage": {SHA: "tip", Members: map[int]string{1: c.SHA}}})
+	if _, err := s.ApplySelected(q, "bob", c, "old"); err != ErrBatch {
+		t.Fatalf("accepted a stale selection: %v", err)
+	}
+	if _, err := s.ApplySelected(q, "bob", c, "tip"); err != ErrConflict {
 		t.Fatalf("replaced an existing hold: %v", err)
 	}
 	state, err := s.Read(q)
