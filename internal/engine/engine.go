@@ -30,6 +30,7 @@ type Policy struct {
 	RejectBouncedHeads bool
 	ExternalMerger     bool
 	StaleWorkflows     string
+	RequeueCancelled   bool
 	VerifyMergeTrees   bool
 }
 
@@ -1138,7 +1139,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return merged > 0, nil
 			}
 		case "failure", "cancelled", "error":
-			if a.outcome == "cancelled" && (e.cfg.Policy.StaleWorkflows != "" || e.cfg.Policy.Holds != nil) {
+			if a.outcome == "cancelled" && (e.cfg.Policy.RequeueCancelled || e.cfg.Policy.StaleWorkflows != "" || e.cfg.Policy.Holds != nil) {
 				nums := numbersOf(a.prs)
 				if tree := e.trees[a.runID]; tree != nil {
 					delete(tree.results, a.exactKey)
