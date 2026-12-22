@@ -952,11 +952,12 @@ func missingGateGrace(retries int) time.Duration {
 	}
 }
 
-func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string) {
+func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string) error {
 	if s := e.cfg.Policy.Holds; s != nil && status == "success" && len(a.prs) == 1 {
 		pr := a.prs[0]
 		if err := s.Success(e.holdQueue(), pr.Number, pr.Head.Sha); err != nil {
 			e.batchLogger(a).Warn("could not reset failure count", "event", "quarantine_reset_failed", "pr", pr.Number, "error", logging.Error(err))
+			return err
 		}
 	}
 	if e.cfg.Metrics != nil {
@@ -966,6 +967,8 @@ func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string)
 	if e.logger.Enabled(ctx, slog.LevelInfo) {
 		e.batchLogger(a).Info("staging gate completed", "event", "gate_"+status, "status", status, "prs", numbersOf(a.prs))
 	}
+	a.outcome = status
+	return nil
 }
 
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
@@ -1082,14 +1085,15 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if changed {
 					return false, nil
 				}
+				if err := e.observeGate(ctx, a, status); err != nil {
+					return false, err
+				}
 				e.withdrawAttempt(a)
-				a.outcome = status
 				a.debugURL = debugURL
 				if tree, ok := e.trees[a.runID]; ok {
 					tree.results[a.exactKey] = status
 					tree.gateSHAs[a.exactKey] = a.stagingSHA
 				}
-				e.observeGate(ctx, a, status)
 				if status == "success" {
 					a.phase = "waiting_merge"
 					a.phaseSince = e.now()

@@ -171,8 +171,9 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			case err != nil:
 				e.batchLogger(a).Warn("could not read held gate", "event", "held_gate_unavailable", "error", logging.Error(err))
 			case status == "failure", status == "error", status == "cancelled", status == "success":
-				a.outcome = status
-				e.observeGate(ctx, a, status)
+				if err := e.observeGate(ctx, a, status); err != nil {
+					return false, err
+				}
 			case status == "" && elapsed >= missingGateGrace(a.missingGateRetries):
 				timedOut = true
 			}
