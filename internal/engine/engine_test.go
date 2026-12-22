@@ -3104,7 +3104,7 @@ func TestActiveBatchDiscardsDismissedApproval(t *testing.T) {
 	}
 }
 
-func TestRunningGateReadsEachHeadOnce(t *testing.T) {
+func TestRunningGateReadsBatchOnce(t *testing.T) {
 	m := newMock(-1)
 	for n := 1; n <= 88; n++ {
 		m.addPR(n)
@@ -3117,8 +3117,8 @@ func TestRunningGateReadsEachHeadOnce(t *testing.T) {
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if reads != len(m.prs) {
-		t.Fatalf("read %d heads for %d staged PRs", reads, len(m.prs))
+	if reads != 0 || m.listCalls != 2 {
+		t.Fatalf("expected admission and one batch read, got %d lists and %d individual reads", m.listCalls, reads)
 	}
 	m.beforeRunStatus = func(string) { m.prs[88].Head.Sha = "new" }
 	drive(e, 1)

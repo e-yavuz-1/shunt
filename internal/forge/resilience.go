@@ -124,7 +124,10 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 		if err := c.allow(ctx); err != nil {
 			return nil, 0, err
 		}
-		if err := c.limiter.wait(ctx, c.background); err != nil {
+		// Finish a label addition promptly after its low-priority head check.
+		// The write still consumes a token from the same process-wide limit.
+		background := c.background && !(method == http.MethodPost && strings.HasSuffix(path, "/labels"))
+		if err := c.limiter.wait(ctx, background); err != nil {
 			return nil, 0, err
 		}
 		if err := c.allow(ctx); err != nil {

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -200,6 +201,7 @@ type Engine struct {
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
 	bisectOrigins map[int]bool
 
+	lastOpen              int   // admission size hint for batch reads
 	commentReady          []int // non-nil after an idle or lingering admission this tick
 	queueComments         map[int]string
 	terminalQueueComments map[int]string
@@ -491,6 +493,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	if err != nil {
 		return nil, err
 	}
+	e.lastOpen = len(prs)
 	// Fetch the base-branch protection rule once per admission pass. A PR
 	// that cannot satisfy its review policy or required status checks must
 	// not enter the queue at all — it would otherwise waste a full staging/CI
@@ -1192,6 +1195,32 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// Read a fresh list for dense batches only. A missing PR may have closed,
+// changed base or fallen between pages. Check it individually to find out.
+func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest) (func(int) (forge.PullRequest, error), error) {
+	var open map[int]forge.PullRequest
+	if len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
+		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+		if err != nil {
+			return nil, err
+		}
+		e.lastOpen = len(list)
+		open = make(map[int]forge.PullRequest, len(list))
+		for _, pr := range list {
+			if _, duplicate := open[pr.Number]; duplicate {
+				return nil, fmt.Errorf("duplicate PR #%d in open list", pr.Number)
+			}
+			open[pr.Number] = pr
+		}
+	}
+	return func(n int) (forge.PullRequest, error) {
+		if pr, ok := open[n]; ok && pr.Head.Sha != "" && pr.Base.Ref != "" && pr.State == "open" && !pr.Merged {
+			return pr, nil
+		}
+		return e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
+	}, nil
+}
+
 // invalidateStaleActive discards a staged batch whose PR changed or is no
 // longer eligible. A head change is re-queued; cancellation or a review-policy
 // change is not, so it cannot recreate the batch until the PR becomes ready.
@@ -1201,8 +1230,12 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 		return false, err
 	}
 	gate := e.admissionGate(protection, e.logger.With("phase", "staging"))
+	get, err := e.batchReader(ctx, a.prs)
+	if err != nil {
+		return false, err
+	}
 	for _, staged := range a.prs {
-		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		current, err := get(staged.Number)
 		if err != nil {
 			return false, err
 		}
@@ -1250,8 +1283,12 @@ func (e *Engine) discardIneligibleActive(ctx context.Context, a *activeBatch, pr
 }
 
 func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
+	get, err := e.batchReader(ctx, a.prs)
+	if err != nil {
+		return false, err
+	}
 	for _, staged := range a.prs {
-		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		current, err := get(staged.Number)
 		if err != nil {
 			return false, err
 		}
@@ -1324,6 +1361,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// Later PRs can still receive their testing labels while this one lands.
 		if q := e.labels; q != nil {
 			q.mu.Lock()
+			if merged == 0 {
+				// Once landing starts, later PRs have more time left for a write.
+				slices.Reverse(q.testing)
+			}
 			q.supersede(staged.Number)
 			if target, ok := q.previous[staged.Number]; ok {
 				target.landing = true
