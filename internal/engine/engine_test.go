@@ -3010,7 +3010,7 @@ func TestActiveBatchRequeuesEligibleRemainderAfterDismissedApproval(t *testing.T
 	}
 }
 
-func TestActiveBatchRestacksChangedHeadBeforeGateStatus(t *testing.T) {
+func TestActiveBatchRestacksChangedHeadOnGateError(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatus = "running"
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
@@ -3186,11 +3186,10 @@ func TestTerminalFailureRestacksIfHeadChangesWhileReadingRunURL(t *testing.T) {
 func TestTerminalFailureRestacksIfHeadChangesDuringBounce(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatus = "failure"
-	gets := 0
-	m.beforeGetPR = func(int) {
-		gets++
-		if gets == 3 {
-			m.prs[1].Head.Sha = "head-1-new"
+	m.beforeRunURL = func(string) {
+		// Let the post-gate check pass, then push during the bounce read.
+		m.beforeGetPR = func(int) {
+			m.beforeGetPR = func(int) { m.prs[1].Head.Sha = "head-1-new" }
 		}
 	}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
