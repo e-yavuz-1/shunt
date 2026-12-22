@@ -517,6 +517,9 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 // cannot merge on its current head. The rule only blocks when it actually
 // requires something; a repo with no protection rule admits freely.
 type admissionGate struct {
+	// A release also needs the status to detect an outstanding native merge.
+	release *forge.CommitStatus
+
 	pending    map[string]string
 	policy     Policy
 	protection forge.BranchProtection
@@ -562,12 +565,16 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 	if g.pending[headSHA] != "" {
 		return blocked(rejectedHead, "", "")
 	}
-	if g.policy.RejectBouncedHeads || g.policy.ExternalMerger {
+	guard := g.policy.RejectBouncedHeads || g.policy.ExternalMerger
+	if g.release != nil || guard {
 		status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, headSHA, g.statusCtx)
 		if err != nil {
 			return false, "", err
 		}
-		if ok && isRejection(status) {
+		if ok && g.release != nil {
+			*g.release = status
+		}
+		if ok && guard && isRejection(status) {
 			return blocked(rejectedHead, "", "")
 		}
 	}
@@ -1264,6 +1271,8 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 
+		var status forge.CommitStatus
+		gate.release = &status
 		// A PR can lose approval or turn a required check red while its batch is
 		// in staging. Do not release it into a doomed native merge, and do not
 		// land PRs behind it from a staging tree that contained it: requeue the
@@ -1280,11 +1289,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 
-		status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
-		if err != nil {
-			return false, merged, err
-		}
-		released := ok && status.Status == "success" && status.Description == landingSuccessDescription
+		released := status.Status == "success" && status.Description == landingSuccessDescription
 		if released && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
 			return false, merged, nil
 		}
