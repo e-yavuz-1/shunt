@@ -4,8 +4,10 @@ Holds are optional. For one daemon, set `SHUNT_HOLD_DB` to a dedicated
 persistent bbolt file separate from the checkpoint file. For PostgreSQL
 checkpoints, set `SHUNT_HOLD_POSTGRES=true` on every replica instead.
 The shared store uses the existing checkpoint pool and queue lease.
-Only the current owner can serve operations. Route commands to that
-owner after a successful poll. The database user needs permission to
+After polling, standby replicas can read shared holds and receipts.
+Their batch list is null. Route commands to the queue owner. Standby
+replicas return HTTP 409 with `not_queue_owner`. Loss of storage stops
+new staging and native releases until ownership and holds can be read. The database user needs permission to
 create the shunt_holds table. Local files cannot be combined with
 PostgreSQL checkpoints. There is no automatic migration. Before changing
 backends, settle active holds and preserve the original audit records.

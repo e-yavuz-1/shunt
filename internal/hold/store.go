@@ -109,13 +109,13 @@ type Batch struct {
 }
 
 type release struct {
+	sync.Mutex
 	pr  int
 	sha string
 }
 
 type Store struct {
-	releaseMu sync.Mutex
-	releasing map[Queue]release
+	guards    sync.Map // Queue to *release
 	db        *bolt.DB
 	pg        *sql.DB
 	holder    string
@@ -137,7 +137,7 @@ func Open(path string, threshold int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, releasing: make(map[Queue]release), threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
+	return &Store{db: db, threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
 }
 
 func (s *Store) Close() error {
@@ -184,7 +184,20 @@ func (q Queue) key() []byte {
 }
 
 func (s *Store) Read(q Queue) (State, error) {
+	return s.read(q, "")
+}
+
+// ReadOwned checks the lease in the same query as the decision snapshot.
+func (s *Store) ReadOwned(q Queue) (State, error) {
+	return s.read(q, s.holder)
+}
+
+func (s *Store) read(q Queue, holder string) (State, error) {
 	state := State{Holds: []Event{}}
+	if s.pg != nil {
+		err := s.readPostgres(q, holder, &state)
+		return state, err
+	}
 	err := s.access(q, false, func(b bucket) error {
 		if data := b.Get([]byte("state")); data != nil {
 			return json.Unmarshal(data, &state)
@@ -252,21 +265,30 @@ func (s *Store) Finish(e Event) error {
 	return err
 }
 
+func (s *Store) guard(q Queue) *release {
+	g, _ := s.guards.LoadOrStore(q, &release{})
+	return g.(*release)
+}
+
 // BeginRelease orders the last hold check with commands without holding a
 // lock or a database transaction during the forge request. A nil finish
 // means the head is held. Each queue has one writer.
 func (s *Store) BeginRelease(q Queue, pr int, sha string) (finish func(), err error) {
-	s.releaseMu.Lock()
-	defer s.releaseMu.Unlock()
-	state, err := s.Read(q)
+	g := s.guard(q)
+	g.Lock()
+	defer g.Unlock()
+	if g.pr != 0 {
+		return nil, ErrConflict
+	}
+	state, err := s.ReadOwned(q)
 	if err != nil || state.Match(pr, sha).Held {
 		return nil, err
 	}
-	s.releasing[q] = release{pr, sha}
+	g.pr, g.sha = pr, sha
 	return func() {
-		s.releaseMu.Lock()
-		delete(s.releasing, q)
-		s.releaseMu.Unlock()
+		g.Lock()
+		g.pr, g.sha = 0, ""
+		g.Unlock()
 	}, nil
 }
 
@@ -287,7 +309,8 @@ func (c Command) canRelease(h Event) bool {
 
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
 	changed := false
-	s.releaseMu.Lock()
+	r := s.guard(e.Queue)
+	r.Lock()
 	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		if data := b.Get([]byte(key)); data != nil {
@@ -338,7 +361,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 					return ErrBatch
 				}
 			}
-			if r, ok := s.releasing[e.Queue]; ok && (State{Holds: []Event{e}}).Match(r.pr, r.sha).Held {
+			if r.pr != 0 && (State{Holds: []Event{e}}).Match(r.pr, r.sha).Held {
 				return ErrConflict
 			}
 		}
@@ -381,7 +404,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		return put(b, key, e)
 	})
-	s.releaseMu.Unlock()
+	r.Unlock()
 	if err == nil && changed && s.Notify != nil {
 		s.Notify(e)
 	}
