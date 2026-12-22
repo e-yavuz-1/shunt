@@ -153,3 +153,31 @@ func TestHoldSettingsRequireStorage(t *testing.T) {
 		})
 	}
 }
+
+func TestRequireHoldIdentity(t *testing.T) {
+	t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
+	t.Setenv("SHUNT_HOLD_ACL", `{"org/repo":{"users":["operator"]}}`)
+	t.Setenv("SHUNT_REQUIRE_IF_HOLD", "true")
+	h, err := openControls(forge.New("https://example.invalid", ""), "", "", nil, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.store.Close()
+	q := hold.Queue{Owner: "org", Repo: "repo", Base: "main"}
+	h.store.Publish(q, nil)
+	send := func(action, id, target string, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c := hold.Command{Action: action, ID: id, Scope: "queue", Reason: "review", IfHold: target}
+		h.execute(t.Context(), w, "operator", operation{Queue: q, Command: c})
+		if w.Code != want {
+			t.Fatalf("%s: %d %s", id, w.Code, w.Body)
+		}
+	}
+	send("hold", "one", "", 200)
+	send("unhold", "resume", "operator/one", 200)
+	send("hold", "two", "", 200)
+	send("unhold", "late", "", 409)
+	send("unhold", "stale", "operator/one", 409)
+	send("unhold", "current", "operator/two", 200)
+}

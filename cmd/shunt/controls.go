@@ -36,6 +36,7 @@ type controls struct {
 	acl       map[string]access
 	wake      func()
 	cancelMu  sync.Mutex
+	strict    bool
 }
 
 type operation struct {
@@ -81,8 +82,12 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	if err != nil || retention < 0 {
 		return nil, errors.New("invalid SHUNT_HOLD_RETENTION")
 	}
+	h.strict, err = envBool("SHUNT_REQUIRE_IF_HOLD", false)
+	if err != nil {
+		return nil, err
+	}
 	if path == "" && !shared {
-		if retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+		if h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
 			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
 		}
 		return nil, nil
@@ -224,6 +229,9 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 }
 
 func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold.Command) (int, any) {
+	if h.strict && c.Action == "unhold" && c.IfHold == "" {
+		return 409, "hold_identity_required"
+	}
 	var event hold.Event
 	var err error
 	if c.Run != 0 {
