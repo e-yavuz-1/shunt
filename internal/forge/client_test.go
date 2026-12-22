@@ -184,6 +184,41 @@ func TestGetPRReportsMergeParent(t *testing.T) {
 	}
 }
 
+func TestStagingTreesFollowFirstParents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/o/r/") {
+		case "git/commits/tip":
+			fmt.Fprint(w, `{"sha":"tip","commit":{"tree":{"sha":"t2"}},"parents":[{"sha":"first"},{"sha":"h2"}]}`)
+		case "git/commits/first":
+			fmt.Fprint(w, `{"sha":"first","commit":{"tree":{"sha":"t1"}},"parents":[{"sha":"base"},{"sha":"h1"}]}`)
+		case "pulls/1":
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"landed"}`)
+		case "git/commits/landed":
+			fmt.Fprint(w, `{"sha":"landed","commit":{"tree":{"sha":"t1"}},"parents":[{"sha":"base"}]}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	c.limiter = newTokenBucket(100, 100)
+	prs := []PullRequest{{Number: 1}, {Number: 2}}
+	prs[0].Head.Sha, prs[1].Head.Sha = "h1", "h2"
+	trees, err := c.StagingTrees(t.Context(), "o", "r", "tip", prs)
+	if err != nil || trees[1] != "t1" || trees[2] != "t2" {
+		t.Fatalf("trees %v, error %v", trees, err)
+	}
+	pr, err := c.GetPR(t.Context(), "o", "r", 1)
+	if err != nil || pr.MergeTreeSHA != trees[1] {
+		t.Fatalf("native tree %q, error %v", pr.MergeTreeSHA, err)
+	}
+	prs[0].Head.Sha = "other"
+	if _, err := c.StagingTrees(t.Context(), "o", "r", "tip", prs); err == nil {
+		t.Fatal("accepted a different staged head")
+	}
+}
+
 func TestBranchHeadReturnsTipCommit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/branches/main" {

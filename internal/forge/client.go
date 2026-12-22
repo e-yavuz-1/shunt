@@ -299,6 +299,45 @@ func openPRs[T interface{ prNumber() int }](ctx context.Context, c *Client, owne
 	return prs, nil
 }
 
+type gitCommit struct {
+	SHA    string `json:"sha"`
+	Commit struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	} `json:"commit"`
+	Parents []struct {
+		SHA string `json:"sha"`
+	} `json:"parents"`
+}
+
+func (c *Client) gitCommit(ctx context.Context, owner, repo, sha string) (gitCommit, error) {
+	var commit gitCommit
+	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(sha))
+	err := c.do(ctx, http.MethodGet, path, nil, &commit)
+	return commit, err
+}
+
+// StagingTrees walks Shunt's --no-ff merges backwards. Each second parent
+// must be the tested PR head, even when the batch contains a prior prefix.
+func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs []PullRequest) (map[int]string, error) {
+	trees := make(map[int]string, len(prs))
+	for i := len(prs) - 1; i >= 0; i-- {
+		commit, err := c.gitCommit(ctx, owner, repo, sha)
+		if err != nil {
+			return nil, err
+		}
+		pr := prs[i]
+		if sha == "" || commit.SHA != sha || commit.Commit.Tree.SHA == "" || len(commit.Parents) != 2 ||
+			commit.Parents[0].SHA == "" || pr.Head.Sha == "" || commit.Parents[1].SHA != pr.Head.Sha {
+			return nil, fmt.Errorf("cannot verify staging tree for PR #%d", pr.Number)
+		}
+		trees[pr.Number] = commit.Commit.Tree.SHA
+		sha = commit.Parents[0].SHA
+	}
+	return trees, nil
+}
+
 // GetPR fetches a single pull request.
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
@@ -308,14 +347,12 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 	}
 	// The branch may have advanced while native auto-merge was running.
 	// A tip match alone cannot tell us what the forge merged onto.
-	var commit struct {
-		Parents []struct {
-			SHA string `json:"sha"`
-		} `json:"parents"`
-	}
-	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(pr.MergeCommitSHA))
-	if err := c.do(ctx, http.MethodGet, path, nil, &commit); err != nil {
+	commit, err := c.gitCommit(ctx, owner, repo, pr.MergeCommitSHA)
+	if err != nil {
 		return PullRequest{}, fmt.Errorf("read merge commit for PR #%d: %w", index, err)
+	}
+	if commit.SHA == pr.MergeCommitSHA {
+		pr.MergeTreeSHA = commit.Commit.Tree.SHA
 	}
 	if len(commit.Parents) > 0 {
 		pr.MergeParentSHA = commit.Parents[0].SHA

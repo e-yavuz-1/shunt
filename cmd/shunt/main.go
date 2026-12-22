@@ -233,6 +233,10 @@ func main() {
 	if err != nil {
 		fatal(logger, "config error", "error", err)
 	}
+	policy.VerifyMergeTrees, err = envBool("SHUNT_VERIFY_MERGE_TREES", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	queueComments, err := envBool("SHUNT_QUEUE_COMMENTS", false)
 	if err != nil {
 		fatal(logger, "config error", "error", err)
