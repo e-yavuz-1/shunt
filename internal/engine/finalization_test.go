@@ -77,6 +77,11 @@ func TestFinalizationVerifiesNativeMergeParent(t *testing.T) {
 	if !m.prs[1].Merged || m.latestStatus[2].Status == "success" || len(e.trees) != 0 {
 		t.Fatalf("unexpected merge parent did not stop finalization: %v", m.statuses)
 	}
+	for _, tr := range e.Transitions() {
+		if tr.Kind == "landed" {
+			t.Fatalf("reported an unverified merge: %v", tr.PRs)
+		}
+	}
 }
 
 func TestFinalizationContinuesAfterVerifiedMerges(t *testing.T) {
