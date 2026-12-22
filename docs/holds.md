@@ -28,7 +28,11 @@ Team IDs refer to the configured Forgejo instance. Supported permission
 levels are `admin`, `write` and `read`. Granting an operator role does not
 grant merge rights. Protect the database like other administrative audit
 data. Receipts include the reason, actor, time and target and have no
-automatic retention limit.
+automatic retention limit by default. Set `SHUNT_HOLD_RETENTION` to a
+duration such as `720h` to expire inactive receipts. Zero disables expiry.
+Shunt checks up to 32 receipts per poll and protects active holds.
+Choose a window longer than your maximum retry and webhook replay period.
+Once a receipt expires, its ID no longer prevents duplicate execution.
 
 ## Commands
 

@@ -11,6 +11,7 @@ import (
 type bucket interface {
 	Get([]byte) []byte
 	Put([]byte, []byte) error
+	Delete([]byte) error
 }
 
 // OpenPostgres shares the checkpoint pool and fences operations with its
@@ -46,6 +47,11 @@ func (b *pgBucket) Get(key []byte) []byte {
 		b.err = nil
 	}
 	return data
+}
+
+func (b *pgBucket) Delete(key []byte) error {
+	_, err := b.tx.ExecContext(b.ctx, "DELETE FROM shunt_holds WHERE queue=$1 AND name=$2", b.key, key)
+	return err
 }
 
 func (b *pgBucket) Put(key, data []byte) error {
