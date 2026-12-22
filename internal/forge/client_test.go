@@ -1211,3 +1211,21 @@ func TestGateFailurePrecedence(t *testing.T) {
 		t.Fatalf("error masked by cancellation: %q", got)
 	}
 }
+
+func TestRequiredPolicyEquivalence(t *testing.T) {
+	policy := func(workflows, jobs string) string {
+		t.Helper()
+		r, err := ParseRequiredChecks(workflows, jobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.policy
+	}
+	base := policy("lint,build", "build:test,build:vet")
+	if base != policy("build, lint,lint", "build:vet, build: test,build:test") || base != policy("lint", "build:test,build:vet") {
+		t.Fatal("equivalent requirements invalidate the checkpoint")
+	}
+	if base == policy("lint,build", "lint:test,build:vet") {
+		t.Fatal("changed workflow accepted")
+	}
+}

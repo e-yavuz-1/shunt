@@ -21,7 +21,7 @@ func ParseRequiredChecks(workflows, jobs string) (*RequiredChecks, error) {
 	if workflows == "" && jobs == "" {
 		return nil, nil
 	}
-	r := &RequiredChecks{jobs: make(map[string][]string), policy: fmt.Sprintf("%q:%q", workflows, jobs)}
+	r := &RequiredChecks{jobs: make(map[string][]string)}
 	if workflows != "" {
 		for name := range strings.SplitSeq(workflows, ",") {
 			name = strings.TrimSpace(name)
@@ -43,6 +43,18 @@ func ParseRequiredChecks(workflows, jobs string) (*RequiredChecks, error) {
 			}
 		}
 	}
+	var names, pairs []string
+	for name, required := range r.jobs {
+		if len(required) == 0 {
+			names = append(names, name)
+		}
+		for _, job := range required {
+			pairs = append(pairs, name+":"+job)
+		}
+	}
+	slices.Sort(names)
+	slices.Sort(pairs)
+	r.policy = fmt.Sprintf("%q:%q", strings.Join(names, ","), strings.Join(pairs, ","))
 	return r, nil
 }
 
