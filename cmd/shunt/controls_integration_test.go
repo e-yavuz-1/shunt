@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http/httptest"
@@ -153,5 +154,13 @@ func TestHoldImportPostgres(t *testing.T) {
 	}
 	if state, err := dst.ReadOwned(q); err != nil || !state.Match(7, "head").Held || len(state.Holds) != 3 {
 		t.Fatalf("missing routed hold: %+v %v", state, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	op.ID, op.PR = "cancelled", 8
+	w = httptest.NewRecorder()
+	owner.execute(ctx, w, "operator", op)
+	if receipt, err := dst.Lookup(q, "operator", op.ID); err != nil || receipt.ID != "" || w.Code == 200 {
+		t.Fatalf("cancelled request committed: %d %v", w.Code, err)
 	}
 }
