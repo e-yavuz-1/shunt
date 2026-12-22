@@ -176,8 +176,8 @@ jobs:
       - name: Run live Forge integration tests
         run: |
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
-            go test ./internal/forge ./internal/engine \
-            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration)$' -count=1 -v
+            go test ./internal/forge ./internal/engine ./cmd/shunt \
+            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestHoldControlIntegration)$' -count=1 -v
       - name: Print Forgejo logs on failure
         if: failure()
         run: docker logs --tail 60 shunt-forge-it || true

@@ -21,6 +21,8 @@ func TestOperatorControls(t *testing.T) {
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v1"); {
 		case path == "/user":
 			fmt.Fprintf(w, `{"login":%q}`, strings.TrimPrefix(r.Header.Get("Authorization"), "token "))
+		case path == "/repos/o/r/collaborators/o/permission":
+			fmt.Fprint(w, `{"permission":"owner"}`)
 		case path == "/repos/o/r/collaborators/admin/permission":
 			fmt.Fprint(w, `{"permission":"admin"}`)
 		case path == "/teams/42/members/member":
@@ -69,6 +71,7 @@ func TestOperatorControls(t *testing.T) {
 	}
 	send("", 401)
 	send("writer", 403)
+	send("o", 200)
 	send("admin", 200)
 	send("admin", 200)
 	c.Reason = "changed"

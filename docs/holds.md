@@ -10,7 +10,7 @@ Shunt resolves the caller with the configured Forgejo instance. Use a
 personal token that can read your identity. Keep it in
 `SHUNT_OPERATOR_TOKEN`, separate from the bot token. Set `SHUNT_API_URL`
 to the daemon URL. The bot needs permission to read repository roles and
-any configured team memberships. Only repository admins can operate by
+any configured team memberships. Repository admins and owners can operate by
 default. Optional grants are additive and scoped to an exact repository.
 
 ```sh
