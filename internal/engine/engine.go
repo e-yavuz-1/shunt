@@ -30,6 +30,7 @@ type Policy struct {
 	RejectBouncedHeads bool
 	ExternalMerger     bool
 	StaleWorkflows     string
+	RequeueCancelled   bool
 	VerifyMergeTrees   bool
 }
 

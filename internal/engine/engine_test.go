@@ -1679,10 +1679,17 @@ func TestTransitionsRecordFullBisectionLifecycle(t *testing.T) {
 }
 
 func TestCancelledGateDoesNotSplitOrBounce(t *testing.T) {
+	for _, policy := range []Policy{{StaleWorkflows: "test.yml"}, {RequeueCancelled: true}} {
+		checkCancelledGate(t, policy)
+	}
+}
+
+func checkCancelledGate(t *testing.T, policy Policy) {
+	t.Helper()
 	for _, nums := range [][]int{{1}, {1, 2}} {
 		m := newMock(-1, nums...)
 		m.runStatus = "cancelled"
-		e := New(Config{Base: "main", StagingBranch: "stage", Policy: Policy{StaleWorkflows: "test.yml"}}, m, m)
+		e := New(Config{Base: "main", StagingBranch: "stage", Policy: policy}, m, m)
 		drive(e, 2)
 		if len(m.bounced) != 0 || len(e.trees) != 0 || len(e.pending) != 1 || fmt.Sprint(e.pending[0]) != fmt.Sprint(nums) {
 			t.Fatalf("cancelled %v: bounced=%v pending=%v", nums, m.bounced, e.pending)
