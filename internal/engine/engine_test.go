@@ -2731,6 +2731,36 @@ func TestNativeMergeTimeoutRechecksCancellationBeforeRestore(t *testing.T) {
 	}
 }
 
+func TestGateChangesBetweenReleases(t *testing.T) {
+	for _, status := range []string{"failure", "running", "cancelled", "missing", "unavailable"} {
+		t.Run(status, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+			drive(e, 2)
+			if fmt.Sprint(m.merged) != "[1]" {
+				t.Fatalf("initial merges: %v", m.merged)
+			}
+			switch status {
+			case "unavailable":
+				m.runStatusErr = forge.ErrUnavailable
+			case "missing":
+				m.runStatusSet = true
+			default:
+				m.runStatus = status
+			}
+			err := e.Reconcile(t.Context())
+			if err != m.runStatusErr || len(m.nativePending) != 0 {
+				t.Fatalf("pending releases: %v, error: %v", m.nativePending, err)
+			}
+			m.runStatusErr, m.runStatus = nil, "success"
+			drive(e, 5)
+			if fmt.Sprint(m.merged) != "[1 2]" {
+				t.Fatalf("merges after recovery: %v", m.merged)
+			}
+		})
+	}
+}
+
 func TestCancellationRequeuesEntireBatch(t *testing.T) {
 	for _, phase := range []string{"landing", "recovery", "release"} {
 		t.Run(phase, func(t *testing.T) {
