@@ -280,6 +280,9 @@ func (q *labelQueue) apply(cfg Config, logger *slog.Logger, n int, target labelT
 		return
 	}
 	if !target.merged {
+		if len(target.names) > 0 {
+			ctx = forge.WithTransientLabel(ctx)
+		}
 		ctx, q.active[n] = context.WithCancel(ctx)
 	}
 	if async {
@@ -332,7 +335,8 @@ func (q *labelQueue) hasUpdate(n int) bool {
 // A busy queue may not run admission again until the active batch finishes.
 // Check the other open PRs against the same policy without changing admission.
 func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, unscheduled map[int]string) error {
-	prs, err := c.OpenLabelPRs(q.ctx, cfg.Owner, cfg.Repo)
+	ctx := forge.WithTransientLabel(q.ctx)
+	prs, err := c.OpenLabelPRs(ctx, cfg.Owner, cfg.Repo)
 	if err != nil {
 		return err
 	}
@@ -341,8 +345,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 	open := make(map[int]bool)
 	checked := false
 	for _, pr := range prs {
-		if q.ctx.Err() != nil {
-			return q.ctx.Err()
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		n := pr.Number
 		if pr.Base.Ref != cfg.Base || pr.Merged || pr.State != "open" {
@@ -378,20 +382,20 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 				q.mu.Unlock()
 			}
 			checked = true
-			state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, n)
+			state, err := c.AutomergeState(ctx, cfg.Owner, cfg.Repo, n)
 			if err != nil {
 				scanErr = err
 				continue
 			}
 			if state.ForHead(pr.Head.Sha) {
 				if gate == nil {
-					rule, err := c.ProtectedBranch(q.ctx, cfg.Owner, cfg.Repo, cfg.Base)
+					rule, err := c.ProtectedBranch(ctx, cfg.Owner, cfg.Repo, cfg.Base)
 					if err != nil {
 						return err
 					}
 					gate = &admissionGate{policy: cfg.Policy, protection: rule, statusCtx: cfg.StatusCtx, logger: slog.New(slog.DiscardHandler)}
 				}
-				blocked, _, err := gate.blocks(q.ctx, c, cfg.Owner, cfg.Repo, n, pr.Head.Sha)
+				blocked, _, err := gate.blocks(ctx, c, cfg.Owner, cfg.Repo, n, pr.Head.Sha)
 				if err != nil {
 					scanErr = err
 					continue

@@ -10,6 +10,13 @@ import (
 	"time"
 )
 
+type transientLabel struct{}
+
+// WithTransientLabel marks work that expires as the active batch advances.
+func WithTransientLabel(ctx context.Context) context.Context {
+	return context.WithValue(ctx, transientLabel{}, true)
+}
+
 type label struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
