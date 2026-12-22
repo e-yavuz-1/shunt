@@ -107,7 +107,13 @@ jobs:
           status, _ = req("POST", root + "/contents/.forgejo/workflows/example.yml", {"content":base64.b64encode(sample.encode()).decode()}, token)
           print("fixture", status)
           time.sleep(3)
-          for endpoint in ("runs", "tasks"):
+          req("POST", "/api/v1/user/repos", {"name":"second", "private":True, "auto_init":True, "default_branch":"main"}, token)
+          root = "/api/v1/repos/shuntadmin/second"
+          req("PATCH", root, {"has_actions":True}, token)
+          sample += "  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+          req("POST", root + "/contents/.forgejo/workflows/example.yml", {"content":base64.b64encode(sample.encode()).decode()}, token)
+          time.sleep(3)
+          for endpoint in ("runs",):
               try:
                   status, data = req("GET", root+"/actions/"+endpoint, token=token)
               except urllib.error.HTTPError as err:
@@ -115,8 +121,15 @@ jobs:
                   continue
               print(endpoint, status, list(data))
               for run in data.get("workflow_runs", []) if endpoint == "runs" else []:
-                  print("Action jobs", req("GET", root+"/actions/runs/"+str(run["id"])+"/jobs?limit=1&page=1", token=token))
-                  print("Action next", req("GET", root+"/actions/runs/"+str(run["id"])+"/jobs?limit=1&page=2", token=token))
+                  url = root+"/actions/runs?head_sha="+run["commit_sha"]+"&limit=50&page=1"
+                  print("Action runs count", req("GET", url, token=token)[1]["total_count"])
+                  print("Action identifiers", run["id"], run["index_in_repo"])
+                  for key in ("id", "index_in_repo"):
+                      try:
+                          rows = req("GET", root+"/actions/runs/"+str(run[key])+"/jobs", token=token)[1]
+                          print("Action jobs", key, [(j["run_id"], j["name"], j["attempt"]) for j in rows])
+                      except urllib.error.HTTPError as err:
+                          print("Action jobs", key, err.code)
               for item in data.get("workflow_runs", []):
                   print({k:v for k,v in item.items() if isinstance(v, (str,int)) and len(str(v)) < 60})
           PY
