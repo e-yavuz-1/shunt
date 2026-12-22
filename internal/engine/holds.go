@@ -133,13 +133,26 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 		}
 		if !d.Cancel && a.outcome == "" {
 			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
-			if err != nil {
-				return false, err
+			if ctx.Err() != nil {
+				return false, ctx.Err()
 			}
-			switch status {
-			case "failure", "error", "cancelled", "success":
+			elapsed := e.now().Sub(a.phaseSince)
+			timedOut := e.cfg.GateTimeout > 0 && elapsed >= e.cfg.GateTimeout
+			switch {
+			case err != nil:
+				e.batchLogger(a).Warn("could not read held gate", "event", "held_gate_unavailable", "error", logging.Error(err))
+			case status == "failure", status == "error", status == "cancelled", status == "success":
 				a.outcome = status
-			default:
+			case status == "" && elapsed >= missingGateGrace(a.missingGateRetries):
+				timedOut = true
+			}
+			if a.outcome == "" && !timedOut {
+				// Tree candidates are checked together by checkActive.
+				if e.trees[a.runID] == nil {
+					if _, err := e.invalidateStaleActive(ctx, a); err != nil {
+						e.batchLogger(a).Warn("could not check held candidates", "event", "held_candidates_unavailable", "error", logging.Error(err))
+					}
+				}
 				continue
 			}
 		}
