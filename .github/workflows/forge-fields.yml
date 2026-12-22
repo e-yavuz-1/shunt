@@ -99,13 +99,23 @@ jobs:
                   print(name, list(spec.get("properties", {})))
           import base64
           root = "/api/v1/repos/shuntadmin/shunt-live-int"
-          sample = "name: Example\non: [push]\njobs:\n  check:\n    name: Sample\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n"
+          for name, spec in schema["responses"].items():
+              if "job" in name.lower() or "run" in name.lower():
+                  print("Action", name, spec.get("schema"))
+          req("PATCH", root, {"has_actions":True}, token)
+          sample = "name: Example\non: [push]\njobs:\n  check:\n    name: Sample\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
           status, _ = req("POST", root + "/contents/.forgejo/workflows/example.yml", {"content":base64.b64encode(sample.encode()).decode()}, token)
           print("fixture", status)
           time.sleep(3)
           for endpoint in ("runs", "tasks"):
-              status, data = req("GET", root+"/actions/"+endpoint, token=token)
+              try:
+                  status, data = req("GET", root+"/actions/"+endpoint, token=token)
+              except urllib.error.HTTPError as err:
+                  print(endpoint, err.code)
+                  continue
               print(endpoint, status, list(data))
+              for run in data.get("workflow_runs", []) if endpoint == "runs" else []:
+                  print("Action jobs", req("GET", root+"/actions/runs/"+str(run["id"])+"/jobs", token=token))
               for item in data.get("workflow_runs", []):
                   print({k:v for k,v in item.items() if isinstance(v, (str,int)) and len(str(v)) < 60})
           PY
