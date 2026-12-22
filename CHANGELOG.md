@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Require successful staging workflows and named jobs with
+  `SHUNT_REQUIRED_WORKFLOWS` and `SHUNT_REQUIRED_JOBS`. Both default to off.
 - Set the minimum daemon log level with `SHUNT_LOG_LEVEL` or the Helm chart's
   `config.logLevel` value. The default remains `info`.
 - Log PR admission decisions with the head SHA and any blocking CI check.

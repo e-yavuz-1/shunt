@@ -53,6 +53,7 @@ type Config struct {
 	RetryAttempts int
 	OutageInitial time.Duration
 	OutageMax     time.Duration
+	Required      *RequiredChecks
 }
 
 // DefaultConfig returns the forge client runtime defaults.
@@ -209,6 +210,8 @@ type tasksResponse struct {
 }
 
 type workflowRun struct {
+	ID          int64  `json:"id"`
+	Event       string `json:"event"`
 	CommitSHA   string `json:"commit_sha"`
 	PrettyRef   string `json:"prettyref"`
 	IndexInRepo int    `json:"index_in_repo"`
@@ -219,6 +222,7 @@ type workflowRun struct {
 
 type runsResponse struct {
 	WorkflowRuns []workflowRun `json:"workflow_runs"`
+	TotalCount   int           `json:"total_count"`
 }
 
 const taskPageLimit = 100
@@ -400,6 +404,9 @@ func (c *Client) CommitStatuses(ctx context.Context, owner, repo, sha string) ([
 // if no run exists yet. Prefer Forgejo's run-level status because dependent task
 // rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
+	if c.cfg.Required != nil {
+		return c.requiredStatus(ctx, owner, repo, sha, branch)
+	}
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
@@ -468,7 +475,7 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 	return "", nil
 }
 
-func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
@@ -482,6 +489,14 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 			latest[key] = run
 		}
 	}
+	return latest
+}
+
+func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+	return aggregateStatus(latestRuns(runs, sha, branch))
+}
+
+func aggregateStatus(latest map[string]workflowRun) string {
 	statuses := make([]string, 0, len(latest))
 	for _, run := range latest {
 		statuses = append(statuses, run.Status)

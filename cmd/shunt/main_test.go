@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -18,6 +19,80 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestRequiredChecks(t *testing.T) {
+	const run = `{"id":42,"workflow_id":"ci.yml","index_in_repo":7,"commit_sha":"abc","prettyref":"stage","event":"push","status":"success"}`
+	const job = `{"run_id":42,"name":"build","attempt":1,"status":"success"}`
+	for _, tc := range []struct {
+		name, workflows, jobs, runs, results string
+		pass                                 bool
+	}{
+		{"default", "", "", run, "", true},
+		{"present", "ci.yml", "ci.yml:build", run, job, true},
+		{"later failure", "ci.yml", "", run, "", false},
+		{"workflow only", " ci.yml ", "", run, "", true},
+		{"job only", "", "ci.yml:build", run, job, true},
+		{"skipped workflow", "ci.yml", "", strings.Replace(run, "success", "skipped", 1), "", false},
+		{"newer job failed", "", "ci.yml:build", run, job + "," + strings.NewReplacer("success", "failure", "attempt\":1", "attempt\":2").Replace(job), false},
+		{"missing workflow", "ci.yml,lint.yml", "", run, "", false},
+		{"missing job", "", "ci.yml:build,ci.yml:test", run, job, false},
+		{"skipped", "", "ci.yml:build", run, strings.Replace(job, "success", "skipped", 1), false},
+		{"other run", "", "ci.yml:build", run, strings.Replace(job, "42", "41", 1), false},
+		{"another event", "ci.yml", "", strings.Replace(run, "push", "release", 1), "", false},
+		{"other branch", "ci.yml", "", strings.Replace(run, "stage", "other", 1), "", false},
+		{"other commit", "ci.yml", "", strings.Replace(run, "abc", "old", 1), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SHUNT_REQUIRED_WORKFLOWS", tc.workflows)
+			t.Setenv("SHUNT_REQUIRED_JOBS", tc.jobs)
+			t.Setenv("SHUNT_FORGE_RATE_PER_SECOND", "1000")
+			cfg, err := forgeConfigFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/repos/o/r/actions/runs":
+					if tc.name == "later failure" {
+						row := run
+						if r.URL.Query().Get("page") == "2" {
+							row = strings.NewReplacer("42", "43", "7", "8", "success", "failure").Replace(run)
+						}
+						io.WriteString(w, `{"workflow_runs":[`+row+`],"total_count":2}`)
+						return
+					}
+					io.WriteString(w, `{"workflow_runs":[`+tc.runs+`],"total_count":1}`)
+				case "/api/v1/repos/o/r/actions/runs/42/jobs":
+					if tc.jobs == "" {
+						t.Error("unexpected job lookup")
+					}
+					io.WriteString(w, "["+tc.results+"]")
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			c, err := forge.NewWithConfig(server.URL, "", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := c.RunStatus(t.Context(), "o", "r", "abc", "stage")
+			if err != nil || (status == "success") != tc.pass {
+				t.Fatalf("status %q, error %v, want success=%v", status, err, tc.pass)
+			}
+		})
+	}
+}
+
+func TestInvalidRequiredChecks(t *testing.T) {
+	for _, jobs := range []string{"build", "ci.yml:", ":build", "ci.yml:build,"} {
+		t.Setenv("SHUNT_REQUIRED_JOBS", jobs)
+		if _, err := forgeConfigFromEnv(); err == nil {
+			t.Fatalf("accepted %q", jobs)
+		}
+	}
+}
 
 func TestQueueLabelsFromEnv(t *testing.T) {
 	for _, tc := range []struct {

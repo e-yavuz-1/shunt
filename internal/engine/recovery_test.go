@@ -31,6 +31,24 @@ func TestRestoreUsesValidatedHead(t *testing.T) {
 	}
 }
 
+func TestChangedGatePolicyDiscardsCachedPass(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StagingBranch: "mq/main/staging"}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := e.snapshot()
+	snapshot.Active[0].Outcome = "success"
+	snapshot.GatePolicy = "old requirements"
+	restarted := New(e.cfg, m, m)
+	if err := restarted.applySnapshot(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.active) != 0 {
+		t.Fatal("reused gate result from a different policy")
+	}
+}
+
 func TestRestoreDropsStaleHeldWorkAndKeepsReceipts(t *testing.T) {
 	m := newMock(1, 1, 2)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging"}, m, m)

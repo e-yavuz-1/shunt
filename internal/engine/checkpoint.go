@@ -97,6 +97,13 @@ func (e *Engine) queueKey() checkpoint.QueueKey {
 	return checkpoint.QueueKey{Owner: e.cfg.Owner, Repo: e.cfg.Repo, Base: e.cfg.Base}
 }
 
+func (e *Engine) gatePolicy() string {
+	if c, ok := e.fc.(interface{ GatePolicy() string }); ok {
+		return c.GatePolicy()
+	}
+	return ""
+}
+
 func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	active := make([]checkpoint.ActiveBatchSnapshot, len(e.active))
 	for i, a := range e.active {
@@ -150,6 +157,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	snapshot := checkpoint.QueueSnapshot{
 		FormatVersion:    checkpoint.CurrentFormatVersion,
 		Key:              e.queueKey(),
+		GatePolicy:       e.gatePolicy(),
 		Pending:          clonePending(e.pending),
 		PendingNodes:     pendingNodes,
 		Active:           active,
@@ -294,7 +302,8 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
 	var current restoredPRs
-	if snapshot.FormatVersion == checkpoint.CurrentFormatVersion {
+	// A cached pass cannot satisfy checks introduced after the restart.
+	if snapshot.FormatVersion == checkpoint.CurrentFormatVersion && snapshot.GatePolicy == e.gatePolicy() {
 		var err error
 		current, err = e.checkpointPRs(ctx, snapshot)
 		if err != nil {
