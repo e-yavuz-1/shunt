@@ -1,0 +1,97 @@
+package hold
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestHoldLifecycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "holds.db")
+	q := Queue{"org", "repo", "main"}
+	s, err := Open(path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("a", 40)
+	c := Command{ID: "one", Action: "hold", Scope: "sha", PR: 7, SHA: sha, Reason: "investigating"}
+	first, err := s.Apply(q, "alice", c)
+	if err != nil || first.Actor != "alice" || first.At.IsZero() {
+		t.Fatalf("hold: %+v %v", first, err)
+	}
+	s.Close()
+	s, err = Open(path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if again, err := s.Apply(q, "alice", c); err != nil || !first.At.Equal(again.At) {
+		t.Fatal("replay changed the original operation")
+	}
+	c.Reason = "different"
+	if _, err := s.Apply(q, "alice", c); err == nil {
+		t.Fatal("accepted conflicting request ID")
+	}
+	check := func(want bool) {
+		t.Helper()
+		state, err := s.Read(q)
+		if err != nil || state.Match(7, sha).Held != want || state.Match(8, sha).Held {
+			t.Fatalf("state: %+v %v", state, err)
+		}
+	}
+	check(true)
+	c.ID, c.Action = "two", "unhold"
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	c.ID, c.Action, c.Until = "three", "hold", time.Now().Add(time.Hour)
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Refresh(q, c.Until, nil); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	for i, id := range []string{"run1", "run1", "run2"} {
+		held, err := s.Failure(q, 7, sha, id)
+		if err != nil || held != (i == 2) {
+			t.Fatalf("failure %s: %v %v", id, held, err)
+		}
+	}
+	check(true)
+	if err := s.Refresh(q, time.Now(), map[int]string{7: strings.Repeat("b", 40)}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
+func TestBatchAndQueue(t *testing.T) {
+	q := Queue{"org", "repo", "main"}
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c := Command{ID: "first", Action: "hold", Scope: "batch", Batch: "stage", Reason: "triage"}
+	if _, err := s.Apply(q, "user", c); err == nil {
+		t.Fatal("accepted unknown batch")
+	}
+	s.Publish(q, map[string]map[int]string{"stage": {1: "head"}})
+	if _, err := s.Apply(q, "user", c); err != nil {
+		t.Fatal(err)
+	}
+	s.Publish(q, nil)
+	state, _ := s.Read(q)
+	if !state.Match(1, "head").Held || state.Match(2, "head").Held || state.Match(1, "head").Cancel {
+		t.Fatal("wrong batch scope or default cancellation")
+	}
+	if _, err := s.Apply(q, "user", Command{ID: "second", Action: "hold", Scope: "queue", Reason: "freeze"}); err != nil {
+		t.Fatal(err)
+	}
+	state, _ = s.Read(q)
+	if !state.Match(99, "other").Held {
+		t.Fatal("queue hold missed another PR")
+	}
+}

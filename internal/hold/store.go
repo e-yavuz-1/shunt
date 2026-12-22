@@ -1,0 +1,271 @@
+// Package hold stores queue policy decisions separately from merge evidence.
+package hold
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+type Queue struct {
+	Owner string `json:"owner"`
+	Repo  string `json:"repo"`
+	Base  string `json:"base"`
+}
+
+type Command struct {
+	ID     string    `json:"id"`
+	Action string    `json:"action"`
+	Scope  string    `json:"scope"`
+	PR     int       `json:"pr,omitempty"`
+	SHA    string    `json:"sha,omitempty"`
+	Batch  string    `json:"batch,omitempty"`
+	Reason string    `json:"reason"`
+	Until  time.Time `json:"until,omitzero"`
+	OnPush bool      `json:"on_push,omitempty"`
+	Cancel bool      `json:"cancel,omitempty"`
+}
+
+type Event struct {
+	Queue
+	Command
+	Actor   string         `json:"actor"`
+	At      time.Time      `json:"at"`
+	Members map[int]string `json:"members,omitempty"`
+}
+
+type Decision struct{ Held, Cancel bool }
+
+type State struct {
+	Holds []Event `json:"holds"`
+}
+
+func (s State) Match(pr int, sha string) Decision {
+	var d Decision
+	for _, h := range s.Holds {
+		if h.Scope == "queue" || h.Scope == "batch" && sha != "" && h.Members[pr] == sha ||
+			h.PR == pr && pr > 0 && (h.Scope == "pr" || h.SHA == sha) {
+			d.Held = true
+			d.Cancel = d.Cancel || h.Cancel
+		}
+	}
+	return d
+}
+
+var (
+	ErrInvalid  = errors.New("invalid_command")
+	ErrConflict = errors.New("command_conflict")
+	ErrBatch    = errors.New("unknown_batch")
+	fullSHA     = regexp.MustCompile("^[0-9a-f]{40}([0-9a-f]{24})?$")
+)
+
+func (c Command) valid() bool {
+	if c.ID == "" || len(c.ID) > 200 || strings.TrimSpace(c.Reason) == "" || len(c.Reason) > 1024 ||
+		(c.Action != "hold" && c.Action != "unhold") || len(c.Batch) > 512 {
+		return false
+	}
+	if c.Action == "unhold" && (c.Cancel || c.OnPush || !c.Until.IsZero()) {
+		return false
+	}
+	switch c.Scope {
+	case "queue", "batch":
+		return c.PR == 0 && c.SHA == "" && !c.OnPush && (c.Scope == "batch") == (c.Batch != "")
+	case "pr":
+		return c.PR > 0 && c.Batch == "" && ((!c.OnPush && c.SHA == "") || (c.OnPush && fullSHA.MatchString(c.SHA)))
+	case "sha":
+		return c.PR > 0 && c.Batch == "" && fullSHA.MatchString(c.SHA)
+	}
+	return false
+}
+
+type Store struct {
+	db        *bolt.DB
+	threshold int
+	mu        sync.RWMutex
+	batches   map[Queue]map[string]map[int]string
+	// Notify runs after commit. Configure it once before serving requests.
+	Notify func(Event)
+}
+
+func Open(path string, threshold int) (*Store, error) {
+	if threshold < 0 {
+		return nil, ErrInvalid
+	}
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db, threshold: threshold, batches: make(map[Queue]map[string]map[int]string)}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// Publish replaces an immutable snapshot of currently addressable batches.
+func (s *Store) Publish(q Queue, batches map[string]map[int]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.batches[q] = batches
+}
+
+func (s *Store) Batches(q Queue) (map[string]map[int]string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, ok := s.batches[q]
+	return b, ok
+}
+
+func (q Queue) key() []byte {
+	key, _ := json.Marshal(q)
+	return key
+}
+
+func (s *Store) Read(q Queue) (State, error) {
+	state := State{Holds: []Event{}}
+	err := s.db.View(func(tx *bolt.Tx) error {
+		if b := tx.Bucket(q.key()); b != nil && b.Get([]byte("state")) != nil {
+			return json.Unmarshal(b.Get([]byte("state")), &state)
+		}
+		return nil
+	})
+	return state, err
+}
+
+func put(b *bolt.Bucket, key string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return b.Put([]byte(key), data)
+}
+
+func (s *Store) Apply(q Queue, actor string, c Command) (Event, error) {
+	c.Until = c.Until.UTC()
+	if !c.valid() || actor == "" || strings.HasPrefix(actor, "system:") {
+		return Event{}, ErrInvalid
+	}
+	return s.apply(Event{Queue: q, Command: c, Actor: actor, At: time.Now().UTC()}, nil)
+}
+
+func (s *Store) apply(e Event, previous *Event) (Event, error) {
+	changed := false
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(e.Queue.key())
+		if err != nil {
+			return err
+		}
+		key := fmt.Sprintf("event:%d:%s:%s", len(e.Actor), e.Actor, e.ID)
+		if data := b.Get([]byte(key)); data != nil {
+			var old Event
+			if err := json.Unmarshal(data, &old); err != nil {
+				return err
+			}
+			if old.Action == "failure" && e.Actor == "system:quarantine" {
+				e.Action = "failure"
+			}
+			if old.Command != e.Command {
+				return ErrConflict
+			}
+			e = old
+			return nil
+		}
+		var state State
+		if data := b.Get([]byte("state")); data != nil {
+			if err := json.Unmarshal(data, &state); err != nil {
+				return err
+			}
+		}
+		if e.Actor == "system:quarantine" {
+			counter := fmt.Sprintf("failures:%d:%s", e.PR, e.SHA)
+			var count int
+			if data := b.Get([]byte(counter)); data != nil {
+				if err := json.Unmarshal(data, &count); err != nil {
+					return err
+				}
+			}
+			count++
+			if err := put(b, counter, count%s.threshold); err != nil {
+				return err
+			}
+			if count < s.threshold {
+				e.Action = "failure"
+				return put(b, key, e)
+			}
+		}
+		if e.Action == "hold" {
+			if !e.Until.IsZero() && !e.Until.After(e.At) {
+				return ErrInvalid
+			}
+			if e.Scope == "batch" {
+				batches, _ := s.Batches(e.Queue)
+				e.Members = batches[e.Batch]
+				if len(e.Members) == 0 {
+					return ErrBatch
+				}
+			}
+		}
+		for i, h := range state.Holds {
+			if h.Scope != e.Scope || h.Batch != e.Batch || h.PR != e.PR || (e.Scope == "sha" && h.SHA != e.SHA) {
+				continue
+			}
+			if previous != nil && (previous.ID != h.ID || previous.Actor != h.Actor) {
+				return nil
+			}
+			state.Holds = append(state.Holds[:i], state.Holds[i+1:]...)
+			changed = true
+			break
+		}
+		if e.Action == "hold" {
+			state.Holds = append(state.Holds, e)
+			changed = true
+		}
+		if changed {
+			if err := put(b, "state", state); err != nil {
+				return err
+			}
+		}
+		return put(b, key, e)
+	})
+	if err == nil && changed && s.Notify != nil {
+		s.Notify(e)
+	}
+	return e, err
+}
+
+// Refresh expires holds only against a current forge head, never a staged copy.
+func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
+	state, err := s.Read(q)
+	if err != nil {
+		return err
+	}
+	for _, h := range state.Holds {
+		reason := ""
+		if !h.Until.IsZero() && !now.Before(h.Until) {
+			reason = "expired"
+		} else if head := heads[h.PR]; h.OnPush && head != "" && head != h.SHA {
+			reason = "head_changed"
+		}
+		if reason != "" {
+			c := Command{ID: fmt.Sprintf("resume:%d:%s:%s", len(h.Actor), h.Actor, h.ID), Action: "unhold", Scope: h.Scope, PR: h.PR, SHA: h.SHA, Batch: h.Batch, Reason: reason}
+			if _, err := s.apply(Event{Queue: q, Command: c, Actor: "system:timer", At: now.UTC()}, &h); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Failure counts distinct failed singleton attempts on one exact head.
+func (s *Store) Failure(q Queue, pr int, sha, id string) (bool, error) {
+	if s.threshold == 0 {
+		return false, nil
+	}
+	c := Command{ID: fmt.Sprintf("fail:%d:%s:%s", pr, sha, id), Action: "hold", Scope: "sha", PR: pr, SHA: sha, Reason: "failure_threshold", OnPush: true}
+	e, err := s.apply(Event{Queue: q, Command: c, Actor: "system:quarantine", At: time.Now().UTC()}, nil)
+	return e.Action == "hold", err
+}
