@@ -305,3 +305,21 @@ func TestHeldFailureRecordedOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestQuarantineResetOnSuccess(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, q := holdEngine(t, 2, m)
+		s.ResetOnSuccess = reset
+		sha := strings.Repeat("a", 40)
+		m.prs[1].Head.Sha = sha
+		if held, err := s.Failure(q, 1, sha, "first"); err != nil || held {
+			t.Fatalf("first failure: %v %v", held, err)
+		}
+		drive(e, 1)
+		e.observeGate(t.Context(), e.active[0], "success")
+		if held, err := s.Failure(q, 1, sha, "second"); err != nil || held == reset {
+			t.Fatalf("reset=%v held=%v err=%v", reset, held, err)
+		}
+	}
+}

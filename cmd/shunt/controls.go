@@ -69,10 +69,17 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	if err != nil || n < 0 {
 		return nil, errors.New("invalid SHUNT_QUARANTINE_FAILURES")
 	}
+	reset, err := envBool("SHUNT_QUARANTINE_RESET_ON_SUCCESS", false)
+	if err != nil {
+		return nil, err
+	}
 	if shared {
 		h.store, err = hold.OpenPostgres(pg.db, holder, n)
 	} else {
 		h.store, err = hold.Open(path, n)
+	}
+	if err == nil {
+		h.store.ResetOnSuccess = reset
 	}
 	return h, err
 }

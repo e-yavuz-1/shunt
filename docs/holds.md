@@ -72,7 +72,10 @@ Deadlines still apply and other pull requests can proceed.
 Set `SHUNT_QUARANTINE_FAILURES` to a positive integer to quarantine an
 individual head after that many distinct failed singleton attempts.
 Default zero disables quarantine. Failures can accumulate across
-reschedules. Group failures and cancellations do not count.
+reschedules, including across successful checks. Set
+`SHUNT_QUARANTINE_RESET_ON_SUCCESS=true` to reset the counter on a successful
+singleton check of that exact head. This does not release a hold.
+Group failures and cancellations do not count.
 
 By default in-flight checks may finish. Head changes, missing checks and
 `SHUNT_GATE_TIMEOUT` still retire stale attempts. A zero timeout leaves
