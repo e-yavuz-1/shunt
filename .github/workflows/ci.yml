@@ -61,6 +61,8 @@ jobs:
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v
       - name: Verify offline hold import into an empty PostgreSQL database
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v
+      - name: Exercise held batches across independent queue engines
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/engine -count=1 -run '^TestHeldBatchTakeoverPostgres$' -v
       - name: race
         run: go test -race ./...
       - name: govulncheck
