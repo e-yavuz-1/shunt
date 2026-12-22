@@ -9,13 +9,13 @@ shared holds. Upgrade every replica before enabling holds. Older binaries
 cannot enforce this check. After polling, standby replicas can read shared holds and receipts.
 Their batch list is null. Standbys pass authenticated commands through a single PostgreSQL slot per queue (`shunt_control_requests`). Only the queue owner rechecks permissions and applies the command on its next poll. No operator token is stored. Prefer direct routing for poll intervals over 25 seconds. HTTP 503 means busy or unconfirmed. Check the receipt and retry with the same ID. Expired slots are overwritten on reuse. Loss of storage stops
 new staging and native releases until ownership and holds can be read. The database user needs permission to
-create the shunt_holds table. Local files cannot be combined with
+create the `shunt_holds` and `shunt_control_requests` tables. Local files cannot be combined with
 PostgreSQL checkpoints. To migrate an existing hold file, stop the old daemon and all destination
 replicas. Wait for their leases to expire. Set only the destination
 `SHUNT_POSTGRES_DSN` for the command and run
 `shunt import-holds /path/to/holds.db`. This opens the source read-only
 and copies all queues, holds, receipts and counters in one transaction.
-The destination hold table must be empty. Checkpoint data is separate.
+Malformed records abort the entire import. The destination hold table must be empty. Checkpoint data is separate.
 Keep the original file and verify status after enabling shared storage
 on all replicas. Do not run both backends against the same queue.
 Shunt rejects active ACL, event or quarantine settings without hold storage.
