@@ -257,3 +257,29 @@ func TestWithdrawRetiredAttempt(t *testing.T) {
 		t.Fatalf("retired attempt still selectable: before=%v after=%v", before, after)
 	}
 }
+
+func TestQueueHoldTracksReleasedMerge(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 2)
+	a := e.active[0]
+	if a.releasedPR != 1 || !m.prs[1].Merged {
+		t.Fatal("expected one native merge awaiting confirmation")
+	}
+	c := hold.Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "review"}
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 2)
+	if a.releasedPR != 0 || len(a.prs) != 1 || a.prs[0].Number != 2 || fmt.Sprint(m.statuses) != "[head-1:success]" {
+		t.Fatalf("paused release=%d remaining=%v statuses=%v", a.releasedPR, numbersOf(a.prs), m.statuses)
+	}
+	c.Action, c.ID = "unhold", "resume"
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 5)
+	if fmt.Sprint(m.merged) != "[1 2]" {
+		t.Fatalf("resume: %v", m.merged)
+	}
+}
