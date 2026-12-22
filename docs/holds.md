@@ -131,6 +131,12 @@ JSON events. Verify `X-Hub-Signature-256` as the hexadecimal HMAC-SHA256
 of the raw request body prefixed with `sha256=`. The action is in
 `X-Shunt-Event` and in the signed body. Events include actor, time, reason
 and scope. Cancellation sends an intent followed by a delivery result.
-Correlate by queue, actor, id and result. Notifications are best effort,
-with a bounded buffer and no redelivery. Query status to reconcile missed
-events. The local database is authoritative.
+Correlate by queue, actor, id and result. Delivery is best effort with a bounded
+buffer. Network errors and 5xx responses without Retry-After get one
+immediate retry. Deduplicate by queue, actor, ID and result.
+
+Authorized operators can request `history=true` on status or pass
+`"history":true` to `shunt holds`. Pass the returned `next` as `after` until
+it is absent. This lists the latest retained receipt per command in key
+order, including reasons across actors. Restart at the first page to pick
+up concurrent changes. This is not a chronological event stream.

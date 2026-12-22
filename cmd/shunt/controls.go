@@ -40,6 +40,8 @@ type operation struct {
 	hold.Queue
 	hold.Command
 	ReceiptID string `json:"receipt_id,omitempty"`
+	History   bool   `json:"history,omitempty"`
+	After     string `json:"after,omitempty"`
 }
 
 func openControls(client *forge.Client, bot, workflows string, wake func(), checkpoints checkpointStoreCloser, holder string) (*controls, error) {
@@ -155,6 +157,7 @@ func (h *controls) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		q := r.URL.Query()
 		op.ReceiptID = q.Get("receipt_id")
+		op.History, op.After = q.Get("history") == "true", q.Get("after")
 		op.Owner, op.Repo, op.Base, op.Action = q.Get("owner"), q.Get("repo"), q.Get("base"), "status"
 	} else if op, err = decodeOperation(http.MaxBytesReader(w, r.Body, 8192)); err != nil {
 		respond(w, 400, "invalid_command")
@@ -168,6 +171,15 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 	batches, ok := h.store.Batches(q)
 	if !ok || !h.allowed(ctx, q, actor) {
 		respond(w, 403, "forbidden")
+		return
+	}
+	if c.Action == "status" && op.History {
+		page, err := h.store.History(q, op.After)
+		if err != nil {
+			respond(w, 503, "state_unavailable")
+			return
+		}
+		respond(w, 200, page)
 		return
 	}
 	if c.Action == "status" && op.ReceiptID != "" {
