@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type Command struct {
 	Until  time.Time `json:"until,omitzero"`
 	OnPush bool      `json:"on_push,omitempty"`
 	Cancel bool      `json:"cancel,omitempty"`
+	IfHold string    `json:"if_hold,omitempty"`
 }
 
 type Event struct {
@@ -69,6 +71,9 @@ var (
 )
 
 func (c Command) Valid() bool {
+	if c.IfHold != "" && c.Action != "unhold" {
+		return false
+	}
 	if c.Action == "cancel" || c.Action == "cancel_hold" {
 		if c.Scope != "sha" || c.Run <= 0 || c.Stage == "" || len(c.Stage) > 512 || c.Cancel ||
 			(c.Action == "cancel" && (c.OnPush || !c.Until.IsZero())) {
@@ -237,6 +242,21 @@ func (s *Store) BeginRelease(q Queue, pr int, sha string) (finish func(), err er
 	}, nil
 }
 
+// Comment IDs are ordered by creation, even when delivery is delayed.
+func (c Command) canRelease(h Event) bool {
+	if c.IfHold != "" {
+		return c.IfHold == h.Actor+"/"+h.ID
+	}
+	id, comment := strings.CutPrefix(c.ID, "comment:")
+	if !comment {
+		return true
+	}
+	old, ok := strings.CutPrefix(h.ID, "comment:")
+	a, err := strconv.ParseUint(id, 10, 64)
+	b, oldErr := strconv.ParseUint(old, 10, 64)
+	return ok && err == nil && oldErr == nil && a > b
+}
+
 func (s *Store) apply(e Event, previous *Event) (Event, error) {
 	changed := false
 	s.releaseMu.Lock()
@@ -306,7 +326,7 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 			if h.Scope != e.Scope || h.Batch != e.Batch || h.PR != e.PR || (e.Scope == "sha" && h.SHA != e.SHA) {
 				continue
 			}
-			if e.Action != "unhold" {
+			if e.Action != "unhold" || !e.canRelease(h) {
 				return ErrConflict
 			}
 			if previous != nil && (previous.ID != h.ID || previous.Actor != h.Actor) {
@@ -319,6 +339,9 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 		if e.Action == "hold" || e.Action == "cancel_hold" {
 			state.Holds = append(state.Holds, e)
 			changed = true
+		}
+		if !changed && e.IfHold != "" {
+			return ErrConflict
 		}
 		if changed {
 			if err := put(b, "state", state); err != nil {

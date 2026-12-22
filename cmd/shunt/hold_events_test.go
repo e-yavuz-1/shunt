@@ -52,6 +52,7 @@ func TestSignedHoldComments(t *testing.T) {
 	send("reader", cmd, 11, true, 403)
 	send("operator", cmd, 12, true, 200)
 	send("operator", cmd, 12, true, 200)
+	send("operator", `/shunt unhold {"scope":"pr","reason":"late"}`, 9, true, 409)
 	state, _ := s.Read(q)
 	if len(state.Holds) != 1 || state.Holds[0].PR != 7 || state.Holds[0].Actor != "operator" {
 		t.Fatalf("unexpected hold: %+v", state)

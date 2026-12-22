@@ -42,10 +42,16 @@ func TestHoldLifecycle(t *testing.T) {
 	}
 	check(true)
 	c.ID, c.Action = "two", "unhold"
+	c.IfHold = "bob/one"
+	if _, err := s.Apply(q, "alice", c); err != ErrConflict {
+		t.Fatalf("stale unhold: %v", err)
+	}
+	c.IfHold = "alice/one"
 	if _, err := s.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
 	}
 	check(false)
+	c.IfHold = ""
 	c.ID, c.Action, c.Until = "three", "hold", time.Now().Add(time.Hour)
 	if _, err := s.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
