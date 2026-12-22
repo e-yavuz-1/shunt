@@ -193,7 +193,7 @@ type Engine struct {
 
 	staleMu     sync.Mutex
 	staleClient *forge.Client
-	staleRuns   map[string]context.CancelFunc
+	staleRuns   map[string]staleRequest
 	staleSlots  chan struct{}
 
 	// bisectOrigins tracks the first PR number of each pending candidate that was
@@ -2600,6 +2600,11 @@ func (e *Engine) removeActive(a *activeBatch) {
 	}
 }
 
+type staleRequest struct {
+	sha    string
+	cancel context.CancelFunc
+}
+
 func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 	cfg := e.cfg
 	if cfg.Policy.StaleWorkflows == "" || a.outcome != "" || a.stagingSHA == "" || cfg.BotUser == "" ||
@@ -2616,7 +2621,7 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 	branch, sha, logger := a.stagingBranch, a.stagingSHA, e.batchLogger(a)
 	e.staleMu.Lock()
 	defer e.staleMu.Unlock()
-	if ctx.Err() != nil || e.staleRuns[branch] != nil {
+	if ctx.Err() != nil || e.staleRuns[branch].cancel != nil {
 		logger.Debug("skipping stale run cancellation", "event", "stale_cancel_skipped")
 		return
 	}
@@ -2628,12 +2633,12 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 	if e.staleClient == nil {
 		e.staleSlots = make(chan struct{}, e.activeLimit())
 		e.staleClient = c.BackgroundClient()
-		e.staleRuns = make(map[string]context.CancelFunc)
+		e.staleRuns = make(map[string]staleRequest)
 	}
 	// A poll ends before the request does. Queue removal and lease loss
 	// cancel outstanding work through StopLabels.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	e.staleRuns[branch] = cancel
+	e.staleRuns[branch] = staleRequest{sha, cancel}
 	go func() {
 		defer cancel()
 		defer func() {

@@ -104,7 +104,9 @@ best-effort cleanup of affected attempts. Configure
 Never include release or independent CI workflows. Shunt checks the
 original bot push, branch, SHA and job attempts. Up to 64 additional
 requests can wait for a free cancellation slot per queue. Overflow is
-logged. Pending cleanup stops on shutdown or loss of queue ownership.
+logged. Pending cleanup stops on shutdown or loss of queue ownership. With durable
+checkpoints, outstanding attempts from the last save are checked again on
+restore using the current workflow policy.
 
 For a single run use `shunt cancel` or `shunt cancel-hold`. Supply
 `scope: "sha"`, `pr`, `sha`, the active branch in `stage` and numeric

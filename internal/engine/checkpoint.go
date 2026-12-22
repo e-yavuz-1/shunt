@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -82,6 +83,12 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) emptyCheckpoint() bool {
+	e.staleMu.Lock()
+	pending := len(e.staleRuns) > 0
+	e.staleMu.Unlock()
+	if pending || len(e.pendingRejections) > 0 {
+		return false
+	}
 	if e.labels != nil {
 		e.labels.mu.Lock()
 		defer e.labels.mu.Unlock()
@@ -167,6 +174,14 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		Trees:            trees,
 		TransitionOutbox: outbox,
 	}
+	e.staleMu.Lock()
+	if len(e.staleRuns) > 0 {
+		snapshot.PendingCancellations = make(map[string]string, len(e.staleRuns))
+		for branch, request := range e.staleRuns {
+			snapshot.PendingCancellations[branch] = request.sha
+		}
+	}
+	e.staleMu.Unlock()
 	snapshot.PendingRejections = maps.Clone(e.pendingRejections)
 	if e.labels != nil {
 		e.labels.mu.Lock()
@@ -302,6 +317,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
+	cleanup := snapshot.PendingCancellations
 	var current restoredPRs
 	// A cached pass cannot satisfy checks introduced after the restart.
 	if snapshot.FormatVersion == checkpoint.CurrentFormatVersion && snapshot.GatePolicy == e.gatePolicy() {
@@ -374,6 +390,12 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		}
 	}
 
+	for branch, sha := range cleanup {
+		suffix, ok := strings.CutPrefix(branch, e.cfg.StagingBranch+"-")
+		if run, _, found := strings.Cut(suffix, "-"); ok && found {
+			e.cancelStaleRuns(ctx, &activeBatch{runID: run, stagingBranch: branch, stagingSHA: sha})
+		}
+	}
 	e.outbox = e.outbox[:0]
 	for _, ob := range snapshot.TransitionOutbox {
 		e.outbox = append(e.outbox, outboxEntry{

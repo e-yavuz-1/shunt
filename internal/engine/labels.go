@@ -82,8 +82,8 @@ func (e *Engine) StopLabels() {
 		e.cfg.Policy.Holds.Unpublish(e.holdQueue())
 	}
 	e.staleMu.Lock()
-	for _, cancel := range e.staleRuns {
-		cancel()
+	for _, request := range e.staleRuns {
+		request.cancel()
 	}
 	e.staleMu.Unlock()
 	if e.labels != nil {
