@@ -489,6 +489,7 @@ func TestStrictReviewPages(t *testing.T) {
 		}))
 		c := New(srv.URL, "")
 		c.cfg.StrictPagination = true
+		c.limiter = newTokenBucket(100, 100)
 		reviews, err := c.ListReviews(t.Context(), "o", "r", 1)
 		srv.Close()
 		if id == 2 {
