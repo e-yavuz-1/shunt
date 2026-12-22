@@ -394,3 +394,23 @@ func TestInterruptedCancellation(t *testing.T) {
 		t.Fatalf("unresolved cancellation: %+v %v", got, err)
 	}
 }
+
+func TestQuarantineResetStorageFailure(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, q := holdEngine(t, 2, m)
+		s.ResetOnSuccess = true
+		drive(e, 1)
+		if held {
+			if _, err := s.Apply(q, "operator", hold.Command{ID: "hold", Action: "hold", Scope: "queue", Reason: "review"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := e.active[0]
+		m.runStatus = "success"
+		m.beforeRunStatus = func(string) { s.Close() }
+		if err := e.Reconcile(t.Context()); err == nil || a.outcome != "" || len(e.active) != 1 {
+			t.Fatalf("advanced before reset: held=%v outcome=%q err=%v", held, a.outcome, err)
+		}
+	}
+}
