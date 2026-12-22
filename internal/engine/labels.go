@@ -410,7 +410,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 				q.mu.Unlock()
 			}
 			checked = true
-			state, err := c.AutomergeState(ctx, cfg.Owner, cfg.Repo, n)
+			state, err := c.ScheduleForBase(ctx, cfg.Owner, cfg.Repo, cfg.Base, n)
 			if err != nil {
 				scanErr = err
 				continue

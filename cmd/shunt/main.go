@@ -81,6 +81,10 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	cfg := forge.DefaultConfig()
 	var err error
 
+	cfg.ScheduleActors, err = forge.ParseScheduleActors(os.Getenv("SHUNT_SCHEDULE_ACTORS"))
+	if err != nil {
+		return cfg, err
+	}
 	cfg.RequireScheduleHead, err = envBool("SHUNT_REQUIRE_SCHEDULE_HEAD", false)
 	if err != nil {
 		return cfg, err

@@ -56,6 +56,7 @@ type Config struct {
 	OutageMax     time.Duration
 	Required      *RequiredChecks
 
+	ScheduleActors      map[string]ScheduleRule
 	RequireScheduleHead bool
 	StrictPagination    bool
 	HoldComments        bool
@@ -201,6 +202,9 @@ type CommitStatus struct {
 }
 
 type timelineComment struct {
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
 	Body      string    `json:"body"`
 	ID        int64     `json:"id"`
 	Type      string    `json:"type"`
@@ -378,7 +382,17 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // AutomergeState returns the latest scheduled-auto-merge transition recorded in
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
+	return c.ScheduleForBase(ctx, owner, repo, "", index)
+}
+
+func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, index int) (AutomergeState, error) {
+	rule, strict := c.cfg.ScheduleActors[owner+"/"+repo+"@"+base]
+	if base == "" && len(c.cfg.ScheduleActors) > 0 {
+		return AutomergeState{}, errors.New("schedule policy requires a target branch")
+	}
 	var latest, push timelineComment
+	var lastID int64
+	var lastAt time.Time
 	next := pages[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit)
 	for {
 		comments, err := next()
@@ -386,7 +400,13 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			return AutomergeState{}, err
 		}
 		for _, comment := range comments {
-			if c.cfg.RequireScheduleHead && comment.Type == "pull_push" && comment.ID > push.ID {
+			if strict && (comment.Type == "pull_push" || comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") {
+				if comment.ID <= lastID || comment.CreatedAt.IsZero() || comment.CreatedAt.Before(lastAt) {
+					return AutomergeState{}, nil
+				}
+				lastID, lastAt = comment.ID, comment.CreatedAt
+			}
+			if (strict || c.cfg.RequireScheduleHead) && comment.Type == "pull_push" && comment.ID > push.ID {
 				push = comment
 			}
 			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
@@ -404,7 +424,7 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 		}
 	}
 	state := AutomergeState{Scheduled: latest.Type == "pull_scheduled_merge", UpdatedAt: latest.CreatedAt}
-	if state.Scheduled && c.cfg.RequireScheduleHead {
+	if state.Scheduled && (strict || c.cfg.RequireScheduleHead) {
 		// Forgejo records commits oldest first. A subsequent push requires a new schedule.
 		var body struct {
 			Commits []string `json:"commit_ids"`
@@ -413,6 +433,9 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			state.HeadSHA = body.Commits[len(body.Commits)-1]
 		}
 		state.Scheduled = state.HeadSHA != ""
+		if strict {
+			state.Scheduled = validHead(state.HeadSHA) && rule.allows(ctx, c, latest.User.Login)
+		}
 	}
 	return state, nil
 }

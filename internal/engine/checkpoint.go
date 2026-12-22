@@ -271,7 +271,7 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 					return false, fmt.Errorf("check checkpoint PR #%d: %w", ps.Number, err)
 				}
 				if !pr.Merged {
-					state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, ps.Number)
+					state, err := e.schedule(ctx, ps.Number)
 					if err != nil {
 						return false, fmt.Errorf("check checkpoint PR #%d auto-merge: %w", ps.Number, err)
 					}

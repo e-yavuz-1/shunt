@@ -483,6 +483,20 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Schedule actors
+
+Set `SHUNT_SCHEDULE_ACTORS` (Helm `config.scheduleActors`) to a JSON string
+such as `{"org/app@main":{"users":["alice"],"bots":["queue-bot"],"teams":[7]}}`.
+Keys match the exact repository and target branch. Unlisted queues retain
+their existing behavior. Users and bots are exact forge logins. Teams are
+numeric forge team IDs. This policy does not grant merge or operator access.
+
+The latest schedule must follow a visible push with the full current SHA.
+Missing actor data, ambiguous timeline order, cancellation or a later push
+blocks admission. Forges without this evidence cannot use this option.
+The same checks apply with an external merger. Disable scheduling before
+rolling back to a version that ignores this policy. No migration is required.
+
 ## Alternative staging gates
 
 Set `SHUNT_GATE_ALTERNATIVES='full|quick:lint,quick:unit'` or Helm
