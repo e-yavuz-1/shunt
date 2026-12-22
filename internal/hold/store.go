@@ -220,10 +220,9 @@ func (s *Store) read(q Queue, holder string) (State, error) {
 		return state, err
 	}
 	err := s.access(q, false, func(b bucket) error {
-		if data := b.Get([]byte("state")); data != nil {
-			return json.Unmarshal(data, &state)
-		}
-		return nil
+		var err error
+		state, err = readState(b)
+		return err
 	})
 	return state, err
 }
@@ -265,9 +264,7 @@ func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 	var e Event
 	err := s.access(q, false, func(b bucket) error {
 		if data := b.Get([]byte(receiptKey(actor, id))); data != nil {
-			if err := json.Unmarshal(data, &e); err != nil {
-				return err
-			}
+			return json.Unmarshal(data, &e)
 		}
 		return nil
 	})
@@ -350,6 +347,7 @@ func (s *Store) EndRelease(q Queue, r Release) error {
 }
 
 func readState(b bucket) (state State, err error) {
+	state.Holds = []Event{}
 	if data := b.Get([]byte("state")); data != nil {
 		err = json.Unmarshal(data, &state)
 	}

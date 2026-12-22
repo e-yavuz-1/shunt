@@ -45,9 +45,11 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 	}
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
-	for ctx.Err() == nil {
+	for {
 		select {
 		case <-ctx.Done():
+			respond(w, 503, "operation_incomplete")
+			return
 		case <-tick.C:
 			var code int
 			var body json.RawMessage
@@ -63,7 +65,6 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 			}
 		}
 	}
-	respond(w, 503, "operation_incomplete")
 }
 
 func (h *controls) dispatch(ctx context.Context, q hold.Queue, publish func()) error {
@@ -89,10 +90,7 @@ func (h *controls) dispatch(ctx context.Context, q hold.Queue, publish func()) e
 		publish()
 		code, value = h.apply(request, q, e.Actor, e.Command)
 	}
-	if message, ok := value.(string); ok {
-		value = map[string]string{"error": message}
-	}
-	body, err := json.Marshal(value)
+	body, err := json.Marshal(response(value))
 	if err != nil {
 		return err
 	}

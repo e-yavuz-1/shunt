@@ -86,55 +86,44 @@ func configureHoldEvents(ctx context.Context, s *hold.Store) error {
 		Timeout:       5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	if durable {
-		queues := make(chan hold.Queue, 64)
-		s.Replay = func(q hold.Queue) {
-			select {
-			case queues <- q:
-			default: // The next poll retries the queue.
-			}
-		}
-		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case q := <-queues:
-					if err := s.WithContext(ctx).Deliver(q, func(e hold.Event) bool {
-						return sendHoldEvent(ctx, client, target, secret, e)
-					}); err != nil {
-						slog.Warn("hold event delivery deferred", "event", "hold_delivery_deferred")
-					}
-				}
-			}
-		}()
-	} else {
-		s.Notify = holdEvents(ctx, client, target, secret)
-	}
+	startHoldEvents(ctx, s, client, target, secret, durable)
 	return nil
 }
 
-func holdEvents(ctx context.Context, client *http.Client, target, secret string) func(hold.Event) {
+func startHoldEvents(ctx context.Context, s *hold.Store, client *http.Client, target, secret string, durable bool) {
 	events := make(chan hold.Event, 64)
+	send := func(e hold.Event) bool { return sendHoldEvent(ctx, client, target, secret, e) }
+	enqueue := func(e hold.Event) {
+		select {
+		case events <- e:
+		default:
+			if !durable {
+				slog.Warn("hold event buffer full", "event", "hold_delivery_dropped", "id", e.ID)
+			}
+		}
+	}
+	if durable {
+		// A missed wakeup is retried on the next queue poll.
+		s.Replay = func(q hold.Queue) { enqueue(hold.Event{Queue: q}) }
+	} else {
+		s.Notify = enqueue
+	}
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case event := <-events:
-				if !sendHoldEvent(ctx, client, target, secret, event) {
-					slog.Warn("hold event delivery failed", "event", "hold_delivery_failed", "id", event.ID)
+			case e := <-events:
+				if durable {
+					if err := s.WithContext(ctx).Deliver(e.Queue, send); err != nil {
+						slog.Warn("hold event delivery deferred", "event", "hold_delivery_deferred")
+					}
+				} else if !send(e) {
+					slog.Warn("hold event delivery failed", "event", "hold_delivery_failed", "id", e.ID)
 				}
 			}
 		}
 	}()
-	return func(e hold.Event) {
-		select {
-		case events <- e:
-		default:
-			slog.Warn("hold event buffer full", "event", "hold_delivery_dropped", "id", e.ID)
-		}
-	}
 }
 
 func sendHoldEvent(ctx context.Context, client *http.Client, target, secret string, event hold.Event) bool {
