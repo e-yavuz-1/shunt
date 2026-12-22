@@ -163,10 +163,10 @@ an exclusive label. It never creates or deletes repository labels.
 Updates run in the background and may skip short-lived states. During
 sequential merges, each PR keeps its pending testing update until it
 reaches the front of the batch. Under sustained API contention, the first
-label request gets a turn after four queue requests, then one per twelve
-queue requests. Labels can use spare capacity sooner. When both
-kinds of update are waiting, the worker handles three short-lived updates
-per confirmed merge. It reuses the label catalog for up to 30 seconds,
+label request gets a turn after four queue requests, then one per ten
+queue requests. Labels can use spare capacity sooner. During discovery
+the worker checks up to three schedules between tracked updates.
+It reuses the label catalog for up to 30 seconds,
 even when a configured name is missing. A failed addition invalidates the
 catalog. Shunt scans waiting PRs at most once every 30 seconds.
 

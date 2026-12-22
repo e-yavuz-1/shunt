@@ -530,6 +530,7 @@ func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 
 func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	var applied atomic.Bool
+	var reads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
@@ -539,11 +540,17 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 			}
 			fmt.Fprint(w, `[{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}},
 				{"number":52,"state":"open","base":{"ref":"main"},"head":{"sha":"last"}}]`)
+		case "/api/v1/repos/o/r/pulls/1", "/api/v1/repos/o/r/pulls/2":
+			reads.Add(1)
+			fmt.Fprint(w, `{"state":"open","base":{"ref":"main"}}`)
 		case "/api/v1/repos/o/r/labels":
 			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
 		case "/api/v1/repos/o/r/pulls/51":
 			fmt.Fprint(w, `{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}}`)
 		case "/api/v1/repos/o/r/issues/51/labels":
+			if reads.Load() == 2 {
+				t.Error("waiting label delayed behind the entire backlog")
+			}
 			applied.Store(r.Method == http.MethodPost)
 		case "/api/v1/repos/o/r/issues/52/timeline":
 			if !applied.Load() {
@@ -568,7 +575,11 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	c := forge.New(server.URL, "")
 	q := newLabelQueue(cfg.QueueLabels, c)
 	defer q.stop()
+	q.pending[1], q.pending[2] = labelTarget{}, labelTarget{}
 	q.run(cfg, slog.Default(), true, nil)
+	if reads.Load() != 2 {
+		t.Fatal("tracked updates not drained")
+	}
 	if !applied.Load() {
 		t.Fatal("missing waiting label on last page")
 	}
