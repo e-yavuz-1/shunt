@@ -72,7 +72,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		}
 		state.Release = nil
 	}
-	if len(state.Holds) > 0 || s.Retention > 0 {
+	if len(state.Holds) > 0 || s.Retention > 0 || s.Replay != nil {
 		now := e.now()
 		heads := make(map[int]string)
 		for _, h := range state.Holds {

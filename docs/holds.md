@@ -155,6 +155,14 @@ Correlate by queue, actor, id and result. Delivery is best effort with a bounded
 buffer. Network errors and 5xx responses without Retry-After get one
 immediate retry. Deduplicate by queue, actor, ID and result.
 
+For at-least-once delivery set `SHUNT_HOLD_EVENTS_DURABLE=true` with the
+URL and secret on all replicas. Decisions and pending deliveries commit
+together. Each poll schedules up to 32 events per queue on the background
+worker. Failure defers that queue until another poll. A restart or takeover
+may resend an event before acknowledgement. Undelivered payloads remain
+in storage independently of receipt retention, so monitor disk usage and
+`hold_delivery_deferred`. A changed URL also receives any outstanding events.
+
 Authorized operators can request `history=true` on status or pass
 `"history":true` to `shunt holds`. Pass the returned `next` as `after` until
 it is absent. This lists the latest retained receipt per command in chronological

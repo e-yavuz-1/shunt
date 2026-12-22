@@ -87,7 +87,8 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 		return nil, err
 	}
 	if path == "" && !shared {
-		if h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+		durable, err := envBool("SHUNT_HOLD_EVENTS_DURABLE", false)
+		if err != nil || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
 			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
 		}
 		return nil, nil
