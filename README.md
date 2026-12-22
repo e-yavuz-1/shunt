@@ -197,7 +197,9 @@ sequential merges, each PR keeps its pending testing update until it
 reaches the front of the batch. Under sustained API contention, the first
 label request gets a turn after four queue requests, then one per ten
 queue requests. Labels can use spare capacity sooner. During discovery
-the worker checks up to three schedules between tracked updates.
+the worker alternates waiting schedule checks with tracked updates.
+Testing updates follow batch order so earlier PRs get a turn before
+their release. Under load, a PR can still advance before a write completes.
 It reuses the label catalog for up to 30 seconds,
 even when a configured name is missing. A failed addition invalidates the
 catalog. Shunt scans waiting PRs at most once every 30 seconds.

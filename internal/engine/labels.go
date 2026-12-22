@@ -38,6 +38,7 @@ type labelQueue struct {
 
 	mu        sync.Mutex
 	pending   map[int]labelTarget
+	testing   []int // pending updates in native release order
 	confirmed map[int]labelTarget
 	failed    map[int]labelTarget
 	running   bool
@@ -106,6 +107,7 @@ func (q *labelQueue) supersede(n int) {
 func (e *Engine) syncLabels() {
 	q, labels := e.labels, e.cfg.QueueLabels
 	next := make(map[int]labelTarget)
+	var order []int
 	trackOpen := len(labels.Queued)+len(labels.Testing) > 0
 	if trackOpen {
 		for n := range e.queueFirstSeen {
@@ -130,6 +132,7 @@ func (e *Engine) syncLabels() {
 		}
 		testing := func(a *activeBatch) {
 			for i, pr := range a.prs {
+				order = append(order, pr.Number)
 				next[pr.Number] = labelTarget{sha: pr.Head.Sha, names: labels.Testing, landing: i == 0 && a.outcome == "success"}
 			}
 		}
@@ -174,6 +177,8 @@ func (e *Engine) syncLabels() {
 			q.pending[n] = target
 		}
 	}
+	// The first PR loses its testing window as soon as landing starts.
+	q.testing = order
 	q.previous = next
 	for n, sha := range q.landed {
 		delete(q.waiting, n)
@@ -227,18 +232,27 @@ func (q *labelQueue) step(cfg Config, logger *slog.Logger) {
 		q.transient = 0
 	} else {
 		q.transient++
+		for len(q.testing) > 0 {
+			n := q.testing[0]
+			q.testing = q.testing[1:]
+			if target, ok := work[n]; ok {
+				delete(work, n)
+				q.apply(cfg, logger, n, target)
+				return
+			}
+		}
 	}
 	for n, target := range work {
 		delete(work, n)
-		if q.changed != nil {
-			q.changed[n] = true
-		}
 		q.apply(cfg, logger, n, target)
 		return
 	}
 }
 
 func (q *labelQueue) apply(cfg Config, logger *slog.Logger, n int, target labelTarget) {
+	if q.changed != nil {
+		q.changed[n] = true
+	}
 	ctx := q.ctx
 	if ctx.Err() != nil {
 		return
@@ -291,7 +305,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 	var gate *admissionGate
 	var scanErr error
 	open := make(map[int]bool)
-	checks := 0
+	checked := false
 	for _, pr := range prs {
 		if q.ctx.Err() != nil {
 			return q.ctx.Err()
@@ -322,13 +336,12 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		skipped := pr.Head.Sha != "" && unscheduled[n] == pr.Head.Sha && !pr.NeedsLabels(q.managed, nil)
 		if len(cfg.QueueLabels.Queued) > 0 && !skipped && !held {
 			// Interleave tracked updates with discovery so neither backlog blocks the other.
-			if checks == 3 {
+			if checked {
 				q.mu.Lock()
 				q.step(cfg, logger)
 				q.mu.Unlock()
-				checks = 0
 			}
-			checks++
+			checked = true
 			state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, n)
 			if err != nil {
 				scanErr = err
