@@ -84,6 +84,7 @@ type BisectionTreeSnapshot struct {
 	Anchor   string                `json:"Anchor"`
 	Open     int                   `json:"Open"`
 	Cursor   int                   `json:"Cursor"`
+	WaitFor  int                   `json:"WaitFor,omitempty"`
 	Accepted []PullRequestSnapshot `json:"Accepted"`
 	Results  map[string]string     `json:"Results"`
 	GateSHAs map[string]string     `json:"GateSHAs,omitempty"`
