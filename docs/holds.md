@@ -9,8 +9,14 @@ Their batch list is null. Route commands to the queue owner. Standby
 replicas return HTTP 409 with `not_queue_owner`. Loss of storage stops
 new staging and native releases until ownership and holds can be read. The database user needs permission to
 create the shunt_holds table. Local files cannot be combined with
-PostgreSQL checkpoints. There is no automatic migration. Before changing
-backends, settle active holds and preserve the original audit records.
+PostgreSQL checkpoints. To migrate an existing hold file, stop the old daemon and all destination
+replicas. Wait for their leases to expire. Set only the destination
+`SHUNT_POSTGRES_DSN` for the command and run
+`shunt import-holds /path/to/holds.db`. This opens the source read-only
+and copies all queues, holds, receipts and counters in one transaction.
+The destination hold table must be empty. Checkpoint data is separate.
+Keep the original file and verify status after enabling shared storage
+on all replicas. Do not run both backends against the same queue.
 Shunt rejects active ACL, event or quarantine settings without hold storage.
 Publish the control endpoint only behind HTTPS. The CLI accepts HTTP only
 on a loopback address. Use HTTPS to connect Shunt to Forgejo.

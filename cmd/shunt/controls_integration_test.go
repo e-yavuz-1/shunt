@@ -2,11 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
 )
@@ -49,5 +53,67 @@ func TestHoldControlIntegration(t *testing.T) {
 		if err != nil || state.Match(1, "head").Held != (action != "unhold") {
 			t.Fatalf("unexpected queue state after %s: %v", action, err)
 		}
+	}
+}
+
+func TestHoldImportPostgres(t *testing.T) {
+	if os.Getenv("SHUNT_TEST_POSTGRES") != "1" {
+		t.Skip("requires a disposable PostgreSQL cluster")
+	}
+	if src := os.Getenv("SHUNT_TEST_IMPORT"); src != "" {
+		os.Args = []string{"shunt", "import-holds", src}
+		main()
+		return
+	}
+	path := filepath.Join(t.TempDir(), "holds.db")
+	s, err := hold.Open(path, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := hold.Queue{Owner: "org", Repo: "repo", Base: "main"}
+	c := hold.Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "review"}
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Failure(q, 1, "head", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHUNT_POSTGRES_DSN", "sslmode=disable")
+	run := func() error {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHoldImportPostgres$")
+		cmd.Env = append(os.Environ(), "SHUNT_TEST_IMPORT="+path)
+		return cmd.Run()
+	}
+	if err := run(); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	if err := run(); err == nil {
+		t.Fatal("overwrote existing destination")
+	}
+	cp, err := openCheckpointStore(t.Context(), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cp.Close()
+	pg := cp.(*postgresCheckpointStore)
+	key := checkpoint.QueueKey{Owner: q.Owner, Repo: q.Repo, Base: q.Base}
+	if ok, err := pg.AcquireLease(t.Context(), key, "new", time.Minute); err != nil || !ok {
+		t.Fatalf("lease: %v", err)
+	}
+	dst, err := hold.OpenPostgres(pg.db, "new", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, err := dst.ReadOwned(q); err != nil || !state.Match(1, "head").Held {
+		t.Fatal("missing hold")
+	}
+	if event, err := dst.Receipt(q, "operator", c); err != nil || event.ID != c.ID {
+		t.Fatal("missing receipt")
+	}
+	if held, err := dst.Failure(q, 1, "head", "second"); err != nil || !held {
+		t.Fatal("missing failure count")
 	}
 }

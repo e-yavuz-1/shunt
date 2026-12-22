@@ -28,6 +28,7 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/manager"
 	"github.com/rbtr/shunt/internal/metrics"
@@ -184,6 +185,16 @@ var version = "dev"
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "import-holds":
+			if len(os.Args) != 3 || strings.TrimSpace(os.Getenv("SHUNT_POSTGRES_DSN")) == "" {
+				fmt.Fprintln(os.Stderr, "usage: set SHUNT_POSTGRES_DSN and run shunt import-holds <file>")
+				os.Exit(1)
+			}
+			if err := importHolds(context.Background(), os.Args[2]); err != nil {
+				fmt.Fprintln(os.Stderr, "hold import failed:", logging.Error(err))
+				os.Exit(1)
+			}
+			return
 		case "hold", "unhold", "holds", "cancel", "cancel-hold":
 			if err := runControl(os.Args[1:]); err != nil {
 				fmt.Fprintln(os.Stderr, err)
@@ -420,6 +431,19 @@ func (s *postgresCheckpointStore) Close() error {
 		return nil
 	}
 	return s.db.Close()
+}
+
+func importHolds(ctx context.Context, path string) error {
+	cp, err := openCheckpointStore(ctx, slog.Default())
+	if err != nil {
+		return err
+	}
+	defer cp.Close()
+	dst, err := hold.OpenPostgres(cp.(*postgresCheckpointStore).db, "offline-import", 0)
+	if err != nil {
+		return err
+	}
+	return dst.Import(ctx, path)
 }
 
 func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointStoreCloser, error) {
