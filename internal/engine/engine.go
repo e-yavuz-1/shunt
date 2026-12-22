@@ -1872,10 +1872,16 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 			return false
 		}
 	}
-	if err == nil && !e.cfg.Policy.ExternalMerger {
-		var removed bool
-		removed, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
-		if err == nil && !removed {
+	if err == nil {
+		var scheduled bool
+		if e.cfg.Policy.ExternalMerger {
+			var state forge.AutomergeState
+			state, err = e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, num)
+			scheduled = state.ForHead(pr.Head.Sha)
+		} else {
+			scheduled, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
+		}
+		if err == nil && !scheduled {
 			e.observeQueueExit(num, "dropped")
 			return false
 		}

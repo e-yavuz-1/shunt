@@ -77,6 +77,22 @@ func TestRejectionAlreadyDelivered(t *testing.T) {
 	}
 }
 
+func TestWithdrawnExternalSchedule(t *testing.T) {
+	m := newMock(1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}, m, m)
+	drive(e, 1)
+	m.automerge[1], m.scheduleLive[1] = false, false
+	drive(e, 1)
+	if m.bounced[1] || isRejection(m.latestStatus[1]) || m.scheduleLive[1] {
+		t.Fatalf("withdrawn PR treated as a rejection: %v", m.latestStatus)
+	}
+	m.automerge[1], m.scheduleLive[1] = true, true
+	drive(e, 1)
+	if len(m.staged) != 2 {
+		t.Fatal("withdrawal prevented a later reschedule")
+	}
+}
+
 func TestExternalMergerOwnsSchedules(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{ExternalMerger: true}}, m, m)
