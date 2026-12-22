@@ -1118,18 +1118,6 @@ func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, cu
 // rootID owns the current base. Inherited leaves keep their original run ID
 // for events even after their old root has been retired.
 func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resolved bool, merged int, err error) {
-	// Stop transient updates for the whole batch before native merge checks.
-	if q := e.labels; q != nil {
-		q.mu.Lock()
-		for _, pr := range a.prs {
-			q.supersede(pr.Number)
-			if target, ok := q.previous[pr.Number]; ok {
-				target.landing = true
-				q.previous[pr.Number] = target
-			}
-		}
-		q.mu.Unlock()
-	}
 	var gate admissionGate
 	if len(a.prs) > 0 {
 		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
@@ -1140,6 +1128,16 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 	}
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
+		// Later PRs can still receive their testing labels while this one lands.
+		if q := e.labels; q != nil {
+			q.mu.Lock()
+			q.supersede(staged.Number)
+			if target, ok := q.previous[staged.Number]; ok {
+				target.landing = true
+				q.previous[staged.Number] = target
+			}
+			q.mu.Unlock()
+		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, merged, err
