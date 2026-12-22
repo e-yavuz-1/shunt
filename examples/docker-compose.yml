@@ -10,6 +10,12 @@ services:
       SHUNT_QUEUED_LABELS: ${SHUNT_QUEUED_LABELS:-}
       SHUNT_TESTING_LABELS: ${SHUNT_TESTING_LABELS:-}
       SHUNT_MERGED_LABELS: ${SHUNT_MERGED_LABELS:-}
+      # Optional shared controls. Uncomment together with a checkpoint DSN.
+      # SHUNT_POSTGRES_DSN: ${SHUNT_POSTGRES_DSN:?set a checkpoint DSN}
+      # SHUNT_HOLD_POSTGRES: "true"
+      # SHUNT_REQUIRE_IF_HOLD: "true"
+      # For file storage, mount a persistent directory writable by UID 65534
+      # and use SHUNT_HOLD_DB instead of the PostgreSQL settings.
       SHUNT_TOKEN: ${SHUNT_TOKEN:?set SHUNT_TOKEN in your environment or .env}
     ports:
       - "8080:8080" # /healthz and /metrics

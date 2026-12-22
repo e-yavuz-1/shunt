@@ -26,6 +26,16 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Pause queues, batches, PRs or exact heads through the API, CLI or
+  signed PR comments. Configure access, expiry, quarantine and signed
+  notifications with [operator controls](docs/holds.md). All are opt-in.
+- Store holds in a dedicated local file or share them through PostgreSQL.
+  Upgrade every replica before enabling shared controls. Stop all writers
+  before importing local decisions. Back up the original file and database
+  before upgrading. Older versions cannot read timestamped failure counters.
+- Restrict staging cancellations to selected workflows. Operators can
+  cancel a specific run with a reason and optionally hold its head.
+- Optionally guard rejected heads, check merge trees and handle external merges.
 - Require successful staging workflows and named jobs with
   `SHUNT_REQUIRED_WORKFLOWS` and `SHUNT_REQUIRED_JOBS`. Both default to off.
 - Set the minimum daemon log level with `SHUNT_LOG_LEVEL` or the Helm chart's
@@ -45,6 +55,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Preserve pending cancellations, merge retry budgets and deferred conflicts
+  across restarts. Check ownership before sending obsolete-run cancellations.
+- Recover interrupted releases and operator cancellations on takeover.
+  Require a matching hold identity with `SHUNT_REQUIRE_IF_HOLD=true`.
+- Keep equivalent required checks stable across configuration changes.
+  A checkpoint with an older, noncanonical policy may restage once.
 - Stop paginated forge reads when a response body repeats, including
   cycles across several pages. Report an error instead of using partial data.
 - Check PR heads once after both gate lookups. Defer failed label
