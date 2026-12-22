@@ -12,6 +12,7 @@ import (
 
 const CurrentFormatVersion = pub.CurrentFormatVersion
 
+type MergeStrike = pub.MergeStrike
 type QueueKey = pub.QueueKey
 type QueueSnapshot = pub.QueueSnapshot
 type ActiveBatchSnapshot = pub.ActiveBatchSnapshot

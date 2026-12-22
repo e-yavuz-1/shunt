@@ -1679,19 +1679,16 @@ func (e *Engine) nativeMergeTimedOut(a *activeBatch, pr int, statusCreatedAt tim
 	return !e.now().Before(releasedAt.Add(nativeMergeTimeout))
 }
 
-type mergeStrike struct {
-	sha   string
-	count int
-}
+type mergeStrike = checkpoint.MergeStrike
 
 func (e *Engine) strikeMergeFailure(staged forge.PullRequest) bool {
 	strike := e.mergeStrikes[staged.Number]
-	if strike.sha != staged.Head.Sha {
-		strike = mergeStrike{sha: staged.Head.Sha}
+	if strike.SHA != staged.Head.Sha {
+		strike = mergeStrike{SHA: staged.Head.Sha}
 	}
-	strike.count++
+	strike.Count++
 	e.mergeStrikes[staged.Number] = strike
-	return strike.count >= mergeStrikeCap
+	return strike.Count >= mergeStrikeCap
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {

@@ -342,3 +342,28 @@ func TestEmptyCheckpointAfterLeaseTakeover(t *testing.T) {
 		t.Fatalf("stale state after takeover: roots %v, merged %v", e.rootAnchor, m.merged)
 	}
 }
+
+func TestMergeRetryBudgetRestart(t *testing.T) {
+	m := newMock(-1)
+	e := New(Config{}, m, m)
+	pr := forge.PullRequest{Number: 1}
+	pr.Head.Sha = "head"
+	for i := 1; i < mergeStrikeCap; i++ {
+		e.strikeMergeFailure(pr)
+	}
+	restarted := New(Config{}, m, m)
+	if err := restarted.applySnapshot(t.Context(), e.snapshot().Clone()); err != nil {
+		t.Fatal(err)
+	}
+	if !restarted.strikeMergeFailure(pr) || e.emptyCheckpoint() {
+		t.Fatal("lost retry budget after restart")
+	}
+	pr.Head.Sha = "next"
+	if restarted.strikeMergeFailure(pr) {
+		t.Fatal("carried retry budget to a new head")
+	}
+	restarted.observeReady(nil)
+	if len(restarted.mergeStrikes) != 0 {
+		t.Fatal("kept a strike after queue exit")
+	}
+}
