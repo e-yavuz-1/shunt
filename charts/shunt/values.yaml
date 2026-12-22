@@ -27,6 +27,7 @@ config:
   rejectBouncedHeads: false
   externalMerger: false
   requireScheduleHead: false
+  cancelStaleWorkflows: ""
   requiredWorkflows: ""
   requiredJobs: ""
   queuedLabels: ""

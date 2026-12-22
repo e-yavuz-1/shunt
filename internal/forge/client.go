@@ -218,6 +218,11 @@ type tasksResponse struct {
 }
 
 type workflowRun struct {
+	TriggerEvent string `json:"trigger_event"`
+	TriggerUser  struct {
+		Login string `json:"login"`
+	} `json:"trigger_user"`
+
 	ID          int64  `json:"id"`
 	Event       string `json:"event"`
 	CommitSHA   string `json:"commit_sha"`
@@ -609,6 +614,45 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 			return out, nil
 		}
 	}
+}
+
+// CancelStaleRuns only targets the original bot push. A manual rerun can
+// retain the original event, so inspect job attempts before cancelling.
+func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string) error {
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
+	if err != nil {
+		return err
+	}
+	for _, run := range runs {
+		if run.ID <= 0 || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
+			run.Event != "push" || run.TriggerEvent != "push" || (run.Status != "waiting" && run.Status != "running" && run.Status != "queued") {
+			continue
+		}
+		for name := range strings.SplitSeq(workflows, ",") {
+			if run.WorkflowID == "" || run.WorkflowID != strings.TrimSpace(name) {
+				continue
+			}
+			path := fmt.Sprintf("/repos/%s/actions/runs/%d", repoPath(owner, repo), run.ID)
+			var jobs []struct {
+				RunID   int64 `json:"run_id"`
+				Attempt int   `json:"attempt"`
+			}
+			if err := c.do(ctx, http.MethodGet, path+"/jobs", nil, &jobs); err != nil {
+				return err
+			}
+			original := len(jobs) > 0
+			for _, job := range jobs {
+				original = original && job.RunID == run.ID && job.Attempt == 1
+			}
+			if original {
+				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil {
+					return err
+				}
+			}
+			break
+		}
+	}
+	return nil
 }
 
 func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
