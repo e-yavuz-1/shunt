@@ -148,3 +148,32 @@ Authorized operators can request `history=true` on status or pass
 it is absent. This lists the latest retained receipt per command in key
 order, including reasons across actors. Restart at the first page to pick
 up concurrent changes. This is not a chronological event stream.
+
+## Helm
+
+For a single replica with persistent storage, set `holds.enabled=true`
+and `persistence.enabled=true`. The chart mounts the hold file at
+`/var/lib/shunt/holds.db`. Use a different path for local checkpoints.
+
+For shared state, reference an existing Secret with the PostgreSQL DSN.
+Leave `config.statePath` empty. For example:
+
+```yaml
+replicaCount: 2
+postgres:
+  existingSecret: queue-database
+  key: dsn
+holds:
+  enabled: true
+  quarantineFailures: 3
+  resetOnSuccess: true
+  retention: 720h
+  acl:
+    example/project:
+      roles: [write]
+```
+
+Enable comments with `holds.comments` and `webhookSecret.existingSecret`.
+For signed events set `holds.events.url`, `holds.events.existingSecret`
+and `holds.events.key`. Keep credential values out of chart values.
+Use `config.requeueCancelled` for standalone cancellation handling.

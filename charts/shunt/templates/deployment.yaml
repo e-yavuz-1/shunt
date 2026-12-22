@@ -71,6 +71,56 @@ spec:
               value: {{ .Values.config.requireScheduleHead | quote }}
             - name: SHUNT_CANCEL_STALE_WORKFLOWS
               value: {{ .Values.config.cancelStaleWorkflows | quote }}
+            {{- if .Values.config.requeueCancelled }}
+            - name: SHUNT_REQUEUE_CANCELLED
+              value: "true"
+            {{- end }}
+            {{- if .Values.postgres.existingSecret }}
+            {{- if .Values.config.statePath }}
+            {{- fail "postgres.existingSecret and config.statePath are mutually exclusive" }}
+            {{- end }}
+            - name: SHUNT_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret | quote }}
+                  key: {{ .Values.postgres.key | quote }}
+            {{- end }}
+            {{- if .Values.holds.enabled }}
+            {{- if .Values.postgres.existingSecret }}
+            - name: SHUNT_HOLD_POSTGRES
+              value: "true"
+            {{- else }}
+            {{- if or (not .Values.persistence.enabled) (ne (int .Values.replicaCount) 1) (eq .Values.config.statePath "/var/lib/shunt/holds.db") }}
+            {{- fail "local holds require one replica, persistence.enabled and a separate checkpoint path" }}
+            {{- end }}
+            - name: SHUNT_HOLD_DB
+              value: "/var/lib/shunt/holds.db"
+            {{- end }}
+            {{- if and .Values.holds.comments (not .Values.webhookSecret.existingSecret) }}
+            {{- fail "hold comments require webhookSecret.existingSecret" }}
+            {{- end }}
+            - name: SHUNT_HOLD_COMMENTS
+              value: {{ .Values.holds.comments | quote }}
+            - name: SHUNT_HOLD_ACL
+              value: {{ .Values.holds.acl | toJson | quote }}
+            - name: SHUNT_HOLD_RETENTION
+              value: {{ .Values.holds.retention | quote }}
+            - name: SHUNT_QUARANTINE_FAILURES
+              value: {{ .Values.holds.quarantineFailures | quote }}
+            - name: SHUNT_QUARANTINE_RESET_ON_SUCCESS
+              value: {{ .Values.holds.resetOnSuccess | quote }}
+            {{- with .Values.holds.events }}
+            {{- if or .url .existingSecret }}
+            - name: SHUNT_HOLD_EVENTS_URL
+              value: {{ required "hold events require a URL" .url | quote }}
+            - name: SHUNT_HOLD_EVENTS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hold events require a signing secret" .existingSecret | quote }}
+                  key: {{ .key | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: SHUNT_STRICT_PAGINATION
               value: {{ .Values.config.strictPagination | quote }}
             - name: SHUNT_VERIFY_MERGE_TREES
