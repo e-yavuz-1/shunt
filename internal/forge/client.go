@@ -280,11 +280,22 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	return out, nil
 }
 
-func openPRs[T any](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
-	// Every page: a repository with more open pull requests than one page holds
-	// would otherwise leave the rest unseen, scheduled or not. Forgejo filters the
-	// pull list in its query, before paging, so a short page is the last one.
-	return listPages[T](ctx, c, "/repos/"+repoPath(owner, repo)+"/pulls?state=open")
+func (pr PullRequest) prNumber() int { return pr.Number }
+
+func openPRs[T interface{ prNumber() int }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
+	prs, err := listPages[T](ctx, c, "/repos/"+repoPath(owner, repo)+"/pulls?state=open")
+	if err != nil || !c.cfg.StrictPagination {
+		return prs, err
+	}
+	seen := make(map[int]bool, len(prs))
+	for _, pr := range prs {
+		n := pr.prNumber()
+		if n <= 0 || seen[n] {
+			return nil, errors.New("missing or duplicate open PR number")
+		}
+		seen[n] = true
+	}
+	return prs, nil
 }
 
 // GetPR fetches a single pull request.
@@ -368,12 +379,12 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
 	next := pages[[]CommitStatus](ctx, c, fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha)), issuePageLimit)
+	var latest CommitStatus
 	for {
 		statuses, err := next()
 		if err != nil {
 			return CommitStatus{}, false, err
 		}
-		var latest CommitStatus
 		for _, status := range statuses {
 			if status.Context != statusContext {
 				continue
@@ -382,14 +393,14 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 				latest = status
 			}
 		}
-		if latest.ID != 0 {
+		if latest.ID != 0 && !c.cfg.StrictPagination {
 			return latest, true, nil
 		}
-		if len(statuses) < issuePageLimit {
+		if c.lastPage(len(statuses), issuePageLimit) {
 			break
 		}
 	}
-	return CommitStatus{}, false, nil
+	return latest, latest.ID != 0, nil
 }
 
 // CommitStatuses returns the latest commit status per context on sha. It reads
@@ -414,7 +425,7 @@ func (c *Client) CommitStatuses(ctx context.Context, owner, repo, sha string) ([
 				byContext[status.Context] = status
 			}
 		}
-		if len(statuses) < issuePageLimit {
+		if c.lastPage(len(statuses), issuePageLimit) {
 			break
 		}
 	}
@@ -587,7 +598,7 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 	// Forgejo filters runs by commit (head_sha). Ask for the commit's runs first: walking
 	// every run in a busy repository costs one request per 50 runs on every poll. A forge
 	// that ignores the filter returns other commits' runs; then walk them all as before.
-	if sha != "" {
+	if sha != "" && !c.cfg.StrictPagination {
 		var rr runsResponse
 		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&limit=%d", repoPath(owner, repo), url.QueryEscape(sha), runPageLimit), nil, &rr); err != nil {
 			return nil, err
@@ -604,14 +615,21 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 		}
 	}
 	var out []workflowRun
-	next := pages[runsResponse](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/runs", runPageLimit)
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
+	if c.cfg.StrictPagination && sha != "" {
+		path += "?head_sha=" + url.QueryEscape(sha)
+	}
+	next := pages[runsResponse](ctx, c, path, runPageLimit)
 	for {
 		rr, err := next()
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, rr.WorkflowRuns...)
-		if len(rr.WorkflowRuns) < runPageLimit {
+		if c.cfg.StrictPagination && rr.WorkflowRuns == nil {
+			return nil, errors.New("missing workflow runs")
+		}
+		if c.lastPage(len(rr.WorkflowRuns), runPageLimit) {
 			return out, nil
 		}
 	}
@@ -665,7 +683,10 @@ func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]wor
 			return nil, err
 		}
 		out = append(out, tr.WorkflowRuns...)
-		if len(tr.WorkflowRuns) < taskPageLimit {
+		if c.cfg.StrictPagination && tr.WorkflowRuns == nil {
+			return nil, errors.New("missing workflow tasks")
+		}
+		if c.lastPage(len(tr.WorkflowRuns), taskPageLimit) {
 			return out, nil
 		}
 	}
@@ -720,6 +741,9 @@ func pages[T any](ctx context.Context, c *Client, path string, limit int) func()
 		if err != nil {
 			return batch, err
 		}
+		if c.cfg.StrictPagination && strings.TrimSpace(string(data)) == "null" {
+			return batch, errors.New("null collection page")
+		}
 		key := sha256.Sum256(data)
 		if seen[key] {
 			return batch, fmt.Errorf("repeated page for %s", path)
@@ -728,6 +752,11 @@ func pages[T any](ctx context.Context, c *Client, path string, limit int) func()
 		err = json.Unmarshal(data, &batch)
 		return batch, err
 	}
+}
+
+// Some servers silently cap the requested page size.
+func (c *Client) lastPage(size, limit int) bool {
+	return size == 0 || !c.cfg.StrictPagination && size < limit
 }
 
 func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) {
@@ -739,7 +768,7 @@ func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) 
 			return nil, err
 		}
 		all = append(all, batch...)
-		if len(batch) < issuePageLimit {
+		if c.lastPage(len(batch), issuePageLimit) {
 			return all, nil
 		}
 	}

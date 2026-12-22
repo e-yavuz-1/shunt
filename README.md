@@ -120,6 +120,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_EXTERNAL_MERGER` | `false` | Leave schedule creation and cancellation to the external merger. Shunt still sets queue statuses and ignores rejected heads until the commit changes. |
 | `SHUNT_REQUIRE_SCHEDULE_HEAD` | `false` | Require the last Forgejo pull_push event to precede scheduling and end at the current head. Missing or unreadable commit evidence blocks admission. Reschedule after a push. |
 | `SHUNT_CANCEL_STALE_WORKFLOWS` | — | Comma-separated IDs of dedicated staging workflows. On retirement of unfinished attempts, try to cancel original bot push runs matching the exact branch and SHA. Requires run/job read and cancellation permissions. Leave empty to disable. |
+| `SHUNT_STRICT_PAGINATION` | `false` | Read paginated collections through an empty page when servers cap page size. Reject overlapping open PR pages. Requires servers that honor page numbers and can add one read per list. |
 | `SHUNT_QUEUE_COMMENTS` | `false` | When true, maintain one sticky queue-status comment on each queued PR. Disabled by default to avoid extra write traffic. |
 | `SHUNT_QUEUED_LABELS` | — | Comma-separated label names for queued PRs. |
 | `SHUNT_TESTING_LABELS` | — | Comma-separated label names for PRs under test. |
