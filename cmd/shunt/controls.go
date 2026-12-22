@@ -43,16 +43,13 @@ type operation struct {
 }
 
 func openControls(client *forge.Client, bot, workflows string, wake func(), checkpoints checkpointStoreCloser, holder string) (*controls, error) {
-	path := os.Getenv("SHUNT_HOLD_DB")
+	path := strings.TrimSpace(os.Getenv("SHUNT_HOLD_DB"))
 	shared, err := envBool("SHUNT_HOLD_POSTGRES", false)
 	pg, _ := checkpoints.(*postgresCheckpointStore)
 	if err != nil || shared && pg == nil || path != "" && (shared || strings.TrimSpace(os.Getenv("SHUNT_POSTGRES_DSN")) != "") {
 		return nil, errors.New("use SHUNT_HOLD_POSTGRES with PostgreSQL checkpoints and SHUNT_HOLD_DB only with local queues")
 	}
-	if path == "" && !shared {
-		return nil, nil
-	}
-	h := &controls{client: client.BackgroundClient(), bot: bot, workflows: workflows, wake: wake}
+	h := &controls{bot: bot, workflows: workflows, wake: wake}
 	if err := json.Unmarshal([]byte(env("SHUNT_HOLD_ACL", "{}")), &h.acl); err != nil {
 		return nil, errors.New("invalid SHUNT_HOLD_ACL")
 	}
@@ -73,6 +70,19 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	if err != nil {
 		return nil, err
 	}
+	if reset && n == 0 {
+		return nil, errors.New("SHUNT_QUARANTINE_RESET_ON_SUCCESS requires a positive failure threshold")
+	}
+	if path == "" && !shared {
+		if len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
+		}
+		return nil, nil
+	}
+	if path != "" && path == strings.TrimSpace(os.Getenv("SHUNT_STATE_PATH")) {
+		return nil, errors.New("use separate checkpoint and hold files")
+	}
+	h.client = client.BackgroundClient()
 	if shared {
 		h.store, err = hold.OpenPostgres(pg.db, holder, n)
 	} else {
