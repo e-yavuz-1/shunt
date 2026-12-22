@@ -49,7 +49,7 @@ func TestLabelCatalogReuse(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c := New(server.URL, "").LabelClient()
+	c := New(server.URL, "").BackgroundClient()
 	c.limiter = newTokenBucket(100, 100)
 	names := []string{"testing"}
 	for i, repo := range []string{"one", "one", "one", "two"} {

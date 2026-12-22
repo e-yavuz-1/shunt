@@ -16,9 +16,8 @@ type label struct {
 	Exclusive bool   `json:"exclusive"`
 }
 
-// LabelClient shares the process rate limit but keeps label failures out of
-// the merge client's outage circuit.
-func (c *Client) LabelClient() *Client {
+// BackgroundClient shares the rate limit but isolates background failures.
+func (c *Client) BackgroundClient() *Client {
 	client := newClient(c.instanceBase, c.token, c.cfg)
 	client.background = true
 	return client
