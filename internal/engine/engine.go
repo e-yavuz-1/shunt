@@ -1204,6 +1204,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return false, 0, errors.New("forge cannot read staging trees")
 		}
 		trees, err := reader.StagingTrees(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.prs)
+		if errors.Is(err, forge.ErrNotFound) || errors.Is(err, forge.ErrInvalidTree) {
+			const reason = "missing or inconsistent staging history"
+			e.markBatchSuperseded(a, reason)
+			e.cleanupBatch(ctx, a)
+			e.requeue(e.batchLogger(a), reason, numbersOf(a.prs))
+			return true, 0, nil
+		}
 		if err != nil {
 			return false, 0, err
 		}

@@ -21,6 +21,7 @@ var (
 	ErrNotFound    = errors.New("forge: not found")
 	ErrUnavailable = errors.New("forge: unavailable")
 	ErrRateLimited = errors.New("forge: rate limited")
+	ErrInvalidTree = errors.New("forge: invalid staging tree")
 )
 
 // UnavailableError reports that the client is temporarily quieting requests
@@ -315,7 +316,10 @@ type gitCommit struct {
 func (c *Client) gitCommit(ctx context.Context, owner, repo, sha string) (gitCommit, error) {
 	var commit gitCommit
 	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(sha))
-	err := c.do(ctx, http.MethodGet, path, nil, &commit)
+	data, err := c.doRaw(ctx, http.MethodGet, path, nil)
+	if err == nil {
+		err = json.Unmarshal(data, &commit)
+	}
 	return commit, err
 }
 
@@ -331,7 +335,7 @@ func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs 
 		pr := prs[i]
 		if sha == "" || commit.SHA != sha || commit.Commit.Tree.SHA == "" || len(commit.Parents) != 2 ||
 			commit.Parents[0].SHA == "" || pr.Head.Sha == "" || commit.Parents[1].SHA != pr.Head.Sha {
-			return nil, fmt.Errorf("cannot verify staging tree for PR #%d", pr.Number)
+			return nil, fmt.Errorf("%w for PR #%d", ErrInvalidTree, pr.Number)
 		}
 		trees[pr.Number] = commit.Commit.Tree.SHA
 		sha = commit.Parents[0].SHA
