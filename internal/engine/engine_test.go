@@ -3856,11 +3856,26 @@ func TestDeadlinePreservesEarlierReconcileError(t *testing.T) {
 	}
 }
 
+func TestHeldGateChangesDuringFinalization(t *testing.T) {
+	e, m := readyPrefix()
+	m.beforeRunStatus = func(string) {
+		if m.prs[1].Merged {
+			m.runStatus = "running"
+		}
+	}
+	if _, err := e.finalizeReadyTree(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(m.merged) != "[1]" || m.latestStatus[2].Status == "success" {
+		t.Fatalf("released a stale prefix: merged=%v statuses=%v", m.merged, m.statuses)
+	}
+}
+
 func TestHeldQueueDepth(t *testing.T) {
 	e, m := readyPrefix()
 	e.cfg.Metrics = metrics.New()
 	e.cfg.QueueComments = true
-	m.runStatus = "running"
+	m.runStatus = "success"
 	for _, want := range []int{3, 1, 0} {
 		e.observeQueue()
 		if got := e.cfg.Metrics.StatusSnapshot().Queues[0].QueueDepth; got != want {
