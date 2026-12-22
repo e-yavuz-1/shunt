@@ -161,7 +161,8 @@ branch and SHA. A task-only server cannot establish this evidence.
 Job checks also require the full job array for a run, as in Forgejo 17.
 Shunt fetches jobs only after the run checks pass. All matching jobs must
 succeed, including duplicate names. Missing or skipped required checks
-follow the missing-gate retry policy. API errors stop that poll.
+follow the missing-gate retry policy. API errors stop that poll. If a gate read fails at the configured
+deadline, Shunt requeues the work without rejecting the PRs.
 Changing requirements invalidates cached staging work on restart.
 
 The three PR label lists are optional and independent. For example,
