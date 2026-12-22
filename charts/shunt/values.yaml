@@ -24,6 +24,7 @@ config:
   batchTarget: "0"
   bisectFanout: "1"
   queueComments: "false"
+  rejectBouncedHeads: false
   requiredWorkflows: ""
   requiredJobs: ""
   queuedLabels: ""

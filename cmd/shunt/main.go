@@ -215,6 +215,11 @@ func main() {
 	if err != nil || bisectFanout < 1 {
 		fatal(logger, "bad SHUNT_BISECT_FANOUT")
 	}
+	var policy engine.Policy
+	policy.RejectBouncedHeads, err = envBool("SHUNT_REJECT_BOUNCED_HEADS", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	queueComments, err := envBool("SHUNT_QUEUE_COMMENTS", false)
 	if err != nil {
 		fatal(logger, "config error", "error", err)
@@ -270,6 +275,7 @@ func main() {
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
 			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments,
+			Policy:      policy,
 			QueueLabels: &queueLabels,
 			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
@@ -326,6 +332,7 @@ func main() {
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
+		Policy:        policy,
 		QueueLabels:   &queueLabels,
 		GateTimeout:   gateTimeout,
 		ConfigSource:  configSource,
