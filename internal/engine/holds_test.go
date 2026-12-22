@@ -369,6 +369,9 @@ func TestHoldReplacementDuringRefresh(t *testing.T) {
 }
 
 func (m *mock) CancellationResult(_ context.Context, _, _, branch, sha string, run int64) (string, error) {
+	if run == 7 && branch != "" && sha != "" && m.runStatus == "cancelled" {
+		return "cancelled", nil
+	}
 	if branch != "stage" || sha != "tip" || run != 42 {
 		return "", fmt.Errorf("wrong cancellation target")
 	}

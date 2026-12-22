@@ -249,3 +249,18 @@ and waiting batches stay outside until resume. A drain persists in the
 operator store across restarts and leadership transfers. Upgrade all
 replicas before use. Resume drains before reverting to an older binary
 that ignores the new field. No schema change is required.
+
+## Confirmation
+
+With operator storage enabled, pending manual and automatic cancellations
+block replacement staging of overlapping heads. A recovered attempt without
+membership data conservatively blocks the queue. The existing reconcile
+loop checks after 30 seconds and backs off to eight minutes. No second
+cancellation is sent by the confirmation check.
+
+`sent` records acceptance, `active` means still running, `failed` means
+still running after ten minutes and `unknown` means missing or unreadable
+evidence. Only `cancelled` or `completed` releases the guard. Check the
+run on the forge, stop it there if needed and restore API access for
+confirmation. Unholding alone cannot bypass confirmation. Let pending
+requests settle before downgrade. Existing Helm and storage settings apply.

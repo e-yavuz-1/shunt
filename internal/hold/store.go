@@ -49,7 +49,9 @@ type Event struct {
 	At      time.Time      `json:"at"`
 	Members map[int]string `json:"members,omitempty"`
 
-	StagingSHA string `json:"staging_sha,omitempty"`
+	StagingSHA string    `json:"staging_sha,omitempty"`
+	CheckAfter time.Time `json:"check_after,omitzero"`
+	Checks     int       `json:"checks,omitempty"`
 }
 
 type Decision struct{ Held, Cancel bool }
@@ -350,17 +352,25 @@ func (s *Store) Finish(e Event) error {
 		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || (saved.Run == 0 && saved.Action != "run_now") || saved.Command != e.Command || !saved.At.Equal(e.At) {
 			return ErrConflict
 		}
-		if saved.Result != "" && saved.Result != "unconfirmed" {
+		if saved.Result == "completed" || saved.Result == "cancelled" || saved.Checks != e.Checks ||
+			saved.Action == "run_now" && saved.Result != "" {
 			return ErrConflict
 		}
-		if e.Result != "unconfirmed" {
+		if e.Run != 0 || e.Action == "run_now" {
 			state, err := readState(b)
 			if err != nil {
 				return err
 			}
 			for i, pending := range state.Pending {
 				if pending.Actor == e.Actor && pending.ID == e.ID {
-					state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+					if e.Run == 0 || e.Result == "cancelled" || e.Result == "completed" {
+						state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+					} else {
+						saved.Checks++
+						saved.CheckAfter = time.Now().UTC().Add(30 * time.Second << min(saved.Checks-1, 4))
+						saved.Result = e.Result
+						state.Pending[i] = saved
+					}
 					for j, h := range state.Holds {
 						if h.Actor == e.Actor && h.ID == e.ID {
 							state.Holds[j].Result = e.Result
@@ -510,11 +520,17 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			changed = true
 		}
 		if e.Run != 0 {
+			for _, p := range state.Pending {
+				if p.Run == e.Run {
+					return ErrConflict
+				}
+			}
 			batches, _ := s.Batches(e.Queue)
 			b := batches[e.Stage]
 			if stagingSHA == "" || b.SHA != stagingSHA || b.Members[e.PR] != e.SHA {
 				return ErrBatch
 			}
+			e.Members = b.Members
 			e.StagingSHA = stagingSHA
 			state.Pending = append(state.Pending, e)
 			changed = true
@@ -703,4 +719,30 @@ func (s *Store) Deliver(q Queue, send func(Event) bool) error {
 		}
 	}
 	return nil
+}
+
+// TrackCleanup fences replacement staging before the asynchronous cancel POST.
+func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string) error {
+	e := Event{Queue: q, Actor: "system:cleanup", At: time.Now().UTC(), Members: members, StagingSHA: sha,
+		Command: Command{ID: fmt.Sprintf("cleanup-%d", id), Action: "cancel_auto", Stage: branch, Run: id, Reason: "retired staging attempt"}}
+	return s.access(q, true, func(b bucket) error {
+		key := receiptKey(e.Actor, e.ID)
+		if b.Get([]byte(key)) != nil {
+			return ErrConflict
+		}
+		state, err := readState(b)
+		if err != nil {
+			return err
+		}
+		for _, p := range state.Pending {
+			if p.Run == id {
+				return ErrConflict
+			}
+		}
+		state.Pending = append(state.Pending, e)
+		if err := put(b, "state", state); err != nil {
+			return err
+		}
+		return s.saveEvent(b, key, e)
+	})
 }

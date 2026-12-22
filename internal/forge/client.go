@@ -734,7 +734,7 @@ func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)
 
 // CancelStaleRuns only targets the original bot push. A manual rerun can
 // retain the original event, so inspect job attempts before cancelling.
-func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func() error) error {
+func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func(int64) error) error {
 	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, check)
 }
 
@@ -745,10 +745,10 @@ func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha
 	if id <= 0 || record == nil || bot == "" || sha == "" || branch == "" {
 		return ErrIneligibleRun
 	}
-	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, record)
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, func(int64) error { return record() })
 }
 
-func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
+func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error) error {
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err != nil {
 		return err
@@ -776,7 +776,7 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			}
 			if original {
 				if record != nil {
-					if err := record(); err != nil {
+					if err := record(run.ID); err != nil {
 						return err
 					}
 				}

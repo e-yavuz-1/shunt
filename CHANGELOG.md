@@ -67,6 +67,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Keep tracking accepted cancellation requests until the run stops.
+
 - Preserve pending cancellations, merge retry budgets and deferred conflicts
   across restarts. Check ownership before sending obsolete-run cancellations.
 - Recover interrupted releases and operator cancellations on takeover.
