@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 type labelMock struct {
@@ -143,6 +144,20 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	q.run(cfg, e.logger, true, map[int]string{1: "old"})
 	if got := timelines.Load(); got != 3 {
 		t.Errorf("changed head reused an old decision: got %d timeline reads", got)
+	}
+	e.holds.Holds = []hold.Event{{Command: hold.Command{Scope: "sha", PR: 1, SHA: "a", ID: "pause"}}}
+	e.queueFirstSeen[1] = time.Now()
+	e.syncLabels()
+	waitForScan(t, q)
+	if len(q.previous[1].names) != 0 {
+		t.Error("held candidate still tracked as queued")
+	}
+	delete(e.queueFirstSeen, 1)
+	e.syncLabels()
+	waitForScan(t, q)
+	q.run(cfg, e.logger, true, nil)
+	if got := timelines.Load(); got != 3 {
+		t.Errorf("discovery reconsidered a held head: %d reads", got)
 	}
 }
 
