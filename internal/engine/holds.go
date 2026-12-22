@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
 )
 
@@ -56,6 +57,22 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 	}
 	e.holds = state
 	return err
+}
+
+// Check the complete staging input, including any speculative prefix.
+func (e *Engine) heldInput(refs []gitops.MergedRef) (bool, error) {
+	if store := e.cfg.Policy.Holds; store != nil {
+		state, err := store.Read(e.holdQueue())
+		if err != nil {
+			return false, err
+		}
+		for _, ref := range refs {
+			if state.Match(ref.PR, ref.ExpectedSHA).Held {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (e *Engine) heldBatch(a *activeBatch) hold.Decision {
@@ -113,6 +130,10 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			default:
 				continue
 			}
+		}
+		if tree := e.trees[a.runID]; tree != nil {
+			delete(tree.results, a.exactKey)
+			delete(tree.gateSHAs, a.exactKey)
 		}
 		e.markBatchSuperseded(a, "operator hold")
 		e.cleanupBatch(ctx, a)

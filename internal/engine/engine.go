@@ -793,6 +793,12 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	refs, exactKey, speculative := e.stagingInputs(runID, anchor, prs)
+	if held, err := e.heldInput(refs); held || err != nil {
+		if e.trees[runID] == nil {
+			delete(e.rootAnchor, runID)
+		}
+		return false, err
+	}
 	if tree, ok := e.trees[runID]; ok {
 		if outcome, cached := tree.results[exactKey]; cached && tree.gateSHAs[exactKey] != "" {
 			e.dequeueCandidate()
@@ -1000,6 +1006,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 
 				prs := a.prs
 				refs, key, speculative := e.stagingInputs(a.runID, e.rootAnchor[a.runID], prs)
+				if held, err := e.heldInput(refs); held || err != nil {
+					return true, err
+				}
 				if a.exactKey != "" && key != a.exactKey {
 					e.supersedeSpeculative(ctx, a)
 					return true, nil
@@ -1066,6 +1075,19 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					return false, nil
 				}
 				continue
+			}
+		}
+		// A hold can arrive during the gate or debug URL lookup. Keep the
+		// recorded outcome, but do not use it to split or reject held work.
+		if store := e.cfg.Policy.Holds; store != nil && a.releasedPR == 0 {
+			state, err := store.Read(e.holdQueue())
+			if err != nil {
+				return false, err
+			}
+			e.holds = state
+			if len(state.Holds) > 0 && e.heldAttempt(a).Held {
+				_, err := e.reconcileHolds(ctx)
+				return true, err
 			}
 		}
 		if !e.readyToResolve(a) {
