@@ -7,8 +7,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   revision:
+    needs: build
     if: github.event.repository.fork
     runs-on: ubuntu-24.04
     permissions:
@@ -22,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(<REVISION)
-          make lint test build VERSION="$version"
+          make build VERSION="$version"
           test "$(./shunt --version)" = "shunt $version"
           make check-revision TAG="v$version"
           for invalid in "v${version%-r*}" "v$version-extra" "v${version%-r*}-r0"; do
@@ -64,6 +69,7 @@ jobs:
         run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION="$(<REVISION)"
 
   forge-integration:
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
