@@ -488,7 +488,20 @@ func isRejection(status forge.CommitStatus) bool {
 
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
 func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.PullRequest, error) {
-	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	var prs []forge.PullRequest
+	var err error
+	if c, ok := e.fc.(*forge.Client); ok && e.labels != nil && e.labels.scanDue(e.now()) {
+		var listed []forge.LabelPR
+		listed, err = c.OpenLabelPRs(ctx, e.cfg.Owner, e.cfg.Repo)
+		e.labels.scan.prs = listed
+		for _, p := range listed {
+			if p.Base.Ref == e.cfg.Base {
+				prs = append(prs, p.PullRequest)
+			}
+		}
+	} else {
+		prs, err = e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -504,22 +517,26 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	gate := e.admissionGate(protection, logger)
 	var ready []forge.PullRequest
 	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
-		e.labels.unscheduled = make(map[int]string)
+		e.labels.scan.unscheduled = make(map[int]string)
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
-	for _, p := range prs {
+	admission := forge.WithAdmission(ctx)
+	for i, p := range prs {
+		if i == 50 {
+			admission = ctx
+		}
 		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
 		// or cancelled PR — skip without the admission gate.
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
+		state, err := e.fc.AutomergeState(admission, e.cfg.Owner, e.cfg.Repo, p.Number)
 		if err != nil {
 			return nil, err
 		}
 		if !state.ForHead(p.Head.Sha) {
-			if e.labels != nil && e.labels.unscheduled != nil {
-				e.labels.unscheduled[p.Number] = p.Head.Sha
+			if e.labels != nil && e.labels.scan.unscheduled != nil {
+				e.labels.scan.unscheduled[p.Number] = p.Head.Sha
 			}
 			logger.Debug("PR not eligible for merge queue", "event", "pr_skipped", "pr", p.Number, "head_sha", p.Head.Sha, "reason", "not scheduled")
 			e.observeQueueExit(p.Number, "ineligible")

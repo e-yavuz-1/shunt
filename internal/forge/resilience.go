@@ -28,6 +28,13 @@ func sharedLimiter(cfg Config) *tokenBucket {
 	return processLimiter
 }
 
+type admissionKey struct{}
+
+// WithAdmission keeps the first page of schedule checks ahead of background work.
+func WithAdmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, admissionKey{}, true)
+}
+
 type tokenBucket struct {
 	mu     sync.Mutex
 	rate   float64
@@ -78,12 +85,12 @@ func (b *tokenBucket) wait(ctx context.Context, background bool) error {
 			if background {
 				b.untilLabel = 10
 				if landing, ok := ctx.Value(transientLabel{}).(*atomic.Bool); ok {
-					b.untilLabel = 8
+					b.untilLabel = 10
 					if landing.Load() {
 						b.untilLabel = 2
 					}
 				}
-			} else if b.untilLabel > 0 {
+			} else if b.untilLabel > 0 && ctx.Value(admissionKey{}) == nil {
 				b.untilLabel--
 			}
 			return nil

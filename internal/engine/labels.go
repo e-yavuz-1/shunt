@@ -24,6 +24,17 @@ type labelTarget struct {
 	names   []string
 }
 
+type labelScan struct {
+	prs         []forge.LabelPR
+	unscheduled map[int]string
+}
+
+func (q *labelQueue) scanDue(now time.Time) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return !q.running && !now.Before(q.nextScan)
+}
+
 type labelQueue struct {
 	client  labelAPI
 	managed []string
@@ -35,7 +46,7 @@ type labelQueue struct {
 	landed   map[int]string // confirmed heads awaiting label delivery, protected by mu
 
 	// Owned by the reconcile loop and handed off to at most one scan.
-	unscheduled map[int]string
+	scan labelScan
 
 	mu        sync.Mutex
 	pending   map[int]labelTarget
@@ -201,14 +212,14 @@ func (e *Engine) syncLabels() {
 			q.nextScan = now.Add(30 * time.Second)
 		}
 		q.running = true
-		go q.run(e.cfg, e.logger, scan, q.unscheduled)
+		go q.run(e.cfg, e.logger, scan, q.scan)
 	}
-	q.unscheduled = nil
+	q.scan = labelScan{}
 }
 
 // Coalesce updates per PR. Never hold the lock during a forge request.
 // Retry tracked failures on reconcile and discovered ones on the next scan.
-func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, unscheduled map[int]string) {
+func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, snapshot labelScan) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer func() {
@@ -218,10 +229,12 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, unscheduled
 	if scan {
 		q.changed = make(map[int]bool)
 	}
-	q.step(cfg, logger)
+	if q.step(cfg, logger) && scan && len(q.testing) > 0 && len(q.active) == 0 {
+		q.step(cfg, logger)
+	}
 	if c, ok := q.client.(*forge.Client); scan && ok && q.ctx.Err() == nil {
 		q.mu.Unlock()
-		err := q.discover(c, cfg, logger, unscheduled)
+		err := q.discover(c, cfg, logger, snapshot)
 		q.mu.Lock()
 		if err != nil {
 			q.nextScan = time.Time{}
@@ -337,11 +350,15 @@ func (q *labelQueue) hasUpdate(n int) bool {
 
 // A busy queue may not run admission again until the active batch finishes.
 // Check the other open PRs against the same policy without changing admission.
-func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, unscheduled map[int]string) error {
+func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, snapshot labelScan) error {
 	ctx := forge.WithTransientLabel(q.ctx, &q.landing)
-	prs, err := c.OpenLabelPRs(ctx, cfg.Owner, cfg.Repo)
-	if err != nil {
-		return err
+	prs := snapshot.prs
+	if prs == nil {
+		var err error
+		prs, err = c.OpenLabelPRs(ctx, cfg.Owner, cfg.Repo)
+		if err != nil {
+			return err
+		}
 	}
 	var gate *admissionGate
 	var scanErr error
@@ -374,7 +391,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		var want []string
 		// Never use a negative admission result to remove a label. A new
 		// head or an existing managed label needs fresh evidence.
-		skipped := pr.Head.Sha != "" && unscheduled[n] == pr.Head.Sha && !pr.NeedsLabels(q.managed, nil)
+		skipped := pr.Head.Sha != "" && snapshot.unscheduled[n] == pr.Head.Sha && !pr.NeedsLabels(q.managed, nil)
 		if len(cfg.QueueLabels.Queued) > 0 && !skipped && !held {
 			// Interleave tracked updates with discovery so neither backlog blocks the other.
 			if checked {
