@@ -193,7 +193,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		return
 	}
 	if c.Action == "status" && op.History {
-		page, err := h.store.History(q, op.After)
+		page, err := h.store.WithContext(ctx).History(q, op.After)
 		if err != nil {
 			respond(w, 503, "state_unavailable")
 			return
@@ -203,7 +203,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		return
 	}
 	if c.Action == "status" && op.ReceiptID != "" {
-		event, err := h.store.Lookup(q, actor, op.ReceiptID)
+		event, err := h.store.WithContext(ctx).Lookup(q, actor, op.ReceiptID)
 		switch {
 		case err != nil:
 			respond(w, 503, "state_unavailable")
@@ -215,7 +215,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		return
 	}
 	if c.Action == "status" {
-		state, err := h.store.Read(q)
+		state, err := h.store.WithContext(ctx).Read(q)
 		if err != nil {
 			respond(w, 503, "state_unavailable")
 			return
@@ -244,7 +244,7 @@ func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold
 	if c.Run != 0 {
 		event, err = h.cancel(ctx, q, actor, c)
 	} else {
-		event, err = h.store.Apply(q, actor, c)
+		event, err = h.store.WithContext(ctx).Apply(q, actor, c)
 	}
 	switch {
 	case err == nil:
@@ -264,7 +264,7 @@ func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold
 func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hold.Command) (hold.Event, error) {
 	h.cancelMu.Lock()
 	defer h.cancelMu.Unlock()
-	e, err := h.store.Receipt(q, actor, c)
+	e, err := h.store.WithContext(ctx).Receipt(q, actor, c)
 	if err != nil || e.ID != "" {
 		if err == nil && e.Result != "sent" && e.Result != "cancelled" && e.Result != "completed" {
 			return e, errors.New("cancellation unconfirmed")
@@ -277,7 +277,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 		return e, hold.ErrBatch
 	}
 	err = h.client.CancelSelectedRun(ctx, q.Owner, q.Repo, c.Stage, b.SHA, h.bot, h.workflows, c.Run, func() error {
-		e, err = h.store.ApplySelected(q, actor, c, b.SHA)
+		e, err = h.store.WithContext(ctx).ApplySelected(q, actor, c, b.SHA)
 		return err
 	})
 	if e.ID != "" {

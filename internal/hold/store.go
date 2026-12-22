@@ -120,6 +120,16 @@ type Release struct {
 }
 
 type Store struct {
+	*backend
+	ctx context.Context
+}
+
+// WithContext scopes database work without copying locks or changing other callers.
+func (s *Store) WithContext(ctx context.Context) *Store {
+	return &Store{backend: s.backend, ctx: ctx}
+}
+
+type backend struct {
 	db        *bolt.DB
 	pg        *sql.DB
 	holder    string
@@ -134,6 +144,11 @@ type Store struct {
 	Retention      time.Duration
 }
 
+func newStore(b *backend) *Store {
+	b.batches = make(map[Queue]map[string]Batch)
+	return &Store{backend: b, ctx: context.Background()}
+}
+
 func Open(path string, threshold int) (*Store, error) {
 	if threshold < 0 {
 		return nil, ErrInvalid
@@ -142,7 +157,7 @@ func Open(path string, threshold int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
+	return newStore(&backend{db: db, threshold: threshold}), nil
 }
 
 func (s *Store) Close() error {

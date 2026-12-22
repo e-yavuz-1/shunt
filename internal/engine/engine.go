@@ -806,7 +806,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	refs, exactKey, speculative := e.stagingInputs(runID, anchor, prs)
-	if held, err := e.heldInput(refs); held || err != nil {
+	if held, err := e.heldInput(ctx, refs); held || err != nil {
 		if e.trees[runID] == nil {
 			delete(e.rootAnchor, runID)
 		}
@@ -955,7 +955,7 @@ func missingGateGrace(retries int) time.Duration {
 func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string) error {
 	if s := e.cfg.Policy.Holds; s != nil && status == "success" && len(a.prs) == 1 {
 		pr := a.prs[0]
-		if err := s.Success(e.holdQueue(), pr.Number, pr.Head.Sha); err != nil {
+		if err := s.WithContext(ctx).Success(e.holdQueue(), pr.Number, pr.Head.Sha); err != nil {
 			e.batchLogger(a).Warn("could not reset failure count", "event", "quarantine_reset_failed", "pr", pr.Number, "error", logging.Error(err))
 			return err
 		}
@@ -1045,7 +1045,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 
 				prs := a.prs
 				refs, key, speculative := e.stagingInputs(a.runID, e.rootAnchor[a.runID], prs)
-				if held, err := e.heldInput(refs); held || err != nil {
+				if held, err := e.heldInput(ctx, refs); held || err != nil {
 					return true, err
 				}
 				if a.exactKey != "" && key != a.exactKey {
@@ -1116,7 +1116,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		// A hold can arrive during the gate or debug URL lookup. Keep the
 		// recorded outcome, but do not use it to split or reject held work.
 		if store := e.cfg.Policy.Holds; store != nil && a.releasedPR == 0 {
-			state, err := store.ReadOwned(e.holdQueue())
+			state, err := store.WithContext(ctx).ReadOwned(e.holdQueue())
 			if err != nil {
 				return false, err
 			}
@@ -1550,7 +1550,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		var finish func() error
 		if s := e.cfg.Policy.Holds; s != nil {
-			finish, err = s.BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
+			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
 			if finish == nil {
 				return false, merged, err
 			}
@@ -1889,7 +1889,7 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 			}
 		} else {
 			staged := leaf.batch.prs[0]
-			if held, err := e.quarantine(leaf.batch, leaf.outcome); err != nil {
+			if held, err := e.quarantine(ctx, leaf.batch, leaf.outcome); err != nil {
 				return false, err
 			} else if held {
 				tree.cursor++
@@ -1940,7 +1940,7 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 		if e.holdTreeLeaf(ctx, a, status) {
 			return true, nil
 		}
-		held, err := e.quarantine(a, status)
+		held, err := e.quarantine(ctx, a, status)
 		if err != nil {
 			return false, err
 		}
