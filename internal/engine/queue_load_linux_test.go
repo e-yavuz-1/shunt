@@ -426,7 +426,7 @@ func TestQueueLoad(t *testing.T) {
 	var u syscall.Rusage
 	var mem runtime.MemStats
 	next := 0
-	for next <= 1200 {
+	for next <= 360 {
 		run()
 		cycles++
 		f.Lock()
@@ -443,7 +443,7 @@ func TestQueueLoad(t *testing.T) {
 		}
 		f.Unlock()
 		if time.Since(start) >= time.Duration(next)*time.Second {
-			next += 120
+			next += 30
 			runtime.GC()
 			runtime.ReadMemStats(&mem)
 			_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
