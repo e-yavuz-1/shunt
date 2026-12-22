@@ -199,8 +199,11 @@ capacity runs low it starts testing updates one at a time.
 
 Under sustained contention, the first background read gets a turn after
 four queue requests. Subsequent turns normally follow ten queue requests.
-Waiting and testing work shortens this interval to eight, then two while
-a batch lands. Label additions share normal priority after the head check.
+After the first merge in a batch, waiting and testing updates get a turn
+every two requests. When merged labels are pending, up to 100 schedule
+requests for the next batch can take priority between background turns.
+Discovery can reuse the admission list from the same pass. Each write
+still checks the live PR. Label additions share normal priority.
 All requests count against the same rate limit. A short-lived state can
 still expire before a write completes. Shunt reuses the label catalog for
 up to 30 seconds, even when a configured name is missing. A failed addition
