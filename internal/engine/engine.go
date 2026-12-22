@@ -1496,12 +1496,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			recovery.Info("queue entry restored for a fresh test", "event", "merge_restored")
 			return true, merged, nil
 		}
-		if s := e.cfg.Policy.Holds; s != nil {
-			state, err := s.Read(e.holdQueue())
-			if err != nil || state.Match(staged.Number, staged.Head.Sha).Held {
-				return false, merged, err
-			}
-		}
 		// Recheck the base before each release, even within a single tick.
 		if expected := e.rootAnchor[rootID]; expected != "" {
 			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
@@ -1515,7 +1509,14 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				return true, merged, nil
 			}
 		}
-		if err := e.fc.SetCommitStatus(
+		var finish func()
+		if s := e.cfg.Policy.Holds; s != nil {
+			finish, err = s.BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
+			if finish == nil {
+				return false, merged, err
+			}
+		}
+		err = e.fc.SetCommitStatus(
 			ctx,
 			e.cfg.Owner,
 			e.cfg.Repo,
@@ -1524,7 +1525,11 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			"success",
 			landingSuccessDescription,
 			e.commitURL(a.stagingSHA),
-		); err != nil {
+		)
+		if finish != nil {
+			finish()
+		}
+		if err != nil {
 			e.batchLogger(a).Error("native merge release failed", "event", "merge_release_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
 			return false, merged, err
 		}

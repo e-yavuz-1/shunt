@@ -101,7 +101,14 @@ type Batch struct {
 	Members map[int]string `json:"members"`
 }
 
+type release struct {
+	pr  int
+	sha string
+}
+
 type Store struct {
+	releaseMu sync.Mutex
+	releasing map[Queue]release
 	db        *bolt.DB
 	threshold int
 	mu        sync.RWMutex
@@ -118,7 +125,7 @@ func Open(path string, threshold int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
+	return &Store{db: db, releasing: make(map[Queue]release), threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -212,8 +219,27 @@ func (s *Store) Finish(e Event) error {
 	return err
 }
 
+// BeginRelease orders the last hold check with commands without holding a
+// lock or a database transaction during the forge request. A nil finish
+// means the head is held. Each queue has one writer.
+func (s *Store) BeginRelease(q Queue, pr int, sha string) (finish func(), err error) {
+	s.releaseMu.Lock()
+	defer s.releaseMu.Unlock()
+	state, err := s.Read(q)
+	if err != nil || state.Match(pr, sha).Held {
+		return nil, err
+	}
+	s.releasing[q] = release{pr, sha}
+	return func() {
+		s.releaseMu.Lock()
+		delete(s.releasing, q)
+		s.releaseMu.Unlock()
+	}, nil
+}
+
 func (s *Store) apply(e Event, previous *Event) (Event, error) {
 	changed := false
+	s.releaseMu.Lock()
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists(e.Queue.key())
 		if err != nil {
@@ -268,6 +294,9 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 					return ErrBatch
 				}
 			}
+			if r, ok := s.releasing[e.Queue]; ok && (State{Holds: []Event{e}}).Match(r.pr, r.sha).Held {
+				return ErrConflict
+			}
 		}
 		if e.Action == "cancel" {
 			changed = true
@@ -295,6 +324,7 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 		}
 		return put(b, key, e)
 	})
+	s.releaseMu.Unlock()
 	if err == nil && changed && s.Notify != nil {
 		s.Notify(e)
 	}
