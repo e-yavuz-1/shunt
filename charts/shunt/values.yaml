@@ -24,6 +24,8 @@ config:
   batchTarget: "0"
   bisectFanout: "1"
   queueComments: "false"
+  requiredWorkflows: ""
+  requiredJobs: ""
   queuedLabels: ""
   testingLabels: ""
   mergedLabels: ""

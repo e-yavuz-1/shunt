@@ -35,6 +35,7 @@ type QueueSnapshot struct {
 	BaseGeneration  int                     `json:"BaseGeneration"`
 	StagingSequence int                     `json:"StagingSequence"`
 	Trees           []BisectionTreeSnapshot `json:"Trees"`
+	GatePolicy      string                  `json:"GatePolicy,omitempty"`
 	// TransitionOutbox carries terminal lifecycle records (a merge counter, a
 	// bounce notification) that have not yet been re-sent enough times to be
 	// certain a dropped reconcile response did not lose them. Redelivery is

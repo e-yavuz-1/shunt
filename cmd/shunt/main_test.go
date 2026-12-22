@@ -29,6 +29,11 @@ func TestRequiredChecks(t *testing.T) {
 	}{
 		{"default", "", "", run, "", true},
 		{"present", "ci.yml", "ci.yml:build", run, job, true},
+		{"later failure", "ci.yml", "", run, "", false},
+		{"workflow only", " ci.yml ", "", run, "", true},
+		{"job only", "", "ci.yml:build", run, job, true},
+		{"skipped workflow", "ci.yml", "", strings.Replace(run, "success", "skipped", 1), "", false},
+		{"newer job failed", "", "ci.yml:build", run, job + "," + strings.NewReplacer("success", "failure", "attempt\":1", "attempt\":2").Replace(job), false},
 		{"missing workflow", "ci.yml,lint.yml", "", run, "", false},
 		{"missing job", "", "ci.yml:build,ci.yml:test", run, job, false},
 		{"skipped", "", "ci.yml:build", run, strings.Replace(job, "success", "skipped", 1), false},
@@ -48,6 +53,14 @@ func TestRequiredChecks(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/v1/repos/o/r/actions/runs":
+					if tc.name == "later failure" {
+						row := run
+						if r.URL.Query().Get("page") == "2" {
+							row = strings.NewReplacer("42", "43", "7", "8", "success", "failure").Replace(run)
+						}
+						io.WriteString(w, `{"workflow_runs":[`+row+`],"total_count":2}`)
+						return
+					}
 					io.WriteString(w, `{"workflow_runs":[`+tc.runs+`],"total_count":1}`)
 				case "/api/v1/repos/o/r/actions/runs/42/jobs":
 					if tc.jobs == "" {
@@ -69,6 +82,15 @@ func TestRequiredChecks(t *testing.T) {
 				t.Fatalf("status %q, error %v, want success=%v", status, err, tc.pass)
 			}
 		})
+	}
+}
+
+func TestInvalidRequiredChecks(t *testing.T) {
+	for _, jobs := range []string{"build", "ci.yml:", ":build", "ci.yml:build,"} {
+		t.Setenv("SHUNT_REQUIRED_JOBS", jobs)
+		if _, err := forgeConfigFromEnv(); err == nil {
+			t.Fatalf("accepted %q", jobs)
+		}
 	}
 }
 

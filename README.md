@@ -125,6 +125,8 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_POSTGRES_DSN` | — | Supported Postgres DSN for durable queue checkpoints and replica coordination. Do not set it with `SHUNT_STATE_PATH`. Shunt applies migrations at startup. |
 | `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`). Long reconciliations renew every third of the lease and stop if renewal fails. |
 | `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
+| `SHUNT_REQUIRED_WORKFLOWS` | — | Comma-separated workflow IDs required on every staging push. |
+| `SHUNT_REQUIRED_JOBS` | — | Comma-separated `workflow:job` pairs. Each job also requires its workflow. |
 | `SHUNT_GATE_TIMEOUT` | `0` | Optional deadline per staging attempt (for example `2h`). A nonterminal result at the deadline uses the missing-gate retry policy. Zero leaves running jobs unbounded. |
 | `SHUNT_PUBLIC_URL` | = `SHUNT_INSTANCE` | Base URL for the links written into PR comments (set when the bot reaches the forge over an internal URL) |
 | `SHUNT_LISTEN` | `:8080` | Address for the `/healthz`, `/metrics`, `/status`, and `/webhook` endpoints |
@@ -137,6 +139,24 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_FORGE_RETRY_ATTEMPTS` | `3` | Retries after the initial attempt for safe Forge API reads |
 | `SHUNT_FORGE_OUTAGE_INITIAL` | `15s` | Initial quiet period after an unavailable Forge API |
 | `SHUNT_FORGE_OUTAGE_MAX` | `5m` | Maximum Forge API outage quiet period |
+
+For example, to require two workflows and two jobs in the first one:
+
+```sh
+SHUNT_REQUIRED_WORKFLOWS=ci.yml,lint.yml
+SHUNT_REQUIRED_JOBS="ci.yml:build,ci.yml:unit tests"
+```
+
+Use exact workflow filenames and job display names from Forgejo. These
+daemon-wide settings apply to every managed queue. Leave both empty for
+the existing run and task behavior. With either set, Shunt requires the
+Actions runs API with run counts and push events on the exact staging
+branch and SHA. A task-only server cannot establish this evidence.
+Job checks also require the full job array for a run, as in Forgejo 17.
+Shunt fetches jobs only after the run checks pass. All matching jobs must
+succeed, including duplicate names. Missing or skipped required checks
+follow the missing-gate retry policy. API errors stop that poll.
+Changing requirements invalidates cached staging work on restart.
 
 The three PR label lists are optional and independent. For example,
 `SHUNT_MERGED_LABELS="merged,ready for release"` configures two names.
