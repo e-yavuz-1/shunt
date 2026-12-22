@@ -1087,6 +1087,18 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return merged > 0, nil
 			}
 		case "failure", "cancelled", "error":
+			if a.outcome == "cancelled" && e.cfg.Policy.StaleWorkflows != "" {
+				nums := numbersOf(a.prs)
+				if tree := e.trees[a.runID]; tree != nil {
+					delete(tree.results, a.exactKey)
+					delete(tree.gateSHAs, a.exactKey)
+					e.lineage[nums[0]], e.lineageRunID[nums[0]] = a.lineagePath, a.runID
+				}
+				e.markBatchSuperseded(a, "staging run cancelled")
+				e.cleanupBatch(ctx, a)
+				e.requeue(e.batchLogger(a), "staging run cancelled", nums)
+				return true, nil
+			}
 			resolved, err := e.bisectOrBounce(ctx, a, a.outcome)
 			if err != nil {
 				return false, err
@@ -2499,6 +2511,9 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 	if !ok {
 		return
 	}
+	if e.sharedAttempt(a) {
+		return
+	}
 	branch, sha, logger := a.stagingBranch, a.stagingSHA, e.batchLogger(a)
 	e.staleMu.Lock()
 	defer e.staleMu.Unlock()
@@ -2525,10 +2540,22 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 	}()
 }
 
+func (e *Engine) sharedAttempt(a *activeBatch) bool {
+	for _, other := range e.active {
+		if other != a && other.stagingBranch == a.stagingBranch && other.stagingSHA == a.stagingSHA {
+			return true
+		}
+	}
+	return false
+}
+
 // cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.cancelStaleRuns(ctx, a)
 	e.removeActive(a)
+	if e.sharedAttempt(a) {
+		return
+	}
 	if e.trees[a.runID] == nil {
 		delete(e.rootAnchor, a.runID)
 	}

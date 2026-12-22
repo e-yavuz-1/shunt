@@ -586,11 +586,13 @@ func aggregateStatus(latest map[string]workflowRun) string {
 // Skipped jobs are neutral. A gate needs at least one completed success.
 func gateStatus(statuses []string) string {
 	var pending string
-	var passed, missing bool
+	var passed, missing, cancelled bool
 	for _, status := range statuses {
 		switch status {
-		case "failure", "cancelled", "error":
+		case "failure", "error":
 			return status
+		case "cancelled":
+			cancelled = true
 		case "success":
 			passed = true
 		case "skipped":
@@ -599,6 +601,9 @@ func gateStatus(statuses []string) string {
 		default:
 			pending = status
 		}
+	}
+	if cancelled {
+		return "cancelled"
 	}
 	if missing {
 		return ""
