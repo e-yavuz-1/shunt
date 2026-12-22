@@ -120,3 +120,27 @@ func TestRejectReplicaLocalHolds(t *testing.T) {
 		t.Fatal("replicas could silently diverge on local holds")
 	}
 }
+
+func TestHoldSettingsRequireStorage(t *testing.T) {
+	t.Setenv("SHUNT_HOLD_DB", "")
+	t.Setenv("SHUNT_HOLD_POSTGRES", "false")
+	t.Setenv("SHUNT_QUARANTINE_FAILURES", "0")
+	t.Setenv("SHUNT_HOLD_ACL", "{}")
+	if h, err := openControls(nil, "", "", nil, nil, ""); err != nil || h != nil {
+		t.Fatalf("disabled: %v %v", h, err)
+	}
+	for key, value := range map[string]string{
+		"SHUNT_HOLD_ACL":                    `{"org/repo":{"roles":["write"]}}`,
+		"SHUNT_HOLD_EVENTS_URL":             "https://example.org/hook",
+		"SHUNT_HOLD_EVENTS_SECRET":          "unused",
+		"SHUNT_QUARANTINE_FAILURES":         "2",
+		"SHUNT_QUARANTINE_RESET_ON_SUCCESS": "true",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, value)
+			if _, err := openControls(nil, "", "", nil, nil, ""); err == nil {
+				t.Fatal("ignored setting without storage")
+			}
+		})
+	}
+}

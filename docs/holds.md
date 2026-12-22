@@ -9,6 +9,7 @@ owner after a successful poll. The database user needs permission to
 create the shunt_holds table. Local files cannot be combined with
 PostgreSQL checkpoints. There is no automatic migration. Before changing
 backends, settle active holds and preserve the original audit records.
+Shunt rejects active ACL, event or quarantine settings without hold storage.
 Publish the control endpoint only behind HTTPS. The CLI accepts HTTP only
 on a loopback address. Use HTTPS to connect Shunt to Forgejo.
 
