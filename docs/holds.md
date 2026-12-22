@@ -74,7 +74,9 @@ is excluded from retries and new groups. Set `cancel` to true on a hold to reque
 best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the
-original bot push, branch, SHA and job attempts.
+original bot push, branch, SHA and job attempts. Up to 64 additional
+requests can wait for a free cancellation slot per queue. Overflow is
+logged. Pending cleanup stops on shutdown or loss of queue ownership.
 
 For a single run use `shunt cancel` or `shunt cancel-hold`. Supply
 `scope: "sha"`, `pr`, `sha`, the active branch in `stage` and numeric

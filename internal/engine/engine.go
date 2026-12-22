@@ -192,6 +192,7 @@ type Engine struct {
 	staleMu     sync.Mutex
 	staleClient *forge.Client
 	staleRuns   map[string]context.CancelFunc
+	staleSlots  chan struct{}
 
 	// bisectOrigins tracks the first PR number of each pending candidate that was
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
@@ -2587,26 +2588,42 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 	branch, sha, logger := a.stagingBranch, a.stagingSHA, e.batchLogger(a)
 	e.staleMu.Lock()
 	defer e.staleMu.Unlock()
-	if ctx.Err() != nil || e.staleRuns[branch] != nil || len(e.staleRuns) >= e.activeLimit() {
+	if ctx.Err() != nil || e.staleRuns[branch] != nil {
 		logger.Debug("skipping stale run cancellation", "event", "stale_cancel_skipped")
 		return
 	}
+	const maxPending = 64
+	if len(e.staleRuns) >= e.activeLimit()+maxPending {
+		logger.Warn("stale cancellation backlog full", "event", "stale_cancel_skipped")
+		return
+	}
 	if e.staleClient == nil {
+		e.staleSlots = make(chan struct{}, e.activeLimit())
 		e.staleClient = c.BackgroundClient()
 		e.staleRuns = make(map[string]context.CancelFunc)
 	}
 	// A poll ends before the request does. Queue removal and lease loss
 	// cancel outstanding work through StopLabels.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	e.staleRuns[branch] = cancel
 	go func() {
 		defer cancel()
-		if err := e.staleClient.CancelStaleRuns(ctx, cfg.Owner, cfg.Repo, branch, sha, cfg.BotUser, cfg.Policy.StaleWorkflows); err != nil {
+		defer func() {
+			e.staleMu.Lock()
+			delete(e.staleRuns, branch)
+			e.staleMu.Unlock()
+		}()
+		select {
+		case e.staleSlots <- struct{}{}:
+			defer func() { <-e.staleSlots }()
+		case <-ctx.Done():
+			return
+		}
+		request, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		if err := e.staleClient.CancelStaleRuns(request, cfg.Owner, cfg.Repo, branch, sha, cfg.BotUser, cfg.Policy.StaleWorkflows); err != nil {
 			logger.Warn("could not cancel stale runs", "event", "stale_cancel_failed", "error", logging.Error(err))
 		}
-		e.staleMu.Lock()
-		delete(e.staleRuns, branch)
-		e.staleMu.Unlock()
 	}()
 }
 
@@ -2619,13 +2636,13 @@ func (e *Engine) sharedAttempt(a *activeBatch) bool {
 	return false
 }
 
-// cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) withdrawAttempt(a *activeBatch) {
 	if s := e.cfg.Policy.Holds; s != nil {
 		s.Retire(e.holdQueue(), a.stagingBranch)
 	}
 }
 
+// cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.withdrawAttempt(a)
 	e.cancelStaleRuns(ctx, a)
