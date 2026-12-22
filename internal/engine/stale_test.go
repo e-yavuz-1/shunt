@@ -124,3 +124,28 @@ func TestCancelOnlyStaleStagingPush(t *testing.T) {
 		t.Fatalf("cancelled %d runs, want one", cancelled.Load())
 	}
 }
+
+func TestStaleCancellationBacklog(t *testing.T) {
+	entered, gate := make(chan struct{}, 2), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-gate
+		fmt.Fprint(w, `{"workflow_runs":[]}`)
+	}))
+	defer srv.Close()
+	defer close(gate)
+	cfg := Config{BotUser: "bot", StagingBranch: "stage", Policy: Policy{StaleWorkflows: "ci.yml"}}
+	e := New(cfg, forge.New(srv.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	for _, branch := range []string{"stage-root-1-r", "stage-root-2-r"} {
+		e.cancelStaleRuns(t.Context(), &activeBatch{runID: "root", stagingBranch: branch, stagingSHA: "abc"})
+	}
+	for i := range 2 {
+		select {
+		case <-entered:
+			gate <- struct{}{}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("lost cancellation %d", i+1)
+		}
+	}
+}
