@@ -1,0 +1,46 @@
+name: Compare gate polling costs
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/gate-polls]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 12
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Compare equivalent loads on one runner
+        run: |
+          for rev in before heads both; do
+            case "$rev" in
+              before) ref=HEAD~3 ;;
+              heads) ref=HEAD~2 ;;
+              both) ref=HEAD~1 ;;
+            esac
+            echo "$rev $(git rev-parse "$ref")"
+            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
+            git show HEAD:internal/engine/policy_load_linux_test.go > "$RUNNER_TEMP/$rev/internal/engine/policy_load_linux_test.go"
+            (cd "$RUNNER_TEMP/$rev" && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
+          done
+          for order in 'before heads both' 'both before heads' 'heads both before'; do
+            for profile in limited busy; do
+              for rev in $order; do
+                for mode in off all; do
+                  echo "SAMPLE $rev"
+                  LOAD_PROFILE="$profile" POLICIES="$mode" "$RUNNER_TEMP/$rev.test" -test.run '^TestQueueLoad$' -test.timeout 90s
+                done
+              done
+            done
+          done
