@@ -116,7 +116,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BATCH_LINGER` | `0` | Optional duration to wait before forming the first batch, allowing more ready PRs to accumulate (0 = disabled) |
 | `SHUNT_BATCH_TARGET` | `0` | Start a lingering batch early once this many ready PRs are present (0 = wait the full linger window). |
 | `SHUNT_BISECT_FANOUT` | `1` | Maximum concurrent bisection staging runs per queue. `1` preserves serial bisection. |
-| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. |
+| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. Failed rejection writes are retried on the next poll in either rejection mode. Configure durable checkpoints to preserve pending writes across restarts. |
 | `SHUNT_EXTERNAL_MERGER` | `false` | Leave schedule creation and cancellation to the external merger. Shunt still sets queue statuses and ignores rejected heads until the commit changes. |
 | `SHUNT_REQUIRE_SCHEDULE_HEAD` | `false` | Require the last Forgejo pull_push event to precede scheduling and end at the current head. Missing or unreadable commit evidence blocks admission. Reschedule after a push. |
 | `SHUNT_CANCEL_STALE_WORKFLOWS` | — | Comma-separated IDs of dedicated staging workflows. On retirement of unfinished attempts, try to cancel original bot push runs matching the exact branch and SHA. Requires run/job read and cancellation permissions. Leave empty to disable. |

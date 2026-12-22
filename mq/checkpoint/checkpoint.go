@@ -41,6 +41,8 @@ type QueueSnapshot struct {
 	// certain a dropped reconcile response did not lose them. Redelivery is
 	// safe: the consumer de-dups by EventID.
 	TransitionOutbox []OutboxTransitionSnapshot `json:"TransitionOutbox,omitempty"`
+	// PendingRejections maps commit SHAs to failure states awaiting delivery.
+	PendingRejections map[string]string `json:"PendingRejections,omitempty"`
 	// PendingMergeLabels maps confirmed PRs to their tested heads until label delivery.
 	PendingMergeLabels map[int]string `json:"PendingMergeLabels,omitempty"`
 }
@@ -218,6 +220,11 @@ func (s QueueSnapshot) Validate() error {
 			}
 		}
 	}
+	for sha, state := range s.PendingRejections {
+		if sha == "" || (state != "failure" && state != "error") {
+			return fmt.Errorf("invalid pending rejection")
+		}
+	}
 	for n, sha := range s.PendingMergeLabels {
 		if n <= 0 || sha == "" {
 			return fmt.Errorf("invalid pending merge label target")
@@ -282,6 +289,7 @@ func (s QueueSnapshot) Clone() QueueSnapshot {
 			out.Trees[i].Held[j].Batch.PRs = append([]PullRequestSnapshot(nil), tree.Held[j].Batch.PRs...)
 		}
 	}
+	out.PendingRejections = maps.Clone(s.PendingRejections)
 	out.PendingMergeLabels = maps.Clone(s.PendingMergeLabels)
 	out.TransitionOutbox = make([]OutboxTransitionSnapshot, len(s.TransitionOutbox))
 	for i, ob := range s.TransitionOutbox {

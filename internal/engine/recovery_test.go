@@ -66,6 +66,17 @@ func TestRetryRejectedHead(t *testing.T) {
 	}
 }
 
+func TestRejectionAlreadyDelivered(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{RejectBouncedHeads: true}}, m, m)
+	e.pendingRejections = map[string]string{"head-1": "error"}
+	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "error", Description: rejectedHead}
+	drive(e, 1)
+	if len(m.staged)+len(m.statuses)+len(e.pendingRejections) != 0 {
+		t.Fatal("replayed a delivered rejection or staged its head")
+	}
+}
+
 func TestExternalMergerOwnsSchedules(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{ExternalMerger: true}}, m, m)
