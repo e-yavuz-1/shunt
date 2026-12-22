@@ -80,6 +80,10 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	cfg := forge.DefaultConfig()
 	var err error
 
+	cfg.RequireScheduleHead, err = envBool("SHUNT_REQUIRE_SCHEDULE_HEAD", false)
+	if err != nil {
+		return cfg, err
+	}
 	cfg.Required, err = forge.ParseRequiredChecks(os.Getenv("SHUNT_REQUIRED_WORKFLOWS"), os.Getenv("SHUNT_REQUIRED_JOBS"))
 	if err != nil {
 		return cfg, err

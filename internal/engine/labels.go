@@ -300,12 +300,12 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 				checks = 0
 			}
 			checks++
-			scheduled, err := c.AutomergeScheduled(q.ctx, cfg.Owner, cfg.Repo, n)
+			state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, n)
 			if err != nil {
 				scanErr = err
 				continue
 			}
-			if scheduled {
+			if state.ForHead(pr.Head.Sha) {
 				if gate == nil {
 					rule, err := c.ProtectedBranch(q.ctx, cfg.Owner, cfg.Repo, cfg.Base)
 					if err != nil {

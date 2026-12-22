@@ -461,7 +461,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		if err != nil {
 			return nil, err
 		}
-		if !state.Scheduled {
+		if !state.ForHead(p.Head.Sha) {
 			if e.labels != nil && e.labels.unscheduled != nil {
 				e.labels.unscheduled[p.Number] = p.Head.Sha
 			}
@@ -630,7 +630,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if !state.Scheduled {
+		if !state.ForHead(pr.Head.Sha) {
 			e.logger.Info("dropping PR in resolve: not scheduled", "event", "pr_skipped", "pr", n, "head_sha", pr.Head.Sha, "reason", "not scheduled", "phase", "requeue")
 			e.observeQueueExit(n, "dropped")
 			continue
@@ -1069,7 +1069,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 		if err != nil {
 			return false, err
 		}
-		if !state.Scheduled {
+		if !state.ForHead(current.Head.Sha) {
 			e.discardIneligibleActive(ctx, a, staged.Number, "auto-merge cancelled")
 			return true, nil
 		}
@@ -1201,7 +1201,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if err != nil {
 			return false, merged, err
 		}
-		if !schedule.Scheduled {
+		if !schedule.ForHead(staged.Head.Sha) {
 			e.handleMergeCancellation(ctx, a, current, "auto-merge was cancelled before landing")
 			return true, merged, nil
 		}
@@ -1243,7 +1243,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if err != nil {
 			return false, merged, err
 		}
-		if !state.Scheduled {
+		if !state.ForHead(staged.Head.Sha) {
 			reason := "auto-merge was cancelled before release"
 			if released {
 				reason = "auto-merge was cancelled during recovery"
@@ -1275,7 +1275,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 				failed("check_schedule", err)
 				return false, merged, err
 			}
-			if !state.Scheduled {
+			if !state.ForHead(staged.Head.Sha) {
 				if e.strikeMergeFailure(staged) {
 					e.batchLogger(a).Warn("auto-merge repeatedly cancelled during recovery", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 					e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))

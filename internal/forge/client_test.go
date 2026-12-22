@@ -416,6 +416,38 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 // Forgejo filters a timeline page after paging, so page 1 of a long timeline can hold
 // fewer than limit entries while the schedule sits on page 2 (zeta-reticuli/platform#1195:
 // 49 entries on page 1, its pull_scheduled_merge on page 2).
+func TestScheduleHead(t *testing.T) {
+	const push = `{"id":1,"type":"pull_push","body":"{\"commit_ids\":[\"first\",\"head\"]}"}`
+	const schedule = `{"id":2,"type":"pull_scheduled_merge"}`
+	for _, tc := range []struct {
+		name, events, head string
+		want               bool
+	}{
+		{"latest", schedule + "," + push, "head", true},
+		{"wrong head", push + "," + schedule, "first", false},
+		{"no evidence", schedule, "head", false},
+		{"later push", schedule + "," + strings.Replace(push, "1", "3", 1), "head", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page") == "1" {
+					fmt.Fprint(w, "["+tc.events+"]")
+					return
+				}
+				fmt.Fprint(w, "[]")
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "")
+			c.limiter = newTokenBucket(100, 100)
+			c.cfg.RequireScheduleHead = true
+			s, err := c.AutomergeState(t.Context(), "o", "r", 1)
+			if err != nil || s.ForHead(tc.head) != tc.want {
+				t.Fatalf("schedule %+v, error %v, want eligible=%v", s, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestAutomergeStateReadsPastShortTimelinePage(t *testing.T) {
 	scheduledAt := time.Date(2026, 12, 20, 19, 25, 0, 0, time.UTC)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
