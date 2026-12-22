@@ -1307,3 +1307,41 @@ func TestRequiredJobCannotReuseOldAttempt(t *testing.T) {
 		t.Fatalf("stale job: %q %v", status, err)
 	}
 }
+
+func TestGateAlternatives(t *testing.T) {
+	for _, tc := range []struct {
+		full, fast, other, job string
+		pass                   bool
+	}{
+		{"success", "failure", "success", "skipped", true},
+		{"skipped", "success", "success", "success", true},
+		{"skipped", "success", "success", "skipped", false},
+		{"running", "success", "failure", "success", false},
+		{"success", "success", "skipped", "success", false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/jobs") {
+				fmt.Fprintf(w, `[{"run_id":2,"attempt":1,"name":"a","status":"success"},{"run_id":2,"attempt":1,"name":"b","status":%q}]`, tc.job)
+				return
+			}
+			var runs []workflowRun
+			for i, id := range []string{"full", "fast", "other"} {
+				runs = append(runs, workflowRun{ID: int64(i + 1), IndexInRepo: i + 1, WorkflowID: id, Event: "push",
+					CommitSHA: "tip", PrettyRef: "stage", Status: []string{tc.full, tc.fast, tc.other}[i]})
+			}
+			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: len(runs), WorkflowRuns: runs})
+		}))
+		cfg := DefaultConfig()
+		required, _ := ParseRequiredChecks("other", "")
+		cfg.Required, _ = required.WithAlternatives("full|fast:a,fast:b")
+		c, err := NewWithConfig(srv.URL, "test", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, err := c.RunStatus(t.Context(), "org", "repo", "tip", "stage")
+		srv.Close()
+		if err != nil || (status == "success") != tc.pass {
+			t.Errorf("%+v: %q %v", tc, status, err)
+		}
+	}
+}

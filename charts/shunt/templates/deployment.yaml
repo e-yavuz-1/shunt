@@ -145,6 +145,8 @@ spec:
             - name: SHUNT_INFRA_COOLDOWN
               value: {{ .Values.config.infraCooldown | quote }}
             {{- end }}
+            - name: SHUNT_GATE_ALTERNATIVES
+              value: {{ .Values.config.gateAlternatives | quote }}
             - name: SHUNT_REQUIRED_WORKFLOWS
               value: {{ .Values.config.requiredWorkflows | quote }}
             - name: SHUNT_REQUIRED_JOBS

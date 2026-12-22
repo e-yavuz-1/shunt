@@ -14,6 +14,8 @@ import (
 // RequiredChecks binds job names to workflow IDs, never to unrelated runs.
 type RequiredChecks struct {
 	jobs      map[string][]string
+	groups    []map[string][]string
+	optional  map[string]bool
 	policy    string
 	signal    string
 	Threshold int
@@ -77,6 +79,39 @@ func (r *RequiredChecks) WithInfrastructure(signal string, threshold int, cooldo
 	return r, nil
 }
 
+// WithAlternatives accepts OR-separated groups of comma-separated checks.
+func (r *RequiredChecks) WithAlternatives(raw string) (*RequiredChecks, error) {
+	if strings.TrimSpace(raw) == "" {
+		return r, nil
+	}
+	if r == nil {
+		r = &RequiredChecks{jobs: make(map[string][]string)}
+	}
+	r.optional = make(map[string]bool)
+	for group := range strings.SplitSeq(raw, "|") {
+		checks := make(map[string][]string)
+		for item := range strings.SplitSeq(group, ",") {
+			id, job, named := strings.Cut(item, ":")
+			id, job = strings.TrimSpace(id), strings.TrimSpace(job)
+			if id == "" || named && job == "" {
+				return nil, errors.New("empty workflow or job in SHUNT_GATE_ALTERNATIVES")
+			}
+			if _, mandatory := r.jobs[id]; !mandatory {
+				r.optional[id] = true
+			}
+			if _, ok := checks[id]; !ok {
+				checks[id] = nil
+			}
+			if named && !slices.Contains(checks[id], job) {
+				checks[id] = append(checks[id], job)
+			}
+		}
+		r.groups = append(r.groups, checks)
+	}
+	r.policy += fmt.Sprintf("|alternatives=%q", raw)
+	return r, nil
+}
+
 func (c *Client) GatePolicy() string {
 	if c.cfg.Required == nil {
 		return ""
@@ -93,6 +128,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 	next := pages[runsResponse](ctx, c, path+"?head_sha="+url.QueryEscape(sha), runPageLimit)
 	var runs []workflowRun
 	seen := make(map[int64]bool)
+	indices := make(map[int]bool)
 	total := -1
 	for {
 		page, err := next()
@@ -111,6 +147,12 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 			}
 			seen[run.ID] = true
 			if run.Event == "push" {
+				if run.CommitSHA == sha && run.PrettyRef == branch {
+					if indices[run.IndexInRepo] {
+						return "", errors.New("ambiguous staging run index")
+					}
+					indices[run.IndexInRepo] = true
+				}
 				runs = append(runs, run)
 			}
 		}
@@ -122,44 +164,78 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		}
 	}
 	latest := latestRuns(runs, sha, branch)
-	if status := aggregateStatus(latest); status != "success" {
-		if status == "error" && latest[c.cfg.Required.signal].Status == "error" {
+	required := c.cfg.Required
+	independent := make(map[string]workflowRun)
+	for name, run := range latest {
+		if !required.optional[name] {
+			independent[name] = run
+		}
+	}
+	if status := aggregateStatus(independent); len(independent) != 0 && status != "success" {
+		if status == "error" && latest[required.signal].Status == "error" {
 			return "infrastructure_error", nil
 		}
 		return status, nil
 	}
-	for workflow, names := range c.cfg.Required.jobs {
-		run := latest[workflow]
-		if run.Status != "success" {
-			return "", nil
-		}
-		if len(names) == 0 {
-			continue
-		}
-		// Forgejo returns the complete job array for one run.
-		var jobs []struct {
-			RunID   int64  `json:"run_id"`
-			Name    string `json:"name"`
-			Status  string `json:"status"`
-			Attempt int    `json:"attempt"`
-		}
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
-			return "", err
-		}
-		for _, name := range names {
-			found := false
+	type jobResult struct {
+		RunID   int64  `json:"run_id"`
+		Name    string `json:"name"`
+		Status  string `json:"status"`
+		Attempt int    `json:"attempt"`
+	}
+	cache := make(map[int64][]jobResult)
+	passes := func(group map[string][]string) (bool, error) {
+		for workflow, names := range group {
+			run := latest[workflow]
+			if run.Status != "success" {
+				return false, nil
+			}
+			if len(names) == 0 {
+				continue
+			}
+			jobs, ok := cache[run.ID]
+			if !ok {
+				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
+					return false, err
+				}
+				cache[run.ID] = jobs
+			}
+			attempt := run.Attempt
 			for _, job := range jobs {
-				if job.Name == name {
-					if job.RunID != run.ID || job.Attempt < 1 || job.Status != "success" {
-						return "", nil
+				if job.RunID != run.ID || job.Attempt < 1 || run.Attempt > 0 && job.Attempt > run.Attempt {
+					return false, nil
+				}
+				attempt = max(attempt, job.Attempt)
+			}
+			for _, name := range names {
+				found := false
+				for _, job := range jobs {
+					if job.Name == name && job.Attempt == attempt {
+						if found || job.Status != "success" {
+							return false, nil
+						}
+						found = true
 					}
-					found = true
+				}
+				if !found {
+					return false, nil
 				}
 			}
-			if !found {
-				return "", nil
-			}
+		}
+		return true, nil
+	}
+	if ok, err := passes(required.jobs); err != nil || !ok {
+		return "", err
+	}
+	if len(required.groups) == 0 {
+		return "success", nil
+	}
+	for _, group := range required.groups {
+		if ok, err := passes(group); err != nil {
+			return "", err
+		} else if ok {
+			return "success", nil
 		}
 	}
-	return "success", nil
+	return "", nil
 }

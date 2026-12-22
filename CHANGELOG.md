@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Configure alternative staging checks alongside mandatory workflows and jobs.
+
 - Optionally pause staging on repeated errors from an infrastructure workflow.
 
 - Drain admitted batches and resume a queue independently of operator holds.
