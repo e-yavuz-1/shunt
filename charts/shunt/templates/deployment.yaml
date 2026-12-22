@@ -107,6 +107,8 @@ spec:
               value: {{ .Values.holds.retention | quote }}
             - name: SHUNT_QUARANTINE_FAILURES
               value: {{ .Values.holds.quarantineFailures | quote }}
+            - name: SHUNT_REQUIRE_IF_HOLD
+              value: {{ .Values.holds.requireIfHold | quote }}
             - name: SHUNT_QUARANTINE_RESET_ON_SUCCESS
               value: {{ .Values.holds.resetOnSuccess | quote }}
             {{- with .Values.holds.events }}

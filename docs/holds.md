@@ -75,9 +75,13 @@ confirmation or timeout recovery. Other changes take effect at polling boundarie
 A new hold or cancel-hold on an already held target returns HTTP 409.
 Release the existing hold before changing its terms. Replaying the original
 command with its original ID still returns the original result.
+To prevent delayed requests from releasing a replacement hold, enable
+`SHUNT_REQUIRE_IF_HOLD=true` (Helm `holds.requireIfHold`) on all replicas.
+REST, CLI and comment unholds then require `if_hold` or return HTTP 409
+(`hold_identity_required`). Automatic resumes already check the original hold.
 For a conditional unhold, set `if_hold` to the observed actor and ID joined
 by a slash (for example `operator/pause-7`). A missing or different hold
-returns HTTP 409. CLI and REST unholds without this field still target the
+returns HTTP 409. By default, CLI and REST unholds without this field still target the
 current decision. An unhold comment without it can only release a hold
 from an earlier comment.
 An unhold affects only that target. Other holds remain active. Omit

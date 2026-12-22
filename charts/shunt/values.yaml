@@ -53,6 +53,7 @@ holds:
   retention: "0"
   quarantineFailures: 0
   resetOnSuccess: false
+  requireIfHold: false
   events:
     url: ""
     existingSecret: ""
