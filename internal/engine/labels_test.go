@@ -73,7 +73,7 @@ func TestShortLivedLabelsGetTimeBeforeMergeBacklog(t *testing.T) {
 		e.active = append(e.active, &activeBatch{prs: []forge.PullRequest{pr}})
 	}
 	e.syncLabels()
-	q.run(e.cfg, e.logger, false, nil)
+	q.run(e.cfg, e.logger, false, labelScan{})
 	if len(m.updates) != 40 || len(q.landed) != 0 {
 		t.Fatal("worker did not finish both kinds of update")
 	}
@@ -103,7 +103,7 @@ func TestLandingKeepsTestingUpdatesForLaterPRs(t *testing.T) {
 	if _, ok := m.nativePending[1]; !ok {
 		t.Fatal("first PR was not released")
 	}
-	q.run(cfg, e.logger, false, nil)
+	q.run(cfg, e.logger, false, labelScan{})
 	if len(m.updates) != 1 {
 		t.Fatalf("got %d updates, want only the unreleased PR", len(m.updates))
 	}
@@ -111,10 +111,11 @@ func TestLandingKeepsTestingUpdatesForLaterPRs(t *testing.T) {
 }
 
 func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
-	var timelines atomic.Int32
+	var timelines, lists atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			lists.Add(1)
 			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
 		case "/api/v1/repos/o/r/branch_protections":
 			fmt.Fprint(w, "[]")
@@ -134,14 +135,17 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	}
 	q := e.labels
 	waitForScan(t, q)
+	if got := lists.Load(); got != 1 {
+		t.Errorf("listed open PRs %d times in one reconcile", got)
+	}
 	if got := timelines.Load(); got != 1 {
 		t.Errorf("read the same timeline %d times in one reconcile", got)
 	}
-	q.run(cfg, e.logger, true, nil)
+	q.run(cfg, e.logger, true, labelScan{})
 	if got := timelines.Load(); got != 2 {
 		t.Errorf("independent scan: got %d timeline reads in total, want 2", got)
 	}
-	q.run(cfg, e.logger, true, map[int]string{1: "old"})
+	q.run(cfg, e.logger, true, labelScan{unscheduled: map[int]string{1: "old"}})
 	if got := timelines.Load(); got != 3 {
 		t.Errorf("changed head reused an old decision: got %d timeline reads", got)
 	}
@@ -155,7 +159,7 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	delete(e.queueFirstSeen, 1)
 	e.syncLabels()
 	waitForScan(t, q)
-	q.run(cfg, e.logger, true, nil)
+	q.run(cfg, e.logger, true, labelScan{})
 	if got := timelines.Load(); got != 3 {
 		t.Errorf("discovery reconsidered a held head: %d reads", got)
 	}
@@ -471,7 +475,7 @@ func TestScanRepairsTrackedLabelsOnlyOnCurrentHead(t *testing.T) {
 	for i, sha := range []string{"a", "old", "b"} {
 		q.previous[i+1] = labelTarget{sha: sha, names: cfg.QueueLabels.Testing}
 	}
-	q.run(cfg, slog.Default(), true, nil)
+	q.run(cfg, slog.Default(), true, labelScan{})
 	if got := writes.Load(); got != 1 {
 		t.Fatalf("got %d repair writes, want 1", got)
 	}
@@ -594,7 +598,7 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	q := newLabelQueue(cfg.QueueLabels, c)
 	defer q.stop()
 	q.pending[1], q.pending[2] = labelTarget{}, labelTarget{}
-	q.run(cfg, slog.Default(), true, nil)
+	q.run(cfg, slog.Default(), true, labelScan{})
 	if reads.Load() != 2 {
 		t.Fatal("tracked updates not drained")
 	}

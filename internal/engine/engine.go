@@ -488,7 +488,30 @@ func isRejection(status forge.CommitStatus) bool {
 
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
 func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.PullRequest, error) {
-	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	admission := ctx
+	var prs []forge.PullRequest
+	var err error
+	var scan bool
+	if q := e.labels; q != nil {
+		q.mu.Lock()
+		scan = !q.running && !e.now().Before(q.nextScan) && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0
+		if len(q.landed) > 0 {
+			admission = forge.WithAdmission(ctx)
+		}
+		q.mu.Unlock()
+	}
+	if c, ok := e.fc.(*forge.Client); ok && scan {
+		var listed []forge.LabelPR
+		listed, err = c.OpenLabelPRs(ctx, e.cfg.Owner, e.cfg.Repo)
+		e.labels.scan.prs = listed
+		for _, p := range listed {
+			if p.Base.Ref == e.cfg.Base {
+				prs = append(prs, p.PullRequest)
+			}
+		}
+	} else {
+		prs, err = e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -504,7 +527,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	gate := e.admissionGate(protection, logger)
 	var ready []forge.PullRequest
 	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
-		e.labels.unscheduled = make(map[int]string)
+		e.labels.scan.unscheduled = make(map[int]string)
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for _, p := range prs {
@@ -513,13 +536,13 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
 		// or cancelled PR — skip without the admission gate.
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
+		state, err := e.fc.AutomergeState(admission, e.cfg.Owner, e.cfg.Repo, p.Number)
 		if err != nil {
 			return nil, err
 		}
 		if !state.ForHead(p.Head.Sha) {
-			if e.labels != nil && e.labels.unscheduled != nil {
-				e.labels.unscheduled[p.Number] = p.Head.Sha
+			if e.labels != nil && e.labels.scan.unscheduled != nil {
+				e.labels.scan.unscheduled[p.Number] = p.Head.Sha
 			}
 			logger.Debug("PR not eligible for merge queue", "event", "pr_skipped", "pr", p.Number, "head_sha", p.Head.Sha, "reason", "not scheduled")
 			e.observeQueueExit(p.Number, "ineligible")
@@ -1353,7 +1376,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		gate = e.admissionGate(protection, e.logger.With("phase", "release"))
 	}
 	if q := e.labels; q != nil {
-		q.landing.Store(true)
 		defer q.landing.Store(false)
 	}
 	for len(a.prs) > 0 {
@@ -1364,6 +1386,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// Later PRs can still receive their testing labels while this one lands.
 		if q := e.labels; q != nil {
 			q.mu.Lock()
+			q.landing.Store(merged > 0)
 			q.supersede(staged.Number)
 			if target, ok := q.previous[staged.Number]; ok {
 				target.landing = true

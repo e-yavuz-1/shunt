@@ -28,6 +28,13 @@ func sharedLimiter(cfg Config) *tokenBucket {
 	return processLimiter
 }
 
+type admissionKey struct{}
+
+// WithAdmission reserves a bounded turn for schedule checks before staging.
+func WithAdmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, admissionKey{}, true)
+}
+
 type tokenBucket struct {
 	mu     sync.Mutex
 	rate   float64
@@ -38,6 +45,7 @@ type tokenBucket struct {
 	labelWaiters int
 	queueWaiters int
 	untilLabel   int
+	admission    int
 }
 
 func newTokenBucket(rate float64, burst int) *tokenBucket {
@@ -77,14 +85,17 @@ func (b *tokenBucket) wait(ctx context.Context, background bool) error {
 			b.tokens--
 			if background {
 				b.untilLabel = 10
-				if landing, ok := ctx.Value(transientLabel{}).(*atomic.Bool); ok {
-					b.untilLabel = 8
-					if landing.Load() {
-						b.untilLabel = 2
-					}
+				b.admission = 0
+				if landing, ok := ctx.Value(transientLabel{}).(*atomic.Bool); ok && landing.Load() {
+					b.untilLabel = 2
 				}
 			} else if b.untilLabel > 0 {
-				b.untilLabel--
+				// Allow one page of schedules and their empty timeline pages.
+				if ctx.Value(admissionKey{}) != nil && b.admission < 2*issuePageLimit {
+					b.admission++
+				} else {
+					b.untilLabel--
+				}
 			}
 			return nil
 		}
