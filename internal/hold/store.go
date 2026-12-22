@@ -124,6 +124,8 @@ type Store struct {
 	batches   map[Queue]map[string]Batch
 	// Notify runs after commit. Configure it once before serving requests.
 	Notify func(Event)
+
+	ResetOnSuccess bool
 }
 
 func Open(path string, threshold int) (*Store, error) {
