@@ -56,7 +56,7 @@ type Config struct {
 	OutageMax     time.Duration
 	Required      *RequiredChecks
 
-	ScheduleActors      map[string]ScheduleRule
+	ScheduleActors      *ScheduleRules
 	RequireScheduleHead bool
 	StrictPagination    bool
 	HoldComments        bool
@@ -386,9 +386,13 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 }
 
 func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, index int) (AutomergeState, error) {
-	rule, strict := c.cfg.ScheduleActors[owner+"/"+repo+"@"+base]
-	if base == "" && len(c.cfg.ScheduleActors) > 0 {
-		return AutomergeState{}, errors.New("schedule policy requires a target branch")
+	var rule ScheduleRule
+	var strict bool
+	if rules := c.cfg.ScheduleActors; rules != nil {
+		if base == "" {
+			return AutomergeState{}, errors.New("schedule policy requires a target branch")
+		}
+		rule, strict = (*rules)[owner+"/"+repo+"@"+base]
 	}
 	var latest, push timelineComment
 	var lastID int64

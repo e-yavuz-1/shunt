@@ -16,13 +16,15 @@ type ScheduleRule struct {
 	Teams []int    `json:"teams"`
 }
 
-func ParseScheduleActors(raw string) (map[string]ScheduleRule, error) {
+type ScheduleRules map[string]ScheduleRule
+
+func ParseScheduleActors(raw string) (*ScheduleRules, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
 	d := json.NewDecoder(strings.NewReader(raw))
 	d.DisallowUnknownFields()
-	var rules map[string]ScheduleRule
+	var rules ScheduleRules
 	invalid := errors.New("invalid SHUNT_SCHEDULE_ACTORS")
 	if d.Decode(&rules) != nil || len(rules) == 0 || d.Decode(new(any)) != io.EOF {
 		return nil, invalid
@@ -40,7 +42,7 @@ func ParseScheduleActors(raw string) (map[string]ScheduleRule, error) {
 			}
 		}
 	}
-	return rules, nil
+	return &rules, nil
 }
 
 func validHead(sha string) bool {
