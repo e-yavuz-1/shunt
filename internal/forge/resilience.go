@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -76,7 +77,7 @@ func (b *tokenBucket) wait(ctx context.Context, background bool) error {
 			b.tokens--
 			if background {
 				b.untilLabel = 10
-				if ctx.Value(transientLabel{}) != nil {
+				if landing, ok := ctx.Value(transientLabel{}).(*atomic.Bool); ok && landing.Load() {
 					b.untilLabel = 2
 				}
 			} else if b.untilLabel > 0 {

@@ -1352,6 +1352,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		gate = e.admissionGate(protection, e.logger.With("phase", "release"))
 	}
+	if q := e.labels; q != nil {
+		q.landing.Store(true)
+		defer q.landing.Store(false)
+	}
 	for len(a.prs) > 0 {
 		if merged > 0 && e.holds.Match(0, "").Held {
 			return false, merged, nil

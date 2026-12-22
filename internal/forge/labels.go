@@ -7,14 +7,15 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 type transientLabel struct{}
 
 // WithTransientLabel marks work that expires as the active batch advances.
-func WithTransientLabel(ctx context.Context) context.Context {
-	return context.WithValue(ctx, transientLabel{}, true)
+func WithTransientLabel(ctx context.Context, landing *atomic.Bool) context.Context {
+	return context.WithValue(ctx, transientLabel{}, landing)
 }
 
 type label struct {
