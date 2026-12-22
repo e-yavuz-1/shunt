@@ -126,6 +126,7 @@ type Store struct {
 	Notify func(Event)
 
 	ResetOnSuccess bool
+	Retention      time.Duration
 }
 
 func Open(path string, threshold int) (*Store, error) {
