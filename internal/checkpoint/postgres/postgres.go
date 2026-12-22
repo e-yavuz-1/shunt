@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 // PostgresMigrationV1 creates the queue-state table used by Postgres.
@@ -128,6 +129,43 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 // lease, and a different holder can take over after expiry.
 func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error) {
 	return p.lease(ctx, key, holderID, ttl, false)
+}
+
+// CheckUnmanaged rejects a newly acquired queue if this worker cannot
+// enforce its holds. Only the default namespace supports shared controls.
+func (p *Store) CheckUnmanaged(ctx context.Context, key checkpoint.QueueKey, holder string) error {
+	if p.leaseTbl != "shunt_queue_leases" {
+		return nil
+	}
+	var installed bool
+	if err := p.db.QueryRowContext(ctx, "SELECT to_regclass('shunt_holds') IS NOT NULL").Scan(&installed); err != nil || !installed {
+		return err
+	}
+	q, err := json.Marshal(hold.Queue{Owner: key.Owner, Repo: key.Repo, Base: key.Base})
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	err = p.db.QueryRowContext(ctx, "SELECT value FROM shunt_holds WHERE queue=$1 AND name=$2", q, []byte("state")).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var state hold.State
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return err
+	}
+	if len(state.Holds) == 0 {
+		return nil
+	}
+	_, err = p.db.ExecContext(ctx, `UPDATE shunt_queue_leases SET expires_at=clock_timestamp()
+		WHERE owner=$1 AND repo=$2 AND base=$3 AND holder_id=$4`, key.Owner, key.Repo, key.Base, holder)
+	if err != nil {
+		return err
+	}
+	return errors.New("active holds require shared hold storage")
 }
 
 // RenewLease extends only a live lease belonging to this worker.
