@@ -1,3 +1,11 @@
+{{- with .Values.holds }}
+{{- if and (not .enabled) (or .comments .acl .requireIfHold .resetOnSuccess (ne (int .quarantineFailures) 0) (ne (toString .retention) "0") .events.url .events.existingSecret .events.durable) }}
+{{- fail "operator settings require holds.enabled=true" }}
+{{- end }}
+{{- if or (lt (int .quarantineFailures) 0) (and .resetOnSuccess (eq (int .quarantineFailures) 0)) }}
+{{- fail "holds.quarantineFailures must be nonnegative and positive with resetOnSuccess" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
