@@ -1,0 +1,38 @@
+name: Repeat takeover and restart checks
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exercise:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 8
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Repeat disconnected leader, hold and checkpoint takeovers
+        env:
+          SHUNT_TEST_POSTGRES: "1"
+          GORACE: atexit_sleep_ms=0
+        run: |
+          go test -race -c -o "$RUNNER_TEMP/engine.test" ./internal/engine
+          go test -race -c -o "$RUNNER_TEMP/hold.test" ./internal/hold
+          go test -race -c -o "$RUNNER_TEMP/lease.test" ./internal/checkpoint/postgres
+          for round in {1..10}; do
+            echo "Fresh clusters, round $round"
+            pg_virtualenv "$RUNNER_TEMP/engine.test" -test.run '^TestHeldBatchTakeoverPostgres$' -test.v
+            pg_virtualenv "$RUNNER_TEMP/hold.test" -test.run '^TestHoldTakeoverPostgres$' -test.v
+            pg_virtualenv "$RUNNER_TEMP/lease.test" -test.run '^TestLeaseTakeoverPostgres$' -test.v
+          done
+      - name: Repeat checkpoint and cancellation scenarios
+        run: |
+          go test -race -shuffle=on -count=25 -run '^Test(InterruptedCancellation|UnavailableHoldStorageStopsAdmissionAndRelease|HoldDuringFinalBaseRead|RestartRetriesUnacknowledgedMergedLabels|MergeRetryBudgetRestart|RestoreRetriesTransientRead|EmptyCheckpointAfterLeaseTakeover|QueueHoldTracksReleasedMerge|CancellationBeforeReleaseWins)$' ./internal/engine
