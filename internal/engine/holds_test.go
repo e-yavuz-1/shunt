@@ -580,3 +580,20 @@ func TestDeclaredDependency(t *testing.T) {
 		t.Fatal("lost the dependency declaration")
 	}
 }
+
+func TestDependencyOrderAndCycle(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.Policy.Dependencies = true
+	m.prs[1].Body, m.prs[2].Body = "Depends-On: #2", "Depends-On: #1"
+	drive(e, 1)
+	why, err := dependencyBlocker(t.Context(), m, "o", "r", *m.prs[1])
+	if err != nil || !strings.Contains(why, "cycle") || len(m.staged) != 0 {
+		t.Fatalf("cycle: %q %v staged=%v", why, err, m.staged)
+	}
+	m.prs[2].Body = ""
+	drive(e, 8)
+	if fmt.Sprint(m.merged) != "[2 1]" || fmt.Sprint(m.staged) != "[[2] [1]]" {
+		t.Fatalf("dependency order: %v %v", m.merged, m.staged)
+	}
+}

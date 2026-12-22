@@ -81,7 +81,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Next = "unscheduled", "Schedule the current head with an authorized account"
 				break
 			}
-			blocked, reason, err := gate.blocks(ctx, e.fc, q.Owner, q.Repo, n, sha)
+			blocked, reason, err := gate.blocks(ctx, e.fc, q.Owner, q.Repo, p)
 			if err != nil {
 				break
 			}

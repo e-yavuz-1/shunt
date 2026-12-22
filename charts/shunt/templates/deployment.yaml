@@ -145,6 +145,8 @@ spec:
             - name: SHUNT_INFRA_COOLDOWN
               value: {{ .Values.config.infraCooldown | quote }}
             {{- end }}
+            - name: SHUNT_PR_DEPENDENCIES
+              value: {{ .Values.config.prDependencies | quote }}
             - name: SHUNT_SCHEDULE_ACTORS
               value: {{ .Values.config.scheduleActors | quote }}
             - name: SHUNT_GATE_ALTERNATIVES

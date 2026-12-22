@@ -483,6 +483,17 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Pull request dependencies
+
+Enable `SHUNT_PR_DEPENDENCIES=true` (Helm `config.prDependencies`) to
+recognize a standalone line such as `Depends-On: #12, #15` in a PR body.
+Each prerequisite must merge into the same target branch in this repository
+before its dependent can stage. Splits and release recheck dependencies.
+Use `explain` to diagnose cycles, missing or closed PRs and malformed
+declarations. A traversal stops at 32 levels or 128 distinct prerequisites.
+An editable PR description expresses ordering only. It grants no permissions.
+Disabled by default. Finish dependent work before rollback. No migration.
+
 ## Cancellation tracking
 
 With operator storage enabled, [cancellation receipts](docs/holds.md#confirmation)

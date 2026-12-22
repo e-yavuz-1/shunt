@@ -273,6 +273,10 @@ func main() {
 	if err != nil {
 		fatal(logger, "config error", "error", err)
 	}
+	policy.Dependencies, err = envBool("SHUNT_PR_DEPENDENCIES", false)
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	policy.ExternalMerger, err = envBool("SHUNT_EXTERNAL_MERGER", false)
 	if err != nil {
 		fatal(logger, "config error", "error", err)
