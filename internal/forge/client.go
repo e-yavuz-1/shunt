@@ -1054,3 +1054,24 @@ type API interface {
 	UpsertComment(ctx context.Context, owner, repo string, index int, marker, botUser, body string) error
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
 }
+
+// CancellationResult inspects the selected attempt without repeating a POST.
+func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
+	if err != nil {
+		return "", err
+	}
+	for _, run := range runs {
+		if run.ID == id && run.CommitSHA == sha && run.PrettyRef == branch {
+			switch run.Status {
+			case "cancelled":
+				return "cancelled", nil
+			case "success", "failure", "error", "skipped":
+				return "completed", nil
+			default:
+				return "active", nil
+			}
+		}
+	}
+	return "unknown", nil
+}

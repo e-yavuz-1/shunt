@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
@@ -39,6 +40,23 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 	state, err := s.ReadOwned(q)
 	if err != nil {
 		return err
+	}
+	if client, ok := e.fc.(interface {
+		CancellationResult(context.Context, string, string, string, string, int64) (string, error)
+	}); ok {
+		for _, pending := range state.Pending {
+			if e.now().Sub(pending.At) < 30*time.Second {
+				continue
+			}
+			result, err := client.CancellationResult(ctx, q.Owner, q.Repo, pending.Stage, pending.StagingSHA, pending.Run)
+			if err == nil {
+				pending.Result = result
+				err = s.Finish(pending)
+			}
+			if err != nil {
+				e.logger.Warn("cancellation reconciliation failed", "event", "cancel_check_failed", "error", logging.Error(err))
+			}
+		}
 	}
 	if r := state.Release; r != nil {
 		status, ok, err := e.fc.LatestCommitStatus(ctx, q.Owner, q.Repo, r.SHA, e.cfg.StatusCtx)

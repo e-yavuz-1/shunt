@@ -45,6 +45,8 @@ type Event struct {
 	Actor   string         `json:"actor"`
 	At      time.Time      `json:"at"`
 	Members map[int]string `json:"members,omitempty"`
+
+	StagingSHA string `json:"staging_sha,omitempty"`
 }
 
 type Decision struct{ Held, Cancel bool }
@@ -52,6 +54,7 @@ type Decision struct{ Held, Cancel bool }
 type State struct {
 	Holds   []Event  `json:"holds"`
 	Release *Release `json:"release,omitempty"`
+	Pending []Event  `json:"pending,omitempty"`
 }
 
 func (s State) Match(pr int, sha string) Decision {
@@ -262,6 +265,24 @@ func (s *Store) Finish(e Event) error {
 		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || saved.Run == 0 || saved.Command != e.Command || !saved.At.Equal(e.At) {
 			return ErrConflict
 		}
+		if saved.Result != "" && saved.Result != "unconfirmed" {
+			return ErrConflict
+		}
+		if e.Result != "unconfirmed" {
+			state, err := readState(b)
+			if err != nil {
+				return err
+			}
+			for i, pending := range state.Pending {
+				if pending.Actor == e.Actor && pending.ID == e.ID {
+					state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+					if err := put(b, "state", state); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
 		saved.Result = e.Result
 		return put(b, key, saved)
 	})
@@ -387,9 +408,14 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			if stagingSHA == "" || b.SHA != stagingSHA || b.Members[e.PR] != e.SHA {
 				return ErrBatch
 			}
+			e.StagingSHA = stagingSHA
+			state.Pending = append(state.Pending, e)
+			changed = true
 		}
 		if e.Action == "cancel" {
-			changed = true
+			if err := put(b, "state", state); err != nil {
+				return err
+			}
 			return put(b, key, e)
 		}
 		for i, h := range state.Holds {

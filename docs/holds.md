@@ -182,3 +182,11 @@ Enable comments with `holds.comments` and `webhookSecret.existingSecret`.
 For signed events set `holds.events.url`, `holds.events.existingSecret`
 and `holds.events.key`. Keep credential values out of chart values.
 Use `config.requeueCancelled` for standalone cancellation handling.
+
+### Interrupted cancellation delivery
+
+After 30 seconds without a confirmed response the queue checks the selected
+run by ID, staging branch and commit. The receipt reports `cancelled`,
+`completed`, `active` or `unknown` at that check. A read error leaves it
+pending for the next poll. Shunt never blindly repeats an uncertain POST.
+Inspect active or unknown runs before submitting a new command.
