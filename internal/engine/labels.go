@@ -46,9 +46,9 @@ type labelQueue struct {
 	waiting   map[int]bool
 	changed   map[int]bool // PRs superseded during the current discovery scan
 
-	// One worker serves this queue. Only transient updates can be superseded.
-	activePR  int
-	cancel    context.CancelFunc
+	// Serialize writes per PR. Only transient updates can be superseded.
+	active    map[int]context.CancelFunc
+	idle      *sync.Cond
 	transient int
 }
 
@@ -64,7 +64,8 @@ func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
 		client = c.BackgroundClient()
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	return &labelQueue{
+	q := &labelQueue{
+		active:    make(map[int]context.CancelFunc),
 		client:    client,
 		managed:   slices.Concat(labels.Queued, labels.Testing, labels.Merged),
 		ctx:       ctx,
@@ -75,6 +76,8 @@ func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
 		failed:    make(map[int]labelTarget),
 		waiting:   make(map[int]bool),
 	}
+	q.idle = sync.NewCond(&q.mu)
+	return q
 }
 
 // StopLabels stops background requests when a queue is removed or loses its lease.
@@ -99,8 +102,8 @@ func (q *labelQueue) supersede(n int) {
 	}
 	delete(q.pending, n)
 	delete(q.failed, n)
-	if q.activePR == n && q.cancel != nil {
-		q.cancel()
+	if cancel := q.active[n]; cancel != nil {
+		cancel()
 	}
 }
 
@@ -132,7 +135,9 @@ func (e *Engine) syncLabels() {
 		}
 		testing := func(a *activeBatch) {
 			for i, pr := range a.prs {
-				order = append(order, pr.Number)
+				if len(a.prs) > 1 {
+					order = append(order, pr.Number)
+				}
 				next[pr.Number] = labelTarget{sha: pr.Head.Sha, names: labels.Testing, landing: i == 0 && a.outcome == "success"}
 			}
 		}
@@ -205,9 +210,11 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, unscheduled
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer func() { q.running = false }()
+	if scan {
+		q.changed = make(map[int]bool)
+	}
 	q.step(cfg, logger)
 	if c, ok := q.client.(*forge.Client); scan && ok && q.ctx.Err() == nil {
-		q.changed = make(map[int]bool)
 		q.mu.Unlock()
 		err := q.discover(c, cfg, logger, unscheduled)
 		q.mu.Lock()
@@ -219,13 +226,23 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, unscheduled
 			}
 		}
 	}
-	for len(q.pending)+len(q.confirmed) > 0 && q.ctx.Err() == nil {
-		q.step(cfg, logger)
+	for {
+		if q.ctx.Err() == nil && len(q.pending)+len(q.confirmed) > 0 && q.step(cfg, logger) {
+			continue
+		}
+		if len(q.active) == 0 {
+			return
+		}
+		q.idle.Wait()
 	}
 }
 
-// The single worker holds q.mu except during forge requests.
-func (q *labelQueue) step(cfg Config, logger *slog.Logger) {
+// Overlap at most two testing writes with discovery. The shared forge
+// limiter still governs every request.
+func (q *labelQueue) step(cfg Config, logger *slog.Logger) bool {
+	if len(q.active) >= 2 {
+		return false
+	}
 	work := q.pending
 	if len(work) == 0 || len(q.confirmed) > 0 && q.transient >= 3 {
 		work = q.confirmed
@@ -235,21 +252,24 @@ func (q *labelQueue) step(cfg Config, logger *slog.Logger) {
 		for len(q.testing) > 0 {
 			n := q.testing[0]
 			q.testing = q.testing[1:]
-			if target, ok := work[n]; ok {
+			if target, ok := work[n]; ok && q.active[n] == nil {
 				delete(work, n)
-				q.apply(cfg, logger, n, target)
-				return
+				q.apply(cfg, logger, n, target, true)
+				return true
 			}
 		}
 	}
 	for n, target := range work {
-		delete(work, n)
-		q.apply(cfg, logger, n, target)
-		return
+		if q.active[n] == nil {
+			delete(work, n)
+			q.apply(cfg, logger, n, target, false)
+			return true
+		}
 	}
+	return false
 }
 
-func (q *labelQueue) apply(cfg Config, logger *slog.Logger, n int, target labelTarget) {
+func (q *labelQueue) apply(cfg Config, logger *slog.Logger, n int, target labelTarget, async bool) {
 	if q.changed != nil {
 		q.changed[n] = true
 	}
@@ -258,19 +278,31 @@ func (q *labelQueue) apply(cfg Config, logger *slog.Logger, n int, target labelT
 		return
 	}
 	if !target.merged {
-		q.activePR = n
-		ctx, q.cancel = context.WithCancel(ctx)
+		ctx, q.active[n] = context.WithCancel(ctx)
+	}
+	if async {
+		go func() {
+			q.send(ctx, cfg, logger, n, target)
+			q.idle.Signal()
+			q.mu.Unlock()
+		}()
+		return
 	}
 	q.mu.Unlock()
+	q.send(ctx, cfg, logger, n, target)
+}
+
+// send returns with q.mu held so the dispatcher can select the next PR.
+func (q *labelQueue) send(ctx context.Context, cfg Config, logger *slog.Logger, n int, target labelTarget) {
 	err := q.client.SyncPRLabels(ctx, cfg.Owner, cfg.Repo, cfg.Base, n, target.sha, target.merged, q.managed, target.names)
 	if err != nil && ctx.Err() == nil {
 		logger.Warn("PR label update failed", "event", "label_update_failed", "pr", n, "error", logging.Error(err))
 	}
 	q.mu.Lock()
-	if q.cancel != nil {
+	if cancel := q.active[n]; cancel != nil {
 		superseded := ctx.Err() != nil
-		q.cancel()
-		q.activePR, q.cancel = 0, nil
+		cancel()
+		delete(q.active, n)
 		if superseded {
 			return
 		}
@@ -292,7 +324,7 @@ func (q *labelQueue) hasUpdate(n int) bool {
 	_, pending := q.pending[n]
 	_, landed := q.landed[n]
 	_, failed := q.failed[n]
-	return pending || landed || failed || q.changed[n]
+	return pending || landed || failed || q.changed[n] || q.active[n] != nil
 }
 
 // A busy queue may not run admission again until the active batch finishes.
@@ -324,7 +356,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		if tracked && !pending && !target.landing && (target.sha == "" || target.sha == pr.Head.Sha) &&
 			pr.NeedsLabels(q.managed, target.names) {
 			target.sha = pr.Head.Sha
-			q.apply(cfg, logger, n, target)
+			q.apply(cfg, logger, n, target, false)
 		}
 		q.mu.Unlock()
 		if tracked || pending {
@@ -373,7 +405,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 				delete(q.waiting, n)
 			}
 			if pr.NeedsLabels(q.managed, want) {
-				q.apply(cfg, logger, n, labelTarget{sha: pr.Head.Sha, names: want})
+				q.apply(cfg, logger, n, labelTarget{sha: pr.Head.Sha, names: want}, false)
 			}
 		}
 		q.mu.Unlock()
