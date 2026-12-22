@@ -25,6 +25,7 @@ config:
   bisectFanout: "1"
   queueComments: "false"
   rejectBouncedHeads: false
+  externalMerger: false
   requiredWorkflows: ""
   requiredJobs: ""
   queuedLabels: ""

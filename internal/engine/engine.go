@@ -25,6 +25,7 @@ import (
 // Policy holds optional queue safeguards.
 type Policy struct {
 	RejectBouncedHeads bool
+	ExternalMerger     bool
 }
 
 // QueueLabels lists the label names configured for each PR state.
@@ -524,7 +525,7 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		logger.Info("PR blocked by branch protection", "event", "pr_blocked", "pr", num, "head_sha", headSHA, "reason", reason)
 		return true, reason, nil
 	}
-	if g.policy.RejectBouncedHeads {
+	if g.policy.RejectBouncedHeads || g.policy.ExternalMerger {
 		status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, headSHA, g.statusCtx)
 		if err != nil {
 			return false, "", err
@@ -1315,6 +1316,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 			e.requeue(e.batchLogger(a), "retrying after forge merge recovery", numbersOf(a.prs))
 			e.markBatchSuperseded(a, "native auto-merge timed out")
 			e.cleanupBatch(ctx, a)
+			if e.cfg.Policy.ExternalMerger {
+				recovery.Info("leaving schedule with external merger", "event", "merge_recovery_external")
+				return true, merged, nil
+			}
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
 				failed("schedule", err)
 				return false, merged, fmt.Errorf("restore auto-merge for PR #%d: %w", staged.Number, err)
@@ -1451,7 +1456,7 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 }
 
 func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) error {
-	if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+	if e.cfg.Policy.ExternalMerger || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 		return nil
 	}
 	result, err := e.fc.ScheduleAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number, e.cfg.MergeStyle, pr.Head.Sha)
@@ -1791,6 +1796,8 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 			e.requeue(e.logger.With("run_id", runID, "staging_branch", stagingBranch), "requeued after PR head changed", []int{num})
 			return false
 		}
+	}
+	if err == nil && !e.cfg.Policy.ExternalMerger {
 		var removed bool
 		removed, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
 		if err == nil && !removed {
