@@ -106,8 +106,8 @@ func (e *Engine) syncLabels() {
 			}
 		}
 		testing := func(a *activeBatch) {
-			for _, pr := range a.prs {
-				next[pr.Number] = labelTarget{sha: pr.Head.Sha, names: labels.Testing, landing: a.outcome == "success"}
+			for i, pr := range a.prs {
+				next[pr.Number] = labelTarget{sha: pr.Head.Sha, names: labels.Testing, landing: i == 0 && a.outcome == "success"}
 			}
 		}
 		for _, a := range e.active {
