@@ -164,6 +164,7 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if (id == 3 || id == 4) && !p.Merged {
 					f.misses++
 				}
+				if id==2 && f.profile=="limited" {fmt.Println("TESTING",n)}
 				f.applied[id]++
 				if id < 3 && p.Merged {
 					f.late++
