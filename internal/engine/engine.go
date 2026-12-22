@@ -25,6 +25,7 @@ import (
 // Policy holds optional queue safeguards.
 type Policy struct {
 	RejectBouncedHeads bool
+	ExternalMerger     bool
 }
 
 // QueueLabels lists the label names configured for each PR state.

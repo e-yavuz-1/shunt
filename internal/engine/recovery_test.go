@@ -7,6 +7,24 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 )
 
+func TestExternalMergerOwnsSchedules(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{ExternalMerger: true}}, m, m)
+	e.bounceFrom(t.Context(), "", "", 1, "head-1", "failed gate", "failure", "")
+	if !m.scheduleLive[1] {
+		t.Error("cancelled an external schedule")
+	}
+	drive(e, 1)
+	if len(m.staged) != 0 {
+		t.Error("retried a rejected head under the same schedule")
+	}
+	m.scheduleLive[1] = false
+	_ = e.scheduleAutomerge(t.Context(), *m.prs[1])
+	if m.scheduleLive[1] {
+		t.Error("recreated an external schedule")
+	}
+}
+
 func TestRejectedHeadNeedsNewCommit(t *testing.T) {
 	m := newMock(-1, 1)
 	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{RejectBouncedHeads: true}}
