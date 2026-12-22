@@ -27,6 +27,8 @@ type loadPR struct {
 
 type loadForge struct {
 	sync.Mutex
+	failGate, throttleProbe bool
+	unavailable, throttled int
 	routes map[string]int
 	offset int
 	prs                        []loadPR
@@ -67,7 +69,20 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.Lock()
 	defer f.Unlock()
 	f.count++
+	if path == "actions/runs" && f.failGate {
+		f.failGate = false
+		f.unavailable++
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if r.URL.Path == "/api/healthz" {
+		if f.throttleProbe {
+			f.throttleProbe = false
+			f.throttled++
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 		w.WriteHeader(200)
 		return
 	}
@@ -230,6 +245,12 @@ func TestQueueLoad(t *testing.T) {
 	if profile == "limited" || profile == "paced" || profile == "busy" {
 		settings.RatePerSecond, settings.RateBurst = 200, 4
 	}
+	recovery := os.Getenv("LOAD_RECOVERY") == "1" && profile == "soak"
+	if recovery {
+		settings.RetryAttempts = 0
+		settings.OutageInitial = 20*time.Millisecond
+		settings.OutageMax = 80*time.Millisecond
+	}
 	c, err := forge.NewWithConfig(server.URL, "", settings)
 	if err != nil {
 		t.Fatal(err)
@@ -282,7 +303,26 @@ func TestQueueLoad(t *testing.T) {
 			}
 			f.Lock()
 			f.gate = "success"
+			interrupt := recovery && f.merged == 0
+			throttle := interrupt && (f.offset/len(f.prs))%10 == 0
+			f.failGate, f.throttleProbe = interrupt, throttle
 			f.Unlock()
+			if interrupt {
+				tick()
+				f.Lock()
+				if f.failGate || f.merged != 0 { t.Errorf("gate outage missed or released a PR") }
+				f.Unlock()
+				time.Sleep(40*time.Millisecond)
+				if throttle {
+					tick()
+					time.Sleep(120*time.Millisecond)
+					tick()
+					f.Lock()
+					if f.throttleProbe || f.merged != 0 { t.Errorf("probe throttle missed or released a PR") }
+					f.Unlock()
+					time.Sleep(time.Second)
+				}
+			}
 			tick()
 		}
 		core := time.Since(f.start)
@@ -407,6 +447,7 @@ func TestQueueLoad(t *testing.T) {
 			runtime.GC()
 			runtime.ReadMemStats(&mem)
 			_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+			fmt.Println("INTERRUPTIONS", f.unavailable, f.throttled)
 			fmt.Printf("COUNTS %v failures=%d writes=%d late=%d\n", f.applied, f.failures, f.writes, f.late)
 			fmt.Printf("SOAK %t %d %d %d %d %d %d %d %d\n", on, totalCore.Milliseconds(), time.Since(start).Milliseconds(), cycles, calls, runtime.NumGoroutine(), mem.HeapAlloc, u.Maxrss, (u.Utime.Nano()+u.Stime.Nano())/1000000)
 		}

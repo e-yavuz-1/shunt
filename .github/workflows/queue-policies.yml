@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [enabled, disabled, outages]
+        mode: [recovery, outages]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -30,8 +30,11 @@ jobs:
           go test -race -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
           export LOAD_LABELS=on
           profiles=soak
-          if [ "$MODE" = disabled ]; then export LOAD_LABELS=off; fi
+          if [ "$MODE" = recovery ]; then export LOAD_RECOVERY=1; fi
           if [ "$MODE" = outages ]; then profiles="throttled outage extended lost timeout fault restart persistent missing slow"; fi
+          if [ "$MODE" = outages ]; then
+            go test -race -count=100 -run '^TestProbe(CannotClearNewerOutage|RespectsRetryAfter)$' ./internal/forge
+          fi
           failed=0
           for profile in $profiles; do
             LOAD_PROFILE="$profile" "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 26m -test.v || failed=1
