@@ -54,6 +54,8 @@ type Config struct {
 	OutageInitial time.Duration
 	OutageMax     time.Duration
 	Required      *RequiredChecks
+
+	RequireScheduleHead bool
 }
 
 // DefaultConfig returns the forge client runtime defaults.
@@ -158,8 +160,13 @@ type IssueComment struct {
 }
 
 type AutomergeState struct {
+	HeadSHA   string
 	Scheduled bool
 	UpdatedAt time.Time
+}
+
+func (s AutomergeState) ForHead(sha string) bool {
+	return s.Scheduled && (s.HeadSHA == "" || s.HeadSHA == sha)
 }
 
 // Review is the subset of a pull-request review that shunt's admission gate
