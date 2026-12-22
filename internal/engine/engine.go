@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1353,6 +1352,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		gate = e.admissionGate(protection, e.logger.With("phase", "release"))
 	}
+	if q := e.labels; q != nil {
+		q.landing.Store(true)
+		defer q.landing.Store(false)
+	}
 	for len(a.prs) > 0 {
 		if merged > 0 && e.holds.Match(0, "").Held {
 			return false, merged, nil
@@ -1361,16 +1364,24 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// Later PRs can still receive their testing labels while this one lands.
 		if q := e.labels; q != nil {
 			q.mu.Lock()
-			if merged == 0 {
-				// Once landing starts, later PRs have more time left for a write.
-				slices.Reverse(q.testing)
-			}
 			q.supersede(staged.Number)
 			if target, ok := q.previous[staged.Number]; ok {
 				target.landing = true
 				q.previous[staged.Number] = target
 			}
 			q.mu.Unlock()
+		}
+		// A fresh pass already checked the staged heads. Check protection
+		// and any rerun before the final live read, not on both sides of it.
+		var status forge.CommitStatus
+		gate.release = &status
+		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, staged.Head.Sha)
+		released := status.Status == "success" && status.Description == landingSuccessDescription
+		rerun := !blocked && gateErr == nil && !released && (!freshGate || merged > 0)
+		var result string
+		var runErr error
+		if rerun {
+			result, runErr = e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1419,15 +1430,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 
-		var status forge.CommitStatus
-		gate.release = &status
-		// A PR can lose approval or turn a required check red while its batch is
-		// in staging. Do not release it into a doomed native merge, and do not
-		// land PRs behind it from a staging tree that contained it: requeue the
-		// remainder so it is tested again without the blocked PR.
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, current.Head.Sha); err != nil {
-			return false, merged, err
-		} else if blocked {
+		if gateErr != nil {
+			return false, merged, gateErr
+		}
+		if blocked {
 			if reason != rejectedHead {
 				e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
 			}
@@ -1437,44 +1443,40 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 
-		released := status.Status == "success" && status.Description == landingSuccessDescription
 		if released && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
 			return false, merged, nil
 		}
 
-		// A rerun can invalidate a cached pass while a previous PR lands.
-		if !released && (!freshGate || merged > 0) {
-			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+		if runErr != nil {
+			return false, merged, runErr
+		}
+		if rerun && result != "success" {
+			e.requeue(e.batchLogger(a), "staging checks changed before release", numbersOf(a.prs))
+			e.markBatchSuperseded(a, "staging checks changed before release")
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
+		if !freshGate || released {
+			// Recheck the head and schedule before either release or recovery.
+			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
 				return false, merged, err
 			}
-			if status != "success" {
-				e.requeue(e.batchLogger(a), "staging checks changed before release", numbersOf(a.prs))
-				e.markBatchSuperseded(a, "staging checks changed before release")
-				e.cleanupBatch(ctx, a)
+			if current.Merged || current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
+				continue
+			}
+			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			if err != nil {
+				return false, merged, err
+			}
+			if !state.ForHead(staged.Head.Sha) {
+				reason := "auto-merge was cancelled before release"
+				if released {
+					reason = "auto-merge was cancelled during recovery"
+				}
+				e.handleMergeCancellation(ctx, a, current, reason)
 				return true, merged, nil
 			}
-		}
-
-		// Recheck the head and schedule before either release or recovery.
-		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if current.Merged || current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
-			continue
-		}
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if !state.ForHead(staged.Head.Sha) {
-			reason := "auto-merge was cancelled before release"
-			if released {
-				reason = "auto-merge was cancelled during recovery"
-			}
-			e.handleMergeCancellation(ctx, a, current, reason)
-			return true, merged, nil
 		}
 		if released {
 			recovery := e.batchLogger(a).With("pr", staged.Number, "head_sha", staged.Head.Sha)
@@ -1495,7 +1497,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				failed("block", err)
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
 			}
-			state, err = e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
 				failed("check_schedule", err)
 				return false, merged, err

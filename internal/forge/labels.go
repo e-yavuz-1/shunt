@@ -7,8 +7,16 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+type transientLabel struct{}
+
+// WithTransientLabel marks work that expires as the active batch advances.
+func WithTransientLabel(ctx context.Context, landing *atomic.Bool) context.Context {
+	return context.WithValue(ctx, transientLabel{}, landing)
+}
 
 type label struct {
 	ID        int64  `json:"id"`
@@ -21,6 +29,14 @@ func (c *Client) BackgroundClient() *Client {
 	client := newClient(c.instanceBase, c.token, c.cfg)
 	client.background = true
 	return client
+}
+
+// LabelCapacity reports whether concurrent reads have room alongside the queue.
+func (c *Client) LabelCapacity() bool {
+	b := c.limiter
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tokens+time.Since(b.last).Seconds()*b.rate >= 2
 }
 
 type labelCatalog struct {
