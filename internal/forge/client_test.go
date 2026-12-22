@@ -1200,3 +1200,14 @@ func TestGateNeedsAnActualSuccess(t *testing.T) {
 		t.Errorf("failed sibling workflow: %q, %v", got, err)
 	}
 }
+
+func TestGateFailurePrecedence(t *testing.T) {
+	for _, statuses := range [][]string{{"error", "failure"}, {"failure", "error"}, {"cancelled", "error", "failure"}} {
+		if got := gateStatus(statuses); got != "failure" {
+			t.Fatalf("gateStatus(%v) = %q", statuses, got)
+		}
+	}
+	if got := gateStatus([]string{"cancelled", "error"}); got != "error" {
+		t.Fatalf("error masked by cancellation: %q", got)
+	}
+}
