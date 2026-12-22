@@ -70,6 +70,17 @@ jobs:
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
       - name: helm lint
         run: helm lint charts/shunt
+      - name: Check optional operator controls
+        run: |
+          set -euo pipefail
+          chart=charts/shunt
+          local_db=$(helm template test "$chart" --set holds.enabled=true,persistence.enabled=true)
+          [[ "$local_db" == *"SHUNT_HOLD_DB"* && "$local_db" == *"/var/lib/shunt/holds.db"* ]]
+          shared=$(helm template test "$chart" --set holds.enabled=true,postgres.existingSecret=postgres,replicaCount=2,holds.comments=true,webhookSecret.existingSecret=hook,holds.events.url=https://example.org/events,holds.events.existingSecret=events)
+          [[ "$shared" == *"SHUNT_HOLD_POSTGRES"* && "$shared" == *"SHUNT_POSTGRES_DSN"* && "$shared" == *"SHUNT_HOLD_EVENTS_SECRET"* ]]
+          [[ "$shared" != *"SHUNT_HOLD_DB"* ]]
+          if helm template test "$chart" --set holds.enabled=true,persistence.enabled=true,replicaCount=2; then exit 1; fi
+          if helm template test "$chart" --set holds.enabled=true; then exit 1; fi
       - name: Check the packaged chart image
         run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION="$(<REVISION)"
 
