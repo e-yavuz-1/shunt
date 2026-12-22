@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -88,5 +89,57 @@ func TestSignedHoldEvents(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("event not received")
+	}
+}
+
+func TestRecoverUndeliveredHoldEvent(t *testing.T) {
+	received := make(chan string, 2)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event hold.Event
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+		}
+		received <- event.ID
+	}))
+	defer srv.Close()
+	old := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = old }()
+	t.Setenv("SHUNT_HOLD_EVENTS_URL", srv.URL)
+	t.Setenv("SHUNT_HOLD_EVENTS_SECRET", "test")
+	t.Setenv("SHUNT_HOLD_EVENTS_DURABLE", "true")
+	path := filepath.Join(t.TempDir(), "holds.db")
+	q := hold.Queue{Owner: "org", Repo: "repo", Base: "main"}
+	open := func(ctx context.Context) *hold.Store {
+		s, err := hold.Open(path, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := configureHoldEvents(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	s := open(stopped)
+	if _, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t.Context())
+	defer s.Close()
+	if err := s.Refresh(q, time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case id := <-received:
+		if id != "pause" {
+			t.Fatalf("unexpected event %s", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lost undelivered event on restart")
 	}
 }
