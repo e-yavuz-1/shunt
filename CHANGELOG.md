@@ -43,6 +43,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Stop paginated forge reads when a response body repeats, including
+  cycles across several pages. Report an error instead of using partial data.
 - Check PR heads once after both gate lookups. Defer failed label
   updates on tracked PRs to the next reconcile. Reuse the catalog for
   up to 30 seconds when a configured label is missing.

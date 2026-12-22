@@ -95,7 +95,8 @@ func (q *labelQueue) supersede(n int) {
 func (e *Engine) syncLabels() {
 	q, labels := e.labels, e.cfg.QueueLabels
 	next := make(map[int]labelTarget)
-	if len(labels.Queued)+len(labels.Testing) != 0 {
+	trackOpen := len(labels.Queued)+len(labels.Testing) > 0
+	if trackOpen {
 		for n := range e.queueFirstSeen {
 			next[n] = labelTarget{names: labels.Queued}
 		}
@@ -153,7 +154,7 @@ func (e *Engine) syncLabels() {
 	// Coalesce bursts of reconciles without delaying known PR transitions.
 	now := e.now()
 	busy := len(q.waiting) > 0 || len(next) > 0
-	scan := len(labels.Queued)+len(labels.Testing) > 0 && (q.nextScan.IsZero() || busy && !now.Before(q.nextScan))
+	scan := trackOpen && (q.nextScan.IsZero() || busy && !now.Before(q.nextScan))
 	if !q.running && (len(q.pending)+len(q.confirmed) > 0 || scan) {
 		if scan {
 			q.nextScan = now.Add(30 * time.Second)
@@ -235,6 +236,14 @@ func (q *labelQueue) drain(cfg Config, logger *slog.Logger) {
 	}
 }
 
+// The caller holds q.mu while checking for work that takes priority over discovery.
+func (q *labelQueue) hasUpdate(n int) bool {
+	_, pending := q.pending[n]
+	_, landed := q.landed[n]
+	_, failed := q.failed[n]
+	return pending || landed || failed || q.changed[n]
+}
+
 // A busy queue may not run admission again until the active batch finishes.
 // Check the other open PRs against the same policy without changing admission.
 func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, unscheduled map[int]string) error {
@@ -253,10 +262,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		open[n] = true
 		q.mu.Lock()
 		target, tracked := q.previous[n]
-		_, pending := q.pending[n]
-		_, landed := q.landed[n]
-		_, failed := q.failed[n]
-		pending = pending || landed || failed || q.changed[n]
+		pending := q.hasUpdate(n)
 		// Reuse the list response to detect drift. SyncPRLabels reads the
 		// current head and labels again before making any change.
 		if tracked && !pending && !target.landing && (target.sha == "" || target.sha == pr.Head.Sha) &&
@@ -274,12 +280,12 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		// head or an existing managed label needs fresh evidence.
 		skipped := pr.Head.Sha != "" && unscheduled[n] == pr.Head.Sha && !pr.NeedsLabels(q.managed, nil)
 		if len(cfg.QueueLabels.Queued) > 0 && !skipped {
-			state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, n)
+			scheduled, err := c.AutomergeScheduled(q.ctx, cfg.Owner, cfg.Repo, n)
 			if err != nil {
 				scanErr = err
 				continue
 			}
-			if state.Scheduled {
+			if scheduled {
 				if gate == nil {
 					rule, err := c.ProtectedBranch(q.ctx, cfg.Owner, cfg.Repo, cfg.Base)
 					if err != nil {
@@ -298,10 +304,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 			}
 		}
 		q.mu.Lock()
-		_, tracked = q.previous[n]
-		_, pending = q.pending[n]
-		_, landed = q.landed[n]
-		if !tracked && !pending && !landed && !q.changed[n] {
+		if _, tracked := q.previous[n]; !tracked && !q.hasUpdate(n) {
 			if len(want) > 0 {
 				q.waiting[n] = true
 			} else {

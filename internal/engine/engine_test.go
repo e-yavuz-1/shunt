@@ -2731,6 +2731,42 @@ func TestNativeMergeTimeoutRechecksCancellationBeforeRestore(t *testing.T) {
 	}
 }
 
+func TestCancellationRequeuesEntireBatch(t *testing.T) {
+	for _, phase := range []string{"landing", "recovery", "release"} {
+		t.Run(phase, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "recovery" {
+				m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+			}
+			checks := 0
+			m.beforeAutomergeState = func(n int) {
+				checks++
+				if phase == "landing" || checks == 2 {
+					m.automerge[n] = false
+				}
+			}
+			a := e.active[0]
+			done, merged, err := e.land(t.Context(), a.runID, a)
+			if err != nil || !done || merged != 0 || fmt.Sprint(e.pending) != "[[1 2]]" || fmt.Sprint(m.statuses) != "[head-1:error]" {
+				t.Fatalf("done=%t merged=%d pending=%v statuses=%v err=%v", done, merged, e.pending, m.statuses, err)
+			}
+			var reason string
+			for _, tr := range e.Transitions() {
+				if tr.Kind == "node_superseded" {
+					reason = tr.Reason
+				}
+			}
+			if !strings.HasSuffix(reason, " "+phase) {
+				t.Fatalf("wrong cancellation phase: %q", reason)
+			}
+		})
+	}
+}
+
 func TestCancellationBeforeReleaseWins(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
