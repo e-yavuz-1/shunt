@@ -908,16 +908,16 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
 		freshGate := a.outcome == ""
 		if freshGate {
-			// The root sweep above already checked every active tree node.
-			// Keep the fresh read after RunStatus, which can race a push.
-			if e.trees[a.runID] == nil {
-				if changed, err := e.requeueActiveIfHeadChanged(ctx, a); err != nil || changed {
-					return false, err
-				}
-			}
 			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 			timedOut := e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
 			if err != nil {
+				// Successful polls check heads below. On errors, still let a
+				// push supersede the attempt. Tree nodes had a root sweep.
+				if !timedOut && e.trees[a.runID] == nil {
+					if changed, headErr := e.requeueActiveIfHeadChanged(ctx, a); changed || headErr != nil {
+						return false, headErr
+					}
+				}
 				const reason = "gate unreadable at staging deadline"
 				if timedOut && ctx.Err() == nil && !e.requeuedTreeNode(ctx, a, reason, reason) {
 					e.markBatchSuperseded(a, reason)
