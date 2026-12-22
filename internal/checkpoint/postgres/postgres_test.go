@@ -31,6 +31,7 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 	}
 	key := checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"}
 	snap := checkpoint.QueueSnapshot{Key: key, Pending: [][]int{{1}}, FormatVersion: checkpoint.CurrentFormatVersion}
+	snap.LingerSince = time.Unix(1700000000, 123456789).UTC()
 	snap.PendingMergeLabels = map[int]string{5: "head-5"}
 	first := checkpoint.WithLeaseHolder(ctx, "first")
 	second := checkpoint.WithLeaseHolder(ctx, "second")
@@ -57,7 +58,7 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 		t.Fatal("stale owner removed the checkpoint")
 	}
 	if got, ok, err := store.LoadQueue(ctx, key); err != nil || !ok ||
-		!reflect.DeepEqual(got.Pending, [][]int{{1}}) || got.PendingMergeLabels[5] != "head-5" {
+		!got.LingerSince.Equal(snap.LingerSince) || !reflect.DeepEqual(got.Pending, [][]int{{1}}) || got.PendingMergeLabels[5] != "head-5" {
 		t.Fatalf("checkpoint after takeover: %v, %v", got, err)
 	}
 	if err := store.SaveQueue(second, snap); err != nil {
