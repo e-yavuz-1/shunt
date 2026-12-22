@@ -188,11 +188,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 		return e, hold.ErrBatch
 	}
 	err = h.client.CancelSelectedRun(ctx, q.Owner, q.Repo, c.Stage, b.SHA, h.bot, h.workflows, c.Run, func() error {
-		current, _ := h.store.Batches(q)
-		if current[c.Stage].SHA != b.SHA || current[c.Stage].Members[c.PR] != c.SHA {
-			return hold.ErrBatch
-		}
-		e, err = h.store.Apply(q, actor, c)
+		e, err = h.store.ApplySelected(q, actor, c, b.SHA)
 		return err
 	})
 	if e.ID != "" {

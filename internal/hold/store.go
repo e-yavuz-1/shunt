@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -142,6 +143,17 @@ func (s *Store) Publish(q Queue, batches map[string]Batch) {
 	s.batches[q] = batches
 }
 
+// Retire withdraws a branch before cleanup can block on the forge.
+func (s *Store) Retire(q Queue, branch string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if batches := s.batches[q]; batches[branch].Members != nil {
+		next := maps.Clone(batches)
+		delete(next, branch)
+		s.batches[q] = next
+	}
+}
+
 func (s *Store) Unpublish(q Queue) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,11 +192,15 @@ func put(b *bolt.Bucket, key string, v any) error {
 }
 
 func (s *Store) Apply(q Queue, actor string, c Command) (Event, error) {
+	return s.ApplySelected(q, actor, c, "")
+}
+
+func (s *Store) ApplySelected(q Queue, actor string, c Command, stagingSHA string) (Event, error) {
 	c.Until = c.Until.UTC()
 	if !c.Valid() || actor == "" || strings.HasPrefix(actor, "system:") {
 		return Event{}, ErrInvalid
 	}
-	return s.apply(Event{Queue: q, Command: c, Actor: actor, At: time.Now().UTC()}, nil)
+	return s.apply(Event{Queue: q, Command: c, Actor: actor, At: time.Now().UTC()}, nil, stagingSHA)
 }
 
 func receiptKey(actor, id string) string {
@@ -257,7 +273,7 @@ func (c Command) canRelease(h Event) bool {
 	return ok && err == nil && oldErr == nil && a > b
 }
 
-func (s *Store) apply(e Event, previous *Event) (Event, error) {
+func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
 	changed := false
 	s.releaseMu.Lock()
 	err := s.db.Update(func(tx *bolt.Tx) error {
@@ -318,6 +334,13 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 				return ErrConflict
 			}
 		}
+		if e.Run != 0 {
+			batches, _ := s.Batches(e.Queue)
+			b := batches[e.Stage]
+			if stagingSHA == "" || b.SHA != stagingSHA || b.Members[e.PR] != e.SHA {
+				return ErrBatch
+			}
+		}
 		if e.Action == "cancel" {
 			changed = true
 			return put(b, key, e)
@@ -372,7 +395,7 @@ func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
 		}
 		if reason != "" {
 			c := Command{ID: fmt.Sprintf("resume:%d:%s:%s", len(h.Actor), h.Actor, h.ID), Action: "unhold", Scope: h.Scope, PR: h.PR, SHA: h.SHA, Batch: h.Batch, Reason: reason}
-			if _, err := s.apply(Event{Queue: q, Command: c, Actor: "system:timer", At: now.UTC()}, &h); err != nil {
+			if _, err := s.apply(Event{Queue: q, Command: c, Actor: "system:timer", At: now.UTC()}, &h, ""); err != nil {
 				return err
 			}
 		}
@@ -386,6 +409,6 @@ func (s *Store) Failure(q Queue, pr int, sha, id string) (bool, error) {
 		return false, nil
 	}
 	c := Command{ID: fmt.Sprintf("fail:%d:%s:%s", pr, sha, id), Action: "hold", Scope: "sha", PR: pr, SHA: sha, Reason: "failure_threshold", OnPush: true}
-	e, err := s.apply(Event{Queue: q, Command: c, Actor: "system:quarantine", At: time.Now().UTC()}, nil)
+	e, err := s.apply(Event{Queue: q, Command: c, Actor: "system:quarantine", At: time.Now().UTC()}, nil, "")
 	return e.Action == "hold", err
 }
