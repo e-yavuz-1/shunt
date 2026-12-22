@@ -75,7 +75,7 @@ func (b *tokenBucket) wait(ctx context.Context, background bool) error {
 		if b.tokens >= threshold {
 			b.tokens--
 			if background {
-				b.untilLabel = 12
+				b.untilLabel = 10
 			} else if b.untilLabel > 0 {
 				b.untilLabel--
 			}

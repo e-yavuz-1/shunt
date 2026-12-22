@@ -66,8 +66,8 @@ func TestQueueBudgetUnderSustainedLabelTraffic(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				// Reserve twelve queue grants per label under contention.
-				if elapsed := time.Since(start); elapsed != 130*time.Second {
+				// Reserve ten queue grants per label under contention.
+				if elapsed := time.Since(start); elapsed != 132*time.Second {
 					t.Errorf("120 queue requests at 1/s took %s with labels pending", elapsed)
 				}
 				<-done
