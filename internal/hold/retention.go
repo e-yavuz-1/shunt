@@ -55,11 +55,9 @@ func receipts(b bucket, after string) ([]Event, error) {
 
 func (s *Store) prune(q Queue, cutoff time.Time) error {
 	return s.access(q, true, func(b bucket) error {
-		var state State
-		if data := b.Get([]byte("state")); data != nil {
-			if err := json.Unmarshal(data, &state); err != nil {
-				return err
-			}
+		state, err := readState(b)
+		if err != nil {
+			return err
 		}
 		active := make(map[string]bool)
 		for _, h := range state.Holds {
@@ -77,6 +75,18 @@ func (s *Store) prune(q Queue, cutoff time.Time) error {
 		for _, e := range page {
 			last = receiptKey(e.Actor, e.ID)
 			if !active[last] && e.At.Before(cutoff) {
+				if e.Action == "failure" {
+					key := []byte(failureKey(e.PR, e.SHA))
+					count, err := readCount(b.Get(key))
+					if err != nil {
+						return err
+					}
+					if !count.Last.IsZero() && count.Last.Before(cutoff) {
+						if err := b.Delete(key); err != nil {
+							return err
+						}
+					}
+				}
 				if err := b.Delete([]byte(last)); err != nil {
 					return err
 				}
