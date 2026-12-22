@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"strings"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	cp "github.com/rbtr/shunt/internal/checkpoint"
@@ -29,12 +30,13 @@ func TestRoundTrip(t *testing.T) {
 	defer local.Close()
 	for name, store := range map[string]cp.Store{"bolt":local,"postgres":pg} {
 		t.Run(name, func(t *testing.T) {
-			key := cp.QueueKey{Owner:"org",Repo:"project"+os.Getenv("COPY"),Base:"main"}
+			key := cp.QueueKey{Owner:"org",Repo:"project",Base:"main"}
 			s := cp.QueueSnapshot{Key:key, Pending:[][]int{{7,8}}, BaseGeneration:3, StagingSequence:9,
 				Active:[]cp.ActiveBatchSnapshot{{StagingBranch:"stage",StagingSHA:"commit",PRs:[]cp.PullRequestSnapshot{{Number:6, HeadSHA:"head"}}}}}
 			if phase != "seed" {
 				got, found, err := store.LoadQueue(ctx,key)
-				if phase=="reopen" && name=="postgres" && err!=nil && os.Getenv("EXPECT_CONFLICT")=="1" {
+				if phase=="reopen" && name=="postgres" {
+					if err==nil || found || !strings.Contains(err.Error(),"snapshot conflicts with queue columns") {t.Fatalf("expected conflict, got %v %v",found,err)}
 					t.Log("legacy conflict blocked",err)
 					return
 				}

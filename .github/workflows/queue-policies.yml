@@ -29,13 +29,15 @@ jobs:
             echo "$COPY $1 $2"
             PHASE="$2" "$RUNNER_TEMP/$1.test" -test.run '^TestRoundTrip$' -test.v
           }
-          export COPY=baseline
-          run old seed
           export COPY=working
           run old seed
+          pg_dump -Fc -f "$RUNNER_TEMP/state.dump" "${PGDATABASE:-postgres}"
+          cp "$RUNNER_TEMP/queue-working.db" "$RUNNER_TEMP/queue-backup.db"
           run new upgrade
           run new check
           run old rollback
-          COPY=baseline run old restore
+          createdb restored
+          pg_restore --exit-on-error --no-owner -d restored "$RUNNER_TEMP/state.dump"
+          PGDATABASE=restored COPY=backup run old restore
           run new reopen
           SH
