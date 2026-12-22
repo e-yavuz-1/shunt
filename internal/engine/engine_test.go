@@ -3078,6 +3078,29 @@ func TestActiveBatchDiscardsDismissedApproval(t *testing.T) {
 	}
 }
 
+func TestRunningGateReadsEachHeadOnce(t *testing.T) {
+	m := newMock(-1)
+	for n := 1; n <= 88; n++ {
+		m.addPR(n)
+	}
+	m.runStatus = "running"
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	drive(e, 1)
+	reads := 0
+	m.beforeGetPR = func(int) { reads++ }
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if reads != len(m.prs) {
+		t.Fatalf("read %d heads for %d staged PRs", reads, len(m.prs))
+	}
+	m.beforeRunStatus = func(string) { m.prs[88].Head.Sha = "new" }
+	drive(e, 1)
+	if len(m.staged) != 2 {
+		t.Fatal("missed a push during the gate read")
+	}
+}
+
 func TestTerminalGateReadsHeadsOnceAfterBothLookups(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	m.runStatus = "failure"
