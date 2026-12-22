@@ -488,9 +488,19 @@ func isRejection(status forge.CommitStatus) bool {
 
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
 func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.PullRequest, error) {
+	admission := ctx
 	var prs []forge.PullRequest
 	var err error
-	if c, ok := e.fc.(*forge.Client); ok && e.labels != nil && e.labels.scanDue(e.now()) {
+	var scan bool
+	if q := e.labels; q != nil {
+		q.mu.Lock()
+		scan = !q.running && !e.now().Before(q.nextScan) && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0
+		if len(q.landed) > 0 {
+			admission = forge.WithAdmission(ctx)
+		}
+		q.mu.Unlock()
+	}
+	if c, ok := e.fc.(*forge.Client); ok && scan {
 		var listed []forge.LabelPR
 		listed, err = c.OpenLabelPRs(ctx, e.cfg.Owner, e.cfg.Repo)
 		e.labels.scan.prs = listed
@@ -520,10 +530,6 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		e.labels.scan.unscheduled = make(map[int]string)
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
-	admission := ctx
-	if e.labels != nil {
-		admission = forge.WithAdmission(ctx)
-	}
 	for _, p := range prs {
 		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue

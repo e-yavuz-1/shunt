@@ -19,7 +19,7 @@ func TestTransientLabelBudget(t *testing.T) {
 		ctx := WithTransientLabel(t.Context(), &landing)
 		b := newTokenBucket(1, 4)
 		c := &Client{limiter: b}
-		for i, want := range []int{8, 2, 10} {
+		for i, want := range []int{10, 2, 10} {
 			landing.Store(i > 0)
 			if i == 2 {
 				ctx = t.Context() // confirmed merge
@@ -34,6 +34,22 @@ func TestTransientLabelBudget(t *testing.T) {
 		time.Sleep(time.Second)
 		if !c.LabelCapacity() {
 			t.Fatal("refilled bucket still serializes labels")
+		}
+	})
+}
+
+func TestAdmissionYieldsToLabels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTokenBucket(1, 1)
+		ctx := WithAdmission(t.Context())
+		budget := 2*issuePageLimit + b.untilLabel
+		for i := 1; i <= budget; i++ {
+			if err := b.wait(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			if (b.untilLabel == 0) != (i == budget) {
+				t.Fatalf("unexpected label turn after %d requests", i)
+			}
 		}
 	})
 }

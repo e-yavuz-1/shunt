@@ -29,12 +29,6 @@ type labelScan struct {
 	unscheduled map[int]string
 }
 
-func (q *labelQueue) scanDue(now time.Time) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return !q.running && !now.Before(q.nextScan)
-}
-
 type labelQueue struct {
 	client  labelAPI
 	managed []string
@@ -229,6 +223,7 @@ func (q *labelQueue) run(cfg Config, logger *slog.Logger, scan bool, snapshot la
 	if scan {
 		q.changed = make(map[int]bool)
 	}
+	// Give the next PR a turn before discovery if the first write ran inline.
 	if q.step(cfg, logger) && scan && len(q.testing) > 0 && len(q.active) == 0 {
 		q.step(cfg, logger)
 	}
