@@ -340,3 +340,30 @@ func TestUnavailableHoldStorageStopsAdmissionAndRelease(t *testing.T) {
 		}
 	}
 }
+
+func TestHoldReplacementDuringRefresh(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	m.prs[1].Head.Sha = strings.Repeat("a", 40)
+	c := hold.Command{ID: "first", Action: "hold", Scope: "pr", PR: 1, Reason: "review", OnPush: true, SHA: m.prs[1].Head.Sha}
+	apply := func() {
+		t.Helper()
+		if _, err := s.Apply(q, "operator", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply()
+	m.beforeGetPR = func(int) {
+		c.ID, c.Action, c.OnPush, c.SHA = "resume", "unhold", false, ""
+		apply()
+		c.ID, c.Action, c.OnPush, c.SHA = "second", "hold", true, strings.Repeat("b", 40)
+		apply()
+	}
+	if err := e.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Read(q)
+	if err != nil || len(state.Holds) != 1 || state.Holds[0].ID != "second" {
+		t.Fatalf("stale lookup released replacement: %v %v", state, err)
+	}
+}

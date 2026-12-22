@@ -413,15 +413,22 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 
 // Refresh expires holds only against a current forge head, never a staged copy.
 func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
-	if s.Retention > 0 {
-		if err := s.prune(q, now.Add(-s.Retention)); err != nil {
-			return err
-		}
-	}
-	state, err := s.Read(q)
+	state, err := s.ReadOwned(q)
 	if err != nil {
 		return err
 	}
+	_, err = s.RefreshState(q, state, now, heads)
+	return err
+}
+
+// RefreshState only evaluates decisions present before the forge lookup.
+func (s *Store) RefreshState(q Queue, state State, now time.Time, heads map[int]string) (State, error) {
+	if s.Retention > 0 {
+		if err := s.prune(q, now.Add(-s.Retention)); err != nil {
+			return State{}, err
+		}
+	}
+	changed := false
 	for _, h := range state.Holds {
 		reason := ""
 		if !h.Until.IsZero() && !now.Before(h.Until) {
@@ -432,11 +439,15 @@ func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
 		if reason != "" {
 			c := Command{ID: fmt.Sprintf("resume:%d:%s:%s", len(h.Actor), h.Actor, h.ID), Action: "unhold", Scope: h.Scope, PR: h.PR, SHA: h.SHA, Batch: h.Batch, Reason: reason}
 			if _, err := s.apply(Event{Queue: q, Command: c, Actor: "system:timer", At: now.UTC()}, &h, ""); err != nil {
-				return err
+				return State{}, err
 			}
+			changed = true
 		}
 	}
-	return nil
+	if changed {
+		return s.ReadOwned(q)
+	}
+	return state, nil
 }
 
 func failureKey(pr int, sha string) string {

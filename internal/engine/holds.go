@@ -41,11 +41,9 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		return err
 	}
 	if len(state.Holds) > 0 || s.Retention > 0 {
-		refresh := s.Retention > 0
 		now := e.now()
 		heads := make(map[int]string)
 		for _, h := range state.Holds {
-			refresh = refresh || h.OnPush || !h.Until.IsZero() && !now.Before(h.Until)
 			if _, seen := heads[h.PR]; seen || !h.OnPush || (!h.Until.IsZero() && !now.Before(h.Until)) {
 				continue
 			}
@@ -61,17 +59,10 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 			}
 			heads[h.PR] = pr.Head.Sha
 		}
-		if !refresh {
-			e.holds = state
-			return nil
+		state, err = s.RefreshState(q, state, e.now(), heads)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if err := s.Refresh(q, e.now(), heads); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		state, err = s.ReadOwned(q)
 	}
 	e.holds = state
 	return err
