@@ -244,3 +244,16 @@ func TestNewHeadSupersedesHeldAttempt(t *testing.T) {
 		t.Fatalf("new head did not recover: staged=%v", m.staged)
 	}
 }
+
+func TestWithdrawRetiredAttempt(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	a := e.active[0]
+	before, _ := s.Batches(q)
+	e.cleanupBatch(t.Context(), a)
+	after, ok := s.Batches(q)
+	if !ok || before[a.stagingBranch].SHA == "" || after[a.stagingBranch].SHA != "" {
+		t.Fatalf("retired attempt still selectable: before=%v after=%v", before, after)
+	}
+}
