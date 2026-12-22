@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -281,5 +282,26 @@ func TestQueueHoldTracksReleasedMerge(t *testing.T) {
 	drive(e, 5)
 	if fmt.Sprint(m.merged) != "[1 2]" {
 		t.Fatalf("resume: %v", m.merged)
+	}
+}
+
+func TestHeldFailureRecordedOnce(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e, s, q := holdEngine(t, 0, m)
+		var logs strings.Builder
+		e.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+		drive(e, 1)
+		c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review", Cancel: cancel}
+		if _, err := s.Apply(q, "operator", c); err != nil {
+			t.Fatal(err)
+		}
+		m.runStatus = "failure"
+		drive(e, 1)
+		m.runStatus = "success"
+		drive(e, 4)
+		if strings.Count(logs.String(), `"event":"gate_failure"`) != 1 || len(e.trees) != 0 || len(m.bounced) != 0 || fmt.Sprint(m.merged) != "[2]" {
+			t.Fatalf("held failure lost or used for rejection: cancel=%v logs=%s", cancel, logs.String())
+		}
 	}
 }
