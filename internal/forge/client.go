@@ -686,8 +686,8 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 
 // CancelStaleRuns only targets the original bot push. A manual rerun can
 // retain the original event, so inspect job attempts before cancelling.
-func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string) error {
-	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, nil)
+func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func() error) error {
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, check)
 }
 
 var ErrIneligibleRun = errors.New("not an active Shunt staging run")

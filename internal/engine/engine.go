@@ -883,6 +883,13 @@ func (e *Engine) batchLogger(a *activeBatch) *slog.Logger {
 }
 
 func (e *Engine) recordStaged(a *activeBatch) {
+	if e.cfg.Policy.StaleWorkflows != "" {
+		e.staleMu.Lock()
+		if req := e.staleRuns[a.stagingBranch]; req.cancel != nil {
+			req.cancel()
+		}
+		e.staleMu.Unlock()
+	}
 	e.recordTransition(Transition{
 		Kind: "staged", PRs: numbersOf(a.prs), StagingBranch: a.stagingBranch,
 		RunID: a.runID, LineagePath: a.lineagePath,
@@ -2654,7 +2661,19 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 		}
 		request, stop := context.WithTimeout(ctx, 5*time.Second)
 		defer stop()
-		if err := e.staleClient.CancelStaleRuns(request, cfg.Owner, cfg.Repo, branch, sha, cfg.BotUser, cfg.Policy.StaleWorkflows); err != nil {
+		check := func() error {
+			if lease, ok := cfg.Lease.(leaseRenewer); ok {
+				owned, err := lease.RenewLease(request, e.queueKey(), cfg.LeaseHolderID, cfg.LeaseTTL)
+				if err != nil {
+					return err
+				}
+				if !owned {
+					return errors.New("lost queue lease")
+				}
+			}
+			return request.Err()
+		}
+		if err := e.staleClient.CancelStaleRuns(request, cfg.Owner, cfg.Repo, branch, sha, cfg.BotUser, cfg.Policy.StaleWorkflows, check); err != nil && ctx.Err() == nil {
 			logger.Warn("could not cancel stale runs", "event", "stale_cancel_failed", "error", logging.Error(err))
 		}
 	}()
