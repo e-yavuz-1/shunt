@@ -538,3 +538,10 @@ func TestInfraBudgetRequiresWorkflow(t *testing.T) {
 		t.Fatal("accepted a budget with no infrastructure signal")
 	}
 }
+
+func TestScheduleActorsRequireExactTarget(t *testing.T) {
+	t.Setenv("SHUNT_SCHEDULE_ACTORS", `{"org/app":{"users":["operator"]}}`)
+	if _, err := forgeConfigFromEnv(); err == nil {
+		t.Fatal("accepted unscoped schedule policy")
+	}
+}
