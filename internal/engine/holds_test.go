@@ -323,3 +323,20 @@ func TestQuarantineResetOnSuccess(t *testing.T) {
 		}
 	}
 }
+
+func TestUnavailableHoldStorageStopsAdmissionAndRelease(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, _ := holdEngine(t, 0, m)
+		if staged {
+			drive(e, 1)
+		}
+		before := len(m.staged)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != before || len(m.statuses) != 0 {
+			t.Fatalf("advanced without holds: staged=%v statuses=%v err=%v", m.staged, m.statuses, err)
+		}
+	}
+}

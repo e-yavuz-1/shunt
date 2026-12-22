@@ -173,6 +173,10 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		respond(w, 403, "forbidden")
 		return
 	}
+	if batches == nil && h.store.Shared() && c.Action != "status" {
+		respond(w, 409, "not_queue_owner")
+		return
+	}
 	if c.Action == "status" && op.History {
 		page, err := h.store.History(q, op.After)
 		if err != nil {

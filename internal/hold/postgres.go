@@ -3,6 +3,7 @@ package hold
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -27,7 +28,26 @@ func OpenPostgres(db *sql.DB, holder string, threshold int) (*Store, error) {
 		PRIMARY KEY (queue, name))`); err != nil {
 		return nil, err
 	}
-	return &Store{pg: db, holder: holder, releasing: make(map[Queue]release), threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
+	return &Store{pg: db, holder: holder, threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
+}
+
+func (s *Store) Shared() bool { return s.pg != nil }
+
+func (s *Store) readPostgres(q Queue, holder string, state *State) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	query := "SELECT (SELECT value FROM shunt_holds WHERE queue=$1 AND name=$2)"
+	args := []any{q.key(), []byte("state")}
+	if holder != "" {
+		query += ` FROM shunt_queue_leases WHERE owner=$3 AND repo=$4 AND base=$5
+			AND holder_id=$6 AND expires_at>clock_timestamp()`
+		args = append(args, q.Owner, q.Repo, q.Base, holder)
+	}
+	var data []byte
+	if err := s.pg.QueryRowContext(ctx, query, args...).Scan(&data); err != nil || data == nil {
+		return err
+	}
+	return json.Unmarshal(data, state)
 }
 
 type pgBucket struct {
@@ -88,16 +108,14 @@ func (s *Store) access(q Queue, write bool, fn func(bucket) error) error {
 		return err
 	}
 	defer tx.Rollback()
-	lock := " FOR SHARE"
 	if write {
-		lock = " FOR UPDATE"
-	}
-	var live bool
-	err = tx.QueryRowContext(ctx, `SELECT true FROM shunt_queue_leases
-		WHERE owner=$1 AND repo=$2 AND base=$3 AND holder_id=$4 AND expires_at>clock_timestamp()`+lock,
-		q.Owner, q.Repo, q.Base, s.holder).Scan(&live)
-	if err != nil {
-		return err
+		var live bool
+		err = tx.QueryRowContext(ctx, `SELECT true FROM shunt_queue_leases
+			WHERE owner=$1 AND repo=$2 AND base=$3 AND holder_id=$4 AND expires_at>clock_timestamp() FOR UPDATE`,
+			q.Owner, q.Repo, q.Base, s.holder).Scan(&live)
+		if err != nil {
+			return err
+		}
 	}
 	b := &pgBucket{ctx: ctx, tx: tx, key: q.key()}
 	if err := fn(b); err != nil {

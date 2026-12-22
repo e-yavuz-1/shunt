@@ -301,6 +301,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		return err
 	}
 	if !held {
+		if s := e.cfg.Policy.Holds; s != nil && s.Shared() {
+			s.Publish(e.holdQueue(), nil)
+		}
 		return nil
 	}
 	if renewable {
@@ -1094,7 +1097,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		// A hold can arrive during the gate or debug URL lookup. Keep the
 		// recorded outcome, but do not use it to split or reject held work.
 		if store := e.cfg.Policy.Holds; store != nil && a.releasedPR == 0 {
-			state, err := store.Read(e.holdQueue())
+			state, err := store.ReadOwned(e.holdQueue())
 			if err != nil {
 				return false, err
 			}
