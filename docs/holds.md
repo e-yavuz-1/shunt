@@ -52,6 +52,8 @@ An unhold affects only that target. Other holds remain active. Omit
 `until` for manual release or set an RFC 3339 deadline. With `on_push`
 set to true, supply the original SHA for a PR or SHA hold. A new commit
 then retires the hold. A SHA hold only ever matches that exact commit.
+If a head lookup fails, Shunt keeps the hold and retries on the next poll.
+Deadlines still apply and other pull requests can proceed.
 Set `SHUNT_QUARANTINE_FAILURES` to a positive integer to quarantine an
 individual head after that many distinct failed singleton attempts.
 Default zero disables quarantine. Failures can accumulate across
