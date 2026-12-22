@@ -568,6 +568,9 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 			}
 			applied.Store(r.Method == http.MethodPost)
 		case "/api/v1/repos/o/r/issues/52/timeline":
+			if reads.Load() != 2 {
+				t.Error("next schedule lookup overtook a pending tracked update")
+			}
 			if !applied.Load() {
 				t.Error("waiting label delayed behind unrelated timeline reads")
 			}
@@ -597,5 +600,30 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	}
 	if !applied.Load() {
 		t.Fatal("missing waiting label on last page")
+	}
+}
+
+func TestLargeBatchHeadReads(t *testing.T) {
+	m := newMock(-1)
+	a := &activeBatch{}
+	for n := 1; n <= 22; n++ {
+		m.addPR(n)
+		a.prs = append(a.prs, *m.prs[n])
+	}
+	e := New(Config{Base: "main"}, m, m)
+	reads := 0
+	m.beforeGetPR = func(int) { reads++ }
+	for _, check := range []func(context.Context, *activeBatch) (bool, error){e.invalidateStaleActive, e.requeueActiveIfHeadChanged} {
+		if changed, err := check(t.Context(), a); changed || err != nil {
+			t.Fatalf("unchanged batch: %v %v", changed, err)
+		}
+	}
+	if reads != 0 || m.listCalls != 2 {
+		t.Fatalf("two checks used %d individual and %d list reads", reads, m.listCalls)
+	}
+	m.prs[22].State = "closed"
+	m.getPRErrors[22] = 1
+	if _, err := e.invalidateStaleActive(t.Context(), a); err == nil {
+		t.Fatal("missing list entry needs an individual check")
 	}
 }
