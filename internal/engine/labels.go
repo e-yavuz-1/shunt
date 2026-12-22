@@ -258,7 +258,8 @@ func (q *labelQueue) step(cfg Config, logger *slog.Logger) bool {
 			q.testing = q.testing[1:]
 			if target, ok := work[n]; ok && q.active[n] == nil {
 				delete(work, n)
-				q.apply(cfg, logger, n, target, true)
+				c, ok := q.client.(*forge.Client)
+				q.apply(cfg, logger, n, target, !ok || c.LabelCapacity())
 				return true
 			}
 		}

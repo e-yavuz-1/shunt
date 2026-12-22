@@ -31,6 +31,14 @@ func (c *Client) BackgroundClient() *Client {
 	return client
 }
 
+// LabelCapacity reports whether concurrent reads have room alongside the queue.
+func (c *Client) LabelCapacity() bool {
+	b := c.limiter
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tokens+time.Since(b.last).Seconds()*b.rate >= 2
+}
+
 type labelCatalog struct {
 	repo    string
 	expires time.Time
