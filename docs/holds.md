@@ -51,6 +51,11 @@ cannot be recalled. Other changes take effect at polling boundaries.
 A new hold or cancel-hold on an already held target returns HTTP 409.
 Release the existing hold before changing its terms. Replaying the original
 command with its original ID still returns the original result.
+For a conditional unhold, set `if_hold` to the observed actor and ID joined
+by a slash (for example `operator/pause-7`). A missing or different hold
+returns HTTP 409. CLI and REST unholds without this field still target the
+current decision. An unhold comment without it can only release a hold
+from an earlier comment.
 An unhold affects only that target. Other holds remain active. Omit
 `until` for manual release or set an RFC 3339 deadline. With `on_push`
 set to true, supply the original SHA for a PR or SHA hold. A new commit
