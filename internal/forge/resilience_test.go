@@ -7,10 +7,36 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestTransientLabelBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var landing atomic.Bool
+		ctx := WithTransientLabel(t.Context(), &landing)
+		b := newTokenBucket(1, 4)
+		c := &Client{limiter: b}
+		for i, want := range []int{8, 2, 10} {
+			landing.Store(i > 0)
+			if i == 2 {
+				ctx = t.Context() // confirmed merge
+			}
+			if err := b.wait(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			if b.untilLabel != want || c.LabelCapacity() != (i < 2) {
+				t.Fatalf("step %d: interval=%d spare=%v", i, b.untilLabel, c.LabelCapacity())
+			}
+		}
+		time.Sleep(time.Second)
+		if !c.LabelCapacity() {
+			t.Fatal("refilled bucket still serializes labels")
+		}
+	})
+}
 
 func TestLabelProgressUnderContinuousQueueTraffic(t *testing.T) {
 	for _, burst := range []int{1, 4} {
