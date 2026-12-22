@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
@@ -423,6 +424,13 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 		return held, err
 	}
 	if !e.leaseHeld && e.durableLease {
+		if guard, ok := e.cfg.Lease.(interface {
+			CheckUnmanaged(context.Context, checkpoint.QueueKey, string) error
+		}); ok && e.cfg.Policy.Holds == nil {
+			if err := guard.CheckUnmanaged(ctx, e.queueKey(), e.cfg.LeaseHolderID); err != nil {
+				return false, err
+			}
+		}
 		e.resetVolatileQueueState()
 	}
 	e.leaseHeld = true
