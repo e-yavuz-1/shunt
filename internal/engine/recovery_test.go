@@ -38,6 +38,34 @@ func TestVerifyMergeTrees(t *testing.T) {
 	}
 }
 
+func TestRetryRejectedHead(t *testing.T) {
+	m := newMock(1, 1)
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}
+	e := New(cfg, m, m)
+	m.failStatusState, m.failStatusCount = "failure", 2
+	drive(e, 2)
+	snapshot := e.snapshot()
+	e = New(cfg, m, m)
+	if err := e.applySnapshot(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	m.addPR(2)
+	drive(e, 1)
+	if len(m.staged) != 2 || len(m.staged[1]) != 1 || m.staged[1][0] != 2 {
+		t.Fatalf("only the unrelated PR should enter staging: %v", m.staged)
+	}
+	drive(e, 4)
+	if m.latestStatus[1].Description != rejectedHead || !m.scheduleLive[1] || len(m.staged) != 2 {
+		t.Fatalf("rejection did not survive restart: %v, %v", m.latestStatus, m.staged)
+	}
+	m.prs[1].Head.Sha = "replacement"
+	delete(m.latestStatus, 1)
+	drive(e, 1)
+	if len(m.staged) != 3 || m.staged[2][0] != 1 {
+		t.Fatalf("replacement head not admitted: %v", m.staged)
+	}
+}
+
 func TestExternalMergerOwnsSchedules(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{ExternalMerger: true}}, m, m)
