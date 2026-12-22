@@ -181,3 +181,36 @@ func TestRequireHoldIdentity(t *testing.T) {
 	send("unhold", "stale", "operator/one", 409)
 	send("unhold", "current", "operator/two", 200)
 }
+
+func TestCancellationViews(t *testing.T) {
+	s, err := hold.Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
+	h := &controls{store: s, acl: map[string]access{"o/r": {Users: []string{"user"}}}}
+	sha := strings.Repeat("a", 40)
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{Action: "cancel_hold", Scope: "sha", ID: "one", Reason: "review", PR: 1, SHA: sha, Stage: "stage", Run: 42}
+	e, err := s.ApplySelected(q, "user", c, "tip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"unconfirmed", "sent"} {
+		for _, op := range []operation{{}, {History: true}, {ReceiptID: c.ID}} {
+			w := httptest.NewRecorder()
+			op.Queue, op.Action = q, "status"
+			h.execute(t.Context(), w, "user", op)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"result":"`+want+`"`) {
+				t.Fatalf("expected %s: %s", want, w.Body)
+			}
+		}
+		if want == "unconfirmed" {
+			e.Result = "sent"
+			if err := s.Finish(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
