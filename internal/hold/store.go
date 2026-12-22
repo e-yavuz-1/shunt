@@ -208,19 +208,24 @@ func receiptKey(actor, id string) string {
 }
 
 func (s *Store) Receipt(q Queue, actor string, c Command) (Event, error) {
+	e, err := s.Lookup(q, actor, c.ID)
+	c.Until = c.Until.UTC()
+	if e.ID != "" && e.Command != c {
+		return Event{}, ErrConflict
+	}
+	return e, err
+}
+
+func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 	var e Event
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(q.key())
 		if b == nil {
 			return nil
 		}
-		if data := b.Get([]byte(receiptKey(actor, c.ID))); data != nil {
+		if data := b.Get([]byte(receiptKey(actor, id))); data != nil {
 			if err := json.Unmarshal(data, &e); err != nil {
 				return err
-			}
-			c.Until = c.Until.UTC()
-			if e.Command != c {
-				return ErrConflict
 			}
 		}
 		return nil

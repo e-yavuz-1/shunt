@@ -87,6 +87,12 @@ sending the cancellation. A sent request does not prove the runner has
 stopped. If delivery is uncertain, inspect the run before trying a new ID.
 The hold persists even when the cancellation response is lost.
 
+Include the original command `id` in a status GET, POST or `shunt holds`
+request to fetch your receipt for that queue. Missing IDs return HTTP 404.
+For cancellation, `sent` means Forgejo accepted the request, and
+`unconfirmed` means no acknowledgement was recorded. Querying a receipt
+never sends a second cancellation. Check Forgejo for the final run state.
+
 ## Optional PR commands and events
 
 Set `SHUNT_HOLD_COMMENTS=true` and a strong `SHUNT_WEBHOOK_SECRET`. Use
