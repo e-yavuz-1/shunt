@@ -127,25 +127,61 @@ func TestSyncPRLabels(t *testing.T) {
 	}
 }
 
-func TestRepeatedFullPageStopsListing(t *testing.T) {
-	for _, kind := range []string{"labels", "comments"} {
+func TestRepeatedPageStopsListing(t *testing.T) {
+	for _, kind := range []string{"labels", "comments", "pulls", "timeline", "latest", "statuses", "runs", "tasks", "repos"} {
 		t.Run(kind, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Get("page") == "3" {
+				page := r.URL.Query().Get("page")
+				if page != "1" && page != "2" && (page != "3" || kind == "labels") {
 					t.Error("requested another page after a repeat")
-					fmt.Fprint(w, "[]")
+					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				_ = json.NewEncoder(w).Encode(make([]struct{}, issuePageLimit))
+				id := 1
+				if page == "2" && kind != "labels" {
+					id = 2
+				}
+				size := issuePageLimit
+				if kind == "timeline" {
+					size = 1
+				} else if kind == "tasks" {
+					size = taskPageLimit
+				}
+				rows := make([]map[string]int, size)
+				rows[0] = map[string]int{"id": id}
+				var body any = rows
+				switch kind {
+				case "runs", "tasks":
+					body = map[string]any{"workflow_runs": rows}
+				case "repos":
+					body = map[string]any{"data": rows}
+				}
+				_ = json.NewEncoder(w).Encode(body)
 			}))
 			defer server.Close()
 			c := New(server.URL, "")
 			c.limiter = newTokenBucket(100, 100)
 			var err error
-			if kind == "labels" {
-				_, err = c.repoLabels(t.Context(), "/repos/o/r")
-			} else {
-				_, err = c.listIssueComments(t.Context(), "o", "r", 1)
+			ctx := t.Context()
+			switch kind {
+			case "labels":
+				_, err = c.repoLabels(ctx, "/repos/o/r")
+			case "comments":
+				_, err = c.listIssueComments(ctx, "o", "r", 1)
+			case "pulls":
+				_, err = c.ListOpenPRs(ctx, "o", "r", "main")
+			case "timeline":
+				_, err = c.AutomergeState(ctx, "o", "r", 1)
+			case "latest":
+				_, _, err = c.LatestCommitStatus(ctx, "o", "r", "sha", "queue")
+			case "statuses":
+				_, err = c.CommitStatuses(ctx, "o", "r", "sha")
+			case "runs":
+				_, err = c.listActionRuns(ctx, "o", "r", "")
+			case "tasks":
+				_, err = c.listActionTasks(ctx, "o", "r")
+			case "repos":
+				_, err = c.SearchReposByTopic(ctx, "queue")
 			}
 			if err == nil || !strings.Contains(err.Error(), "repeated page") {
 				t.Fatalf("expected pagination error, got %v", err)
