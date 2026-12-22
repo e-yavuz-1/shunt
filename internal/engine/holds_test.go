@@ -616,3 +616,25 @@ func TestDryRunLeavesQueueUntouched(t *testing.T) {
 		}
 	}
 }
+
+func TestCapacityAcrossEngines(t *testing.T) {
+	m := newMock(-1, 1)
+	first, store, _ := holdEngine(t, 0, m)
+	store.MaxTests = 1
+	cfg := first.cfg
+	cfg.Repo = "other"
+	n := newMock(-1, 2)
+	second := New(cfg, n, n)
+	m.runStatus = "running"
+	drive(first, 1)
+	drive(second, 3)
+	if len(m.staged) != 1 || len(n.staged) != 0 || len(second.rootAnchor) > 0 {
+		t.Fatalf("capacity exceeded or anchor leaked: %v %v %v", m.staged, n.staged, second.rootAnchor)
+	}
+	m.runStatus = "success"
+	drive(first, 3)
+	drive(second, 1)
+	if fmt.Sprint(n.staged) != "[[2]]" {
+		t.Fatalf("slot not released: %v", n.staged)
+	}
+}

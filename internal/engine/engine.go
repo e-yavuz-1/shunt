@@ -158,6 +158,7 @@ type Stager interface {
 
 type Engine struct {
 	capacityDirty bool
+	waitRecorded  map[int]bool
 
 	holds hold.State
 
@@ -459,6 +460,7 @@ func (e *Engine) resetVolatileQueueState() {
 		s.SetWindow(e.holdQueue(), nil)
 	}
 	e.queueFirstSeen = map[int]time.Time{}
+	e.waitRecorded = nil
 	e.bisectOrigins = map[int]bool{}
 	e.baseGen = 0
 	e.stagingSeq = 0
@@ -954,6 +956,9 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	}
 	stagingBranch := e.stagingBranchFor(runID, lineagePath)
 	if ok, err := e.reserveProbe(ctx, stagingBranch, refs); err != nil || !ok {
+		if e.trees[runID] == nil {
+			delete(e.rootAnchor, runID)
+		}
 		return false, err
 	}
 	// Build each root child on the root's fixed base anchor.
@@ -1015,9 +1020,13 @@ func (e *Engine) batchLogger(a *activeBatch) *slog.Logger {
 }
 
 func (e *Engine) recordStaged(a *activeBatch) {
-	if e.cfg.Metrics != nil && a.missingGateRetries == 0 && a.lineagePath == "" {
+	if e.cfg.Metrics != nil && a.missingGateRetries == 0 {
+		if e.waitRecorded == nil {
+			e.waitRecorded = make(map[int]bool)
+		}
 		for _, pr := range a.prs {
-			if at, ok := e.queueFirstSeen[pr.Number]; ok {
+			if at, ok := e.queueFirstSeen[pr.Number]; ok && !e.waitRecorded[pr.Number] {
+				e.waitRecorded[pr.Number] = true
 				e.cfg.Metrics.ObserveCost(e.metricLabels(), "queue", e.now().Sub(at))
 			}
 		}
@@ -3302,6 +3311,7 @@ func (e *Engine) observeReady(nums []int) {
 }
 
 func (e *Engine) observeQueueExit(num int, outcome string) {
+	delete(e.waitRecorded, num)
 	delete(e.mergeStrikes, num)
 	delete(e.requeueStates, num)
 	if e.queueFirstSeen == nil {

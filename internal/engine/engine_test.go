@@ -4128,6 +4128,7 @@ func TestGateDurationHistogram(t *testing.T) {
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("gate pass: %v", err)
 	}
+	assertMetric(t, c, `shunt_cost_seconds_count{owner="o",repo="r",base="main",phase="queue"} 1`)
 	assertMetric(t, c, `shunt_gate_seconds_count{owner="o",repo="r",base="main",outcome="success"} 1`)
 }
 
