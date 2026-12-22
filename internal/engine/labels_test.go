@@ -91,6 +91,24 @@ func TestShortLivedLabelsGetTimeBeforeMergeBacklog(t *testing.T) {
 	}
 }
 
+func TestLandingKeepsTestingUpdatesForLaterPRs(t *testing.T) {
+	m := &labelMock{newMock(-1, 1, 2), make(chan string, 2)}
+	cfg := Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}
+	e := New(cfg, m, m)
+	defer e.StopLabels()
+	q := e.labels
+	q.running = true // Simulate a worker still busy when the gate passes.
+	drive(e, 2)
+	if _, ok := m.nativePending[1]; !ok {
+		t.Fatal("first PR was not released")
+	}
+	q.run(cfg, e.logger, false, nil)
+	if len(m.updates) != 1 {
+		t.Fatalf("got %d updates, want only the unreleased PR", len(m.updates))
+	}
+	m.expect(t, "2 head-2 [testing]")
+}
+
 func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	var timelines atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -512,6 +530,7 @@ func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 
 func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	var applied atomic.Bool
+	var reads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
@@ -521,11 +540,17 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 			}
 			fmt.Fprint(w, `[{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}},
 				{"number":52,"state":"open","base":{"ref":"main"},"head":{"sha":"last"}}]`)
+		case "/api/v1/repos/o/r/pulls/1", "/api/v1/repos/o/r/pulls/2":
+			reads.Add(1)
+			fmt.Fprint(w, `{"state":"open","base":{"ref":"main"}}`)
 		case "/api/v1/repos/o/r/labels":
 			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
 		case "/api/v1/repos/o/r/pulls/51":
 			fmt.Fprint(w, `{"number":51,"state":"open","base":{"ref":"main"},"head":{"sha":"next"}}`)
 		case "/api/v1/repos/o/r/issues/51/labels":
+			if reads.Load() == 2 {
+				t.Error("waiting label delayed behind the entire backlog")
+			}
 			applied.Store(r.Method == http.MethodPost)
 		case "/api/v1/repos/o/r/issues/52/timeline":
 			if !applied.Load() {
@@ -550,7 +575,11 @@ func TestWaitingLabelsBeyondFirstPage(t *testing.T) {
 	c := forge.New(server.URL, "")
 	q := newLabelQueue(cfg.QueueLabels, c)
 	defer q.stop()
+	q.pending[1], q.pending[2] = labelTarget{}, labelTarget{}
 	q.run(cfg, slog.Default(), true, nil)
+	if reads.Load() != 2 {
+		t.Fatal("tracked updates not drained")
+	}
 	if !applied.Load() {
 		t.Fatal("missing waiting label on last page")
 	}

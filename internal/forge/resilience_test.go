@@ -61,14 +61,14 @@ func TestQueueBudgetUnderSustainedLabelTraffic(t *testing.T) {
 					}
 				}()
 				synctest.Wait()
-				for range 90 {
+				for range 120 {
 					if err := b.wait(t.Context(), false); err != nil {
 						t.Fatal(err)
 					}
 				}
-				// Keep at least nine queue grants per label under contention.
-				if elapsed := time.Since(start); elapsed != 100*time.Second {
-					t.Errorf("90 queue requests at 1/s took %s with labels pending", elapsed)
+				// Reserve ten queue grants per label under contention.
+				if elapsed := time.Since(start); elapsed != 132*time.Second {
+					t.Errorf("120 queue requests at 1/s took %s with labels pending", elapsed)
 				}
 				<-done
 			})

@@ -160,12 +160,13 @@ the tested head released by Shunt qualifies for the merged list.
 Shunt manages only the configured names. It removes obsolete associations
 from the PR, keeps shared labels and skips additions that would displace
 an exclusive label. It never creates or deletes repository labels.
-Updates run in the background and may skip short-lived states. They share
-the forge API rate limit with queue operations. Under sustained load, the
-first label request gets a turn after four queue requests, then one per
-nine queue requests. Labels can use spare capacity sooner. When both
-kinds of update are waiting, the worker handles three short-lived updates
-per confirmed merge. It reuses the label catalog for up to 30 seconds,
+Updates run in the background and may skip short-lived states. During
+sequential merges, each PR keeps its pending testing update until it
+reaches the front of the batch. Under sustained API contention, the first
+label request gets a turn after four queue requests, then one per ten
+queue requests. Labels can use spare capacity sooner. During discovery
+the worker checks up to three schedules between tracked updates.
+It reuses the label catalog for up to 30 seconds,
 even when a configured name is missing. A failed addition invalidates the
 catalog. Shunt scans waiting PRs at most once every 30 seconds.
 
