@@ -916,10 +916,16 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 			}
 			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			timedOut := e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
 			if err != nil {
+				const reason = "gate unreadable at staging deadline"
+				if timedOut && ctx.Err() == nil && !e.requeuedTreeNode(ctx, a, reason, reason) {
+					e.markBatchSuperseded(a, reason)
+					e.cleanupBatch(ctx, a)
+					e.requeue(e.batchLogger(a), reason, numbersOf(a.prs))
+				}
 				return false, err
 			}
-			timedOut := e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
 			switch status {
 			case "success", "failure", "cancelled", "error":
 				// Terminal results win even on the deadline.

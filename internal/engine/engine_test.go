@@ -4616,6 +4616,27 @@ func TestExpiredOwnershipReloadsState(t *testing.T) {
 	}
 }
 
+func TestGateReadDeadline(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", GateTimeout: time.Minute}, m, m)
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	m.runStatusErr = errors.New("cannot read gate")
+	if err := e.Reconcile(t.Context()); !errors.Is(err, m.runStatusErr) || len(e.active) != 1 {
+		t.Fatalf("early read error: %v, active=%d", err, len(e.active))
+	}
+	now = now.Add(time.Minute)
+	if err := e.Reconcile(t.Context()); !errors.Is(err, m.runStatusErr) || len(e.active) != 0 || len(e.pending) != 1 || m.bounced[1] {
+		t.Fatalf("expired gate: %v, active=%d pending=%v", err, len(e.active), e.pending)
+	}
+	m.runStatusErr = nil
+	drive(e, 4)
+	if len(m.staged) != 2 || len(m.merged) != 1 {
+		t.Fatalf("attempts=%v merged=%v", m.staged, m.merged)
+	}
+}
+
 func TestRunningGateDeadline(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatus = "running"
