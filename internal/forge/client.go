@@ -176,6 +176,7 @@ func (s AutomergeState) ForHead(sha string) bool {
 // or with write access when no rule exists); Stale marks a review made before
 // the head commit changed; Dismissed means an admin dismissed it.
 type Review struct {
+	ID        int64  `json:"id"`
 	State     string `json:"state"` // APPROVED | REQUEST_CHANGES | REQUEST_REVIEW | COMMENT | PENDING
 	Official  bool   `json:"official"`
 	Dismissed bool   `json:"dismissed"`
@@ -813,7 +814,18 @@ func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) 
 }
 
 func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error) {
-	return listPages[Review](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index))
+	reviews, err := listPages[Review](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index))
+	if err != nil || !c.cfg.StrictPagination {
+		return reviews, err
+	}
+	seen := make(map[int64]bool, len(reviews))
+	for _, review := range reviews {
+		if review.ID <= 0 || seen[review.ID] {
+			return nil, errors.New("missing or duplicate review ID")
+		}
+		seen[review.ID] = true
+	}
+	return reviews, nil
 }
 
 // ProtectedBranch returns the first branch-protection rule matching branch, or

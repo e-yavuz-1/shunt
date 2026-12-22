@@ -475,6 +475,33 @@ func TestStrictPagination(t *testing.T) {
 	}
 }
 
+func TestStrictReviewPages(t *testing.T) {
+	for _, id := range []int{0, 1, 2} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("page") {
+			case "1":
+				fmt.Fprint(w, `[{"id":1,"state":"APPROVED","official":true}]`)
+			case "2":
+				fmt.Fprintf(w, `[{"id":%d,"state":"APPROVED","official":true},{"id":3,"state":"COMMENT"}]`, id)
+			default:
+				fmt.Fprint(w, "[]")
+			}
+		}))
+		c := New(srv.URL, "")
+		c.cfg.StrictPagination = true
+		c.limiter = newTokenBucket(100, 100)
+		reviews, err := c.ListReviews(t.Context(), "o", "r", 1)
+		srv.Close()
+		if id == 2 {
+			if err != nil || len(reviews) != 3 {
+				t.Fatalf("distinct reviews: %v, %v", reviews, err)
+			}
+		} else if err == nil || reviews != nil {
+			t.Errorf("accepted ambiguous review ID %d: %v", id, reviews)
+		}
+	}
+}
+
 func TestStrictPaginationRejectsPartialLists(t *testing.T) {
 	for _, last := range []string{`[{"number":2},{"number":3}]`, "null", "["} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
