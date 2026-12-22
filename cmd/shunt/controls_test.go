@@ -69,6 +69,15 @@ func TestOperatorControls(t *testing.T) {
 			t.Fatalf("%s: %d %s", actor, w.Code, w.Body)
 		}
 	}
+	// A valid operator cannot arm a future batch while the queue is busy.
+	req := httptest.NewRequest("POST", "/api/v1/holds", strings.NewReader(
+		`{"owner":"o","repo":"r","base":"main","action":"run_now","id":"now","scope":"queue","window":"expired","reason":"ready"}`))
+	req.Header.Set("Authorization", "Bearer admin")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 409 {
+		t.Errorf("expired window: %d %s", w.Code, w.Body)
+	}
 	send("", 401)
 	send("writer", 403)
 	send("o", 200)
