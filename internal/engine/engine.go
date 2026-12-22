@@ -767,7 +767,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	var prs []forge.PullRequest
 	var err error
 	if len(e.pending) == 0 {
-		if len(e.active) > 0 {
+		if len(e.active) > 0 || e.holds.Drain != nil {
 			return false, nil
 		}
 		prs, err = e.readyPRs(ctx, e.logger.With("phase", "admission"))
@@ -798,6 +798,14 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			}
 			e.commentReady = ready
 			return false, nil
+		}
+		// Linearize new admissions after the forge scan. Previously admitted
+		// retries and split children already belong to the draining queue.
+		if s := e.cfg.Policy.Holds; s != nil {
+			state, err := s.WithContext(ctx).ReadOwned(e.holdQueue())
+			if err != nil || state.Drain != nil {
+				return false, err
+			}
 		}
 		e.enqueue(ready)
 		for _, pr := range prs {

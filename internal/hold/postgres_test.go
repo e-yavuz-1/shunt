@@ -52,6 +52,10 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	drain := hold.Command{ID: "maintenance", Action: "drain", Scope: "queue", Reason: "maintenance"}
+	if _, err := first.Apply(q, "alice", drain); err != nil {
+		t.Fatal(err)
+	}
 	c := hold.Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "review"}
 	if _, err := first.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
@@ -71,6 +75,16 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := take(standby, "second")
+	if state, err := second.ReadOwned(q); err != nil || state.Drain == nil || state.Drain.ID != drain.ID {
+		t.Fatalf("lost drain: %v %v", state, err)
+	}
+	drain.Action, drain.ID, drain.IfHold = "resume", "end", "alice/maintenance"
+	if _, err := first.Apply(q, "alice", drain); err == nil {
+		t.Fatal("old leader resumed the queue")
+	}
+	if _, err := second.Apply(q, "alice", drain); err != nil {
+		t.Fatal(err)
+	}
 	request.Result = "expired"
 	if err := first.Finish(request); err == nil || second.Window(q).ID == now.Window {
 		t.Fatal("window survived lease loss")
