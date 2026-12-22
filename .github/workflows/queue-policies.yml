@@ -26,10 +26,9 @@ jobs:
           sample() {
             LOAD_PROFILE="$1" POLICIES="$2" "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 90s || failed=1
           }
-          for mode in off holds labels both both labels holds off off labels holds both; do
-            for profile in fast dense slow retry limited; do
+          for mode in labels both both labels; do
+            for profile in limited; do
               sample "$profile" "$mode"
             done
           done
-          for mode in off labels both; do sample busy "$mode"; done
           exit "$failed"

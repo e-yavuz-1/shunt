@@ -28,6 +28,8 @@ type loadPR struct {
 
 type loadForge struct {
 	sync.Mutex
+	firstCalls, secondCalls int
+	seen [5]map[int]bool
 	routes map[string]int
 	end int
 	cancels int
@@ -52,6 +54,7 @@ var catalog = []map[string]any{
 func (f *loadForge) BuildStaging(_ context.Context, _, _, branch string, refs []gitops.MergedRef) (string, int, error) {
 	f.Lock()
 	defer f.Unlock()
+	if len(f.stage)>0 { f.secondCalls=f.count }
 	f.branch = branch
 	f.end = refs[len(refs)-1].PR
 	for range refs {
@@ -140,6 +143,7 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.last = time.Now()
 		if f.merged == 1 {
 			f.first = f.last
+			f.firstCalls=f.count
 		}
 	case strings.HasPrefix(path, "git/commits/m"):
 		id, _ := strconv.Atoi(strings.TrimPrefix(parts[2], "m"))
@@ -164,7 +168,8 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if (id == 3 || id == 4) && !p.Merged {
 					f.misses++
 				}
-				if id==2 && f.profile=="limited" {fmt.Println("TESTING",n)}
+				if f.seen[id]==nil { f.seen[id]=map[int]bool{} }
+				f.seen[id][n]=true
 				f.applied[id]++
 				if id < 3 && p.Merged {
 					f.late++
@@ -281,6 +286,13 @@ func TestQueueLoad(t *testing.T) {
 	cpu:=(end.Utime.Nano()+end.Stime.Nano()-start.Utime.Nano()-start.Stime.Nano())/1000
 	fmt.Println("LOAD",profile,mode,core.Microseconds(),elapsed.Microseconds(),cpu,end.Maxrss,after.TotalAlloc-before.TotalAlloc,after.Mallocs-before.Mallocs,f.count,first,last,f.merged,f.cancels,f.failures,f.writes,f.misses,f.stage[len(f.stage)/2],f.applied[1],f.applied[2],f.applied[3],f.late)
 	fmt.Println("COUNTS",profile,mode,f.routes)
+	fmt.Println("BUDGET",profile,mode,f.firstCalls,f.secondCalls)
+	if on && (profile=="limited" || profile=="busy") {
+		for i:=len(f.prs)-f.eligible+1;i<=len(f.prs);i++{
+			if !f.seen[2][i] || !f.seen[3][i] || f.seen[1][i] != (i>len(f.prs)-f.eligible/2) { t.Errorf("missing transition on PR %d",i) }
+		}
+		if profile=="limited" && (f.firstCalls>148 || f.secondCalls>585) {t.Errorf("request budget exceeded at first release or next staging: %d, %d",f.firstCalls,f.secondCalls)}
+	}
 	if on && profile=="limited" && (f.applied[1]!=f.eligible/2 || f.applied[2]!=f.eligible || f.late!=0) {
 		t.Errorf("queued=%d/%d testing=%d/%d late=%d",f.applied[1],f.eligible/2,f.applied[2],f.eligible,f.late)
 	}
