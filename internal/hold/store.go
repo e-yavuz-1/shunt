@@ -257,7 +257,13 @@ func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 // effect even if the forge response was lost.
 func (s *Store) Finish(e Event) error {
 	err := s.access(e.Queue, true, func(b bucket) error {
-		return put(b, receiptKey(e.Actor, e.ID), e)
+		key := receiptKey(e.Actor, e.ID)
+		var saved Event
+		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || saved.Run == 0 || saved.Command != e.Command || !saved.At.Equal(e.At) {
+			return ErrConflict
+		}
+		saved.Result = e.Result
+		return put(b, key, saved)
 	})
 	if err == nil && s.Notify != nil {
 		s.Notify(e)
@@ -414,7 +420,10 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		return put(b, key, e)
 	})
-	if err == nil && changed && s.Notify != nil {
+	if err != nil {
+		return Event{}, err
+	}
+	if changed && s.Notify != nil {
 		s.Notify(e)
 	}
 	return e, err

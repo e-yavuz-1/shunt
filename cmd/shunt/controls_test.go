@@ -103,6 +103,15 @@ func TestOperatorControls(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatalf("receipt crossed actors: %d", w.Code)
 	}
+	c.ID = "conflict"
+	send("admin", 409)
+	if got, err := s.Lookup(q, "admin", c.ID); err != nil || got.ID != "" || posts.Load() != 1 {
+		t.Fatalf("rejected cancellation created receipt: %+v %v", got, err)
+	}
+	receipt.ID = "missing"
+	if err := s.Finish(receipt); err == nil {
+		t.Fatal("finished an unknown cancellation")
+	}
 	c.ID, c.Run = "three", 100
 	send("admin", 409)
 	c.ID, c.Reason = "four", ""
