@@ -56,6 +56,7 @@ type Config struct {
 	Required      *RequiredChecks
 
 	RequireScheduleHead bool
+	StrictPagination    bool
 }
 
 // DefaultConfig returns the forge client runtime defaults.
