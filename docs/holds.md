@@ -70,3 +70,31 @@ permits a fresh attempt. The combined operation records the hold before
 sending the cancellation. A sent request does not prove the runner has
 stopped. If delivery is uncertain, inspect the run before trying a new ID.
 The hold persists even when the cancellation response is lost.
+
+## Optional PR commands and events
+
+Set `SHUNT_HOLD_COMMENTS=true` and a strong `SHUNT_WEBHOOK_SECRET`. Use
+the managed webhook or subscribe to `issue_comment` on the configured
+Forgejo instance. Only newly created, signed PR comments with matching
+author and sender are processed. The daemon resolves the PR and base.
+The same repository access policy applies. Do not put secrets in reasons.
+
+```text
+/shunt hold {"scope":"pr","reason":"Investigating a regression"}
+/shunt unhold {"scope":"pr","reason":"Ready for another test"}
+```
+
+Use the same JSON fields as HTTP for other scopes, including
+`/shunt cancel` and `/shunt cancel-hold`. Omit owner, repo, base, pr,
+action and id. The comment ID identifies the request. Editing or deleting
+a comment does not undo an operation.
+
+Set `SHUNT_HOLD_EVENTS_URL` to a trusted HTTPS receiver and
+`SHUNT_HOLD_EVENTS_SECRET` to a separate signing secret to receive
+JSON events. Verify `X-Hub-Signature-256` as the hexadecimal HMAC-SHA256
+of the raw request body prefixed with `sha256=`. The action is in
+`X-Shunt-Event` and in the signed body. Events include actor, time, reason
+and scope. Cancellation sends an intent followed by a delivery result.
+Correlate by queue, actor, id and result. Notifications are best effort,
+with a bounded buffer and no redelivery. Query status to reconcile missed
+events. The local database is authoritative.
