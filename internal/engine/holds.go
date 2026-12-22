@@ -40,7 +40,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(state.Holds) > 0 {
+	if len(state.Holds) > 0 || s.Retention > 0 {
 		now := e.now()
 		heads := make(map[int]string)
 		for _, h := range state.Holds {

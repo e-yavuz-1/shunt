@@ -73,8 +73,12 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	if reset && n == 0 {
 		return nil, errors.New("SHUNT_QUARANTINE_RESET_ON_SUCCESS requires a positive failure threshold")
 	}
+	retention, err := time.ParseDuration(env("SHUNT_HOLD_RETENTION", "0"))
+	if err != nil || retention < 0 {
+		return nil, errors.New("invalid SHUNT_HOLD_RETENTION")
+	}
 	if path == "" && !shared {
-		if len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+		if retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
 			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
 		}
 		return nil, nil
@@ -90,6 +94,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	}
 	if err == nil {
 		h.store.ResetOnSuccess = reset
+		h.store.Retention = retention
 	}
 	return h, err
 }

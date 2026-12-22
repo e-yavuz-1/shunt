@@ -126,6 +126,7 @@ type Store struct {
 	Notify func(Event)
 
 	ResetOnSuccess bool
+	Retention      time.Duration
 }
 
 func Open(path string, threshold int) (*Store, error) {
@@ -389,6 +390,11 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 
 // Refresh expires holds only against a current forge head, never a staged copy.
 func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
+	if s.Retention > 0 {
+		if err := s.prune(q, now.Add(-s.Retention)); err != nil {
+			return err
+		}
+	}
 	state, err := s.Read(q)
 	if err != nil {
 		return err

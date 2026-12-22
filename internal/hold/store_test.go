@@ -151,3 +151,33 @@ func TestHoldConflict(t *testing.T) {
 		t.Fatalf("original hold changed: %+v %v", state, err)
 	}
 }
+
+func TestHoldReceiptRetention(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	c := Command{ID: "active", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	c.ID, c.Action, c.PR = "finished", "unhold", 2
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(2 * time.Hour)
+	for _, ttl := range []time.Duration{0, time.Hour} {
+		s.Retention = ttl
+		if err := s.Refresh(q, now, nil); err != nil {
+			t.Fatal(err)
+		}
+		if e, err := s.Lookup(q, "operator", "active"); err != nil || e.ID == "" {
+			t.Fatal("active decision lost")
+		}
+		if e, err := s.Lookup(q, "operator", "finished"); err != nil || (e.ID == "") != (ttl > 0) {
+			t.Fatalf("retention %s: %v %v", ttl, e, err)
+		}
+	}
+}

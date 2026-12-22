@@ -62,6 +62,13 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if _, err := second.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
 	}
+	second.Retention = time.Hour
+	if err := second.Refresh(q, time.Now().Add(2*time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	if event, err := second.Lookup(q, "alice", "pause"); err != nil || event.ID != "" {
+		t.Fatalf("expired receipt: %v %v", event, err)
+	}
 	if state, err := second.Read(q); err != nil || len(state.Holds) != 0 {
 		t.Fatalf("resume: %v %v", state, err)
 	}
