@@ -72,20 +72,24 @@ func TestOperatorControls(t *testing.T) {
 	send("", 401)
 	send("writer", 403)
 	send("o", 200)
+	c.PR = 2
 	send("admin", 200)
 	send("admin", 200)
 	c.Reason = "changed"
 	send("admin", 409)
 	h.acl = map[string]access{"o/r": {Users: []string{"operator"}, Teams: []int{42}}}
+	c.PR = 3
 	send("member", 200)
+	c.PR = 4
 	send("operator", 200)
 	h.acl["o/r"] = access{Roles: []string{"write"}}
+	c.PR = 5
 	send("writer", 200)
 	c = hold.Command{ID: "two", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "investigate"}
 	send("admin", 200)
 	send("admin", 200)
 	state, err := s.Read(q)
-	if err != nil || posts.Load() != 1 || len(state.Holds) != 2 {
+	if err != nil || posts.Load() != 1 || len(state.Holds) != 6 {
 		t.Fatalf("duplicate cancellation or missing hold: %d %+v %v", posts.Load(), state, err)
 	}
 	c.ID, c.Run = "three", 100

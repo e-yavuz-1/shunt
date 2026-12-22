@@ -48,6 +48,9 @@ cannot be recalled. Other changes take effect at polling boundaries.
 | sha | `pr` and its full lowercase `sha` |
 | batch | active staging branch in `batch`. Captures the current PR heads |
 
+A new hold or cancel-hold on an already held target returns HTTP 409.
+Release the existing hold before changing its terms. Replaying the original
+command with its original ID still returns the original result.
 An unhold affects only that target. Other holds remain active. Omit
 `until` for manual release or set an RFC 3339 deadline. With `on_push`
 set to true, supply the original SHA for a PR or SHA hold. A new commit

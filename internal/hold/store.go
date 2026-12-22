@@ -306,6 +306,9 @@ func (s *Store) apply(e Event, previous *Event) (Event, error) {
 			if h.Scope != e.Scope || h.Batch != e.Batch || h.PR != e.PR || (e.Scope == "sha" && h.SHA != e.SHA) {
 				continue
 			}
+			if e.Action != "unhold" {
+				return ErrConflict
+			}
 			if previous != nil && (previous.ID != h.ID || previous.Actor != h.Actor) {
 				return nil
 			}
