@@ -1,5 +1,6 @@
 name: Queue load
 on:
+  workflow_dispatch:
   push:
     branches: [perf/queue-simplification]
 
