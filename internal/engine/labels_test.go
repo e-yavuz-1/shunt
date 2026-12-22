@@ -684,6 +684,8 @@ func TestWaitingHeadsBetweenFullScans(t *testing.T) {
 			fmt.Fprint(w, `[{"type":"pull_scheduled_merge","id":1}]`)
 		case "/api/v1/repos/o/r/labels":
 			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
+		case "/api/v1/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}`)
 		case "/api/v1/repos/o/r/pulls/2":
 			fmt.Fprintf(w, `{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":%q}}`, head.Load())
 		case "/api/v1/repos/o/r/issues/2/labels":
@@ -701,9 +703,11 @@ func TestWaitingHeadsBetweenFullScans(t *testing.T) {
 	e.now = func() time.Time { return now }
 	for i, sha := range []string{"one", "one", "two"} {
 		head.Store(sha)
-		if _, err := e.readyPRs(t.Context(), e.logger); err != nil {
+		ready, err := e.readyPRs(t.Context(), e.logger)
+		if err != nil {
 			t.Fatal(err)
 		}
+		e.active = []*activeBatch{{prs: ready}}
 		e.syncLabels()
 		waitForScan(t, e.labels)
 		want := []int32{1, 1, 2}[i]
