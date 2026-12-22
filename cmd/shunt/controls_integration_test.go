@@ -21,7 +21,7 @@ func TestHoldControlIntegration(t *testing.T) {
 	t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
 	t.Setenv("SHUNT_HOLD_ACL", "{}")
 	t.Setenv("SHUNT_QUARANTINE_FAILURES", "0")
-	h, err := openControls(fc, "", "", nil)
+	h, err := openControls(fc, "", "", nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

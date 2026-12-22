@@ -112,7 +112,7 @@ func TestOperatorControls(t *testing.T) {
 func TestRejectReplicaLocalHolds(t *testing.T) {
 	t.Setenv("SHUNT_POSTGRES_DSN", "sslmode=disable")
 	t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
-	h, err := openControls(forge.New("https://example.org", ""), "", "", nil)
+	h, err := openControls(forge.New("https://example.org", ""), "", "", nil, nil, "")
 	if err == nil {
 		if h != nil {
 			h.store.Close()
