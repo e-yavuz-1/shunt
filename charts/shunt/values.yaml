@@ -28,6 +28,7 @@ config:
   externalMerger: false
   requireScheduleHead: false
   cancelStaleWorkflows: ""
+  strictPagination: false
   requiredWorkflows: ""
   requiredJobs: ""
   queuedLabels: ""

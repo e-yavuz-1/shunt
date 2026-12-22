@@ -416,6 +416,53 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 // Forgejo filters a timeline page after paging, so page 1 of a long timeline can hold
 // fewer than limit entries while the schedule sits on page 2 (zeta-reticuli/platform#1195:
 // 49 entries on page 1, its pull_scheduled_merge on page 2).
+func TestStrictPagination(t *testing.T) {
+	for _, size := range []int{0, 1, 49, 50, 51, 100, 101, 500, 1000, 10000} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var page int
+				fmt.Sscan(r.URL.Query().Get("page"), &page)
+				var rows []string
+				for i := (page - 1) * 25; i < min(page*25, size); i++ {
+					rows = append(rows, fmt.Sprintf(`{"number":%d}`, i+1))
+				}
+				fmt.Fprint(w, "["+strings.Join(rows, ",")+"]")
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "")
+			c.cfg.StrictPagination = true
+			c.limiter = newTokenBucket(1000, 1000)
+			prs, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+			if err != nil || len(prs) != size || size > 0 && prs[size-1].Number != size {
+				t.Fatalf("listed %d of %d PRs, error %v", len(prs), size, err)
+			}
+		})
+	}
+}
+
+func TestStrictPaginationRejectsPartialLists(t *testing.T) {
+	for _, last := range []string{`[{"number":2},{"number":3}]`, "null", "["} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("page") {
+			case "1":
+				fmt.Fprint(w, `[{"number":1},{"number":2}]`)
+			case "2":
+				fmt.Fprint(w, last)
+			default:
+				fmt.Fprint(w, "[]")
+			}
+		}))
+		c := New(srv.URL, "")
+		c.cfg.StrictPagination = true
+		c.limiter = newTokenBucket(100, 100)
+		prs, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+		srv.Close()
+		if err == nil || prs != nil {
+			t.Errorf("accepted incomplete list ending with %s", last)
+		}
+	}
+}
+
 func TestScheduleHead(t *testing.T) {
 	const push = `{"id":1,"type":"pull_push","body":"{\"commit_ids\":[\"first\",\"head\"]}"}`
 	const schedule = `{"id":2,"type":"pull_scheduled_merge"}`

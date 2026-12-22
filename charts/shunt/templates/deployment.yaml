@@ -71,6 +71,8 @@ spec:
               value: {{ .Values.config.requireScheduleHead | quote }}
             - name: SHUNT_CANCEL_STALE_WORKFLOWS
               value: {{ .Values.config.cancelStaleWorkflows | quote }}
+            - name: SHUNT_STRICT_PAGINATION
+              value: {{ .Values.config.strictPagination | quote }}
             - name: SHUNT_REQUIRED_WORKFLOWS
               value: {{ .Values.config.requiredWorkflows | quote }}
             - name: SHUNT_REQUIRED_JOBS

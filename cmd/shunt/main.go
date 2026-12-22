@@ -84,6 +84,10 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	cfg.StrictPagination, err = envBool("SHUNT_STRICT_PAGINATION", false)
+	if err != nil {
+		return cfg, err
+	}
 	cfg.Required, err = forge.ParseRequiredChecks(os.Getenv("SHUNT_REQUIRED_WORKFLOWS"), os.Getenv("SHUNT_REQUIRED_JOBS"))
 	if err != nil {
 		return cfg, err

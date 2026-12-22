@@ -43,7 +43,10 @@ func (c *Client) SearchReposByTopic(ctx context.Context, topic string) ([]RepoRe
 				out = append(out, RepoRef{Owner: it.Owner.Login, Name: it.Name, DefaultBranch: it.DefaultBranch})
 			}
 		}
-		if len(r.Data) < limit {
+		if c.cfg.StrictPagination && r.Data == nil {
+			return nil, fmt.Errorf("missing repository search results")
+		}
+		if c.lastPage(len(r.Data), limit) {
 			return out, nil
 		}
 	}
