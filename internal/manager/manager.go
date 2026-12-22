@@ -36,6 +36,7 @@ type Config struct {
 	GateTimeout   time.Duration
 	BatchTarget   int
 	BisectFanout  int
+	Policy        engine.Policy
 	QueueComments bool
 	QueueLabels   *engine.QueueLabels
 	WebhookURL    string
@@ -287,6 +288,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		GateTimeout:   m.cfg.GateTimeout,
 		BatchTarget:   settings.BatchTarget,
 		BisectFanout:  settings.BisectFanout,
+		Policy:        m.cfg.Policy,
 		QueueComments: m.cfg.QueueComments,
 		QueueLabels:   m.cfg.QueueLabels,
 		BotUser:       m.cfg.BotUser,

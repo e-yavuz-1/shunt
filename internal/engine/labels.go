@@ -311,7 +311,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 					if err != nil {
 						return err
 					}
-					gate = &admissionGate{protection: rule, statusCtx: cfg.StatusCtx, logger: slog.New(slog.DiscardHandler)}
+					gate = &admissionGate{policy: cfg.Policy, protection: rule, statusCtx: cfg.StatusCtx, logger: slog.New(slog.DiscardHandler)}
 				}
 				blocked, _, err := gate.blocks(q.ctx, c, cfg.Owner, cfg.Repo, n, pr.Head.Sha)
 				if err != nil {

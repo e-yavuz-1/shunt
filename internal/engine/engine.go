@@ -22,6 +22,11 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+// Policy holds optional queue safeguards.
+type Policy struct {
+	RejectBouncedHeads bool
+}
+
 // QueueLabels lists the label names configured for each PR state.
 type QueueLabels struct {
 	Queued, Testing, Merged []string
@@ -41,6 +46,7 @@ type Config struct {
 	GateTimeout   time.Duration // maximum wait per nonterminal gate attempt (0 disables)
 	BatchTarget   int
 	BisectFanout  int // max concurrent bisection staging runs (0 = 1)
+	Policy        Policy
 	QueueComments bool
 	QueueLabels   *QueueLabels // immutable, shared across queues
 	BotUser       string
@@ -438,7 +444,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
+	gate := admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
 	var ready []forge.PullRequest
 	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
 		e.labels.unscheduled = make(map[int]string)
@@ -481,6 +487,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 // cannot merge on its current head. The rule only blocks when it actually
 // requires something; a repo with no protection rule admits freely.
 type admissionGate struct {
+	policy     Policy
 	protection forge.BranchProtection
 	statusCtx  string // shunt's own status context, never required before shunt runs
 	logger     *slog.Logger
@@ -516,6 +523,15 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		}
 		logger.Info("PR blocked by branch protection", "event", "pr_blocked", "pr", num, "head_sha", headSHA, "reason", reason)
 		return true, reason, nil
+	}
+	if g.policy.RejectBouncedHeads {
+		status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, headSHA, g.statusCtx)
+		if err != nil {
+			return false, "", err
+		}
+		if ok && (status.Status == "error" || status.Status == "failure") && status.Description == rejectedHead {
+			return blocked(rejectedHead, "", "")
+		}
 	}
 	p := g.protection
 	reviewGates := p.RequiredApprovals > 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests
@@ -598,7 +614,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "requeue")}
+	gate := admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "requeue")}
 	var out []forge.PullRequest
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
@@ -618,9 +634,13 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		if blocked, _, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
 			return nil, err
 		} else if blocked {
+			if reason == rejectedHead {
+				e.observeQueueExit(n, "dropped")
+				continue
+			}
 			// Best-effort annotation: never hold the queue hostage to a status POST.
 			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "pending", queueBlockedDescription, ""); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 				e.logger.Warn("set admission-blocked status failed", "event", "status_update_failed", "pr", n, "error", logging.Error(err))
@@ -1030,7 +1050,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 	if err != nil {
 		return false, err
 	}
-	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "staging")}
+	gate := admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "staging")}
 	for _, staged := range a.prs {
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1124,7 +1144,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if err != nil {
 			return false, merged, err
 		}
-		gate = admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "release")}
+		gate = admissionGate{policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: e.logger.With("phase", "release")}
 	}
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
@@ -1192,7 +1212,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, current.Head.Sha); err != nil {
 			return false, merged, err
 		} else if blocked {
-			e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
+			if reason != rejectedHead {
+				e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
+			}
 			e.requeue(e.batchLogger(a), "requeued after an earlier PR was blocked before landing", numbersOf(a.prs[1:]))
 			e.markBatchSuperseded(a, "branch protection changed before landing")
 			e.cleanupBatch(ctx, a)
@@ -2665,10 +2687,12 @@ func terminalCommentBody(title, detail, debugURL string) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+const rejectedHead = "merge queue: PR rejected"
+
 func statusDescription(title string) string {
 	switch title {
 	case "Bounced from merge queue":
-		return "merge queue: PR rejected"
+		return rejectedHead
 	case "Skipped by merge queue":
 		return "merge queue: PR skipped; re-queued if still eligible"
 	case "Merge did not complete":
