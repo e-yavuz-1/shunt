@@ -939,6 +939,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					e.cleanupBatch(ctx, a)
 					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR)
 				}
+				e.cancelStaleRuns(ctx, a)
 				e.deleteStagingBranch(ctx, a.stagingBranch)
 				a.stagingBranch, a.stagingSHA = branch, sha
 				a.phase, a.phaseSince = "waiting_gate", e.now()
@@ -2389,8 +2390,24 @@ func (e *Engine) removeActive(a *activeBatch) {
 	}
 }
 
+func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
+	cfg := e.cfg
+	if cfg.Policy.StaleWorkflows == "" || a.outcome != "" || a.stagingSHA == "" || cfg.BotUser == "" ||
+		a.runID == "" || !e.ownsStagingBranch(a.stagingBranch) || !strings.HasPrefix(a.stagingBranch, cfg.StagingBranch+"-"+a.runID+"-") {
+		return
+	}
+	if c, ok := e.fc.(*forge.Client); ok {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := c.CancelStaleRuns(ctx, cfg.Owner, cfg.Repo, a.stagingBranch, a.stagingSHA, cfg.BotUser, cfg.Policy.StaleWorkflows); err != nil {
+			e.batchLogger(a).Warn("could not cancel stale runs", "event", "stale_cancel_failed", "error", logging.Error(err))
+		}
+	}
+}
+
 // cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
+	e.cancelStaleRuns(ctx, a)
 	e.removeActive(a)
 	if e.trees[a.runID] == nil {
 		delete(e.rootAnchor, a.runID)

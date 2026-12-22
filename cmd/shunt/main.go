@@ -220,6 +220,7 @@ func main() {
 		fatal(logger, "bad SHUNT_BISECT_FANOUT")
 	}
 	var policy engine.Policy
+	policy.StaleWorkflows = strings.TrimSpace(os.Getenv("SHUNT_CANCEL_STALE_WORKFLOWS"))
 	policy.RejectBouncedHeads, err = envBool("SHUNT_REJECT_BOUNCED_HEADS", false)
 	if err != nil {
 		fatal(logger, "config error", "error", err)

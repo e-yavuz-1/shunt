@@ -24,7 +24,10 @@ func TestCancelOnlyStaleStagingPush(t *testing.T) {
 				row := strings.Replace(run, field, "other", 1)
 				rows = append(rows, strings.Replace(row, `"id":1`, fmt.Sprintf(`"id":%d`, i+2), 1))
 			}
+			rows = append(rows, strings.Replace(run, `"id":1`, `"id":8`, 1))
 			fmt.Fprintf(w, `{"workflow_runs":[%s]}`, strings.Join(rows, ","))
+		case "actions/runs/8/jobs":
+			fmt.Fprint(w, `[{"run_id":8,"attempt":2}]`)
 		case "actions/runs/1/jobs":
 			fmt.Fprint(w, `[{"run_id":1,"attempt":1}]`)
 		case "actions/runs/1/cancel":
