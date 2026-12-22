@@ -218,18 +218,18 @@ func TestPostgresRoundTripsEveryField(t *testing.T) {
 	if err := store.SaveQueue(context.Background(), snapshot); err != nil {
 		t.Fatalf("SaveQueue: %v", err)
 	}
-	blob := db.execs[0].args[9].(string)
+	args := db.execs[0].args
 
-	load := &fakeDB{rows: []fakeRow{{scan: func(dest ...any) error {
-		*dest[0].(*[]byte) = []byte(`[]`)
-		*dest[1].(*[]byte) = []byte(`[]`)
-		*dest[2].(*sql.NullTime) = sql.NullTime{}
-		*dest[3].(*int) = 0
-		*dest[4].(*int) = 0
-		*dest[5].(*int) = checkpoint.CurrentFormatVersion
-		*dest[6].(*[]byte) = []byte(blob)
+	row := fakeRow{scan: func(dest ...any) error {
+		*dest[0].(*[]byte) = []byte(args[3].(string))
+		*dest[1].(*[]byte) = []byte(args[4].(string))
+		*dest[3].(*int) = args[6].(int)
+		*dest[4].(*int) = args[7].(int)
+		*dest[5].(*int) = args[8].(int)
+		*dest[6].(*[]byte) = []byte(args[9].(string))
 		return nil
-	}}}}
+	}}
+	load := &fakeDB{rows: []fakeRow{row, row, row, row}}
 	loadStore := &Store{db: load, stateTbl: "shunt_queue_state", leaseTbl: "shunt_queue_leases"}
 	got, ok, err := loadStore.LoadQueue(context.Background(), snapshot.Key)
 	if err != nil || !ok {
@@ -237,6 +237,15 @@ func TestPostgresRoundTripsEveryField(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, snapshot.Clone()) {
 		t.Fatalf("round trip lost data:\n got  %#v\n want %#v", got, snapshot.Clone())
+	}
+	// Older writers update the columns without replacing the full snapshot.
+	for column, value := range map[int]any{3: "[[8]]", 4: "[]", 7: 5} {
+		old := args[column]
+		args[column] = value
+		if _, ok, err := loadStore.LoadQueue(t.Context(), snapshot.Key); err == nil || ok {
+			t.Errorf("accepted stale snapshot after legacy update to column %d", column)
+		}
+		args[column] = old
 	}
 }
 
