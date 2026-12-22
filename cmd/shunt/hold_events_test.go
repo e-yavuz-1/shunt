@@ -1,0 +1,85 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+func TestSignedHoldComments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/pulls/7" {
+			fmt.Fprint(w, `{"number":7,"base":{"ref":"main"}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	s, err := hold.Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
+	s.Publish(q, nil)
+	h := &controls{store: s, client: forge.New(srv.URL, ""), acl: map[string]access{"o/r": {Users: []string{"operator"}}}}
+	hook := webhookConfig{Secret: "test", Controls: h, Comments: true}
+	send := func(actor, command string, id int, signed bool, want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"action":"created","repository":{"full_name":"o/r"},"issue":{"number":7,"pull_request":{}},"comment":{"id":%d,"body":%q,"user":{"login":%q}},"sender":{"login":%q}}`, id, command, actor, actor)
+		r := httptest.NewRequest("POST", "/webhook", strings.NewReader(body))
+		r.Header.Set("X-Forgejo-Event", "issue_comment")
+		if signed {
+			r.Header.Set("X-Forgejo-Signature", webhookSignature(hook.Secret, body))
+		}
+		w := httptest.NewRecorder()
+		hook.handler(w, r)
+		if w.Code != want {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+	}
+	cmd := `/shunt hold {"scope":"pr","reason":"review"}`
+	send("operator", cmd, 10, false, 401)
+	send("reader", cmd, 11, true, 403)
+	send("operator", cmd, 12, true, 200)
+	send("operator", cmd, 12, true, 200)
+	state, _ := s.Read(q)
+	if len(state.Holds) != 1 || state.Holds[0].PR != 7 || state.Holds[0].Actor != "operator" {
+		t.Fatalf("unexpected hold: %+v", state)
+	}
+	send("operator", `/shunt unhold {"scope":"pr","reason":"done"}`, 13, true, 200)
+	state, _ = s.Read(q)
+	if len(state.Holds) != 0 {
+		t.Fatal("hold not released")
+	}
+}
+
+func TestSignedHoldEvents(t *testing.T) {
+	received := make(chan bool, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var event hold.Event
+		received <- json.Unmarshal(b, &event) == nil && event.ID == "one" &&
+			r.Header.Get("X-Shunt-Event") == "hold" && r.Header.Get("X-Hub-Signature-256") == "sha256="+webhookSignature("test", string(b))
+	}))
+	defer srv.Close()
+	notify := holdEvents(t.Context(), srv.Client(), srv.URL, "test")
+	notify(hold.Event{Command: hold.Command{ID: "one", Action: "hold"}})
+	select {
+	case ok := <-received:
+		if !ok {
+			t.Fatal("wrong signature or payload")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("event not received")
+	}
+}

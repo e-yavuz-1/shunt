@@ -58,6 +58,7 @@ type Config struct {
 
 	RequireScheduleHead bool
 	StrictPagination    bool
+	HoldComments        bool
 }
 
 // DefaultConfig returns the forge client runtime defaults.

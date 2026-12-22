@@ -289,6 +289,11 @@ func main() {
 		Logger: baseLogger.With("component", "webhook"),
 	}
 
+	webhook.Comments, err = envBool("SHUNT_HOLD_COMMENTS", false)
+	if err != nil || webhook.Comments && (webhook.Secret == "" || os.Getenv("SHUNT_HOLD_DB") == "") {
+		fatal(logger, "hold comments require a hold database and signed webhooks")
+	}
+	forgeCfg.HoldComments = webhook.Comments
 	fc, err := forge.NewWithConfig(instance, token, forgeCfg)
 	if err != nil {
 		fatal(logger, "forge client config error", "error", err)
@@ -305,6 +310,9 @@ func main() {
 	if webhook.Controls != nil {
 		policy.Holds = webhook.Controls.store
 		defer policy.Holds.Close()
+		if err := configureHoldEvents(ctx, policy.Holds); err != nil {
+			fatal(logger, "invalid hold event configuration")
+		}
 	}
 	queueLabels := queueLabelsFromEnv()
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
@@ -507,6 +515,7 @@ func newHTTPMux(metricsCollector *metrics.Collector, webhook webhookConfig) *htt
 }
 
 type webhookConfig struct {
+	Comments bool
 	Controls *controls
 	Secret   string
 	Wake     func()
@@ -533,6 +542,10 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 	event := webhookEvent(r.Header)
 	if event == "" {
 		http.Error(w, "missing webhook event header", http.StatusBadRequest)
+		return
+	}
+	if event == "issue_comment" && c.Comments && c.Controls != nil && c.Secret != "" {
+		c.Controls.comment(r.Context(), w, body)
 		return
 	}
 	if !webhookWakes(event) {
