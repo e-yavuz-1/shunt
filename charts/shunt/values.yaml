@@ -28,6 +28,7 @@ config:
   externalMerger: false
   requireScheduleHead: false
   cancelStaleWorkflows: ""
+  requeueCancelled: false
   strictPagination: false
   verifyMergeTrees: false
   requiredWorkflows: ""
@@ -40,6 +41,22 @@ config:
   pollInterval: "10s"
   listen: ":8080"
   webhookUrl: ""
+
+postgres:
+  existingSecret: ""
+  key: dsn
+
+holds:
+  enabled: false
+  acl: {}
+  comments: false
+  retention: "0"
+  quarantineFailures: 0
+  resetOnSuccess: false
+  events:
+    url: ""
+    existingSecret: ""
+    key: signing-secret
 
 token:
   existingSecret: shunt-bot
