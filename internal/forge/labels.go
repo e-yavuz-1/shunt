@@ -34,23 +34,18 @@ func (c *Client) repoLabels(ctx context.Context, repo string) (map[string]label,
 	if cached := c.catalog.Load(); cached != nil && cached.repo == repo && time.Now().Before(cached.expires) {
 		return cached.labels, nil
 	}
-	labels := make(map[string]label)
-	for page := 1; ; page++ {
-		var batch []label
-		path := fmt.Sprintf("%s/labels?page=%d&limit=%d", repo, page, issuePageLimit)
-		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
-			return nil, err
-		}
-		for _, l := range batch {
-			labels[l.Name] = l
-		}
-		if len(batch) < issuePageLimit {
-			if c.background {
-				c.catalog.Store(&labelCatalog{repo, time.Now().Add(30 * time.Second), labels})
-			}
-			return labels, nil
-		}
+	all, err := listPages[label](ctx, c, repo+"/labels")
+	if err != nil {
+		return nil, err
 	}
+	labels := make(map[string]label, len(all))
+	for _, l := range all {
+		labels[l.Name] = l
+	}
+	if c.background {
+		c.catalog.Store(&labelCatalog{repo, time.Now().Add(30 * time.Second), labels})
+	}
+	return labels, nil
 }
 
 func conflicts(l label, others []label) bool {

@@ -20,5 +20,19 @@ jobs:
         with:
           go-version: "1.26.12"
           cache: false
-      - name: Verify cancellation and pagination
-        run: go test -v ./internal/engine ./internal/forge -run '^(TestCancellationRequeuesEntireBatch|TestRepeatedFullPageStopsListing)$' -count=1
+      - name: Exercise concurrent queue and label updates
+        run: |
+          go test ./internal/engine ./internal/forge -run '^(TestCancellationRequeuesEntireBatch|TestRepeatedFullPageStopsListing)$' -count=1
+          base=b2e245d6e51026313d52f61eb7e8539aa6d6b37a
+          git worktree add --detach "$RUNNER_TEMP/before" "$base"
+          git diff "$base" HEAD -- internal/engine/queue_load_linux_test.go | git -C "$RUNNER_TEMP/before" apply -
+          (cd "$RUNNER_TEMP/before" && go test -c -o "$RUNNER_TEMP/before.test" ./internal/engine)
+          go test -c -o "$RUNNER_TEMP/after.test" ./internal/engine
+          for variant in before after after before; do
+            for mode in off on; do
+              echo "VARIANT $variant"
+              for profile in limited busy paced slow fault restart missing comments extended throttled lost persistent; do
+                LOAD_PROFILE=$profile LOAD_LABELS=$mode "$RUNNER_TEMP/$variant.test" -test.run '^TestQueueLoad$' -test.timeout 2m
+              done
+            done
+          done

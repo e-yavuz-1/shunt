@@ -832,18 +832,7 @@ func (c *Client) UpsertComment(ctx context.Context, owner, repo string, index in
 }
 
 func (c *Client) listIssueComments(ctx context.Context, owner, repo string, index int) ([]IssueComment, error) {
-	var out []IssueComment
-	for page := 1; ; page++ {
-		var comments []IssueComment
-		path := fmt.Sprintf("/repos/%s/issues/%d/comments?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
-			return nil, err
-		}
-		out = append(out, comments...)
-		if len(comments) < issuePageLimit {
-			return out, nil
-		}
-	}
+	return listPages[IssueComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/comments", repoPath(owner, repo), index))
 }
 
 func repoPath(owner, repo string) string {
