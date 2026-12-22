@@ -461,3 +461,38 @@ func TestRunNowWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestDrainKeepsAdmittedWork(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	m.addPR(3)
+	apply := func(id, action, target string) error {
+		_, err := s.Apply(q, "alice", hold.Command{ID: id, Action: action, Scope: "queue", Reason: "maintenance", IfHold: target})
+		return err
+	}
+	if err := apply("stop", "drain", ""); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 12)
+	if fmt.Sprint(m.merged) != "[1]" || !m.bounced[2] {
+		t.Fatalf("drain: merged %v bounced %v", m.merged, m.bounced)
+	}
+	if apply("bad", "resume", "alice/other") != hold.ErrConflict {
+		t.Fatal("resumed a different drain")
+	}
+	if apply("pause", "hold", "") != nil || apply("start", "resume", "alice/stop") != nil {
+		t.Fatal("hold and drain could not coexist")
+	}
+	drive(e, 2)
+	if len(m.merged) != 1 {
+		t.Fatal("resume cleared a queue hold")
+	}
+	if err := apply("release", "unhold", "alice/pause"); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 5)
+	if fmt.Sprint(m.merged) != "[1 3]" {
+		t.Fatalf("resume: %v", m.merged)
+	}
+}
