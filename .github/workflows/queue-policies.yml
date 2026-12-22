@@ -1,0 +1,34 @@
+name: Queue policy comparison
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 8
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Compare policy settings on the same runner
+        run: |
+          go test -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
+          failed=0
+          sample() {
+            LOAD_PROFILE="$1" POLICIES="$2" "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 90s || failed=1
+          }
+          for mode in off holds labels both both labels holds off off labels holds both; do
+            for profile in fast dense slow retry limited; do
+              sample "$profile" "$mode"
+            done
+          done
+          exit "$failed"
