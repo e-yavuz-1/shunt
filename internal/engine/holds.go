@@ -40,6 +40,20 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if r := state.Release; r != nil {
+		status, ok, err := e.fc.LatestCommitStatus(ctx, q.Owner, q.Repo, r.SHA, e.cfg.StatusCtx)
+		if err != nil {
+			return err
+		}
+		confirmed := ok && status.Status == "success" && status.Description == landingSuccessDescription && !status.CreatedAt.Before(r.At)
+		if !confirmed && e.now().Before(r.At.Add(nativeMergeTimeout)) {
+			return hold.ErrConflict
+		}
+		if err := s.EndRelease(q, *r); err != nil {
+			return err
+		}
+		state.Release = nil
+	}
 	if len(state.Holds) > 0 || s.Retention > 0 {
 		now := e.now()
 		heads := make(map[int]string)

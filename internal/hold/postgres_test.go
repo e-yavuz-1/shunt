@@ -50,10 +50,28 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if _, err := first.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
 	}
+	other := q
+	other.Base = "release"
+	releaseKey := key
+	releaseKey.Base = other.Base
+	if ok, err := leases.AcquireLease(ctx, releaseKey, "first", time.Minute); err != nil || !ok {
+		t.Fatal("missing release lease")
+	}
+	finish, err := first.BeginRelease(other, 7, "head")
+	if err != nil || finish == nil {
+		t.Fatalf("begin release: %v", err)
+	}
 	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases SET expires_at = now() WHERE holder_id = 'first'"); err != nil {
 		t.Fatal(err)
 	}
 	second := take(standby, "second")
+	if ok, err := leases.AcquireLease(ctx, releaseKey, "second", time.Minute); err != nil || !ok {
+		t.Fatal("could not transfer release lease")
+	}
+	finish()
+	if _, err := second.Apply(other, "operator", c); err != hold.ErrConflict {
+		t.Fatalf("accepted hold across unresolved release: %v", err)
+	}
 	if state, err := first.Read(q); err != nil || !state.Match(1, "head").Held {
 		t.Fatalf("standby cannot see shared hold: %v %v", state, err)
 	}

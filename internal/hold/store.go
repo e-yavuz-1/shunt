@@ -50,7 +50,8 @@ type Event struct {
 type Decision struct{ Held, Cancel bool }
 
 type State struct {
-	Holds []Event `json:"holds"`
+	Holds   []Event  `json:"holds"`
+	Release *Release `json:"release,omitempty"`
 }
 
 func (s State) Match(pr int, sha string) Decision {
@@ -108,14 +109,13 @@ type Batch struct {
 	Members map[int]string `json:"members"`
 }
 
-type release struct {
-	sync.Mutex
-	pr  int
-	sha string
+type Release struct {
+	PR  int
+	SHA string
+	At  time.Time
 }
 
 type Store struct {
-	guards    sync.Map // Queue to *release
 	db        *bolt.DB
 	pg        *sql.DB
 	holder    string
@@ -265,31 +265,45 @@ func (s *Store) Finish(e Event) error {
 	return err
 }
 
-func (s *Store) guard(q Queue) *release {
-	g, _ := s.guards.LoadOrStore(q, &release{})
-	return g.(*release)
-}
-
-// BeginRelease orders the last hold check with commands without holding a
-// lock or a database transaction during the forge request. A nil finish
-// means the head is held. Each queue has one writer.
-func (s *Store) BeginRelease(q Queue, pr int, sha string) (finish func(), err error) {
-	g := s.guard(q)
-	g.Lock()
-	defer g.Unlock()
-	if g.pr != 0 {
-		return nil, ErrConflict
-	}
-	state, err := s.ReadOwned(q)
-	if err != nil || state.Match(pr, sha).Held {
+// Persist the handoff before sending success. A replacement owner must
+// reconcile an interrupted handoff with the forge before allowing holds.
+func (s *Store) BeginRelease(q Queue, pr int, sha string) (func() error, error) {
+	r := Release{pr, sha, time.Now().UTC()}
+	var finish func() error
+	err := s.access(q, true, func(b bucket) error {
+		state, err := readState(b)
+		if err != nil || state.Match(pr, sha).Held {
+			return err
+		}
+		if state.Release != nil {
+			return ErrConflict
+		}
+		state.Release = &r
+		finish = func() error { return s.EndRelease(q, r) }
+		return put(b, "state", state)
+	})
+	if err != nil {
 		return nil, err
 	}
-	g.pr, g.sha = pr, sha
-	return func() {
-		g.Lock()
-		g.pr, g.sha = 0, ""
-		g.Unlock()
-	}, nil
+	return finish, nil
+}
+
+func (s *Store) EndRelease(q Queue, r Release) error {
+	return s.access(q, true, func(b bucket) error {
+		state, err := readState(b)
+		if err != nil || state.Release == nil || *state.Release != r {
+			return err
+		}
+		state.Release = nil
+		return put(b, "state", state)
+	})
+}
+
+func readState(b bucket) (state State, err error) {
+	if data := b.Get([]byte("state")); data != nil {
+		err = json.Unmarshal(data, &state)
+	}
+	return state, err
 }
 
 // Comment IDs are ordered by creation, even when delivery is delayed.
@@ -309,8 +323,6 @@ func (c Command) canRelease(h Event) bool {
 
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
 	changed := false
-	r := s.guard(e.Queue)
-	r.Lock()
 	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		if data := b.Get([]byte(key)); data != nil {
@@ -327,11 +339,9 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			e = old
 			return nil
 		}
-		var state State
-		if data := b.Get([]byte("state")); data != nil {
-			if err := json.Unmarshal(data, &state); err != nil {
-				return err
-			}
+		state, err := readState(b)
+		if err != nil {
+			return err
 		}
 		if e.Actor == "system:quarantine" {
 			counter := failureKey(e.PR, e.SHA)
@@ -361,7 +371,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 					return ErrBatch
 				}
 			}
-			if r.pr != 0 && (State{Holds: []Event{e}}).Match(r.pr, r.sha).Held {
+			if r := state.Release; r != nil && (State{Holds: []Event{e}}).Match(r.PR, r.SHA).Held {
 				return ErrConflict
 			}
 		}
@@ -404,7 +414,6 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		return put(b, key, e)
 	})
-	r.Unlock()
 	if err == nil && changed && s.Notify != nil {
 		s.Notify(e)
 	}
