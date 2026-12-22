@@ -1,0 +1,165 @@
+package engine
+
+import (
+	"context"
+	"strings"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+func (e *Engine) holdQueue() hold.Queue {
+	return hold.Queue{Owner: e.cfg.Owner, Repo: e.cfg.Repo, Base: e.cfg.Base}
+}
+
+func (e *Engine) publishBatches() {
+	batches := make(map[string]map[int]string)
+	for _, a := range e.active {
+		if a.releasedPR != 0 {
+			continue
+		}
+		members := make(map[int]string)
+		for _, pr := range a.prs {
+			members[pr.Number] = pr.Head.Sha
+		}
+		batches[a.stagingBranch] = members
+	}
+	e.cfg.Policy.Holds.Publish(e.holdQueue(), batches)
+}
+
+func (e *Engine) refreshHolds(ctx context.Context) error {
+	s, q := e.cfg.Policy.Holds, e.holdQueue()
+	state, err := s.Read(q)
+	if err != nil {
+		return err
+	}
+	if len(state.Holds) > 0 {
+		heads := make(map[int]string)
+		for _, h := range state.Holds {
+			if h.OnPush && heads[h.PR] == "" {
+				pr, err := e.fc.GetPR(ctx, q.Owner, q.Repo, h.PR)
+				if err != nil {
+					return err
+				}
+				heads[h.PR] = pr.Head.Sha
+			}
+		}
+		if err := s.Refresh(q, e.now(), heads); err != nil {
+			return err
+		}
+		state, err = s.Read(q)
+	}
+	e.holds = state
+	return err
+}
+
+func (e *Engine) heldBatch(a *activeBatch) hold.Decision {
+	var result hold.Decision
+	for _, pr := range a.prs {
+		if d := e.holds.Match(pr.Number, pr.Head.Sha); d.Held {
+			result.Held = true
+			result.Cancel = result.Cancel || d.Cancel
+		}
+	}
+	return result
+}
+
+// A held PR can also be in the tested prefix of a speculative sibling.
+// Only invalidate attempts in that root whose exact key contains its head.
+func (e *Engine) heldAttempt(a *activeBatch) hold.Decision {
+	d := e.heldBatch(a)
+	if tree := e.trees[a.runID]; tree != nil {
+		check := func(prs []forge.PullRequest) {
+			for _, pr := range prs {
+				h := e.holds.Match(pr.Number, pr.Head.Sha)
+				if h.Held && strings.Contains(a.exactKey+"\x1f", "\x1f"+pr.Head.Sha+"\x1f") {
+					d.Held = true
+					d.Cancel = d.Cancel || h.Cancel
+				}
+			}
+		}
+		check(tree.accepted)
+		for _, earlier := range e.active {
+			if earlier.runID == a.runID && firstPR(earlier.prs) < firstPR(a.prs) {
+				check(earlier.prs)
+			}
+		}
+	}
+	return d
+}
+
+// Retire dependent attempts before their baseline. Keep independent roots
+// intact and never feed an interrupted attempt into failure bisection.
+func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
+	for i := len(e.active) - 1; i >= 0; i-- {
+		a := e.active[i]
+		d := e.heldAttempt(a)
+		if !d.Held || a.releasedPR != 0 {
+			continue
+		}
+		if !d.Cancel && a.outcome == "" {
+			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			if err != nil {
+				return false, err
+			}
+			switch status {
+			case "failure", "error", "cancelled", "success":
+				a.outcome = status
+			default:
+				continue
+			}
+		}
+		e.markBatchSuperseded(a, "operator hold")
+		e.cleanupBatch(ctx, a)
+		var ready []int
+		for _, pr := range a.prs {
+			if !e.holds.Match(pr.Number, pr.Head.Sha).Held {
+				ready = append(ready, pr.Number)
+			}
+		}
+		if tree := e.trees[a.runID]; tree != nil && len(ready) > 0 {
+			e.lineage[ready[0]], e.lineageRunID[ready[0]] = a.lineagePath, a.runID
+		}
+		e.requeue(e.batchLogger(a), "retest after hold", ready)
+	}
+	for id, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			if e.heldBatch(leaf.batch).Held && leaf.batch.releasedPR == 0 {
+				if e.treeHasUnresolvedNode(id) {
+					for _, a := range e.active {
+						if a.runID == id {
+							return false, nil
+						}
+					}
+					e.tearDownAndRequeueRoot(ctx, id, "operator hold", "retest after hold")
+					return true, nil
+				}
+				e.reRootFinalizationSuffix(ctx, id, tree, "operator hold")
+				return true, nil
+			}
+		}
+	}
+	return e.holds.Match(0, "").Held, nil
+}
+
+func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
+	if e.cfg.Policy.Holds != nil {
+		if err := e.refreshHolds(ctx); err != nil {
+			return false, err
+		}
+		if len(e.holds.Holds) > 0 {
+			if paused, err := e.reconcileHolds(ctx); paused || err != nil {
+				return paused, err
+			}
+		}
+	}
+	return e.checkActive(ctx)
+}
+
+func (e *Engine) quarantine(a *activeBatch, outcome string) (bool, error) {
+	if e.cfg.Policy.Holds == nil || outcome != "failure" || len(a.prs) != 1 {
+		return false, nil
+	}
+	pr := a.prs[0]
+	return e.cfg.Policy.Holds.Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
+}

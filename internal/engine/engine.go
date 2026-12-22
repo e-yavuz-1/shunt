@@ -19,12 +19,14 @@ import (
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
 // Policy holds optional queue safeguards.
 type Policy struct {
+	Holds              *hold.Store
 	RejectBouncedHeads bool
 	ExternalMerger     bool
 	StaleWorkflows     string
@@ -151,6 +153,8 @@ type Stager interface {
 }
 
 type Engine struct {
+	holds hold.State
+
 	cfg     Config
 	fc      ForgeAPI
 	st      Stager
@@ -333,7 +337,10 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
-	resolved, err := e.checkActive(ctx)
+	if e.cfg.Policy.Holds != nil {
+		defer e.publishBatches()
+	}
+	resolved, err := e.checkHolds(ctx)
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
 		for len(e.active) < e.activeLimit() {
@@ -486,7 +493,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for _, p := range prs {
-		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base {
+		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -671,7 +678,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || e.holds.Match(n, pr.Head.Sha).Held {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -737,6 +744,18 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	cand := e.pending[0]
 	if len(cand) > 0 {
 		id := e.lineageRunID[cand[0]]
+		if tree := e.trees[id]; tree != nil && len(e.holds.Holds) > 0 {
+			for _, leaf := range tree.held[tree.cursor:] {
+				if e.heldBatch(leaf.batch).Held {
+					return false, nil
+				}
+			}
+			for _, a := range e.active {
+				if a.runID == id && e.heldAttempt(a).Held {
+					return false, nil
+				}
+			}
+		}
 		if tree := e.trees[id]; tree != nil && tree.waitFor == cand[0] && len(e.unresolvedEarlier(id, cand[0])) > 0 {
 			return false, nil
 		}
@@ -918,6 +937,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		return resolved, err
 	}
 	for _, a := range e.active {
+		if len(e.holds.Holds) > 0 && a.releasedPR == 0 && e.heldAttempt(a).Held {
+			continue
+		}
 		freshGate := a.outcome == ""
 		if freshGate {
 			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
@@ -1087,7 +1109,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return merged > 0, nil
 			}
 		case "failure", "cancelled", "error":
-			if a.outcome == "cancelled" && e.cfg.Policy.StaleWorkflows != "" {
+			if a.outcome == "cancelled" && (e.cfg.Policy.StaleWorkflows != "" || e.cfg.Policy.Holds != nil) {
 				nums := numbersOf(a.prs)
 				if tree := e.trees[a.runID]; tree != nil {
 					delete(tree.results, a.exactKey)
@@ -1452,6 +1474,12 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			recovery.Info("queue entry restored for a fresh test", "event", "merge_restored")
 			return true, merged, nil
 		}
+		if s := e.cfg.Policy.Holds; s != nil {
+			state, err := s.Read(e.holdQueue())
+			if err != nil || state.Match(staged.Number, staged.Head.Sha).Held {
+				return false, merged, err
+			}
+		}
 		// Recheck the base before each release, even within a single tick.
 		if expected := e.rootAnchor[rootID]; expected != "" {
 			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
@@ -1795,6 +1823,12 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 			}
 		} else {
 			staged := leaf.batch.prs[0]
+			if held, err := e.quarantine(leaf.batch, leaf.outcome); err != nil {
+				return false, err
+			} else if held {
+				tree.cursor++
+				return true, nil
+			}
 			e.bounceFrom(ctx, leaf.batch.runID, leaf.batch.stagingBranch, staged.Number, staged.Head.Sha,
 				fmt.Sprintf("merge-queue gate **%s**", leaf.outcome), gateOutcomeStatus(leaf.outcome), leaf.batch.debugURL)
 		}
@@ -1840,7 +1874,14 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 		if e.holdTreeLeaf(ctx, a, status) {
 			return true, nil
 		}
+		held, err := e.quarantine(a, status)
+		if err != nil {
+			return false, err
+		}
 		e.cleanupBatch(ctx, a)
+		if held {
+			return true, nil
+		}
 		bounced := e.bounceFrom(ctx, a.runID, a.stagingBranch, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
 		return bounced, nil
 	}
