@@ -25,6 +25,7 @@ type labelTarget struct {
 }
 
 type labelScan struct {
+	after       int // last admitted PR for a partial scan
 	prs         []forge.LabelPR
 	unscheduled map[int]string
 }
@@ -50,7 +51,8 @@ type labelQueue struct {
 	running   bool
 	nextScan  time.Time
 	waiting   map[int]bool
-	changed   map[int]bool // PRs superseded during the current discovery scan
+	seen      map[int]string // open heads from the last discovery pass
+	changed   map[int]bool   // PRs superseded during the current discovery scan
 
 	// Serialize writes per PR. Only transient updates can be superseded.
 	active    map[int]context.CancelFunc
@@ -201,8 +203,16 @@ func (e *Engine) syncLabels() {
 	now := e.now()
 	busy := len(q.waiting) > 0 || len(next) > 0
 	scan := trackOpen && (q.nextScan.IsZero() || busy && !now.Before(q.nextScan))
+	if scan {
+		q.scan.after = 0
+	} else if q.scan.after > 0 {
+		scan = true
+	}
+	if scan && q.running {
+		q.nextScan = time.Time{}
+	}
 	if !q.running && (len(q.pending)+len(q.confirmed) > 0 || scan) {
-		if scan {
+		if scan && q.scan.after == 0 {
 			q.nextScan = now.Add(30 * time.Second)
 		}
 		q.running = true
@@ -357,7 +367,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 	}
 	var gate *admissionGate
 	var scanErr error
-	open := make(map[int]bool)
+	open := make(map[int]string)
 	checked := false
 	for _, pr := range prs {
 		if ctx.Err() != nil {
@@ -367,7 +377,10 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		if pr.Base.Ref != cfg.Base || pr.Merged || pr.State != "open" {
 			continue
 		}
-		open[n] = true
+		open[n] = pr.Head.Sha
+		if snapshot.after > 0 && (n <= snapshot.after || q.seen[n] == pr.Head.Sha) {
+			continue
+		}
 		q.mu.Lock()
 		held := q.holds.Match(n, pr.Head.Sha).Held
 		target, tracked := q.previous[n]
@@ -435,8 +448,9 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.seen = open
 	for n := range q.waiting {
-		if !open[n] {
+		if _, ok := open[n]; !ok {
 			q.pending[n] = labelTarget{}
 			delete(q.waiting, n)
 		}
