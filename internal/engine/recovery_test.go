@@ -1,11 +1,42 @@
 package engine
 
 import (
+	"context"
 	"testing"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 )
+
+type treeForge struct{ *mock }
+
+func (m treeForge) StagingTrees(context.Context, string, string, string, []forge.PullRequest) (map[int]string, error) {
+	return map[int]string{1: "tested", 2: "next"}, nil
+}
+
+func TestVerifyMergeTrees(t *testing.T) {
+	for _, tree := range []string{"tested", "different", ""} {
+		t.Run("tree="+tree, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{VerifyMergeTrees: true}}, treeForge{m}, m)
+			drive(e, 2)
+			m.advanceNative()
+			if !m.prs[1].Merged {
+				t.Fatal("first PR was not merged")
+			}
+			m.prs[1].MergeTreeSHA = tree
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, released := m.nativePending[2]; released != (tree == "tested") {
+				t.Fatalf("second PR released=%v with merge tree %q", released, tree)
+			}
+			if tree != "tested" && len(e.pending) == 0 {
+				t.Fatal("did not requeue the unverified suffix")
+			}
+		})
+	}
+}
 
 func TestExternalMergerOwnsSchedules(t *testing.T) {
 	m := newMock(-1, 1)

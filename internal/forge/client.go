@@ -140,6 +140,7 @@ type PullRequest struct {
 	// MergeParentSHA is the first parent of the reported merge commit.
 	MergeCommitSHA string `json:"merge_commit_sha"`
 	MergeParentSHA string `json:"-"`
+	MergeTreeSHA   string `json:"-"`
 
 	Head struct {
 		Sha string `json:"sha"`
