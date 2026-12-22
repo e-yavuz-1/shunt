@@ -80,8 +80,13 @@ func TestSignedHoldEvents(t *testing.T) {
 			r.Header.Get("X-Shunt-Event") == "hold" && r.Header.Get("X-Hub-Signature-256") == "sha256="+webhookSignature("test", string(b))
 	}))
 	defer srv.Close()
-	notify := holdEvents(t.Context(), srv.Client(), srv.URL, "test")
-	notify(hold.Event{Command: hold.Command{ID: "one", Action: "hold"}})
+	s, err := hold.Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	startHoldEvents(t.Context(), s, srv.Client(), srv.URL, "test", false)
+	s.Notify(hold.Event{Command: hold.Command{ID: "one", Action: "hold"}})
 	select {
 	case ok := <-received:
 		if !ok {
@@ -102,12 +107,6 @@ func TestRecoverUndeliveredHoldEvent(t *testing.T) {
 		received <- event.ID
 	}))
 	defer srv.Close()
-	old := http.DefaultTransport
-	http.DefaultTransport = srv.Client().Transport
-	defer func() { http.DefaultTransport = old }()
-	t.Setenv("SHUNT_HOLD_EVENTS_URL", srv.URL)
-	t.Setenv("SHUNT_HOLD_EVENTS_SECRET", "test")
-	t.Setenv("SHUNT_HOLD_EVENTS_DURABLE", "true")
 	path := filepath.Join(t.TempDir(), "holds.db")
 	q := hold.Queue{Owner: "org", Repo: "repo", Base: "main"}
 	open := func(ctx context.Context) *hold.Store {
@@ -115,9 +114,7 @@ func TestRecoverUndeliveredHoldEvent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := configureHoldEvents(ctx, s); err != nil {
-			t.Fatal(err)
-		}
+		startHoldEvents(ctx, s, srv.Client(), srv.URL, "test", true)
 		return s
 	}
 	stopped, stop := context.WithCancel(t.Context())

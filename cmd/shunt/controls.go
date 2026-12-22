@@ -129,14 +129,18 @@ func (h *controls) allowed(ctx context.Context, q hold.Queue, actor string) bool
 	return err == nil && (role == "owner" || role == "admin" || slices.Contains(rule.Roles, role))
 }
 
+func response(value any) any {
+	if message, ok := value.(string); ok {
+		return map[string]string{"error": message}
+	}
+	return value
+}
+
 func respond(w http.ResponseWriter, code int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
-	if message, ok := value.(string); ok {
-		value = map[string]string{"error": message}
-	}
-	_ = json.NewEncoder(w).Encode(value)
+	_ = json.NewEncoder(w).Encode(response(value))
 }
 
 func decodeOperation(r io.Reader) (operation, error) {
