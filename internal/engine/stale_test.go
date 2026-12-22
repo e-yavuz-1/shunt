@@ -7,9 +7,39 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
+
+func TestStaleCancellationDoesNotBlockCleanup(t *testing.T) {
+	started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		fmt.Fprint(w, `{"workflow_runs":[]}`)
+	}))
+	defer srv.Close()
+	defer close(release)
+	cfg := Config{BotUser: "bot", StagingBranch: "stage", Policy: Policy{StaleWorkflows: "ci.yml"}}
+	e := New(cfg, forge.New(srv.URL, ""), newMock(-1))
+	a := &activeBatch{runID: "root", stagingBranch: "stage-root-1-r", stagingSHA: "abc"}
+	ctx := t.Context()
+	go func() {
+		e.cancelStaleRuns(ctx, a)
+		close(returned)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no cancellation lookup")
+	}
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup waited for the cancellation lookup")
+	}
+}
 
 func TestCancelOnlyStaleStagingPush(t *testing.T) {
 	const run = `{"id":1,"workflow_id":"ci.yml","commit_sha":"abc","prettyref":"stage-root-1-r","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"waiting"}`
