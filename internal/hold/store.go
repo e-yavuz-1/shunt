@@ -379,19 +379,21 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		if e.Actor == "system:quarantine" {
 			counter := failureKey(e.PR, e.SHA)
-			var count int
-			if data := b.Get([]byte(counter)); data != nil {
-				if err := json.Unmarshal(data, &count); err != nil {
-					return err
-				}
-			}
-			count++
-			if err := put(b, counter, count%s.threshold); err != nil {
+			count, err := readCount(b.Get([]byte(counter)))
+			if err != nil {
 				return err
 			}
-			if count < s.threshold {
+			count.Last = e.At
+			count.N++
+			if count.N < s.threshold {
+				if err := put(b, counter, count); err != nil {
+					return err
+				}
 				e.Action = "failure"
 				return put(b, key, e)
+			}
+			if err := b.Delete([]byte(counter)); err != nil {
+				return err
 			}
 		}
 		if e.Action == "hold" || e.Action == "cancel_hold" {
@@ -501,6 +503,22 @@ func (s *Store) RefreshState(q Queue, state State, now time.Time, heads map[int]
 	return state, nil
 }
 
+type failureCount struct {
+	N    int
+	Last time.Time
+}
+
+func readCount(data []byte) (c failureCount, err error) {
+	if len(data) > 0 {
+		if data[0] == '{' {
+			err = json.Unmarshal(data, &c)
+		} else {
+			err = json.Unmarshal(data, &c.N) // Legacy integer.
+		}
+	}
+	return c, err
+}
+
 func failureKey(pr int, sha string) string {
 	return fmt.Sprintf("failures:%d:%s", pr, sha)
 }
@@ -511,11 +529,7 @@ func (s *Store) Success(q Queue, pr int, sha string) error {
 		return nil
 	}
 	return s.access(q, true, func(b bucket) error {
-		key := failureKey(pr, sha)
-		if count := b.Get([]byte(key)); count == nil || string(count) == "0" {
-			return nil
-		}
-		return put(b, key, 0)
+		return b.Delete([]byte(failureKey(pr, sha)))
 	})
 }
 
