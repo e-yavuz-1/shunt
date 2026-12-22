@@ -381,8 +381,16 @@ func TestInterruptedCancellation(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
 	c := hold.Command{ID: "stop", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
-	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+	event, err := s.ApplySelected(q, "operator", c, "tip")
+	if err != nil {
 		t.Fatal(err)
+	}
+	event.Result = "sent"
+	if err := s.Finish(event); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := s.Read(q); err != nil || len(state.Pending) != 1 {
+		t.Fatalf("accepted POST lost its pending confirmation: %v %v", state, err)
 	}
 	restored := New(e.cfg, m, m)
 	restored.now = func() time.Time { return time.Now().Add(time.Minute) }
