@@ -38,6 +38,19 @@ func TestVerifyMergeTrees(t *testing.T) {
 	}
 }
 
+func TestReleaseReadsQueueStatusOnce(t *testing.T) {
+	for _, policy := range []Policy{{}, {ExternalMerger: true}, {RejectBouncedHeads: true}} {
+		m := newMock(-1, 1)
+		e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: policy}, m, m)
+		drive(e, 1)
+		m.statusReads = 0
+		drive(e, 1)
+		if m.statusReads != 1 || len(m.merged) != 1 {
+			t.Errorf("policy %+v: reads=%d merged=%v", policy, m.statusReads, m.merged)
+		}
+	}
+}
+
 func TestRetryRejectedHead(t *testing.T) {
 	m := newMock(1, 1)
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}

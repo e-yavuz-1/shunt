@@ -163,6 +163,7 @@ type mock struct {
 	beforeGetPR          func(int)
 	beforeRunStatus      func(string)
 	beforeRunURL         func(string)
+	statusReads          int
 	failStatusState      string
 	failStatusCount      int
 	getPRErrors          map[int]int
@@ -264,6 +265,7 @@ func (m *mock) CommitStatuses(_ context.Context, _, _, sha string) ([]forge.Comm
 	return nil, nil
 }
 func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext string) (forge.CommitStatus, bool, error) {
+	m.statusReads++
 	for n, pr := range m.prs {
 		if pr.Head.Sha == sha {
 			status, ok := m.latestStatus[n]
