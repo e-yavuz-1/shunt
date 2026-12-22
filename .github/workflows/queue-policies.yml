@@ -1,0 +1,41 @@
+name: Checkpoint round trip
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: "1.26.12"
+      - name: Build readers and writers at both revisions
+        run: |
+          baseline=fdc8548801e1450acf4a067fa77fb13a2dbbb330
+          git worktree add --detach "$RUNNER_TEMP/old" "$baseline"
+          git diff "$baseline" HEAD -- internal/checkpoint/roundtrip_test.go | git -C "$RUNNER_TEMP/old" apply -
+          (cd "$RUNNER_TEMP/old" && go test -c -o "$RUNNER_TEMP/old.test" ./internal/checkpoint)
+          go test -c -o "$RUNNER_TEMP/new.test" ./internal/checkpoint
+      - name: Check legacy state, upgrade, rollback and re-upgrade
+        run: |
+          pg_virtualenv bash -e <<'SH'
+          run() {
+            echo "$COPY $1 $2"
+            PHASE="$2" "$RUNNER_TEMP/$1.test" -test.run '^TestRoundTrip$' -test.v
+          }
+          export COPY=baseline
+          run old seed
+          export COPY=working
+          run old seed
+          run new upgrade
+          run new check
+          run old rollback
+          COPY=baseline run old restore
+          run new reopen
+          SH
