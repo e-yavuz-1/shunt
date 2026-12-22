@@ -933,6 +933,16 @@ func missingGateGrace(retries int) time.Duration {
 	}
 }
 
+func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string) {
+	if e.cfg.Metrics != nil {
+		e.cfg.Metrics.IncGateOutcome(e.metricLabels(), status)
+		e.cfg.Metrics.ObserveGateDuration(e.metricLabels(), status, e.now().Sub(a.phaseSince))
+	}
+	if e.logger.Enabled(ctx, slog.LevelInfo) {
+		e.batchLogger(a).Info("staging gate completed", "event", "gate_"+status, "status", status, "prs", numbersOf(a.prs))
+	}
+}
+
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	if resolved, err := e.invalidateAdvancedRoots(ctx); resolved || err != nil {
 		return resolved, err
@@ -1054,13 +1064,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					tree.results[a.exactKey] = status
 					tree.gateSHAs[a.exactKey] = a.stagingSHA
 				}
-				if e.cfg.Metrics != nil {
-					e.cfg.Metrics.IncGateOutcome(e.metricLabels(), status)
-					e.cfg.Metrics.ObserveGateDuration(e.metricLabels(), status, e.now().Sub(a.phaseSince))
-				}
-				if e.logger.Enabled(ctx, slog.LevelInfo) {
-					e.batchLogger(a).Info("staging gate completed", "event", "gate_"+status, "status", status, "prs", numbersOf(a.prs))
-				}
+				e.observeGate(ctx, a, status)
 				if status == "success" {
 					a.phase = "waiting_merge"
 					a.phaseSince = e.now()
