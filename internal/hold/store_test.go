@@ -120,3 +120,24 @@ func TestHoldDuringRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHoldConflict(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	c := Command{ID: "pause", Action: "hold", Scope: "sha", PR: 1, SHA: strings.Repeat("a", 40), Reason: "review"}
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	c.Action, c.Run, c.Stage, c.Until = "cancel_hold", 7, "stage", time.Now().Add(time.Hour)
+	if _, err := s.Apply(q, "bob", c); err != ErrConflict {
+		t.Fatalf("replaced an existing hold: %v", err)
+	}
+	state, err := s.Read(q)
+	if err != nil || len(state.Holds) != 1 || state.Holds[0].Actor != "alice" || !state.Holds[0].Until.IsZero() {
+		t.Fatalf("original hold changed: %+v %v", state, err)
+	}
+}
