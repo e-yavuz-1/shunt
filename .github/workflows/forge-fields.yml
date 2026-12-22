@@ -139,8 +139,10 @@ jobs:
               return req(method, repo+path, body, token)[1]
           call("POST", "/branches", {"new_branch_name":"change", "old_branch_name":"main"})
           call("POST", "/contents/sample", {"content":"YQ==", "branch":"change"})
+          call("POST", "/contents/another", {"content":"YQ==", "branch":"change"})
           pr = call("POST", "/pulls", {"base":"main", "head":"change", "title":"Sample"})
           head = pr["head"]["sha"]
+          print("Fields initial",head)
           print("Fields tree", call("GET", "/git/commits/"+head)["commit"]["tree"]["sha"])
           call("POST", "/branch_protections", {"rule_name":"main","branch_name":"main","enable_status_check":True,"status_check_contexts":["queue"]})
           time.sleep(2)
