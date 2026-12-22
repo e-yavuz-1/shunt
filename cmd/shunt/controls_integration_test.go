@@ -14,6 +14,7 @@ import (
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestHoldControlIntegration(t *testing.T) {
@@ -88,6 +89,32 @@ func TestHoldImportPostgres(t *testing.T) {
 		cmd.Env = append(os.Environ(), "SHUNT_TEST_IMPORT="+path)
 		return cmd.Run()
 	}
+	valid := path
+	path = filepath.Join(t.TempDir(), "broken.db")
+	db, err := bolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		key, _ := json.Marshal(q)
+		b, err := tx.CreateBucket(key)
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte("failures:1:head"), []byte("1")); err != nil {
+			return err
+		}
+		return b.Put([]byte("state"), []byte(`{"holds":[{}]}`))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err == nil {
+		t.Fatal("imported malformed hold")
+	}
+	path = valid
 	if err := run(); err != nil {
 		t.Fatalf("import failed: %v", err)
 	}
