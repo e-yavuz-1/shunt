@@ -629,12 +629,12 @@ func TestLargeBatchHeadReads(t *testing.T) {
 }
 
 func TestSlowTestingLabelDoesNotBlockOtherHeads(t *testing.T) {
-	m := &delayedLabelMock{newMock(-1, 1, 2, 3), make(chan context.Context, 3)}
+	m := &delayedLabelMock{newMock(-1, 1, 2, 3, 4, 5), make(chan context.Context, 5)}
 	e := New(Config{Base: "main", StagingBranch: "stage", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}, m, m)
 	defer e.StopLabels()
 	drive(e, 1)
 	var requests []context.Context
-	for range 2 {
+	for range 4 {
 		select {
 		case ctx := <-m.started:
 			requests = append(requests, ctx)
@@ -642,8 +642,15 @@ func TestSlowTestingLabelDoesNotBlockOtherHeads(t *testing.T) {
 			t.Fatal("one slow testing label blocked unrelated heads")
 		}
 	}
+	q := e.labels
+	q.mu.Lock()
+	active := len(q.active)
+	q.mu.Unlock()
+	if active != 4 {
+		t.Fatalf("expected four active writes, got %d", active)
+	}
 	e.StopLabels()
-	waitForScan(t, e.labels)
+	waitForScan(t, q)
 	for _, ctx := range requests {
 		if ctx.Err() == nil {
 			t.Fatal("worker kept a request after shutdown")
