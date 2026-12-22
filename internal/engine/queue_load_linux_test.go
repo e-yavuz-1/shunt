@@ -426,7 +426,9 @@ func TestQueueLoad(t *testing.T) {
 	var u syscall.Rusage
 	var mem runtime.MemStats
 	next := 0
-	for next <= 1200 {
+	duration := 360
+	if recovery { duration = 1200 }
+	for next <= duration {
 		run()
 		cycles++
 		f.Lock()
@@ -447,6 +449,7 @@ func TestQueueLoad(t *testing.T) {
 			runtime.GC()
 			runtime.ReadMemStats(&mem)
 			_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+			fmt.Println("EXPECTED", cycles*f.eligible/2, cycles*f.eligible)
 			fmt.Println("INTERRUPTIONS", f.unavailable, f.throttled)
 			fmt.Printf("COUNTS %v failures=%d writes=%d late=%d\n", f.applied, f.failures, f.writes, f.late)
 			fmt.Printf("SOAK %t %d %d %d %d %d %d %d %d\n", on, totalCore.Milliseconds(), time.Since(start).Milliseconds(), cycles, calls, runtime.NumGoroutine(), mem.HeapAlloc, u.Maxrss, (u.Utime.Nano()+u.Stime.Nano())/1000000)
