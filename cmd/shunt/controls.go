@@ -81,7 +81,7 @@ func (h *controls) allowed(ctx context.Context, q hold.Queue, actor string) bool
 		}
 	}
 	role, err := h.client.Role(ctx, q.Owner, q.Repo, actor)
-	return err == nil && (role == "admin" || slices.Contains(rule.Roles, role))
+	return err == nil && (role == "owner" || role == "admin" || slices.Contains(rule.Roles, role))
 }
 
 func respond(w http.ResponseWriter, code int, value any) {

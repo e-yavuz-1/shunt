@@ -26,6 +26,11 @@ func TestHoldControlIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.store.Close()
+	role, err := fc.Role(t.Context(), q.Owner, q.Repo, q.Owner)
+	if err != nil {
+		t.Fatal("could not read repository owner permission")
+	}
+	t.Logf("repository owner permission: %q", role)
 	h.store.Publish(q, nil)
 	server := httptest.NewServer(newHTTPMux(nil, webhookConfig{Controls: h}))
 	defer server.Close()
