@@ -367,3 +367,30 @@ func TestHoldReplacementDuringRefresh(t *testing.T) {
 		t.Fatalf("stale lookup released replacement: %v %v", state, err)
 	}
 }
+
+func (m *mock) CancellationResult(_ context.Context, _, _, branch, sha string, run int64) (string, error) {
+	if branch != "stage" || sha != "tip" || run != 42 {
+		return "", fmt.Errorf("wrong cancellation target")
+	}
+	return "cancelled", nil
+}
+
+func TestInterruptedCancellation(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	sha := strings.Repeat("a", 40)
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{ID: "stop", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
+	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	restored := New(e.cfg, m, m)
+	restored.now = func() time.Time { return time.Now().Add(time.Minute) }
+	if err := restored.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Receipt(q, "operator", c)
+	if err != nil || got.Result != "cancelled" || !restored.holds.Match(1, sha).Held {
+		t.Fatalf("unresolved cancellation: %+v %v", got, err)
+	}
+}

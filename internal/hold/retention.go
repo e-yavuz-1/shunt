@@ -63,6 +63,9 @@ func (s *Store) prune(q Queue, cutoff time.Time) error {
 		for _, h := range state.Holds {
 			active[receiptKey(h.Actor, h.ID)] = true
 		}
+		for _, e := range state.Pending {
+			active[receiptKey(e.Actor, e.ID)] = true
+		}
 		cursor := []byte("retention_cursor")
 		page, err := receipts(b, string(b.Get(cursor)))
 		if err != nil {
