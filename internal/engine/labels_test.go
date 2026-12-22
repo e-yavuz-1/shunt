@@ -111,10 +111,11 @@ func TestLandingKeepsTestingUpdatesForLaterPRs(t *testing.T) {
 }
 
 func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
-	var timelines atomic.Int32
+	var timelines, lists atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			lists.Add(1)
 			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
 		case "/api/v1/repos/o/r/branch_protections":
 			fmt.Fprint(w, "[]")
@@ -134,6 +135,9 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	}
 	q := e.labels
 	waitForScan(t, q)
+	if got := lists.Load(); got != 1 {
+		t.Errorf("listed open PRs %d times in one reconcile", got)
+	}
 	if got := timelines.Load(); got != 1 {
 		t.Errorf("read the same timeline %d times in one reconcile", got)
 	}
