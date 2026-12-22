@@ -492,9 +492,13 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	var prs []forge.PullRequest
 	var err error
 	var scan bool
+	var seen map[int]string
 	if q := e.labels; q != nil {
 		q.mu.Lock()
-		scan = !q.running && !e.now().Before(q.nextScan) && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0
+		labels := e.cfg.QueueLabels
+		seen = q.seen
+		scan = e.cfg.MaxBatch > 0 && len(labels.Queued) > 0 ||
+			!q.running && !e.now().Before(q.nextScan) && len(labels.Queued)+len(labels.Testing) > 0
 		if len(q.landed) > 0 {
 			admission = forge.WithAdmission(ctx)
 		}
@@ -530,7 +534,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		e.labels.scan.unscheduled = make(map[int]string)
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
-	for _, p := range prs {
+	for i, p := range prs {
 		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue
 		}
@@ -556,6 +560,14 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		}
 		ready = append(ready, p)
 		if e.cfg.MaxBatch > 0 && len(ready) == e.cfg.MaxBatch {
+			if q := e.labels; q != nil && q.scan.prs != nil && q.scan.unscheduled != nil {
+				for _, waiting := range prs[i+1:] {
+					if seen[waiting.Number] != waiting.Head.Sha {
+						q.scan.after = p.Number
+						break
+					}
+				}
+			}
 			break
 		}
 	}

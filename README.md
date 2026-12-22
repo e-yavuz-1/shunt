@@ -213,7 +213,9 @@ still checks the live PR. Label additions share normal priority.
 All requests count against the same rate limit. A short-lived state can
 still expire before a write completes. Shunt reuses the label catalog for
 up to 30 seconds, even when a configured name is missing. A failed addition
-invalidates the catalog. Shunt scans waiting PRs at most once every 30 seconds.
+invalidates the catalog. Full scans of waiting PRs normally run at most
+once every 30 seconds. If a batch fills, Shunt also checks new or changed
+heads beyond the batch using the open PR list from admission.
 
 The next reconcile retries failed scans and tracked updates. For PRs
 found only by discovery, Shunt checks eligibility again on the next scan
