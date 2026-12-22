@@ -1287,3 +1287,23 @@ func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
 		t.Fatalf("missing page: status=%q err=%v", got, err)
 	}
 }
+
+func TestRequiredJobCannotReuseOldAttempt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/jobs") {
+			fmt.Fprint(w, `[{"run_id":7,"name":"lint","attempt":1,"status":"success"},{"run_id":7,"name":"build","attempt":2,"status":"success"}]`)
+			return
+		}
+		fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":7,"index_in_repo":1,"workflow_id":"check","prettyref":"stage","commit_sha":"tip","event":"push","status":"success"}]}`)
+	}))
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.Required, _ = ParseRequiredChecks("", "check:lint")
+	c, err := NewWithConfig(srv.URL, "test", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, err := c.RunStatus(t.Context(), "org", "repo", "tip", "stage"); err != nil || status == "success" {
+		t.Fatalf("stale job: %q %v", status, err)
+	}
+}
