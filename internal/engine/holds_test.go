@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
 )
 
@@ -51,6 +52,47 @@ func TestHoldActiveHead(t *testing.T) {
 		if fmt.Sprint(m.merged) != "[2 1]" {
 			t.Fatalf("new head stayed blocked: %v", m.merged)
 		}
+	}
+}
+
+func TestHoldDuringAdmission(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	m.beforeAutomergeState = func(int) {
+		m.beforeAutomergeState = nil
+		if _, err := s.Apply(q, "operator", hold.Command{ID: "one", Action: "hold", Scope: "pr", PR: 1, Reason: "check"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drive(e, 2)
+	if fmt.Sprint(m.staged) != "[[2]]" {
+		t.Fatalf("staged a newly held PR: %v", m.staged)
+	}
+}
+
+func TestHoldDuringGateRead(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	first := e.active[0]
+	m.addPR(3)
+	other := &activeBatch{runID: "independent", stagingBranch: "stage-independent-1-r", stagingSHA: "other", prs: []forge.PullRequest{*m.prs[3]}}
+	e.active = append(e.active, other)
+	m.runStatus = "failure"
+	m.beforeRunStatus = func(sha string) {
+		if sha == first.stagingSHA {
+			m.beforeRunStatus = nil
+			_, err := s.Apply(q, "operator", hold.Command{ID: "one", Action: "hold", Scope: "pr", PR: 1, Reason: "investigate"})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.trees) != 0 || len(e.active) != 1 || e.active[0] != other || fmt.Sprint(e.pending) != "[[2]]" {
+		t.Fatalf("unexpected split or retirement: active=%d trees=%d pending=%v", len(e.active), len(e.trees), e.pending)
 	}
 }
 
