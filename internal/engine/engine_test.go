@@ -2749,7 +2749,7 @@ func TestGateChangesBetweenReleases(t *testing.T) {
 				m.runStatus = status
 			}
 			err := e.Reconcile(t.Context())
-			if err != m.runStatusErr || len(m.nativePending) != 0 {
+			if err != nil || len(m.nativePending) != 0 {
 				t.Fatalf("pending releases: %v, error: %v", m.nativePending, err)
 			}
 			m.runStatusErr, m.runStatus = nil, "success"
@@ -2780,7 +2780,7 @@ func TestCancellationRequeuesEntireBatch(t *testing.T) {
 				}
 			}
 			a := e.active[0]
-			done, merged, err := e.land(t.Context(), a.runID, a)
+			done, merged, err := e.land(t.Context(), a.runID, a, false)
 			if err != nil || !done || merged != 0 || fmt.Sprint(e.pending) != "[[1 2]]" || fmt.Sprint(m.statuses) != "[head-1:error]" {
 				t.Fatalf("done=%t merged=%d pending=%v statuses=%v err=%v", done, merged, e.pending, m.statuses, err)
 			}

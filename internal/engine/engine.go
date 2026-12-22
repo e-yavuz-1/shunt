@@ -872,7 +872,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		return resolved, err
 	}
 	for _, a := range e.active {
-		if a.outcome == "" {
+		freshGate := a.outcome == ""
+		if freshGate {
 			// The root sweep above already checked every active tree node.
 			// Keep the fresh read after RunStatus, which can race a push.
 			if e.trees[a.runID] == nil {
@@ -1019,7 +1020,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if e.holdTreeLeaf(ctx, a, "success") {
 				return true, nil
 			}
-			resolved, merged, err := e.land(ctx, a.runID, a)
+			resolved, merged, err := e.land(ctx, a.runID, a, freshGate)
 			if merged > 0 {
 				e.baseGen++
 				if !resolved {
@@ -1142,7 +1143,7 @@ func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, cu
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
 // rootID owns the current base. Inherited leaves keep their original run ID
 // for events even after their old root has been retired.
-func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resolved bool, merged int, err error) {
+func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshGate bool) (resolved bool, merged int, err error) {
 	if e.cfg.Policy.VerifyMergeTrees && a.testedTrees == nil && len(a.prs) > 0 {
 		reader, ok := e.fc.(interface {
 			StagingTrees(context.Context, string, string, string, []forge.PullRequest) (map[int]string, error)
@@ -1246,6 +1247,20 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch) (resol
 		released := ok && status.Status == "success" && status.Description == landingSuccessDescription
 		if released && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
 			return false, merged, nil
+		}
+
+		// A rerun can invalidate a cached pass while a previous PR lands.
+		if !released && (!freshGate || merged > 0) {
+			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			if err != nil {
+				return false, merged, err
+			}
+			if status != "success" {
+				e.requeue(e.batchLogger(a), "staging checks changed before release", numbersOf(a.prs))
+				e.markBatchSuperseded(a, "staging checks changed before release")
+				e.cleanupBatch(ctx, a)
+				return true, merged, nil
+			}
 		}
 
 		// Recheck the head and schedule before either release or recovery.
@@ -1698,7 +1713,7 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 		}
 		if leaf.outcome == "success" {
 			remaining := len(leaf.batch.prs)
-			resolved, merged, err := e.land(ctx, runID, leaf.batch)
+			resolved, merged, err := e.land(ctx, runID, leaf.batch, false)
 			if err != nil {
 				return false, err
 			}
