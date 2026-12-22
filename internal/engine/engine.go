@@ -26,6 +26,7 @@ import (
 type Policy struct {
 	RejectBouncedHeads bool
 	ExternalMerger     bool
+	StaleWorkflows     string
 }
 
 // QueueLabels lists the label names configured for each PR state.

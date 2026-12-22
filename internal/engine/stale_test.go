@@ -1,0 +1,55 @@
+package engine
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/rbtr/shunt/internal/forge"
+)
+
+func TestCancelOnlyStaleStagingPush(t *testing.T) {
+	const run = `{"id":1,"workflow_id":"ci.yml","commit_sha":"abc","prettyref":"stage-root-1-r","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"waiting"}`
+	var cancelled atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/o/r/") {
+		case "branch_protections":
+			fmt.Fprint(w, `[{"rule_name":"stage-root-1-r"}]`)
+		case "actions/runs":
+			rows := []string{run}
+			for i, field := range []string{"ci.yml", "abc", "stage-root-1-r", "push", "bot", "waiting"} {
+				row := strings.Replace(run, field, "other", 1)
+				rows = append(rows, strings.Replace(row, `"id":1`, fmt.Sprintf(`"id":%d`, i+2), 1))
+			}
+			fmt.Fprintf(w, `{"workflow_runs":[%s]}`, strings.Join(rows, ","))
+		case "actions/runs/1/jobs":
+			fmt.Fprint(w, `[{"run_id":1,"attempt":1}]`)
+		case "actions/runs/1/cancel":
+			if r.Method != http.MethodPost {
+				t.Error("expected POST")
+			}
+			cancelled.Add(1)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", BotUser: "bot", StagingBranch: "stage"}
+	for _, names := range []string{"", "ci.yml"} {
+		cfg.Policy.StaleWorkflows = names
+		e := New(cfg, forge.New(srv.URL, ""), newMock(-1))
+		a := &activeBatch{runID: "root", stagingBranch: "stage-root-1-r", stagingSHA: "abc", prs: []forge.PullRequest{{Number: 1}}}
+		e.active = []*activeBatch{a}
+		e.requeueChangedActive(t.Context(), a)
+		if names == "" && cancelled.Load() != 0 {
+			t.Fatal("cancelled a run with the policy disabled")
+		}
+	}
+	if cancelled.Load() != 1 {
+		t.Fatalf("cancelled %d runs, want one", cancelled.Load())
+	}
+}
