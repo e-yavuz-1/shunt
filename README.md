@@ -117,6 +117,9 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BATCH_TARGET` | `0` | Start a lingering batch early once this many ready PRs are present (0 = wait the full linger window). |
 | `SHUNT_BISECT_FANOUT` | `1` | Maximum concurrent bisection staging runs per queue. `1` preserves serial bisection. |
 | `SHUNT_HOLD_DB` | — | Dedicated bbolt file for optional [hold, quarantine and cancellation controls](docs/holds.md). Single-writer deployments only. |
+| `SHUNT_HOLD_POSTGRES` | `false` | Share holds through the checkpoint database. Enable on every replica with `SHUNT_POSTGRES_DSN`. See [migration instructions](docs/holds.md). |
+| `SHUNT_REQUIRE_IF_HOLD` | `false` | Require the observed hold identity on manual unhold commands. |
+| `SHUNT_HOLD_EVENTS_DURABLE` | `false` | Persist signed operator events until acknowledged. Requires a configured [event receiver](docs/holds.md). |
 | `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. Failed rejection writes are retried on the next poll in either rejection mode. Configure durable checkpoints to preserve pending writes across restarts. |
 | `SHUNT_EXTERNAL_MERGER` | `false` | Leave schedule creation and cancellation to the external merger. Shunt still sets queue statuses and ignores rejected heads until the commit changes. |
 | `SHUNT_REQUIRE_SCHEDULE_HEAD` | `false` | Require the last Forgejo pull_push event to precede scheduling and end at the current head. Missing or unreadable commit evidence blocks admission. Reschedule after a push. |
