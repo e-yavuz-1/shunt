@@ -3,6 +3,8 @@ package hold
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
+	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -92,19 +94,54 @@ type Page struct {
 	Next   string  `json:"next,omitempty"`
 }
 
+func historyKey(e Event) string {
+	return e.At.UTC().Format("20060102150405.000000000") + ":" + receiptKey(e.Actor, e.ID)
+}
+
 func (s *Store) History(q Queue, after string) (Page, error) {
 	page := Page{Events: []Event{}}
 	err := s.access(q, false, func(b bucket) error {
-		events, err := receipts(b, after)
-		if err != nil {
-			return err
+		// Older cursors finish in key order. Sort only on explicit history
+		// requests, keeping at most two pages and no secondary write index.
+		legacy := strings.HasPrefix(after, "event:")
+		cursor := ""
+		if legacy {
+			cursor = after
 		}
-		page.Events = append(page.Events, events...)
-		if len(events) == pageSize {
+		for {
+			events, err := receipts(b, cursor)
+			if err != nil {
+				return err
+			}
+			if legacy {
+				page.Events = events
+				if len(events) == pageSize {
+					last := events[len(events)-1]
+					page.Next = receiptKey(last.Actor, last.ID)
+				}
+				return nil
+			}
+			for _, e := range events {
+				if historyKey(e) > after {
+					page.Events = append(page.Events, e)
+				}
+			}
+			slices.SortFunc(page.Events, func(a, b Event) int {
+				if cmp := a.At.Compare(b.At); cmp != 0 {
+					return cmp
+				}
+				return strings.Compare(historyKey(a), historyKey(b))
+			})
+			if len(page.Events) >= pageSize {
+				page.Events = page.Events[:pageSize]
+				page.Next = historyKey(page.Events[pageSize-1])
+			}
+			if len(events) < pageSize {
+				return nil
+			}
 			last := events[len(events)-1]
-			page.Next = receiptKey(last.Actor, last.ID)
+			cursor = receiptKey(last.Actor, last.ID)
 		}
-		return nil
 	})
 	return page, err
 }

@@ -190,17 +190,17 @@ func TestHistoryPages(t *testing.T) {
 	defer s.Close()
 	q := Queue{"org", "repo", "main"}
 	for n := range pageSize + 1 {
-		c := Command{ID: strings.Repeat("x", n+1), Action: "unhold", Scope: "queue", Reason: "resume"}
+		c := Command{ID: strings.Repeat("x", pageSize+1-n), Action: "unhold", Scope: "queue", Reason: "resume"}
 		if _, err := s.Apply(q, "user", c); err != nil {
 			t.Fatal(err)
 		}
 	}
 	first, err := s.History(q, "")
-	if err != nil || len(first.Events) != pageSize || first.Next == "" {
+	if err != nil || len(first.Events) != pageSize || first.Next == "" || len(first.Events[0].ID) != pageSize+1 {
 		t.Fatalf("first page: %v", err)
 	}
 	last, err := s.History(q, first.Next)
-	if err != nil || len(last.Events) != 1 || last.Next != "" || len(last.Events[0].ID) != pageSize+1 {
+	if err != nil || len(last.Events) != 1 || last.Next != "" || len(last.Events[0].ID) != 1 {
 		t.Fatalf("last page: %v %v", last, err)
 	}
 }
