@@ -46,6 +46,12 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 		return s
 	}
 	first := take(db, "first")
+	first.SetWindow(q, map[int]string{1: "head"})
+	now := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Reason: "ready", Window: first.Window(q).ID}
+	request, err := first.Apply(q, "alice", now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := hold.Command{ID: "pause", Action: "hold", Scope: "queue", Reason: "review"}
 	if _, err := first.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
@@ -65,6 +71,13 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := take(standby, "second")
+	request.Result = "expired"
+	if err := first.Finish(request); err == nil || second.Window(q).ID == now.Window {
+		t.Fatal("window survived lease loss")
+	}
+	if err := second.Finish(request); err != nil {
+		t.Fatal(err)
+	}
 	if ok, err := leases.AcquireLease(ctx, releaseKey, "second", time.Minute); err != nil || !ok {
 		t.Fatal("could not transfer release lease")
 	}

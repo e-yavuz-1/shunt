@@ -106,6 +106,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 		h.store, err = hold.Open(path, n)
 	}
 	if err == nil {
+		h.store.Allowed = h.allowed
 		h.store.ResetOnSuccess = reset
 		h.store.Retention = retention
 	}
@@ -225,7 +226,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 			respond(w, 503, "state_unavailable")
 			return
 		}
-		respond(w, 200, map[string]any{"holds": showResults(state.Holds...), "batches": batches})
+		respond(w, 200, map[string]any{"holds": showResults(state.Holds...), "batches": batches, "window": h.store.Window(q)})
 		return
 	}
 	if !c.Valid() || c.Cancel && h.workflows == "" {
@@ -299,7 +300,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 
 func runControl(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: shunt <hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
+		return errors.New("usage: shunt <run-now|hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
 	}
 	op, err := decodeOperation(strings.NewReader(args[1]))
 	if err != nil {

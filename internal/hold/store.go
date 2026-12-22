@@ -3,6 +3,7 @@ package hold
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ type Queue struct {
 }
 
 type Command struct {
+	Window string    `json:"window,omitempty"`
 	ID     string    `json:"id"`
 	Action string    `json:"action"`
 	Scope  string    `json:"scope"`
@@ -78,6 +80,14 @@ var (
 )
 
 func (c Command) Valid() bool {
+	if c.Action == "run_now" {
+		if c.Scope != "queue" || c.Window == "" || len(c.Window) > 128 || c.Cancel || !c.Until.IsZero() || c.IfHold != "" {
+			return false
+		}
+		c.Action = "hold"
+	} else if c.Window != "" {
+		return false
+	}
 	if c.IfHold != "" && c.Action != "unhold" {
 		return false
 	}
@@ -136,6 +146,8 @@ type backend struct {
 	threshold int
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
+	windows   map[Queue]Window
+	Allowed   func(context.Context, Queue, string) bool
 	// Notify runs after commit. Configure it once before serving requests.
 	Notify   func(Event)
 	Replay   func(Queue)
@@ -146,6 +158,7 @@ type backend struct {
 }
 
 func newStore(b *backend) *Store {
+	b.windows = make(map[Queue]Window)
 	b.batches = make(map[Queue]map[string]Batch)
 	return &Store{backend: b, ctx: context.Background()}
 }
@@ -168,11 +181,36 @@ func (s *Store) Close() error {
 	return nil
 }
 
+// Window binds a one-shot request to a leader and its last admitted heads.
+type Window struct {
+	ID      string         `json:"id"`
+	Members map[int]string `json:"members"`
+}
+
+func (s *Store) Window(q Queue) Window {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.windows[q]
+}
+
+func (s *Store) SetWindow(q Queue, members map[int]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(members) == 0 {
+		delete(s.windows, q)
+	} else if !maps.Equal(s.windows[q].Members, members) {
+		s.windows[q] = Window{ID: rand.Text(), Members: members}
+	}
+}
+
 // Publish replaces an immutable snapshot of currently addressable batches.
 func (s *Store) Publish(q Queue, batches map[string]Batch) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.batches[q] = batches
+	if batches == nil || len(batches) > 0 {
+		delete(s.windows, q)
+	}
 }
 
 // Retire withdraws a branch before cleanup can block on the forge.
@@ -190,6 +228,7 @@ func (s *Store) Unpublish(q Queue) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.batches, q)
+	delete(s.windows, q)
 }
 
 func (s *Store) Batches(q Queue) (map[string]Batch, bool) {
@@ -277,7 +316,7 @@ func (s *Store) Finish(e Event) error {
 	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		var saved Event
-		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || saved.Run == 0 || saved.Command != e.Command || !saved.At.Equal(e.At) {
+		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || (saved.Run == 0 && saved.Action != "run_now") || saved.Command != e.Command || !saved.At.Equal(e.At) {
 			return ErrConflict
 		}
 		if saved.Result != "" && saved.Result != "unconfirmed" {
@@ -425,6 +464,20 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				return ErrConflict
 			}
 		}
+		if e.Action == "run_now" {
+			window := s.Window(e.Queue)
+			if window.ID != e.Window || state.Match(0, "").Held {
+				return ErrConflict
+			}
+			for _, p := range state.Pending {
+				if p.Action == "run_now" {
+					return ErrConflict
+				}
+			}
+			e.Members = window.Members
+			state.Pending = append(state.Pending, e)
+			changed = true
+		}
 		if e.Run != 0 {
 			batches, _ := s.Batches(e.Queue)
 			b := batches[e.Stage]
@@ -435,7 +488,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			state.Pending = append(state.Pending, e)
 			changed = true
 		}
-		if e.Action == "cancel" {
+		if e.Action == "cancel" || e.Action == "run_now" {
 			if err := put(b, "state", state); err != nil {
 				return err
 			}

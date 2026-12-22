@@ -483,6 +483,12 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Start a waiting batch
+
+With [operator controls](docs/holds.md#run-now) enabled, use `shunt holds` to read
+the current window and `shunt run-now` to end its wait once. Existing tests,
+holds, admission rules and batch limits still apply.
+
 ## Upgrading with checkpoints
 
 Stop all replicas and back up the checkpoint and hold stores together before

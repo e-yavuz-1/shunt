@@ -444,6 +444,9 @@ func (e *Engine) resetVolatileQueueState() {
 	e.pending = nil
 	e.active = nil
 	e.lingerSince = time.Time{}
+	if s := e.cfg.Policy.Holds; s != nil {
+		s.SetWindow(e.holdQueue(), nil)
+	}
 	e.queueFirstSeen = map[int]time.Time{}
 	e.bisectOrigins = map[int]bool{}
 	e.baseGen = 0
@@ -771,9 +774,25 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		var now bool
+		prs, now, err = e.runNow(ctx, prs)
+		if err != nil {
+			return false, err
+		}
 		ready := numbersOf(prs)
 		e.observeReady(ready)
-		if len(ready) == 0 || e.linger(ready) {
+		wait := len(ready) == 0 || !now && e.linger(ready)
+		if s := e.cfg.Policy.Holds; s != nil {
+			var heads map[int]string
+			if wait && len(prs) > 0 {
+				heads = make(map[int]string, len(prs))
+				for _, pr := range prs {
+					heads[pr.Number] = pr.Head.Sha
+				}
+			}
+			s.SetWindow(e.holdQueue(), heads)
+		}
+		if wait {
 			if len(ready) == 0 {
 				e.lingerSince = time.Time{}
 			}

@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Operators can end one batch linger window with `shunt run-now`.
+
 - Pause queues, batches, PRs or exact heads through the API, CLI or
   signed PR comments. Configure access, expiry, quarantine and signed
   notifications with [operator controls](docs/holds.md). All are opt-in.
