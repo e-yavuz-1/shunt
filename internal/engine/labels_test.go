@@ -661,3 +661,54 @@ func TestSlowTestingLabelDoesNotBlockOtherHeads(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitingHeadsBetweenFullScans(t *testing.T) {
+	var lists, reads, writes atomic.Int32
+	var head atomic.Value
+	head.Store("one")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			lists.Add(1)
+			fmt.Fprintf(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}},{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":%q}}]`, head.Load())
+		case "/api/v1/repos/o/r/branch_protections":
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/issues/1/timeline", "/api/v1/repos/o/r/issues/2/timeline":
+			if r.URL.Query().Get("page") != "1" {
+				fmt.Fprint(w, "[]")
+				return
+			}
+			if r.URL.Path == "/api/v1/repos/o/r/issues/2/timeline" {
+				reads.Add(1)
+			}
+			fmt.Fprint(w, `[{"type":"pull_scheduled_merge","id":1}]`)
+		case "/api/v1/repos/o/r/labels":
+			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
+		case "/api/v1/repos/o/r/pulls/2":
+			fmt.Fprintf(w, `{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":%q}}`, head.Load())
+		case "/api/v1/repos/o/r/issues/2/labels":
+			writes.Add(1)
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", MaxBatch: 1, QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	e := New(cfg, forge.New(srv.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	for i, sha := range []string{"one", "one", "two"} {
+		head.Store(sha)
+		if _, err := e.readyPRs(t.Context(), e.logger); err != nil {
+			t.Fatal(err)
+		}
+		e.syncLabels()
+		waitForScan(t, e.labels)
+		want := []int32{1, 1, 2}[i]
+		if lists.Load() != int32(i+1) || reads.Load() != want || writes.Load() != want {
+			t.Fatalf("pass %d: lists=%d checks=%d writes=%d", i, lists.Load(), reads.Load(), writes.Load())
+		}
+	}
+}
