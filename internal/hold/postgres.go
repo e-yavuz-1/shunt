@@ -28,13 +28,13 @@ func OpenPostgres(db *sql.DB, holder string, threshold int) (*Store, error) {
 		PRIMARY KEY (queue, name))`); err != nil {
 		return nil, err
 	}
-	return &Store{pg: db, holder: holder, threshold: threshold, batches: make(map[Queue]map[string]Batch)}, nil
+	return newStore(&backend{pg: db, holder: holder, threshold: threshold}), nil
 }
 
 func (s *Store) Shared() bool { return s.pg != nil }
 
 func (s *Store) readPostgres(q Queue, holder string, state *State) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
 	query := "SELECT (SELECT value FROM shunt_holds WHERE queue=$1 AND name=$2)"
 	args := []any{q.key(), []byte("state")}
@@ -84,6 +84,9 @@ func (b *pgBucket) Put(key, data []byte) error {
 }
 
 func (s *Store) access(q Queue, write bool, fn func(bucket) error) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	if s.pg == nil {
 		if !write {
 			return s.db.View(func(tx *bolt.Tx) error {
@@ -101,7 +104,7 @@ func (s *Store) access(q Queue, write bool, fn func(bucket) error) error {
 			return fn(b)
 		})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
 	tx, err := s.pg.BeginTx(ctx, nil)
 	if err != nil {

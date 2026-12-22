@@ -36,7 +36,7 @@ func (e *Engine) publishBatches() {
 }
 
 func (e *Engine) refreshHolds(ctx context.Context) error {
-	s, q := e.cfg.Policy.Holds, e.holdQueue()
+	s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
 	state, err := s.ReadOwned(q)
 	if err != nil {
 		return err
@@ -101,9 +101,9 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 }
 
 // Check the complete staging input, including any speculative prefix.
-func (e *Engine) heldInput(refs []gitops.MergedRef) (bool, error) {
+func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, error) {
 	if store := e.cfg.Policy.Holds; store != nil {
-		state, err := store.ReadOwned(e.holdQueue())
+		state, err := store.WithContext(ctx).ReadOwned(e.holdQueue())
 		if err != nil {
 			return false, err
 		}
@@ -250,10 +250,10 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 	return e.checkActive(ctx)
 }
 
-func (e *Engine) quarantine(a *activeBatch, outcome string) (bool, error) {
+func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string) (bool, error) {
 	if e.cfg.Policy.Holds == nil || outcome != "failure" || len(a.prs) != 1 {
 		return false, nil
 	}
 	pr := a.prs[0]
-	return e.cfg.Policy.Holds.Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
+	return e.cfg.Policy.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
 }
