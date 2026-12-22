@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -116,5 +117,32 @@ func TestQueuePauseAndQuarantine(t *testing.T) {
 	state, err := s.Read(q)
 	if err != nil || !state.Match(1, m.prs[1].Head.Sha).Held || len(m.staged) != 1 || m.bounced[1] {
 		t.Fatalf("quarantine: %+v attempts=%v err=%v", state, m.staged, err)
+	}
+}
+
+type holdingForge struct {
+	*mock
+	onBaseRead func()
+}
+
+func (f holdingForge) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	f.onBaseRead()
+	return f.mock.BranchHead(ctx, owner, repo, branch)
+}
+
+func TestHoldDuringFinalBaseRead(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	a := e.active[0]
+	e.fc = holdingForge{m, func() {
+		_, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}}
+	_, _, err := e.land(t.Context(), a.runID, a, true)
+	if err != nil || a.releasedPR != 0 || len(m.merged) != 0 {
+		t.Fatalf("release after hold: released=%d merged=%v err=%v", a.releasedPR, m.merged, err)
 	}
 }
