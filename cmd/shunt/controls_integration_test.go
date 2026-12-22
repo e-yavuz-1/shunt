@@ -116,4 +116,22 @@ func TestHoldImportPostgres(t *testing.T) {
 	if held, err := dst.Failure(q, 1, "head", "second"); err != nil || !held {
 		t.Fatal("missing failure count")
 	}
+
+	t.Setenv("SHUNT_HOLD_POSTGRES", "true")
+	t.Setenv("SHUNT_HOLD_ACL", `{"org/repo":{"users":["operator"]}}`)
+	client := forge.New("https://example.invalid", "")
+	standby, err := openControls(client, "", "", nil, cp, "standby")
+	if err != nil {
+		t.Fatal(err)
+	}
+	standby.store.Publish(q, nil)
+	op := operation{Queue: q, Command: hold.Command{ID: "route", Action: "hold", Scope: "pr", PR: 7, Reason: "review"}}
+	w := httptest.NewRecorder()
+	standby.execute(t.Context(), w, "operator", op)
+	if w.Code != 200 {
+		t.Fatalf("standby command failed: %d %s", w.Code, w.Body)
+	}
+	if state, err := dst.ReadOwned(q); err != nil || !state.Match(7, "head").Held || len(state.Holds) != 3 {
+		t.Fatalf("missing routed hold: %+v %v", state, err)
+	}
 }
