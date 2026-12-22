@@ -83,6 +83,13 @@ jobs:
           [[ "$shared" != *"SHUNT_HOLD_DB"* ]]
           if helm template test "$chart" --set holds.enabled=true,persistence.enabled=true,replicaCount=2; then exit 1; fi
           if helm template test "$chart" --set holds.enabled=true; then exit 1; fi
+          for setting in comments=true quarantineFailures=2 resetOnSuccess=true requireIfHold=true retention=1h events.url=https://example.org events.durable=true "acl.example.roles[0]=read"; do
+            if helm template test "$chart" --set "holds.$setting" >/dev/null; then
+              echo "::error::ignored holds.$setting while holds were disabled"
+              exit 1
+            fi
+          done
+          if helm template test "$chart" --set holds.enabled=true,persistence.enabled=true,holds.resetOnSuccess=true; then exit 1; fi
       - name: Check the packaged chart image
         run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION="$(<REVISION)"
 
