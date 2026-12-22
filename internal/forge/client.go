@@ -5,6 +5,7 @@ package forge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -265,19 +266,7 @@ func openPRs[T any](ctx context.Context, c *Client, owner, repo string) ([]T, er
 	// Every page: a repository with more open pull requests than one page holds
 	// would otherwise leave the rest unseen, scheduled or not. Forgejo filters the
 	// pull list in its query, before paging, so a short page is the last one.
-	var prs []T
-	for page := 1; ; page++ {
-		var batch []T
-		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
-			return nil, err
-		}
-		prs = append(prs, batch...)
-		if len(batch) < issuePageLimit {
-			break
-		}
-	}
-	return prs, nil
+	return listPages[T](ctx, c, "/repos/"+repoPath(owner, repo)+"/pulls?state=open")
 }
 
 // GetPR fetches a single pull request.
@@ -316,10 +305,10 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
 	var latest timelineComment
-	for page := 1; ; page++ {
-		var comments []timelineComment
-		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
+	next := pages[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit)
+	for {
+		comments, err := next()
+		if err != nil {
 			return AutomergeState{}, err
 		}
 		for _, comment := range comments {
@@ -349,16 +338,10 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 }
 
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
-	for page := 1; ; page++ {
-		var statuses []CommitStatus
-		path := fmt.Sprintf(
-			"/repos/%s/commits/%s/statuses?limit=%d&page=%d",
-			repoPath(owner, repo),
-			url.PathEscape(sha),
-			issuePageLimit,
-			page,
-		)
-		if err := c.do(ctx, http.MethodGet, path, nil, &statuses); err != nil {
+	next := pages[[]CommitStatus](ctx, c, fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha)), issuePageLimit)
+	for {
+		statuses, err := next()
+		if err != nil {
 			return CommitStatus{}, false, err
 		}
 		var latest CommitStatus
@@ -386,16 +369,10 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // without a defined order, which can hide a required check on busy commits.
 func (c *Client) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
 	byContext := map[string]CommitStatus{}
-	for page := 1; ; page++ {
-		var statuses []CommitStatus
-		path := fmt.Sprintf(
-			"/repos/%s/commits/%s/statuses?limit=%d&page=%d",
-			repoPath(owner, repo),
-			url.PathEscape(sha),
-			issuePageLimit,
-			page,
-		)
-		if err := c.do(ctx, http.MethodGet, path, nil, &statuses); err != nil {
+	next := pages[[]CommitStatus](ctx, c, fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha)), issuePageLimit)
+	for {
+		statuses, err := next()
+		if err != nil {
 			return nil, err
 		}
 		for _, status := range statuses {
@@ -587,9 +564,10 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 		}
 	}
 	var out []workflowRun
-	for page := 1; ; page++ {
-		var rr runsResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs?limit=%d&page=%d", repoPath(owner, repo), runPageLimit, page), nil, &rr); err != nil {
+	next := pages[runsResponse](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/runs", runPageLimit)
+	for {
+		rr, err := next()
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, rr.WorkflowRuns...)
@@ -601,9 +579,10 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 
 func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
 	var out []workflowTask
-	for page := 1; ; page++ {
-		var tr tasksResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/tasks?limit=%d&page=%d", repoPath(owner, repo), taskPageLimit, page), nil, &tr); err != nil {
+	next := pages[tasksResponse](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks", taskPageLimit)
+	for {
+		tr, err := next()
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, tr.WorkflowRuns...)
@@ -642,28 +621,48 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 	return ScheduleAutomergeResult{Eligible: true}, nil
 }
 
-// Some servers ignore page on unpaginated endpoints. A repeated full
-// page is ambiguous, so return an error instead of using incomplete data.
+// Keep one digest per response so a forge that cycles through pages cannot
+// trap a worker. Each endpoint still decides when its listing is complete.
+func pages[T any](ctx context.Context, c *Client, path string, limit int) func() (T, error) {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	seen := make(map[[sha256.Size]byte]bool)
+	page := 0
+	return func() (T, error) {
+		var batch T
+		page++
+		u := fmt.Sprintf("%s%slimit=%d&page=%d", path, sep, limit, page)
+		data, status, err := c.request(ctx, http.MethodGet, u, nil)
+		if status == http.StatusNotFound {
+			return batch, fmt.Errorf("%w: %w", ErrNotFound, err)
+		}
+		if err != nil {
+			return batch, err
+		}
+		key := sha256.Sum256(data)
+		if seen[key] {
+			return batch, fmt.Errorf("repeated page for %s", path)
+		}
+		seen[key] = true
+		err = json.Unmarshal(data, &batch)
+		return batch, err
+	}
+}
+
 func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) {
+	next := pages[[]T](ctx, c, path, issuePageLimit)
 	var all []T
-	var previous string
-	for page := 1; ; page++ {
-		data, err := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("%s?limit=%d&page=%d", path, issuePageLimit, page), nil)
+	for {
+		batch, err := next()
 		if err != nil {
 			return nil, err
 		}
-		var batch []T
-		if err := json.Unmarshal(data, &batch); err != nil {
-			return nil, err
-		}
-		if len(batch) == issuePageLimit && string(data) == previous {
-			return nil, fmt.Errorf("repeated page for %s", path)
-		}
 		all = append(all, batch...)
-		if len(batch) != issuePageLimit {
+		if len(batch) < issuePageLimit {
 			return all, nil
 		}
-		previous = string(data)
 	}
 }
 
