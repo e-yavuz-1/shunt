@@ -2731,6 +2731,36 @@ func TestNativeMergeTimeoutRechecksCancellationBeforeRestore(t *testing.T) {
 	}
 }
 
+func TestGateChangesBetweenReleases(t *testing.T) {
+	for _, status := range []string{"failure", "running", "cancelled", "missing", "unavailable"} {
+		t.Run(status, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+			drive(e, 2)
+			if fmt.Sprint(m.merged) != "[1]" {
+				t.Fatalf("initial merges: %v", m.merged)
+			}
+			switch status {
+			case "unavailable":
+				m.runStatusErr = forge.ErrUnavailable
+			case "missing":
+				m.runStatusSet = true
+			default:
+				m.runStatus = status
+			}
+			err := e.Reconcile(t.Context())
+			if err != nil || len(m.nativePending) != 0 {
+				t.Fatalf("pending releases: %v, error: %v", m.nativePending, err)
+			}
+			m.runStatusErr, m.runStatus = nil, "success"
+			drive(e, 5)
+			if fmt.Sprint(m.merged) != "[1 2]" {
+				t.Fatalf("merges after recovery: %v", m.merged)
+			}
+		})
+	}
+}
+
 func TestCancellationRequeuesEntireBatch(t *testing.T) {
 	for _, phase := range []string{"landing", "recovery", "release"} {
 		t.Run(phase, func(t *testing.T) {
@@ -2750,7 +2780,7 @@ func TestCancellationRequeuesEntireBatch(t *testing.T) {
 				}
 			}
 			a := e.active[0]
-			done, merged, err := e.land(t.Context(), a.runID, a)
+			done, merged, err := e.land(t.Context(), a.runID, a, false)
 			if err != nil || !done || merged != 0 || fmt.Sprint(e.pending) != "[[1 2]]" || fmt.Sprint(m.statuses) != "[head-1:error]" {
 				t.Fatalf("done=%t merged=%d pending=%v statuses=%v err=%v", done, merged, e.pending, m.statuses, err)
 			}
@@ -3826,11 +3856,26 @@ func TestDeadlinePreservesEarlierReconcileError(t *testing.T) {
 	}
 }
 
+func TestHeldGateChangesDuringFinalization(t *testing.T) {
+	e, m := readyPrefix()
+	m.beforeRunStatus = func(string) {
+		if m.prs[1].Merged {
+			m.runStatus = "running"
+		}
+	}
+	if _, err := e.finalizeReadyTree(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(m.merged) != "[1]" || m.latestStatus[2].Status == "success" {
+		t.Fatalf("released a stale prefix: merged=%v statuses=%v", m.merged, m.statuses)
+	}
+}
+
 func TestHeldQueueDepth(t *testing.T) {
 	e, m := readyPrefix()
 	e.cfg.Metrics = metrics.New()
 	e.cfg.QueueComments = true
-	m.runStatus = "running"
+	m.runStatus = "success"
 	for _, want := range []int{3, 1, 0} {
 		e.observeQueue()
 		if got := e.cfg.Metrics.StatusSnapshot().Queues[0].QueueDepth; got != want {
