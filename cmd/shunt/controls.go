@@ -39,6 +39,7 @@ type controls struct {
 type operation struct {
 	hold.Queue
 	hold.Command
+	ReceiptID string `json:"receipt_id,omitempty"`
 }
 
 func openControls(client *forge.Client, bot, workflows string, wake func()) (*controls, error) {
@@ -122,7 +123,7 @@ func (h *controls) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var op operation
 	if r.Method == http.MethodGet {
 		q := r.URL.Query()
-		op.ID = q.Get("id")
+		op.ReceiptID = q.Get("receipt_id")
 		op.Owner, op.Repo, op.Base, op.Action = q.Get("owner"), q.Get("repo"), q.Get("base"), "status"
 	} else if op, err = decodeOperation(http.MaxBytesReader(w, r.Body, 8192)); err != nil {
 		respond(w, 400, "invalid_command")
@@ -138,8 +139,8 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		respond(w, 403, "forbidden")
 		return
 	}
-	if c.Action == "status" && c.ID != "" {
-		event, err := h.store.Lookup(q, actor, c.ID)
+	if c.Action == "status" && op.ReceiptID != "" {
+		event, err := h.store.Lookup(q, actor, op.ReceiptID)
 		switch {
 		case err != nil:
 			respond(w, 503, "state_unavailable")

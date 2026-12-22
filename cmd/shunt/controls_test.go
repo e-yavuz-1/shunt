@@ -93,13 +93,13 @@ func TestOperatorControls(t *testing.T) {
 		t.Fatalf("duplicate cancellation or missing hold: %d %+v %v", posts.Load(), state, err)
 	}
 	w := httptest.NewRecorder()
-	h.execute(t.Context(), w, "admin", operation{Queue: q, Command: hold.Command{Action: "status", ID: "two"}})
+	h.execute(t.Context(), w, "admin", operation{Queue: q, ReceiptID: "two", Command: hold.Command{Action: "status"}})
 	var receipt hold.Event
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Result != "sent" || receipt.Run != 42 || posts.Load() != 1 {
 		t.Fatalf("missing receipt: %d %s", w.Code, w.Body)
 	}
 	w = httptest.NewRecorder()
-	h.execute(t.Context(), w, "operator", operation{Queue: q, Command: hold.Command{Action: "status", ID: "two"}})
+	h.execute(t.Context(), w, "operator", operation{Queue: q, ReceiptID: "two", Command: hold.Command{Action: "status"}})
 	if w.Code != 404 {
 		t.Fatalf("receipt crossed actors: %d", w.Code)
 	}
