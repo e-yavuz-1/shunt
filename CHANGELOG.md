@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Add optional read-only Explain and attempt history with bounded retention,
+  native merge evidence and compact staging titles.
 - Share staging slots, bound retries and report queue resource timings.
 
 - Preview the next candidate batch and known mergeability without staging.

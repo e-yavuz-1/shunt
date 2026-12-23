@@ -105,6 +105,9 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_LOG_LEVEL` | `info` | Minimum log level for all daemon components. Accepts `debug`, `info`, `warn`, or `error` (case-insensitive). Invalid levels stop startup. |
+| `SHUNT_EXPLAIN_TOKEN` | unset | Dedicated bearer token for read-only reports across **all** managed queues. |
+| `SHUNT_TRACE_ATTEMPTS` | `0` | Retained attempts per queue (1–256 with the reader token). Zero disables history. |
+| `SHUNT_TRACE_TITLES` | `legacy` | Set to `compact` with history enabled for shorter staging subjects. |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
 | `SHUNT_BASE` | `main` | Protected base branch (single-repo mode) |
@@ -544,6 +547,10 @@ results remain unknown without staging. This operation neither writes
 queue state nor grants permission to merge. No migration is required.
 
 ## Explain admission
+
+For [read-only access and queue history](docs/history.md), configure a
+dedicated `SHUNT_EXPLAIN_TOKEN`. Run `shunt explain org app main` with the
+reader token. This works independently of operator controls.
 
 With operator controls enabled (Helm `holds.enabled`), run
 `shunt explain '{"owner":"org","repo":"app","base":"main"}'` or POST
