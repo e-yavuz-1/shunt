@@ -638,3 +638,20 @@ func TestCapacityAcrossEngines(t *testing.T) {
 		t.Fatalf("slot not released: %v", n.staged)
 	}
 }
+
+func TestMissingGateReusesSingleSlot(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatusSet = true
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(missingGateGrace(0))
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.staged) != 2 || len(e.active) != 1 || e.active[0].missingGateRetries != 1 {
+		t.Fatalf("single-slot retry stalled: %v", m.staged)
+	}
+}
