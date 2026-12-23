@@ -153,3 +153,26 @@ func TestRecoveryGateDeadline(t *testing.T) {
 		t.Fatal("ignored a late result on the last attempt")
 	}
 }
+
+func TestRecoveryExternalMerge(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		m := newMock(-1, 1, 2, 3)
+		e := New(Config{Base: "main", StagingBranch: "stage", BisectFanout: 2}, m, m)
+		e.enqueue([]int{1, 2}, []int{3})
+		drive(e, 1)
+		if cached {
+			e.active[0].outcome = "success"
+		}
+		m.prs[1].Merged = true
+		m.prs[1].State = "closed"
+		drive(e, 1)
+		if strings.Contains(fmt.Sprint(m.statuses), "head-2:success") {
+			t.Errorf("cached=%t: released an unverified suffix", cached)
+		}
+		for _, batch := range e.active {
+			if batch.stagingBranch == m.stagingBranches[1] {
+				t.Errorf("cached=%t: kept a speculative batch on the old base", cached)
+			}
+		}
+	}
+}
