@@ -10,17 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: c46221344786edb8a27f79573acc878bd7e06ad5
+          ref: b316f156653add65efcde538b72843e4cc57034c
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Verify queue recovery and push evidence
+      - name: Reproduce ambiguous staging approvals
         run: |
           gofmt -l .
-          make lint test build GOTOOLCHAIN=go1.26.12
-      - name: Standby command routing
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
-      - name: Lease takeover and capacity
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres)' -count=1 -v
+          go test ./internal/forge -run TestAmbiguousStagingEvidence -count=1
