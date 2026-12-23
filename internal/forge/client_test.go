@@ -394,10 +394,10 @@ func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 
 func TestRunStatusAggregatesNewestMatchingTaskRun(t *testing.T) {
 	payload := tasksResponse{WorkflowRuns: []workflowTask{
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "running"},
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 7, WorkflowID: "ci.yaml", Status: "success"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "running", Event: "push"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 7, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 	}}
 	c := newRunStatusTestClient(t, payload)
 
@@ -412,9 +412,9 @@ func TestRunStatusAggregatesNewestMatchingTaskRun(t *testing.T) {
 
 func TestRunStatusFailsIfAnyNewestMatchingTaskFails(t *testing.T) {
 	payload := tasksResponse{WorkflowRuns: []workflowTask{
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "running"},
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "failure"},
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 7, WorkflowID: "ci.yaml", Status: "success"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "running", Event: "push"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "failure", Event: "push"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 7, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 	}}
 	c := newRunStatusTestClient(t, payload)
 
@@ -429,8 +429,8 @@ func TestRunStatusFailsIfAnyNewestMatchingTaskFails(t *testing.T) {
 
 func TestRunStatusSucceedsWhenNewestMatchingTasksAreTerminalGreen(t *testing.T) {
 	payload := tasksResponse{WorkflowRuns: []workflowTask{
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "skipped"},
-		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "skipped", Event: "push"},
+		{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 		{HeadSHA: "other", HeadBranch: "mq/main/staging", RunNumber: 9, WorkflowID: "ci.yaml", Status: "running"},
 	}}
 	c := newRunStatusTestClient(t, payload)
@@ -452,14 +452,14 @@ func TestRunStatusRequiresSuccess(t *testing.T) {
 		{"failure", "failure"},
 	} {
 		runs := runsResponse{WorkflowRuns: []workflowRun{
-			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 1, Status: "success"},
-			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 2, Status: "skipped"},
-			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "lint", IndexInRepo: 3, Status: tc.other},
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 1, Status: "success", Event: "push"},
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 2, Status: "skipped", Event: "push"},
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "lint", IndexInRepo: 3, Status: tc.other, Event: "push"},
 		}}
 		tasks := tasksResponse{WorkflowRuns: []workflowTask{
-			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success"},
-			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: "skipped"},
-			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: tc.other},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success", Event: "push"},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: "skipped", Event: "push"},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: tc.other, Event: "push"},
 		}}
 		for name, c := range map[string]*Client{
 			"runs":  newRunStatusDualEndpointClient(t, runs, tasksResponse{}),
@@ -476,8 +476,8 @@ func TestRunStatusRequiresSuccess(t *testing.T) {
 func TestRunStatusFailsWhenAnyLatestMatchingWorkflowFails(t *testing.T) {
 	c := newRunStatusDualEndpointClient(t,
 		runsResponse{WorkflowRuns: []workflowRun{
-			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 9, WorkflowID: "gate.yaml", Status: "failure"},
-			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 9, WorkflowID: "gate.yaml", Status: "failure", Event: "push"},
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 		}},
 		tasksResponse{},
 	)
@@ -493,7 +493,7 @@ func TestRunStatusFailsWhenAnyLatestMatchingWorkflowFails(t *testing.T) {
 func TestRunStatusWaitsForWorkflowWithoutStatus(t *testing.T) {
 	status := aggregateMatchingRuns([]workflowRun{
 		{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 9, WorkflowID: "gate.yaml"},
-		{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
+		{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 	}, "sha", "mq/main/staging")
 	if status != "" {
 		t.Fatalf("aggregateMatchingRuns = %q, want empty status", status)
@@ -503,11 +503,11 @@ func TestRunStatusWaitsForWorkflowWithoutStatus(t *testing.T) {
 func TestRunStatusUsesRunAggregateBeforeMaterializedTaskRows(t *testing.T) {
 	c := newRunStatusDualEndpointClient(t,
 		runsResponse{WorkflowRuns: []workflowRun{
-			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "running"},
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "running", Event: "push"},
 		}},
 		tasksResponse{WorkflowRuns: []workflowTask{
-			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
-			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
+			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
+			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 		}},
 	)
 
@@ -526,7 +526,7 @@ func TestRunStatusWaitsWhenRunEndpointHasNoMatchingRun(t *testing.T) {
 			{CommitSHA: "other", PrettyRef: "mq/main/staging", IndexInRepo: 9, WorkflowID: "ci.yaml", Status: "success"},
 		}},
 		tasksResponse{WorkflowRuns: []workflowTask{
-			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
+			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 		}},
 	)
 
@@ -548,11 +548,11 @@ func TestRunStatusReadsPaginatedRuns(t *testing.T) {
 		[]runsResponse{
 			{WorkflowRuns: firstPage},
 			{WorkflowRuns: []workflowRun{
-				{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: runPageLimit + 1, WorkflowID: "ci.yaml", Status: "running"},
+				{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: runPageLimit + 1, WorkflowID: "ci.yaml", Status: "running", Event: "push"},
 			}},
 		},
 		tasksResponse{WorkflowRuns: []workflowTask{
-			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
+			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 		}},
 	)
 
@@ -573,7 +573,7 @@ func TestRunStatusReadsPaginatedTasks(t *testing.T) {
 	c := newRunStatusPagedTestClient(t,
 		tasksResponse{WorkflowRuns: firstPage},
 		tasksResponse{WorkflowRuns: []workflowTask{
-			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success"},
+			{HeadSHA: "sha", HeadBranch: "mq/main/staging", RunNumber: 8, WorkflowID: "ci.yaml", Status: "success", Event: "push"},
 		}},
 	)
 
@@ -738,10 +738,10 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 
 func TestGateReadsShortPagesWithReportedTotal(t *testing.T) {
 	first := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
-		{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success"},
+		{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success", Event: "push"},
 	}}
 	second := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
-		{ID: 2, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 2, WorkflowID: "build", Status: "failure"},
+		{ID: 2, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 2, WorkflowID: "build", Status: "failure", Event: "push"},
 	}}
 	c := newRunStatusPagedDualEndpointClient(t, []runsResponse{first, second}, tasksResponse{})
 	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
@@ -766,7 +766,7 @@ func TestTaskFallbackReadsReportedTotal(t *testing.T) {
 			status = "failure"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 2, "workflow_runs": []workflowTask{
-			{HeadSHA: "sha", HeadBranch: "stage", RunNumber: 1, WorkflowID: "build", Status: status},
+			{HeadSHA: "sha", HeadBranch: "stage", RunNumber: 1, WorkflowID: "build", Status: status, Event: "push"},
 		}})
 	}))
 	defer srv.Close()
@@ -785,11 +785,34 @@ func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
 			t.Error("unexpected fallback to tasks")
 		}
 		_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
-			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success"},
+			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success", Event: "push"},
 		}})
 	}))
 	defer srv.Close()
 	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "sha", "stage"); err == nil || got == "success" {
 		t.Fatalf("missing page: status=%q err=%v", got, err)
+	}
+}
+
+func TestStagingEventEvidence(t *testing.T) {
+	for _, tc := range []struct{ event, trigger, want string }{
+		{"", "", ""},
+		{"", "schedule", ""},
+		{"push", "schedule", ""},
+		{"schedule", "push", ""},
+		{"", "push", "success"},
+		{"push", "", "success"},
+	} {
+		run := workflowRun{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: tc.event, TriggerEvent: tc.trigger, Status: "success"}
+		task := workflowTask{HeadSHA: "sha", HeadBranch: "stage", Status: "success", RunNumber: 1, Event: tc.event, TriggerEvent: tc.trigger}
+		for name, c := range map[string]*Client{
+			"runs":  newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: []workflowRun{run}}, tasksResponse{}),
+			"tasks": newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{task}}),
+		} {
+			got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != tc.want {
+				t.Errorf("%s event=%q trigger=%q: got %q, %v, want %q", name, tc.event, tc.trigger, got, err, tc.want)
+			}
+		}
 	}
 }
