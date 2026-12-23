@@ -30,7 +30,8 @@ func (c *Client) cancellationRuns(ctx context.Context, owner, repo, sha string, 
 }
 
 func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error, finish func(error) error) error {
-	runs, err := c.cancellationRuns(ctx, owner, repo, sha, false)
+	// Cleanup may retire a finished stage without sending a cancellation.
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, id == 0)
 	if err != nil {
 		return err
 	}

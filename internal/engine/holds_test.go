@@ -36,7 +36,7 @@ func TestCleanupDeliveryResult(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /api/v1/repos/o/r/actions/runs":
-					fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage-1","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
+					fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage-1","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
 				case "GET /api/v1/repos/o/r/actions/runs/42/jobs":
 					fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
 				case "POST /api/v1/repos/o/r/actions/runs/42/cancel":
