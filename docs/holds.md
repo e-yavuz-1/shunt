@@ -217,6 +217,11 @@ and `holds.events.key`. Keep credential values out of chart values.
 With controls enabled, Shunt requeues a cancelled batch for revalidation
 without counting it as a test failure or splitting it.
 
+With automatic cleanup enabled, an empty run list does not confirm
+cancellation. Shunt waits for a matching run before replacing the batch.
+If a workflow never starts, check the staging branch and workflow settings
+before lifting the hold.
+
 ### Interrupted cancellation delivery
 
 After 30 seconds without a confirmed response the queue checks the selected
@@ -228,8 +233,12 @@ Inspect active or unknown runs before submitting a new command.
 ## Run now
 
 Use the existing operator ACL and credentials. For Helm, enable `holds.enabled`
-with the same persistent store as other controls. No extra scheduler or schema
-migration is needed. Read the window from the current queue owner.
+with the same persistent store as other controls. Read the window from the
+current queue owner. PostgreSQL migration 005 adds the pending_heads column
+to preserve pending commit IDs on takeover. Allow the migration to finish
+before enabling controls. Older checkpoints do not identify pending heads.
+Finish pending work before upgrading or rolling back. The extra column can
+remain on rollback.
 
 ```sh
 shunt holds '{"owner":"org","repo":"app","base":"main"}'
@@ -262,11 +271,11 @@ Read the current `drain` from status. Use its exact actor and ID for
 Only unhold removes a hold. Only resume removes a drain.
 
 Drain closes fresh admission. Existing pending work, retries and split
-children follow normal revalidation, test and merge rules. New arrivals
-and waiting batches stay outside until resume. A drain persists in the
+children follow normal revalidation, test and merge rules. New arrivals,
+replacement commits and waiting batches stay outside until resume. A drain persists in the
 operator store across restarts and leadership transfers. Upgrade all
 replicas before use. Resume drains before reverting to an older binary
-that ignores the new field. No schema change is required.
+that ignores the new field.
 
 ## Confirmation
 
