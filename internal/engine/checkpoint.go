@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 )
@@ -90,7 +91,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) emptyCheckpoint() bool {
-	return len(e.labels.receipts()) == 0 && len(e.mergeStrikes) == 0 && len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
+	return len(e.retired) == 0 && len(e.labels.receipts()) == 0 && len(e.mergeStrikes) == 0 && len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
 }
 
 func (e *Engine) queueKey() checkpoint.QueueKey {
@@ -133,6 +134,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	}
 	return checkpoint.QueueSnapshot{
 		Trace:              e.history.encode(),
+		Retired:            slices.Clone(e.retired),
 		PendingHeads:       heads,
 		PendingMergeLabels: receipts,
 
@@ -159,8 +161,11 @@ func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
 		}
 		e.history.dirty = true
 	}
+	for _, stage := range snapshot.Retired {
+		e.rememberRetirement(stage)
+	}
 	for _, active := range snapshot.Active {
-		e.rememberRetirement(retiredStage{branch: active.StagingBranch, sha: active.StagingSHA})
+		e.rememberRetirement(retiredStage{Branch: active.StagingBranch, SHA: active.StagingSHA})
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
 			nums[i] = pr.Number

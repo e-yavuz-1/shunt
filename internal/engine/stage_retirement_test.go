@@ -38,7 +38,7 @@ func TestRetirementSkipsOtherQueuesAndUnknownNames(t *testing.T) {
 	other.Base = "release"
 	store.Publish(other, map[string]hold.Batch{"stage-100-1": {SHA: "sha"}})
 	for _, branch := range []string{"stage-100-1", "stage-unknown"} {
-		e.retireStage(t.Context(), retiredStage{branch: branch, sha: "sha"})
+		e.retireStage(t.Context(), retiredStage{Branch: branch, SHA: "sha"})
 		if f.heads[branch] != "sha" {
 			t.Errorf("unexpected cleanup of %s", branch)
 		}
@@ -98,5 +98,33 @@ func TestInterruptedStageRetirement(t *testing.T) {
 				t.Fatalf("old branch exists=%t, changed=%t", exists, tc.changed)
 			}
 		})
+	}
+}
+
+func TestCleanupSurvivesRepeatedRestart(t *testing.T) {
+	f := &retirementForge{mock: newMock(-1, 1), heads: map[string]string{"stage-100-1": "sha"}, fail: true}
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", Checkpoint: &memoryCheckpointStore{}}
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		e := New(cfg, f, f)
+		e.now = func() time.Time { return now }
+		if err := e.loadCheckpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			e.retireStage(t.Context(), retiredStage{Branch: "stage-100-1", SHA: "sha"})
+		} else {
+			e.retireOne(t.Context())
+		}
+		if err := e.saveCheckpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 && len(f.heads) == 0 {
+			t.Fatal("restart bypassed retry delay")
+		}
+		now = now.Add(16 * time.Second)
+	}
+	if len(f.heads) != 0 {
+		t.Fatal("lost deferred cleanup across restarts")
 	}
 }

@@ -23,7 +23,8 @@ func TestLegacyGateLatestTasksPerWorkflow(t *testing.T) {
 		{"empty task status", "lint", "push", "", "", 9},
 		{"unrelated event", "lint", "pull_request", "failure", "success", 10},
 		{"older failure", "lint", "push", "failure", "success", 8},
-		{"legacy event omitted", "test", "", "failure", "failure", 8},
+		{"unknown failure cannot split", "test", "", "failure", "", 8},
+		{"unknown run blocks older success", "lint", "", "success", "", 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{

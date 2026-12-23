@@ -60,15 +60,15 @@ func TestTracePostgres(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	got, ok, err := next.LoadQueue(ctx, key)
-	if err != nil || !ok || len(got.Trace) == 0 {
-		t.Fatalf("missing history after takeover: %v", err)
+	if err != nil || !ok || len(got.Trace) == 0 || len(got.Retired) != 1 || got.Retired[0].Retries != 2 {
+		t.Fatalf("missing history or cleanup after takeover: %v", err)
 	}
 }
 
 func checkTrace(t *testing.T, store checkpoint.Store) {
 	t.Helper()
 	key := checkpoint.QueueKey{Owner: "owner", Repo: "project", Base: "main"}
-	for _, data := range []string{`{}`, `{"trace":[{"id":"original"}]}`} {
+	for _, data := range []string{`{}`, `{"trace":[{"id":"original"}],"Retired":[{"Branch":"stage-100-1","SHA":"abc","Retries":2}]}`} {
 		var snapshot checkpoint.QueueSnapshot
 		if err := json.Unmarshal([]byte(data), &snapshot); err != nil {
 			t.Fatal(err)
@@ -77,6 +77,7 @@ func checkTrace(t *testing.T, store checkpoint.Store) {
 		saved := snapshot.Clone()
 		if len(snapshot.Trace) > 0 {
 			snapshot.Trace[0] = '!'
+			snapshot.Retired[0].Retries = 3
 		}
 		if err := store.SaveQueue(t.Context(), saved); err != nil {
 			t.Fatal(err)
@@ -90,6 +91,9 @@ func checkTrace(t *testing.T, store checkpoint.Store) {
 				t.Fatal("unexpected history in a legacy snapshot")
 			}
 			continue
+		}
+		if len(got.Retired) != 1 || got.Retired[0].Retries != 2 {
+			t.Fatalf("lost staging cleanup: %#v", got.Retired)
 		}
 		var history []struct{ ID string }
 		if err := json.Unmarshal(got.Trace, &history); err != nil || len(history) != 1 || history[0].ID != "original" {
