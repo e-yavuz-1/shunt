@@ -35,7 +35,7 @@ func TestRunNowDeadlineKeepsNormalOrderAndFailurePolicy(t *testing.T) {
 }
 
 func TestRunNowFailure(t *testing.T) {
-	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error", "first-conflict", "later-conflict", "bisect"} {
+	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error", "first-conflict", "later-conflict", "missing", "bisect"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(1, 1)
 			if mode != "single" {
@@ -70,6 +70,10 @@ func TestRunNowFailure(t *testing.T) {
 			}
 			if mode == "error" {
 				m.runStatus = "error"
+			} else if mode == "missing" {
+				m.runStatusSet = true
+				e.active[0].missingGateRetries = missingGateMaxRetries
+				e.active[0].phaseSince = e.now().Add(-missingGateGrace(missingGateMaxRetries))
 			}
 			builds := len(m.staged)
 			e.cfg.BatchLinger = 0
@@ -88,7 +92,7 @@ func TestRunNowFailure(t *testing.T) {
 			if h.Scope != "batch" || len(h.Members) != len(m.prs) || !state.Match(1, "head-1").Held || state.Match(1, "changed").Held {
 				t.Fatal(h)
 			}
-			m.runStatus = ""
+			m.runStatus, m.runStatusSet = "", false
 			m.addPR(3)
 			drive(e, 5)
 			if !m.prs[3].Merged {
