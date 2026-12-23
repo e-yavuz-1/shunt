@@ -645,7 +645,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	if blocked, err := e.heldInput(ctx, stagingRefs(prs)); blocked || err != nil {
+	refs := stagingRefs(prs)
+	if blocked, err := e.heldInput(ctx, refs); blocked || err != nil {
 		return false, err
 	}
 	for _, pr := range prs {
@@ -655,12 +656,12 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 	}
-	e.readyHeads = nil
 	stagingBranch := e.stagingBranch()
-	if ok, err := e.reserveProbe(ctx, stagingBranch, stagingRefs(prs), nil); !ok || err != nil {
+	if ok, err := e.reserveProbe(ctx, stagingBranch, refs, nil); !ok || err != nil {
 		return false, err
 	}
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, stagingRefs(prs))
+	e.readyHeads = nil
+	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 {
 			e.pending = e.pending[1:]

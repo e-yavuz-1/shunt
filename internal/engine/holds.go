@@ -41,6 +41,10 @@ func (e *Engine) publishBatches() {
 			}
 			batch := []int{}
 			for _, row := range rows {
+				if row.Code == "cancelling" || row.Code == "unknown" {
+					batch = []int{}
+					break
+				}
 				if row.Code == "ready" || row.Code == "linger" {
 					batch = append(batch, row.PR)
 				}
@@ -157,12 +161,7 @@ func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, 
 			return false, err
 		}
 		for _, ref := range refs {
-			for _, p := range state.Pending {
-				if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[ref.PR] == ref.HeadSHA || p.PR == ref.PR && p.SHA == ref.HeadSHA) {
-					return true, nil
-				}
-			}
-			if state.Match(ref.PR, ref.HeadSHA).Held {
+			if cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
 				return true, nil
 			}
 		}
@@ -230,4 +229,13 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, func(id int64) error {
 		return s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
 	})
+}
+
+func cancelling(state hold.State, n int, sha string) bool {
+	for _, p := range state.Pending {
+		if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[n] == sha || p.PR == n && p.SHA == sha) {
+			return true
+		}
+	}
+	return false
 }

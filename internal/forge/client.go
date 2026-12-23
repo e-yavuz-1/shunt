@@ -420,7 +420,9 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 	runs, err := c.listActionRuns(ctx, owner, repo)
 	if err == nil {
-		return aggregateMatchingRuns(runs, sha, branch), nil
+		latest := latestRuns(runs, sha, branch)
+		measureRuns(ctx, latest)
+		return aggregateStatus(latest), nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
@@ -513,6 +515,10 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 }
 
 func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+	return aggregateStatus(latestRuns(runs, sha, branch))
+}
+
+func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
@@ -526,7 +532,7 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 			latest[key] = run
 		}
 	}
-	return aggregateStatus(latest)
+	return latest
 }
 
 func aggregateStatus(latest map[string]workflowRun) string {

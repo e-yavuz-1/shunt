@@ -150,6 +150,8 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			position++
 			row.Eligible, row.Position = true, position
 			switch {
+			case cancelling(state, n, sha) && (v.maxBatch == 0 || position <= v.maxBatch):
+				row.Code, row.Next = "cancelling", "Wait for cancellation confirmation"
 			case v.active[n] == sha:
 				row.Code, row.Next = "active", "Wait for the gate and merge checks"
 			case v.active[n] != "":
