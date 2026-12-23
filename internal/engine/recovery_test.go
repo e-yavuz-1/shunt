@@ -44,6 +44,9 @@ func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) 
 		}
 		return trees, nil
 	}
+	if s.mode == "wrong base" && sha == "anchor-main" {
+		return []string{"different-base-tree"}, nil
+	}
 	if s.mode == "different" && sha == "merge-1" {
 		return []string{"other-tree"}, nil
 	}
@@ -51,7 +54,7 @@ func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) 
 }
 
 func TestVerifyMergeTrees(t *testing.T) {
-	for _, mode := range []string{"matching", "different", "unavailable", "base unavailable", "invalid", "native invalid", "restart", "off"} {
+	for _, mode := range []string{"matching", "different", "unavailable", "base unavailable", "invalid", "native invalid", "missing parent", "wrong base", "restart", "off"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1, 2, 3)
 			st := &treeStager{mock: m, mode: mode}
@@ -63,6 +66,9 @@ func TestVerifyMergeTrees(t *testing.T) {
 				m.advanceNative()
 				for _, n := range m.merged {
 					m.prs[n].MergeTreeSHA = m.prs[n].MergeCommitSHA
+					if mode == "missing parent" {
+						m.prs[n].MergeParentSHA = ""
+					}
 				}
 				if mode == "restart" && i == 1 {
 					if len(m.merged) != 1 {
@@ -78,9 +84,9 @@ func TestVerifyMergeTrees(t *testing.T) {
 			switch mode {
 			case "different":
 				want, reason = 1, "merge_tree_mismatch"
-			case "native invalid":
+			case "native invalid", "missing parent":
 				want, reason = 1, "merge_tree_unavailable"
-			case "unavailable", "base unavailable", "invalid":
+			case "unavailable", "base unavailable", "invalid", "wrong base":
 				want, reason = 0, "merge_tree_unavailable"
 			case "off":
 				if st.reads != 0 {
