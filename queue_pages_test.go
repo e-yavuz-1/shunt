@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strconv"
 	"sync/atomic"
@@ -33,6 +34,10 @@ func queueCPU() int64 {
 }
 
 func TestQueuePages(t *testing.T) {
+	capacity := 50
+	if os.Getenv("PAGE_CAP") == "100" {
+		capacity = 100
+	}
 	for _, tc := range []struct{ open, scheduled, delay, rate int }{
 		{72, 44, 0, 100000},
 		{250, 150, 0, 100000},
@@ -55,8 +60,10 @@ func TestQueuePages(t *testing.T) {
 					time.Sleep(time.Duration(tc.delay) * time.Millisecond)
 					p, _ := strconv.Atoi(r.URL.Query().Get("page"))
 					items, _ := m.ListOpenPRs(r.Context(), "", "", "")
-					lo := min((p-1)*50, len(items))
-					json.NewEncoder(w).Encode(append([]forge.PullRequest{}, items[lo:min(lo+50, len(items))]...))
+					limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+					size := min(capacity, limit)
+					lo := min((p-1)*size, len(items))
+					json.NewEncoder(w).Encode(append([]forge.PullRequest{}, items[lo:min(lo+size, len(items))]...))
 				}))
 				defer server.Close()
 				cfg := forge.DefaultConfig()
@@ -98,9 +105,9 @@ func TestQueuePages(t *testing.T) {
 				elapsed := time.Since(start).Microseconds()
 				cpu = queueCPU() - cpu
 				runtime.ReadMemStats(&b)
-				t.Logf("sample open=%d scheduled=%d delay=%d rate=%d hold=%t merged=%d pages=%d first_us=%d second_us=%d elapsed_us=%d cpu_us=%d alloc_KiB=%d gets=%d", tc.open, tc.scheduled, tc.delay, tc.rate, enabled, len(m.merged), pages.Load(), first, second, elapsed, cpu, (b.TotalAlloc-a.TotalAlloc)/1024, gets)
-				if tc.rate == 2 && enabled && elapsed < 17000000 {
-					t.Fatal("expected the process-wide rate limit to delay 35 requests")
+				t.Logf("sample open=%d scheduled=%d delay=%d rate=%d hold=%t merged=%d pages=%d first_us=%d second_us=%d elapsed_us=%d cpu_us=%d alloc_KiB=%d gets=%d cap=%d", tc.open, tc.scheduled, tc.delay, tc.rate, enabled, len(m.merged), pages.Load(), first, second, elapsed, cpu, (b.TotalAlloc-a.TotalAlloc)/1024, gets, capacity)
+				if tc.rate == 2 && enabled && elapsed < (pages.Load()-4)*500000-100000 {
+					t.Fatal("expected the process-wide rate limit to delay requests beyond the initial burst")
 				}
 				if len(m.merged) != target || first == 0 || second == 0 {
 					t.Fatal("incomplete queue")
