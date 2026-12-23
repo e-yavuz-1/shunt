@@ -4,7 +4,7 @@ on:
     inputs:
       phase:
         type: choice
-        options: [before, after]
+        options: [before, after, combined]
         required: true
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: contrib/observability
+          ref: ${{ inputs.phase == 'combined' && '62e5357aa487c8b83e0207a36d5967e7afc65941' || 'contrib/observability' }}
           path: source
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -42,7 +42,7 @@ jobs:
           git rev-parse HEAD
           go test -count=1 -v ./internal/engine ./cmd/shunt -run '^TestObserve'
       - name: Validate contribution
-        if: inputs.phase == 'after'
+        if: inputs.phase != 'before'
         working-directory: source
         run: |
           gofmt -d .
