@@ -948,6 +948,11 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if current.Base.Ref != e.cfg.Base && !current.Merged {
+			if a.releasedPR == staged.Number {
+				if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx, "error", "merge queue: target branch changed before merge", a.debugURL); err != nil {
+					return false, merged, err
+				}
+			}
 			e.requeueChangedActive(ctx, a)
 			return true, merged, nil
 		}
