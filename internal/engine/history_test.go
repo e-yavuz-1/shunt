@@ -20,6 +20,7 @@ import (
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/checkpoint/postgres"
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 )
 
 func traceEngine(m *mock, limit int) *Engine {
@@ -94,6 +95,104 @@ func TestTraceRetry(t *testing.T) {
 	}
 	if _, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{Before: first.Attempts[0].ID}); !errors.Is(err, ErrHistoryCursor) {
 		t.Fatal("evicted cursor accepted")
+	}
+}
+
+type unavailableStager struct{}
+
+func (unavailableStager) BuildStaging(context.Context, string, string, []gitops.MergedRef) (string, int, error) {
+	return "", 0, errors.New("push response lost")
+}
+
+func TestTraceTimeoutAfterUnknownPush(t *testing.T) {
+	m := newMock(-1, 1)
+	e := traceEngine(m, 8)
+	m.runStatus = "unknown"
+	e.cfg.GateTimeout = time.Minute
+	drive(e, 1)
+	a := e.active[0]
+	first := a.traceID
+	a.phaseSince = time.Now().Add(-time.Hour)
+	e.st = unavailableStager{}
+	if err := e.Reconcile(t.Context()); err == nil || a.traceID != first {
+		t.Fatalf("failed push changed active attempt: %v, %q", err, a.traceID)
+	}
+	e.st = m
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
+	if err != nil || len(page.Attempts) != 3 {
+		t.Fatal(page, err)
+	}
+	next, failed, original := page.Attempts[0], page.Attempts[1], page.Attempts[2]
+	if failed.Decision != "staging_unknown" || failed.Number != 2 || failed.Previous != first ||
+		next.Number != 3 || next.Previous != failed.ID || next.Batch != original.Batch ||
+		original.ID != first || original.Decision != "superseded" {
+		t.Fatalf("broken timeout chain: %+v", page)
+	}
+}
+
+func TestTraceReadmissionAfterDroppedSplit(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e := traceEngine(m, 8)
+	drive(e, 2)
+	if len(e.history.Pending) != 2 {
+		t.Fatal("missing split")
+	}
+	m.automerge[1], m.automerge[2] = false, false
+	drive(e, 2)
+	m.addPR(2)
+	m.prs[2].Head.Sha = "replacement"
+	drive(e, 1)
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{Commit: "replacement"})
+	if err != nil || len(page.Attempts) != 1 {
+		t.Fatal(page, err)
+	}
+	if a := page.Attempts[0]; a.Parent != "" || a.Split != 0 || a.Reason != "admitted" {
+		t.Fatalf("new admission inherited discarded split: %+v", a)
+	}
+}
+
+func TestTraceJobsAfterShortCircuit(t *testing.T) {
+	for _, attempt := range []int{1, 2, 0} {
+		t.Run(fmt.Sprint(attempt), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/repos/example/project/actions/runs" {
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"total_count":2,"workflow_runs":[
+					{"id":1,"run_attempt":%d,"index_in_repo":1,"event":"push","commit_sha":"sha","prettyref":"stage","workflow_id":"build","status":"success"},
+					{"id":2,"run_attempt":1,"index_in_repo":2,"event":"push","commit_sha":"sha","prettyref":"stage","workflow_id":"lint","status":"running"}]}`, attempt)
+			}))
+			defer srv.Close()
+			cfg := forge.DefaultConfig()
+			gate, err := forge.ParseGate("", "build:unit", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Gate = gate
+			e := traceEngine(newMock(-1), 8)
+			e.fc, err = forge.NewWithConfig(srv.URL, "test", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := forge.RunEvidence{ID: 1, Attempt: 1, Workflow: "build", Status: "success", Jobs: map[string]string{"unit": "success"}}
+			e.history.Attempts = []Attempt{{ID: "test", Runs: []forge.RunEvidence{old}}}
+			status, err := e.runStatus(t.Context(), &activeBatch{traceID: "test", stagingSHA: "sha", stagingBranch: "stage"})
+			if err != nil || status != "running" {
+				t.Fatal(status, err)
+			}
+			runs := e.history.Attempts[0].Runs
+			if runs[0].Jobs["unit"] != "success" {
+				t.Fatal("lost previously observed jobs", runs)
+			}
+			if attempt != 1 && (len(runs) != 3 || runs[1].Attempt != attempt || runs[1].Jobs != nil) {
+				t.Fatal("carried jobs into a new or unknown attempt", runs)
+			}
+		})
 	}
 }
 
