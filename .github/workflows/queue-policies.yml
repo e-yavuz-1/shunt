@@ -10,11 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 22afccf20cdb9599d2c4f311beca8e76bef237ea
+          ref: 04d0c7c19c49b0cac84cd6a3e3b456a14b668591
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Validate unambiguous workflow selection
+      - name: Reproduce queue and recovery regressions
         run: |
           gofmt -l .
-          go test ./internal/forge -count=1
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/forge ./internal/engine ./internal/checkpoint ./cmd/shunt -count=1 -run 'Test(RecoveredLabel|DelayedRestore|TracePostgres$|RestartBefore|WithdrawDuring|ConflictOnOld|Drain|TimeoutKeeps|InfraRetry|ScheduleActorAndHead|OperatorControls|UnrelatedBranch|ExplainStale|DependencyWait|TraceRetryAfterPre|TimeoutRetryCost|LegacyPending)'
