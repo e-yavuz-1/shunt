@@ -677,6 +677,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			}
 			return false, e.handleStagingConflict(ctx, prs, conflictPR)
 		}
+		// The remote may have accepted the push before the response was lost.
+		if e.orphanChecks != nil {
+			e.orphanChecks[stagingBranch] = e.now()
+		}
 		return false, err
 	}
 	e.pending = e.pending[1:]
@@ -764,6 +768,9 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 		if conflict > 0 {
 			e.cleanupBatch(ctx, a)
 			return e.handleStagingConflict(ctx, prs, conflict)
+		}
+		if e.orphanChecks != nil {
+			e.orphanChecks[branch] = e.now()
 		}
 		return err
 	}
