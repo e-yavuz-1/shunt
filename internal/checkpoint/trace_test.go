@@ -53,6 +53,9 @@ func TestTracePostgres(t *testing.T) {
 	if ok, err := next.AcquireLease(ctx, key, "second", time.Minute); err != nil || ok {
 		t.Fatal(ok, err)
 	}
+	if err := next.DeleteQueue(ctx, key); err == nil {
+		t.Fatal("standby removed a live checkpoint")
+	}
 	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_history SET expires_at = now() WHERE owner = 'owner' AND repo = 'project' AND base = 'main'"); err != nil {
 		t.Fatal(err)
 	}
