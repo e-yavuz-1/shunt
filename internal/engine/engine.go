@@ -365,7 +365,7 @@ func openHeads(ctx context.Context, fc ForgeAPI, owner, repo, base string, guard
 	heads := make(map[string]int, len(prs))
 	local := prs[:0]
 	for _, p := range prs {
-		if _, found := heads[p.Head.Sha]; found || p.Base.Ref != base {
+		if _, found := heads[p.Head.Sha]; found || p.Base.Ref != base || p.Merged || p.State != "open" {
 			heads[p.Head.Sha] = 0
 		} else {
 			heads[p.Head.Sha] = p.Number
@@ -960,6 +960,24 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 	return false, nil
 }
 
+// A release can span ticks. Check for outside merges in every active group.
+// A fresh unique head in the open list already proves that sibling is open.
+func (e *Engine) checkSiblings(ctx context.Context, number int, owners map[string]int) (merged, refresh bool, err error) {
+	for _, batch := range e.active {
+		for _, pr := range batch.prs {
+			if pr.Number == number || owners[pr.Head.Sha] == pr.Number {
+				continue
+			}
+			refresh = true
+			other, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+			if err != nil || other.Merged {
+				return other.Merged, refresh, err
+			}
+		}
+	}
+	return false, refresh, nil
+}
+
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
 // The next PR is not released until the previous one is observed merged.
 // After each release it waits within a bounded grace window for the forge to
@@ -1162,22 +1180,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.State != "open" || current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
 			continue
 		}
-		// A native merge can span ticks. A rerun or an external merge
-		// while waiting invalidates the evidence for the next release.
-		// Even a fresh gate predates the claim and its schedule checks.
-		for _, batch := range e.active {
-			for _, pr := range batch.prs {
-				if pr.Number == staged.Number {
-					continue
-				}
-				other, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
-				if err != nil {
-					return false, merged, err
-				}
-				if other.Merged {
-					e.requeueStaleActive(ctx, a)
-					return true, merged + 1, nil
-				}
+		if e.cfg.Holds == nil {
+			if changed, _, err := e.checkSiblings(ctx, staged.Number, nil); err != nil {
+				return false, merged, err
+			} else if changed {
+				e.requeueStaleActive(ctx, a)
+				return true, merged + 1, nil
 			}
 		}
 		result, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
@@ -1221,6 +1229,18 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			_, owners, err := openHeads(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
 			if err != nil {
 				return false, merged, err
+			}
+			if changed, refresh, err := e.checkSiblings(ctx, staged.Number, owners); err != nil {
+				return false, merged, err
+			} else if changed {
+				e.requeueStaleActive(ctx, a)
+				return true, merged + 1, nil
+			} else if refresh {
+				// A fallback lookup may have waited on the API budget.
+				_, owners, err = openHeads(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
+				if err != nil {
+					return false, merged, err
+				}
 			}
 			if owners[staged.Head.Sha] != staged.Number {
 				e.cleanupBatch(ctx, a)
