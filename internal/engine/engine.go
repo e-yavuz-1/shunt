@@ -770,6 +770,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
+		cached := a.outcome != ""
 		if a.outcome == "" {
 			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
 			if err != nil {
@@ -848,6 +849,31 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if a.partial {
 				// A rerun of the original group cannot isolate the remaining PRs.
 				e.requeueStaleActive(ctx, a)
+				return true, nil
+			}
+			// A speculative failure can be superseded while earlier PRs run.
+			// Resolve changes through the normal gate path on the next tick.
+			if cached {
+				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
+				if err != nil || changed {
+					return changed, err
+				}
+				status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+				if err != nil {
+					return false, err
+				}
+				if status != a.outcome {
+					a.outcome = ""
+					return true, nil
+				}
+			}
+			match, err := e.baseMatches(ctx, a)
+			if err != nil {
+				return false, err
+			}
+			if !match {
+				e.baseGen++
+				e.requeueStaleActives(ctx)
 				return true, nil
 			}
 			if held, err := e.quarantine(ctx, a, a.outcome); err != nil {
