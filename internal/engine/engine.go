@@ -1112,6 +1112,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	if stalled != nil {
+		// Release completed siblings before a retry lookup can fail.
+		if e.capacityDirty {
+			if _, err := e.capacity(ctx, "", nil, nil); err != nil {
+				return true, err
+			}
+		}
 		return true, e.retryGate(ctx, stalled)
 	}
 	return false, nil
@@ -1771,6 +1777,9 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	idx := -1
 	latest := -1
 	for i, a := range e.active {
+		if a.retryBranch != "" {
+			continue
+		}
 		if first := firstPR(a.prs); first > earliestPending && first > latest {
 			idx = i
 			latest = first
