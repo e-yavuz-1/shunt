@@ -33,22 +33,16 @@ jobs:
           cache: false
       - name: Reproduce on unmodified implementations
         if: inputs.phase == 'before'
-        run: git -C checks diff HEAD^ HEAD -- cmd/shunt/gate_test.go | git -C source apply -
-      - name: Check both Actions endpoints
+        run: git -C checks show HEAD:cmd/shunt/gate_test.go > source/cmd/shunt/gate_test.go
+      - name: Check staging requirements
         working-directory: source
         run: |
           git rev-parse HEAD
-          go test -count=1 -v ./cmd/shunt -run '^TestGate(Config|Checks)
+          go test -count=1 -v ./cmd/shunt -run '^TestGate(Config|Checks)$'
       - name: Validate contribution
         if: inputs.phase == 'after'
         working-directory: source
         run: |
           make lint test build GOTOOLCHAIN=go1.25.13
           go test -race ./...
-
-      - name: Validate contribution
-        if: inputs.phase == 'after'
-        working-directory: source
-        run: |
-          make lint test build GOTOOLCHAIN=go1.25.13
-          go test -race ./...
+          make helm-lint
