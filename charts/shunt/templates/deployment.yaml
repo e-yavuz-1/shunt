@@ -47,6 +47,13 @@ spec:
               value: {{ .Values.config.mergedLabels | quote }}
             - name: SHUNT_LOG_LEVEL
               value: {{ .Values.config.logLevel | quote }}
+            {{- if and (not .Values.explainSecret.existingSecret) (ne (int .Values.config.traceAttempts) 0) }}
+            {{- fail "config.traceAttempts requires explainSecret.existingSecret" }}
+            {{- end }}
+            - name: SHUNT_TRACE_ATTEMPTS
+              value: {{ .Values.config.traceAttempts | quote }}
+            - name: SHUNT_TRACE_TITLES
+              value: {{ .Values.config.traceTitles | quote }}
             {{- if .Values.explainSecret.existingSecret }}
             - name: SHUNT_EXPLAIN_TOKEN
               valueFrom:

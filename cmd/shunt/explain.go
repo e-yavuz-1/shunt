@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,24 +18,114 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+func reportsFromEnv(mux *http.ServeMux) (*engine.Reports, error) {
+	token := strings.TrimSpace(os.Getenv("SHUNT_EXPLAIN_TOKEN"))
+	count, err := strconv.ParseUint(env("SHUNT_TRACE_ATTEMPTS", "0"), 10, 16)
+	if err != nil || count > 256 {
+		return nil, errors.New("SHUNT_TRACE_ATTEMPTS must be between 0 and 256")
+	}
+	style := env("SHUNT_TRACE_TITLES", "legacy")
+	if style != "legacy" && (style != "compact" || count == 0) {
+		return nil, errors.New("SHUNT_TRACE_TITLES must be legacy or compact with history enabled")
+	}
+	if token == "" {
+		if count != 0 {
+			return nil, errors.New("history requires SHUNT_EXPLAIN_TOKEN")
+		}
+		return nil, nil
+	}
+	reports := &engine.Reports{TraceAttempts: int(count), CompactTitles: style == "compact"}
+	mux.HandleFunc("GET /explain", explainHandler(reports, token))
+	if count > 0 {
+		mux.HandleFunc("GET /history", explainHandler(reports, token))
+	}
+	return reports, nil
+}
+
+func historyFilter(q url.Values) (engine.HistoryFilter, bool) {
+	f := engine.HistoryFilter{Limit: 10}
+	for key, values := range q {
+		if len(values) != 1 || values[0] == "" {
+			return f, false
+		}
+		switch key {
+		case "owner", "repo", "base":
+		case "pr", "limit":
+			n, err := strconv.ParseUint(values[0], 10, 31)
+			if err != nil || n == 0 || key == "limit" && n > 50 {
+				return f, false
+			}
+			if key == "pr" {
+				f.PR = int(n)
+			} else {
+				f.Limit = int(n)
+			}
+		case "commit":
+			f.Commit = values[0]
+		case "attempt":
+			f.Attempt = values[0]
+		case "batch":
+			f.Batch = values[0]
+		case "before":
+			f.Before = values[0]
+		default:
+			return f, false
+		}
+	}
+	return f, q.Has("owner") && q.Has("repo") && q.Has("base")
+}
+
 func explainHandler(reports *engine.Reports, token string) http.HandlerFunc {
 	// Bound the demand on the shared forge client.
 	busy := make(chan struct{}, 1)
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		fail := func(code int, reason string) {
+			if r.URL.Path == "/history" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": reason})
+				return
+			}
+			http.Error(w, reason, code)
+		}
 		if token == "" || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			fail(http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		select {
 		case busy <- struct{}{}:
 			defer func() { <-busy }()
 		default:
-			http.Error(w, "report in progress", http.StatusTooManyRequests)
+			if r.URL.Path == "/history" {
+				fail(http.StatusTooManyRequests, "report_busy")
+			} else {
+				fail(http.StatusTooManyRequests, "report in progress")
+			}
 			return
 		}
-		q := r.URL.Query()
+		q, queryErr := url.ParseQuery(r.URL.RawQuery)
 		key := metrics.Labels{Owner: q.Get("owner"), Repo: q.Get("repo"), Base: q.Get("base")}
+		if r.URL.Path == "/history" {
+			filter, ok := historyFilter(q)
+			if queryErr != nil || !ok {
+				fail(http.StatusBadRequest, "invalid_filter")
+				return
+			}
+			page, err := reports.History(key, filter)
+			switch {
+			case errors.Is(err, engine.ErrHistoryCursor):
+				fail(http.StatusGone, "cursor_expired")
+			case errors.Is(err, engine.ErrNoReport):
+				fail(http.StatusNotFound, "history_unavailable")
+			case err != nil:
+				fail(http.StatusServiceUnavailable, "history_unavailable")
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(page)
+			}
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 		defer cancel()
 		rows, err := reports.Explain(ctx, key)
@@ -51,9 +142,22 @@ func explainHandler(reports *engine.Reports, token string) http.HandlerFunc {
 	}
 }
 
-func explain(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) != 3 {
+func readReport(ctx context.Context, name string, args []string, out io.Writer) error {
+	if name == "explain" && len(args) != 3 {
 		return errors.New("usage: shunt explain OWNER REPO BASE")
+	}
+	if len(args) < 3 {
+		return errors.New("usage: shunt history OWNER REPO BASE [key=value ...]")
+	}
+	q := url.Values{"owner": {args[0]}, "repo": {args[1]}, "base": {args[2]}}
+	for _, arg := range args[3:] {
+		key, value, _ := strings.Cut(arg, "=")
+		q.Add(key, value)
+	}
+	if name == "history" {
+		if _, ok := historyFilter(q); !ok {
+			return errors.New("invalid history filter")
+		}
 	}
 	token := strings.TrimSpace(os.Getenv("SHUNT_EXPLAIN_TOKEN"))
 	if token == "" {
@@ -63,27 +167,30 @@ func explain(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil || u.Host == "" || u.User != nil || u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")) {
 		return errors.New("SHUNT_EXPLAIN_URL requires HTTPS or loopback HTTP")
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/explain"
-	u.RawQuery = url.Values{"owner": {args[0]}, "repo": {args[1]}, "base": {args[2]}}.Encode()
+	u.Path = strings.TrimRight(u.Path, "/") + "/" + name
+	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return errors.New("invalid explain request")
+		return fmt.Errorf("invalid %s request", name)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	client := http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return errors.New("explain request failed")
+		return fmt.Errorf("%s request failed", name)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("explain returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("%s returned HTTP %d", name, resp.StatusCode)
 	}
-	var rows []engine.Explanation
-	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
-		return errors.New("invalid explain response")
+	var result any = new([]engine.Explanation)
+	if name == "history" {
+		result = new(engine.HistoryPage)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
+		return fmt.Errorf("invalid %s response", name)
 	}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
-	return enc.Encode(rows)
+	return enc.Encode(result)
 }
