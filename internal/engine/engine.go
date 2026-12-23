@@ -489,6 +489,13 @@ func isRejection(status forge.CommitStatus) bool {
 	return (status.Status == "error" || status.Status == "failure") && status.Description == rejectedHead
 }
 
+func (e *Engine) schedule(ctx context.Context, number int) (forge.AutomergeState, error) {
+	if c, ok := e.fc.(*forge.Client); ok {
+		return c.ScheduleForBase(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, number)
+	}
+	return e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, number)
+}
+
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
 func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.PullRequest, error) {
 	admission := ctx
@@ -543,7 +550,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
 		// or cancelled PR — skip without the admission gate.
-		state, err := e.fc.AutomergeState(admission, e.cfg.Owner, e.cfg.Repo, p.Number)
+		state, err := e.schedule(admission, p.Number)
 		if err != nil {
 			return nil, err
 		}
@@ -735,7 +742,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, n)
+		state, err := e.schedule(ctx, n)
 		if err != nil {
 			return nil, err
 		}
@@ -1345,7 +1352,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, current.Number)
+		state, err := e.schedule(ctx, current.Number)
 		if err != nil {
 			return false, err
 		}
@@ -1520,7 +1527,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 
-		schedule, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, current.Number)
+		schedule, err := e.schedule(ctx, current.Number)
 		if err != nil {
 			return false, merged, err
 		}
@@ -1564,7 +1571,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			if current.Merged || current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				continue
 			}
-			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			state, err := e.schedule(ctx, staged.Number)
 			if err != nil {
 				return false, merged, err
 			}
@@ -1596,7 +1603,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				failed("block", err)
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
 			}
-			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			state, err := e.schedule(ctx, staged.Number)
 			if err != nil {
 				failed("check_schedule", err)
 				return false, merged, err
@@ -2157,7 +2164,7 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 		var scheduled bool
 		if e.cfg.Policy.ExternalMerger {
 			var state forge.AutomergeState
-			state, err = e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, num)
+			state, err = e.schedule(ctx, num)
 			scheduled = state.ForHead(pr.Head.Sha)
 		} else {
 			scheduled, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)

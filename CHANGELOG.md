@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Limit schedule actors by repository and target branch with full head checks.
+
 - Configure alternative staging checks alongside mandatory workflows and jobs.
 
 - Optionally pause staging on repeated errors from an infrastructure workflow.
