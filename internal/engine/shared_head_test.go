@@ -7,6 +7,42 @@ import (
 	"github.com/rbtr/shunt/internal/hold"
 )
 
+func TestReleaseReadsSiblingsOnce(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	reads := 0
+	m.beforeGetPR = func(n int) {
+		if n != 1 && m.latestStatus[1].Description == landingClaimDescription {
+			reads++
+		}
+	}
+	drive(e, 1)
+	if !m.prs[1].Merged || reads != 0 {
+		t.Fatalf("merged=%v, duplicate sibling reads=%d", m.merged, reads)
+	}
+}
+
+func TestRecheckSharedHeadBetweenReleases(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 2)
+	if !m.prs[1].Merged {
+		t.Fatal("first merge missing")
+	}
+	m.beforeAutomergeState = func(n int) {
+		if n == 2 && m.latestStatus[2].Description == landingClaimDescription {
+			m.addPR(3)
+			m.prs[3].Base.Ref = "other"
+			m.prs[3].Head.Sha = m.prs[2].Head.Sha
+		}
+	}
+	drive(e, 1)
+	if m.prs[3] == nil || m.prs[2].Merged || m.nativePending[2] != "" {
+		t.Fatalf("late shared head: %v", m.statuses)
+	}
+}
+
 func TestSharedHeadHoldBeforeRelease(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
