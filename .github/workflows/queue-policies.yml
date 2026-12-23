@@ -10,14 +10,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: c13846bfd2099f0740f6e528e99af3bace7b7fd8
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
       - name: Trace tests
         run: |
-          gofmt -d .
-          go vet ./...
-          go test ./... -count=1 -run 'Trace|History'
+          make lint test build GOTOOLCHAIN=go1.26.12
       - name: Checkpoint takeover
         if: ${{ !cancelled() }}
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/checkpoint -run '^TestTracePostgres$' -count=1 -v
