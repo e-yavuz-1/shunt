@@ -154,7 +154,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		case cancellingHead:
 			row.Code, row.Next = "cancelling", "Wait for cancellation confirmation"
 		case scheduleErr != nil:
-		case state.Drain != nil && v.order[n] == 0:
+		case state.Drain != nil && v.active[n] != sha && v.pending[n] != sha:
 			row.Code, row.Next = "draining", "Wait for resume"
 		case state.Outage != nil && time.Now().Before(state.Outage.Until) && v.active[n] == "":
 			row.Code, row.Next = "outage", "Wait for a probe"
@@ -165,6 +165,18 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			}
 			if rejected {
 				row.Code, row.Reason, row.Next = "rejected", rejectedHead, "Push a new commit"
+			} else if scheduled.Reason != "" {
+				row.Code = scheduled.Reason
+				switch row.Code {
+				case "schedule_actor":
+					row.Next = "Ask an allowed actor to schedule auto-merge"
+				case "ambiguous_schedule", "missing_push":
+					row.Next = "Verify the push and schedule timeline"
+				default:
+					row.Next = "Schedule auto-merge for the current head"
+				}
+			} else if scheduled.Scheduled {
+				row.Code, row.Next = "stale_schedule", "Schedule auto-merge for the current head"
 			} else {
 				row.Code, row.Next = "unscheduled", "Schedule auto-merge"
 			}

@@ -252,11 +252,16 @@ func TestPendingSelectionSurvivesRestart(t *testing.T) {
 func TestDrainExcludesReplacementHead(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
+	e.cfg.Reports = &Reports{}
 	drive(e, 1)
 	if _, err := s.Apply(q, "alice", hold.Command{ID: "stop", Action: "drain", Scope: "queue", Reason: "maintenance"}); err != nil {
 		t.Fatal(err)
 	}
 	m.prs[1].Head.Sha = "changed"
+	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
+	if err != nil || len(rows) != 1 || rows[0].Code != "draining" || rows[0].Eligible || rows[0].Position != 0 {
+		t.Fatal(rows, err)
+	}
 	drive(e, 3)
 	if len(m.staged) != 1 {
 		t.Fatalf("replacement admitted during drain: %v", m.staged)

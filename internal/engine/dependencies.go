@@ -18,11 +18,11 @@ func dependencyBlocker(ctx context.Context, fc ForgeAPI, owner, repo string, roo
 	}
 	seen := map[int]bool{}
 	checked := map[int]bool{}
+	wait := ""
 	var visit func(forge.PullRequest) (string, error)
 	visit = func(pr forge.PullRequest) (string, error) {
 		seen[pr.Number] = true
 		defer delete(seen, pr.Number)
-		wait := ""
 		for line := range strings.SplitSeq(pr.Body, "\n") {
 			value, ok := strings.CutPrefix(strings.TrimSpace(line), "Depends-On:")
 			if !ok {
@@ -62,7 +62,10 @@ func dependencyBlocker(ctx context.Context, fc ForgeAPI, owner, repo string, roo
 				}
 			}
 		}
-		return wait, nil
+		return "", nil
 	}
-	return visit(root)
+	if why, err := visit(root); err != nil || why != "" {
+		return why, err
+	}
+	return wait, nil
 }
