@@ -58,6 +58,7 @@ type Config struct {
 
 type activeBatch struct {
 	gateRetries   int
+	partial       bool // the staging gate includes PRs that have already landed
 	prs           []forge.PullRequest
 	stagingBranch string
 	stagingSHA    string
@@ -734,6 +735,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	old := a.stagingBranch
 	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
 	a.gateRetries++
+	a.partial = false
 	e.batchLogger(a).Warn("retrying stalled gate", "event", "gate_retry", "branch", branch, "retry", a.gateRetries)
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, old); err != nil {
 		e.logger.Warn("failed to delete staging branch", "branch", old, "error", err)
@@ -830,6 +832,11 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return merged > 0, nil
 			}
 		case "failure", "cancelled", "error":
+			if a.partial {
+				// A rerun of the original group cannot isolate the remaining PRs.
+				e.requeueStaleActive(ctx, a)
+				return true, nil
+			}
 			if held, err := e.quarantine(ctx, a, a.outcome); err != nil {
 				return false, err
 			} else if held {
@@ -1078,10 +1085,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 		}
 		// A native merge can span ticks. A rerun or an external merge
 		// while waiting invalidates the evidence for the next release.
+		// Even a fresh gate predates the claim and its schedule checks.
 		for _, batch := range e.active {
-			if batch == a && fresh {
-				continue
-			}
 			for _, pr := range batch.prs {
 				if pr.Number == staged.Number {
 					continue
@@ -1234,6 +1239,7 @@ func (e *Engine) clearMergeFailure(headSHA string) {
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
+	a.partial = true
 	if e.labels != nil {
 		e.labels.confirm(staged.Number, staged.Head.Sha)
 	}
