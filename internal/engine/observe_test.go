@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
@@ -60,5 +61,15 @@ func TestObserveDecisions(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "private detail") {
 		t.Fatal("leaked a check description")
+	}
+}
+
+func TestObserveLinger(t *testing.T) {
+	m := newMock(-1, 1)
+	var logs bytes.Buffer
+	e := New(Config{Base: "main", BatchLinger: time.Hour, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	drive(e, 2)
+	if strings.Count(logs.String(), `"event":"pr_queued"`) != 1 || len(m.staged) != 0 {
+		t.Fatal("expected one entry event before staging")
 	}
 }
