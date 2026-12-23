@@ -319,10 +319,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 	defer h.cancelMu.Unlock()
 	e, err := h.store.WithContext(ctx).Receipt(q, actor, c)
 	if err != nil || e.ID != "" {
-		if err == nil && e.Result != "sent" && e.Result != "cancelled" && e.Result != "completed" && e.Result != "resolved" {
-			return e, errors.New("cancellation unconfirmed")
-		}
-		return e, err
+		return showResults(e)[0], err
 	}
 	batches, _ := h.store.Batches(q)
 	b := batches[c.Stage]
