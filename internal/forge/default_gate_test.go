@@ -68,3 +68,15 @@ func TestUnrelatedBranchWithoutEvent(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestDistinctLegacyTasksAcrossPages(t *testing.T) {
+	page := func(name string) tasksResponse {
+		return tasksResponse{TotalCount: 2, WorkflowRuns: []workflowTask{
+			{Name: name, HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Event: "push", Status: "success"},
+		}}
+	}
+	c := newRunStatusPagedTestClient(t, page("build"), page("lint"))
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "success" {
+		t.Fatal(got, err)
+	}
+}
