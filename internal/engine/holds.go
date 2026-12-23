@@ -86,6 +86,9 @@ func (e *Engine) saveDrain(ctx context.Context) error {
 
 func (e *Engine) publishBatches() {
 	batches := make(map[string]hold.Batch)
+	for branch := range e.orphanChecks {
+		batches[branch] = hold.Batch{}
+	}
 	for _, a := range e.active {
 		if a.releasedPR != 0 {
 			continue

@@ -329,7 +329,26 @@ the staging commit and refuses visible runs, failed lookups or changed
 decisions. The audit result is `resolved`. With a test limit, this also permits
 release of the matching slot once no other runs or cancellations remain. This acknowledges the operator's
 confirmation, never sends a cancellation and leaves any hold in effect.
+
 Replaying the original cancellation returns its updated `resolved` receipt.
 Event subscribers receive the original cancellation update and the separate
 resolution decision. Automatic cleanup (`cancel_auto`) also records intent
 before each POST and reports `sent` or `unconfirmed` while awaiting confirmation.
+
+### Interrupted staging push
+
+A crash after recording push intent or a rejected push can leave a reservation
+without a run. An empty Actions response alone cannot release it. Before
+confirming, stop the old worker and verify independently that the push cannot
+complete and no run is active. Use the exact stage from `holds.batches` with
+empty members or from `holds.outage.probe`. For a capacity reservation, allow
+at least 30 seconds after reservation.
+
+```sh
+shunt resolve-stage '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"check-2","reason":"worker stopped and push rejected","stage":"stage-123-1"}'
+```
+
+The equivalent action is `resolve_stage`. Operator permissions, audit and
+idempotency apply. Shunt checks for an accessible base, an absent stage ref
+and no runs. Active batches and pending cancellations cannot be cleared this
+way. The next reconciliation checks runs again before releasing capacity.

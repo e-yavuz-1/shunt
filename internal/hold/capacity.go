@@ -3,7 +3,6 @@ package hold
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"slices"
 	"time"
 
@@ -64,6 +63,27 @@ func (s *Store) ActiveReservations() ([]Reservation, error) {
 	return c.Active, nil
 }
 
+// interrupted runs inside the owning queue transaction. Slot changes for
+// this queue take the same lease lock.
+func interrupted(local bucket, q Queue, branch string) bool {
+	key := []byte("staging-capacity")
+	var data []byte
+	switch b := local.(type) {
+	case *bolt.Bucket:
+		if row := b.Tx().Bucket(key); row != nil {
+			data = row.Get([]byte("slots"))
+		}
+	case *pgBucket:
+		b.key = key
+		data = b.Get([]byte("slots"))
+		b.key = q.key()
+	}
+	var c capacity
+	return json.Unmarshal(data, &c) == nil && slices.ContainsFunc(c.Active, func(slot Reservation) bool {
+		return slot.Queue == q && slot.Branch == branch && !slot.Preparing && time.Since(slot.At) >= 30*time.Second
+	})
+}
+
 // ReleaseRetired removes only the verified generation of a retired queue's slot.
 func (s *Store) ReleaseRetired(slot Reservation) error {
 	_, err := s.capacity(slot.Queue, "", "", nil, time.Time{}, nil, &slot, "")
@@ -102,7 +122,7 @@ func (s *Store) BeginPush(q Queue, branch string) error {
 }
 
 func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time, slots map[string]time.Time, retired *Reservation, phase string) (bool, error) {
-	if s.MaxTests == 0 {
+	if s.MaxTests == 0 && (live == nil || branch != "") {
 		return true, nil
 	}
 	granted := false
@@ -132,6 +152,9 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 				}
 			}
 		}
+		if s.MaxTests == 0 {
+			return nil
+		}
 		var global bucket
 		key := []byte("staging-capacity")
 		switch b := local.(type) {
@@ -156,9 +179,6 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 			if err := json.Unmarshal(raw, &c); err != nil {
 				return err
 			}
-		}
-		if c.Limit != 0 && c.Limit != s.MaxTests && len(c.Active) > 0 {
-			return errors.New("inconsistent SHUNT_MAX_ACTIVE_TESTS")
 		}
 		if phase == "push" {
 			for i, slot := range c.Active {
@@ -208,7 +228,6 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 			}
 			return nil
 		}
-		c.Limit = s.MaxTests
 		c.Active = slices.DeleteFunc(c.Active, func(slot Reservation) bool {
 			return slot.Queue == q && !live[slot.Branch]
 		})
@@ -217,8 +236,14 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 				c.Active = append(c.Active, Reservation{q, name, now, false})
 			}
 		}
+		// Let old reservations drain before admitting work with a different limit.
+		if c.Limit != 0 && c.Limit != s.MaxTests && len(c.Active) > 0 {
+			branch = ""
+		} else {
+			c.Limit = s.MaxTests
+		}
 		c.Waiting = slices.DeleteFunc(c.Waiting, func(slot Reservation) bool {
-			return now.Sub(slot.At) > 2*time.Minute
+			return now.Sub(slot.At)/2 > max(time.Minute, s.PollInterval)
 		})
 		var history retryHistory
 		var shard string
