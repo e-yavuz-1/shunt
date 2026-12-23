@@ -167,12 +167,14 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 	evaluate := func(group checks) (string, error) {
 		status := "success"
 		for id := range group {
-			switch latest[id].Status {
+			switch outcome := latest[id].Status; outcome {
 			case "success":
-			case "failure":
-				return "failure", nil
+			case "failure", "cancelled", "error":
+				status = terminalOutcome(status, outcome)
 			default:
-				status = ""
+				if status == "success" {
+					status = ""
+				}
 			}
 		}
 		if status != "success" {
@@ -208,11 +210,24 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 		if err != nil || status == "success" {
 			return status, err
 		}
-		if status != "failure" {
+		if status == "" {
 			result = ""
+		} else if result != "" {
+			result = terminalOutcome(result, status)
 		}
 	}
 	return result, nil
+}
+
+// Prefer error over cancellation over failure regardless of group order.
+func terminalOutcome(current, next string) string {
+	if current == "error" || next == "error" {
+		return "error"
+	}
+	if current == "cancelled" || next == "cancelled" {
+		return "cancelled"
+	}
+	return "failure"
 }
 
 func currentJobs(run workflowRun, jobs []gateJob) map[string]bool {
