@@ -226,4 +226,42 @@ func TestCancellationViews(t *testing.T) {
 			}
 		}
 	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Error("unexpected write")
+		}
+		fmt.Fprint(w, `{"workflow_runs":[],"total_count":0}`)
+	}))
+	defer srv.Close()
+	h.client, err = forge.NewWithConfig(srv.URL, "bot", forge.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(run int64, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.execute(t.Context(), w, "user", operation{Queue: q, Command: hold.Command{
+			Action: "resolve_cancel", Scope: "queue", ID: "confirm", Reason: "verified stopped", IfHold: "user/one", Run: run,
+		}})
+		if w.Code != want {
+			t.Fatalf("resolve: %d %s", w.Code, w.Body)
+		}
+	}
+	resolve(42, 409)
+	state, err := s.Read(q)
+	if err != nil || len(state.Pending) != 1 {
+		t.Fatal(state, err)
+	}
+	p := state.Pending[0]
+	p.Result = "unknown"
+	if err := s.Finish(p); err != nil {
+		t.Fatal(err)
+	}
+	resolve(43, 409)
+	resolve(42, 200)
+	resolve(42, 200)
+	state, err = s.Read(q)
+	if err != nil || len(state.Pending) != 0 || len(state.Holds) != 1 || state.Holds[0].Result != "resolved" {
+		t.Fatal(state, err)
+	}
 }
