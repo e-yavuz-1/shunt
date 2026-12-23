@@ -146,7 +146,9 @@ merge matches must belong to that PR.
   retained. Follow `previous` for retries and `parent` for splits. A
   child has its own batch and a one-based split position. Follow the
   parent recursively for deeper splits. Old references can outlive
-  their records. Re-admission can start an independent chain.
+  their records. A discarded split does not carry over to a fresh admission.
+  An unconfirmed retry counts as a submission while its predecessor
+  remains the active gate until a replacement is confirmed.
 * `members` records the original order. Each item carries `pr` and
   `sha`. When available, `queued_at` is the first local observation of the
   PR in the queue, which can precede a head change. The optional `released_at` records a successful release to native
@@ -167,7 +169,10 @@ merge matches must belong to that PR.
   observed run ID and attempt pairs, with latest status per pair.
   `transitions` preserves up to 64 gate changes with observation times.
   Job evidence comes from the current attempt when the configured gate
-  already reads jobs. A duplicate job name is ambiguous. Missing evidence
+  already reads jobs. When a poll skips a job lookup, history keeps jobs
+  only for the same known run and attempt with unchanged workflow and
+  status. An inconsistent job attempt marks the evidence incomplete.
+  A duplicate job name is ambiguous. Missing evidence
   implies no result. Protect workflow and job names as repository data.
   A run with over 64 jobs or a name over 256 bytes omits job details
   and sets its own `incomplete` flag.

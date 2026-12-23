@@ -74,6 +74,16 @@ func TestTraceRequiredJobs(t *testing.T) {
 	}
 }
 
+func TestTraceInvalidJobAttempt(t *testing.T) {
+	run := workflowRun{ID: 5, Attempt: 1}
+	got := []RunEvidence{{ID: 5, Attempt: 1}}
+	ctx := WithRunEvidence(t.Context(), &got, "")
+	jobs := currentJobs(ctx, run, []gateJob{{5, 2, "unit", "success"}})
+	if jobs != nil || !got[0].Incomplete || got[0].Jobs != nil {
+		t.Fatal("invalid jobs indistinguishable from an omitted lookup", got)
+	}
+}
+
 func TestTraceStablePendingState(t *testing.T) {
 	runs := map[string]workflowRun{"a": {Status: "queued"}, "b": {Status: "running"}}
 	for range 100 {

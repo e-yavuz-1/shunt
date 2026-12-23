@@ -166,6 +166,15 @@ func (e *Engine) buildAttempt(ctx context.Context, stage string, refs []gitops.M
 		} else {
 			a.Previous = from.From
 			if old := j.find(from.From); old != nil && slices.EqualFunc(old.Members, a.Members, sameInput) {
+				// A lost push response leaves the original gate active. Count
+				// later submissions without assigning that gate to a failed push.
+				for i := len(j.Attempts) - 1; i >= 0 && j.Attempts[i].ID != old.ID; i-- {
+					next := &j.Attempts[i]
+					if next.Batch == old.Batch && next.Decision == "staging_unknown" {
+						old, a.Previous = next, next.ID
+						break
+					}
+				}
 				a.Batch, a.Number, a.Parent, a.Split = old.Batch, old.Number+1, old.Parent, old.Split
 			}
 		}
@@ -214,6 +223,14 @@ func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, err
 			i := slices.IndexFunc(a.Runs, func(v forge.RunEvidence) bool {
 				return v.ID == run.ID && v.Attempt == run.Attempt
 			})
+			// A different required workflow may have stopped evaluation
+			// before this job lookup. Never reuse evidence across reruns.
+			if i >= 0 && run.Attempt > 0 && run.Jobs == nil && !run.Incomplete {
+				previous := a.Runs[i]
+				if run.Workflow != "" && run.Workflow == previous.Workflow && run.Status == previous.Status {
+					run.Jobs = previous.Jobs
+				}
+			}
 			if i >= 0 && reflect.DeepEqual(run, a.Runs[i]) {
 				continue
 			}

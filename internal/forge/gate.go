@@ -231,10 +231,22 @@ func terminalOutcome(current, next string) string {
 }
 
 func currentJobs(ctx context.Context, run workflowRun, jobs []gateJob) map[string]string {
+	var evidence *RunEvidence
+	if dst, ok := ctx.Value(evidenceKey{}).(evidenceTarget); ok && dst.runs != nil {
+		for i := range *dst.runs {
+			if (*dst.runs)[i].ID == run.ID {
+				evidence = &(*dst.runs)[i]
+				break
+			}
+		}
+	}
 	// Some servers expose the attempt only on the complete jobs array.
 	attempt := run.Attempt
 	for _, job := range jobs {
 		if job.RunID != run.ID || job.Attempt < 1 || run.Attempt > 0 && job.Attempt > run.Attempt {
+			if evidence != nil {
+				evidence.Incomplete = true
+			}
 			return nil
 		}
 		attempt = max(attempt, job.Attempt)
@@ -254,23 +266,17 @@ func currentJobs(ctx context.Context, run workflowRun, jobs []gateJob) map[strin
 			statuses[job.Name] = status
 		}
 	}
-	if dst, ok := ctx.Value(evidenceKey{}).(evidenceTarget); ok && dst.runs != nil {
-		for i := range *dst.runs {
-			v := &(*dst.runs)[i]
-			if v.ID == run.ID {
-				v.Attempt = attempt
-				v.Incomplete = v.Incomplete || len(statuses) > 64
-				for name := range statuses {
-					if len(name) > 256 {
-						v.Incomplete = true
-						break
-					}
-				}
-				if !v.Incomplete {
-					v.Jobs = statuses
-				}
+	if evidence != nil {
+		evidence.Attempt = attempt
+		evidence.Incomplete = evidence.Incomplete || len(statuses) > 64
+		for name := range statuses {
+			if len(name) > 256 {
+				evidence.Incomplete = true
 				break
 			}
+		}
+		if !evidence.Incomplete {
+			evidence.Jobs = statuses
 		}
 	}
 	return statuses

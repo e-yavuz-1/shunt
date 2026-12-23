@@ -658,6 +658,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if len(prs) == 0 {
+		if len(e.history.Pending) > 0 {
+			// Let trimHistory discard the origin even on an otherwise idle poll.
+			e.history.dirty = true
+		}
 		e.pending = e.pending[1:]
 		return false, nil
 	}
