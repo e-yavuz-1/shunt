@@ -18,6 +18,9 @@ import (
 
 func TestForgeConfigFromEnv(t *testing.T) {
 	for _, name := range []string{
+		"SHUNT_REQUIRED_WORKFLOWS",
+		"SHUNT_REQUIRED_JOBS",
+		"SHUNT_GATE_ALTERNATIVES",
 		"SHUNT_FORGE_RATE_PER_SECOND",
 		"SHUNT_FORGE_RATE_BURST",
 		"SHUNT_FORGE_RETRY_INITIAL",

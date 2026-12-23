@@ -111,6 +111,9 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BOT_EMAIL` | `<bot>@noreply.invalid` | Author email for staging commits |
 | `SHUNT_STATUS_CONTEXT` | `merge-queue` | Required commit-status context |
 | `SHUNT_MERGE_STYLE` | `merge` | Fallback method (`merge`, `squash`, or `rebase`) used only if shunt must restore a consumed auto-merge schedule. Normal landing keeps the method selected on the PR. |
+| `SHUNT_REQUIRED_WORKFLOWS` | — | Workflow IDs required on each staging push, separated by commas |
+| `SHUNT_REQUIRED_JOBS` | — | Comma-separated `workflow:job` pairs. Each job also requires its workflow. |
+| `SHUNT_GATE_ALTERNATIVES` | — | Additional check groups. At least one group must pass. |
 | `SHUNT_MAX_BATCH` | `0` | Cap the initial rollup size (0 = unlimited) |
 | `SHUNT_BATCH_LINGER` | `0` | Optional duration to wait before forming the first batch, allowing more ready PRs to accumulate (0 = disabled) |
 | `SHUNT_BATCH_TARGET` | `0` | Start a lingering batch early once this many ready PRs are present (0 = wait the full linger window). |
@@ -132,6 +135,30 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_FORGE_RETRY_ATTEMPTS` | `3` | Retries after the initial attempt for safe Forge API reads |
 | `SHUNT_FORGE_OUTAGE_INITIAL` | `15s` | Initial quiet period after an unavailable Forge API |
 | `SHUNT_FORGE_OUTAGE_MAX` | `5m` | Maximum Forge API outage quiet period |
+
+By default shunt waits for at least one successful staging check. Skipped
+checks alone cannot pass the gate. To require specific checks on **every**
+managed queue, use the exact workflow IDs and job display names from the forge.
+For example, require lint and the build job, plus either the full suite or
+both quick jobs:
+
+```sh
+SHUNT_REQUIRED_WORKFLOWS=lint.yml
+SHUNT_REQUIRED_JOBS=ci.yml:build
+SHUNT_GATE_ALTERNATIVES='full.yml|quick.yml:unit,quick.yml:integration'
+```
+
+Commas mean AND within a group and `|` separates alternatives. Independent
+workflows still gate the batch. An alternative cannot waive a required check.
+Missing, skipped or ambiguous required checks keep the batch waiting. These
+options require the Actions runs API with a stable `total_count`, push event,
+branch and commit SHA. Named jobs also need the full jobs array for the run.
+Task-only servers cannot verify these rules. Leave all three settings empty
+to use the default gate and allow the legacy task fallback.
+
+For Helm use `config.requiredWorkflows`, `config.requiredJobs` and
+`config.gateAlternatives`. Restart shunt after changing the settings.
+No storage migration is needed.
 
 If `SHUNT_WEBHOOK_URL` is set, shunt uses the same admin token it already needs
 for branch protection to create or update a repository webhook for each managed

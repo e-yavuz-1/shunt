@@ -44,6 +44,7 @@ func (e *UnavailableError) Unwrap() []error {
 
 // Config controls process-wide request limiting and per-client resilience.
 type Config struct {
+	Gate          *Gate
 	RatePerSecond float64
 	RateBurst     int
 	RetryInitial  time.Duration
@@ -200,6 +201,9 @@ type tasksResponse struct {
 }
 
 type workflowRun struct {
+	ID          int64  `json:"id"`
+	Attempt     int    `json:"run_attempt"`
+	Event       string `json:"event"`
 	CommitSHA   string `json:"commit_sha"`
 	PrettyRef   string `json:"prettyref"`
 	IndexInRepo int    `json:"index_in_repo"`
@@ -209,6 +213,7 @@ type workflowRun struct {
 }
 
 type runsResponse struct {
+	TotalCount   int           `json:"total_count"`
 	WorkflowRuns []workflowRun `json:"workflow_runs"`
 }
 
@@ -340,6 +345,9 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // if no run exists yet or all checks were skipped. Prefer Forgejo's run-level
 // status because dependent task rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
+	if c.cfg.Gate != nil {
+		return c.gateStatus(ctx, owner, repo, sha, branch)
+	}
 	runs, err := c.listActionRuns(ctx, owner, repo)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
@@ -448,6 +456,10 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 			latest[key] = run
 		}
 	}
+	return aggregateStatus(latest)
+}
+
+func aggregateStatus(latest map[string]workflowRun) string {
 	result := ""
 	pending := ""
 	missing := false
