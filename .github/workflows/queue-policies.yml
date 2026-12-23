@@ -4,7 +4,7 @@ on:
     inputs:
       suite:
         type: choice
-        options: [all, endurance, interruptions, comparison, sustained, controls, capacity, contention, spacing, matched]
+        options: [all, endurance, interruptions, comparison, sustained, controls, capacity, contention, spacing, matched, recovery]
         default: all
 permissions:
   contents: read
@@ -40,6 +40,9 @@ jobs:
           case "$SUITE" in
           interruptions)
             POLICIES=on LOAD_RECOVERY=1 LOAD_PROFILE=soak go test -race -timeout 26m -count=1 -v -run '^TestQueueLoad$' ./internal/engine
+            ;;
+          recovery)
+            POLICIES=on LOAD_RECOVERY=1 LOAD_PROFILE=soak go test -timeout 26m -count=1 -v -run '^TestQueueLoad$' ./internal/engine
             ;;
           sustained)
             POLICIES=on LOAD_PROFILE=soak go test -timeout 12m -count=1 -v -run '^TestQueueLoad$' ./internal/engine
