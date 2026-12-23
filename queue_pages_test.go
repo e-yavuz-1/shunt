@@ -48,6 +48,8 @@ func TestQueuePages(t *testing.T) {
 					m.scheduleLive[n] = m.automerge[n]
 				}
 				var pages atomic.Int64
+				gets := 0
+				m.beforeGetPR = func(int) { gets++ }
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					pages.Add(1)
 					time.Sleep(time.Duration(tc.delay) * time.Millisecond)
@@ -96,7 +98,7 @@ func TestQueuePages(t *testing.T) {
 				elapsed := time.Since(start).Microseconds()
 				cpu = queueCPU() - cpu
 				runtime.ReadMemStats(&b)
-				t.Logf("sample open=%d scheduled=%d delay=%d rate=%d hold=%t merged=%d pages=%d first_us=%d second_us=%d elapsed_us=%d cpu_us=%d alloc_KiB=%d", tc.open, tc.scheduled, tc.delay, tc.rate, enabled, len(m.merged), pages.Load(), first, second, elapsed, cpu, (b.TotalAlloc-a.TotalAlloc)/1024)
+				t.Logf("sample open=%d scheduled=%d delay=%d rate=%d hold=%t merged=%d pages=%d first_us=%d second_us=%d elapsed_us=%d cpu_us=%d alloc_KiB=%d gets=%d", tc.open, tc.scheduled, tc.delay, tc.rate, enabled, len(m.merged), pages.Load(), first, second, elapsed, cpu, (b.TotalAlloc-a.TotalAlloc)/1024, gets)
 				if tc.rate == 2 && enabled && elapsed < 17000000 {
 					t.Fatal("expected the process-wide rate limit to delay 35 requests")
 				}
