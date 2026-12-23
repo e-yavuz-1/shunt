@@ -306,6 +306,16 @@ func TestCancellationViews(t *testing.T) {
 	visible.Store(true)
 	resolve(42, 409)
 	visible.Store(false)
+	// Access was lost after the request passed the initial ACL check.
+	code, result := h.apply(t.Context(), q, "former-operator", hold.Command{
+		Action: "resolve_cancel", Scope: "queue", ID: "denied", Reason: "verified stopped", IfHold: "user/one", Run: 42,
+	})
+	if code != 403 || result != "forbidden" {
+		t.Fatalf("revoked permission: %d %v", code, result)
+	}
+	if state, err := s.Read(q); err != nil || len(state.Pending) != 1 || state.Pending[0].Result != "unknown" {
+		t.Fatalf("denied resolution changed cancellation: %+v %v", state, err)
+	}
 	resolve(42, 200)
 	resolve(42, 200)
 	w := httptest.NewRecorder()
