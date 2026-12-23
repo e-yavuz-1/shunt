@@ -233,3 +233,23 @@ func TestLandingDetectsLaterExternalMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestRetargetAfterRelease(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage"}, m, m)
+	for range 2 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.prs[1].Merged || m.nativePending[1] != "head-1" {
+		t.Fatal("expected a pending native merge")
+	}
+	m.prs[1].Base.Ref = "other"
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
+		t.Fatalf("retargeted PR kept its release: %s", got)
+	}
+}
