@@ -27,8 +27,16 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 		m := newMock(-1, 1, 2, 3)
 		m.prs[2].Head.Sha = m.prs[1].Head.Sha
 		m.prs[2].Base.Ref = base
-		e, _, _ := holdEngine(t, 0, m)
+		e, store, q := holdEngine(t, 0, m)
 		drive(e, 1)
+		view, err := store.Report(q)(t.Context(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := view.(preview).Rows
+		if len(rows) == 0 || rows[0].Code != "shared_head" || rows[0].Eligible {
+			t.Fatalf("preview=%v", rows)
+		}
 		if fmt.Sprint(m.staged) != "[[3]]" {
 			t.Fatalf("base=%s staged=%v", base, m.staged)
 		}
@@ -41,6 +49,7 @@ func TestReleaseScan(t *testing.T) {
 		conflict, cap, want int
 	}{
 		{"early conflict", 2, 50, 1},
+		{"missing head", -1, 50, 1},
 		{"late conflict", 72, 20, 4},
 		{"unique", 0, 100, 2},
 		{"capped", 0, 20, 5},
@@ -53,6 +62,9 @@ func TestReleaseScan(t *testing.T) {
 			for i := 2; i <= 72; i++ {
 				m.addPR(i)
 				m.prs[i].Base.Ref = "other"
+				if tc.conflict == -1 && i == 2 {
+					m.prs[i].Head.Sha = ""
+				}
 				if i == tc.conflict {
 					m.prs[i].Head.Sha = m.prs[1].Head.Sha
 				}
@@ -78,7 +90,11 @@ func TestReleaseScan(t *testing.T) {
 			}))
 			defer srv.Close()
 			e.fc = releasePages{m, forge.New(srv.URL, "")}
-			if err := e.Reconcile(t.Context()); err != nil {
+			err := e.Reconcile(t.Context())
+			if tc.conflict == -1 && err == nil {
+				t.Fatal("incomplete release evidence")
+			}
+			if tc.conflict != -1 && err != nil {
 				t.Fatal(err)
 			}
 			if (m.nativePending[1] != "") != (tc.conflict == 0) || int(calls.Load()) != tc.want {
