@@ -134,6 +134,7 @@ func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
 	e.pending = clonePending(snapshot.Pending)
 	e.readyHeads = maps.Clone(snapshot.PendingHeads)
 	for _, active := range snapshot.Active {
+		e.rememberRetirement(retiredStage{branch: active.StagingBranch, sha: active.StagingSHA})
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
 			nums[i] = pr.Number

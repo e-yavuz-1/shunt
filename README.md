@@ -232,6 +232,14 @@ After a native merge, the new tip must be the confirmed merge commit and
 its first parent must be the previous tested tip. Missing merge evidence
 or a multi-commit rebase causes a fresh test of the remaining PRs.
 Custom forge adapters without branch lookup retain their existing checks.
+
+The built-in client checks the staging branch name and SHA before cleanup.
+On restart, interrupted branches from the active checkpoint are retired.
+Existing queue ticks process at most one deferred cleanup each, with a
+two-second timeout and up to three retries after 30, 60 and 120 seconds.
+The backlog is in memory (256 entries). A crash after the active checkpoint
+has been replaced can leave a branch for manual review.
+
 To require a new commit after rejection,
 set `SHUNT_REJECT_BOUNCED_HEADS=true` (Helm `config.rejectBouncedHeads`).
 This uses the queue status context on the commit, shared by PRs with that SHA.

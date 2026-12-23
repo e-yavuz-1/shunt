@@ -129,6 +129,7 @@ type Engine struct {
 	logger  *slog.Logger
 	pending [][]int // work queue of candidate batches (PR numbers, in order)
 	active  []*activeBatch
+	retired []retiredStage
 	now     func() time.Time
 
 	lingerSince    time.Time
@@ -239,6 +240,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if e.labels != nil {
 		defer e.syncLabels()
 	}
+	e.retireOne(ctx)
 	resolved, err := e.checkActive(ctx)
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
@@ -328,6 +330,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil
 	e.active = nil
+	e.retired = nil
 	e.lingerSince = time.Time{}
 	e.queueFirstSeen = map[int]time.Time{}
 	e.bisectOrigins = map[int]bool{}
@@ -745,15 +748,13 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 		}
 		return err
 	}
-	old := a.stagingBranch
+	old := retiredStage{branch: a.stagingBranch, sha: a.stagingSHA}
 	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
 	a.testedBase, a.mergedTip = testedBase, ""
 	a.gateRetries++
 	a.partial = false
 	e.batchLogger(a).Warn("retrying stalled gate", "event", "gate_retry", "branch", branch, "retry", a.gateRetries)
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, old); err != nil {
-		e.logger.Warn("failed to delete staging branch", "branch", old, "error", err)
-	}
+	e.retireStage(ctx, old)
 	return nil
 }
 
@@ -1551,10 +1552,7 @@ func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	if s := e.cfg.Holds; s != nil {
 		s.Retire(e.holdQueue(), a.stagingBranch)
 	}
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
-		e.logger.Warn("failed to delete staging branch",
-			"branch", a.stagingBranch, "error", err)
-	}
+	e.retireStage(ctx, retiredStage{branch: a.stagingBranch, sha: a.stagingSHA})
 }
 
 func firstPR(prs []forge.PullRequest) int {
