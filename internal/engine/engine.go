@@ -89,6 +89,7 @@ type bisectionTree struct {
 
 type activeBatch struct {
 	traceID            string
+	testRuntime        time.Duration
 	prs                []forge.PullRequest
 	stagingBranch      string
 	stagingSHA         string
@@ -1284,7 +1285,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if timedOut && ctx.Err() == nil && !e.requeuedTreeNode(ctx, a, reason, reason) {
 					e.markBatchSuperseded(a, reason)
 					e.cleanupBatch(ctx, a)
-					e.requeue(e.batchLogger(a), reason, numbersOf(a.prs))
+					nums := numbersOf(a.prs)
+					e.history.plan(a.traceID, "gate_timeout", 0, nums)
+					e.requeue(e.batchLogger(a), reason, nums)
 				}
 				return false, err
 			}
@@ -1305,7 +1308,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					}
 					e.markBatchSuperseded(a, reason)
 					e.cleanupBatch(ctx, a)
-					e.requeue(e.batchLogger(a), reason, numbersOf(a.prs))
+					nums := numbersOf(a.prs)
+					e.history.plan(a.traceID, "infrastructure_retry", 0, nums)
+					e.requeue(e.batchLogger(a), reason, nums)
 					return true, nil
 				}
 			}
@@ -1409,6 +1414,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					return false, err
 				}
 				if runtime > 0 {
+					a.testRuntime = runtime
 					e.cfg.Metrics.ObserveCost(e.metricLabels(), "test", runtime)
 				}
 				e.withdrawAttempt(a)
@@ -1763,7 +1769,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				a.debugURL,
 				true,
 			)
-			e.requeue(e.batchLogger(a), "requeued after PR head changed", numbersOf(a.prs))
+			nums := numbersOf(a.prs)
+			e.history.plan(a.traceID, "revalidation", 0, nums)
+			e.requeue(e.batchLogger(a), "requeued after PR head changed", nums)
 			e.markBatchSuperseded(a, "a PR head changed before landing")
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
@@ -1963,7 +1971,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				return false, merged, err
 			}
 			if head != expected {
-				e.requeue(e.batchLogger(a), "requeued after base branch advanced", numbersOf(a.prs))
+				nums := numbersOf(a.prs)
+				e.history.plan(a.traceID, "base_changed", 0, nums)
+				e.requeue(e.batchLogger(a), "requeued after base branch advanced", nums)
 				e.markBatchSuperseded(a, "base branch advanced before release")
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
@@ -2076,6 +2086,7 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 		e.cleanupBatch(ctx, a)
 		return false, nil
 	}
+	a.testRuntime = 0 // A partial landing already used the successful gate.
 	e.recordLanded(ctx, a, staged)
 	if a.traceID != "" {
 		now := e.now()
@@ -2683,7 +2694,9 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	a := e.active[idx]
 	e.markBatchSuperseded(a, "an earlier queue entry took the staging slot")
 	e.cleanupBatch(ctx, a)
-	e.requeue(e.batchLogger(a).With("earlier", e.pending[0]), "requeued; waiting for an earlier queue entry", numbersOf(a.prs))
+	nums := numbersOf(a.prs)
+	e.history.plan(a.traceID, "queue_order", 0, nums)
+	e.requeue(e.batchLogger(a).With("earlier", e.pending[0]), "requeued; waiting for an earlier queue entry", nums)
 }
 
 func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
@@ -2692,7 +2705,9 @@ func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
 	}
 	e.markBatchSuperseded(a, "base branch advanced")
 	e.cleanupBatch(ctx, a)
-	e.requeue(e.batchLogger(a), "requeued after base branch advanced", numbersOf(a.prs))
+	nums := numbersOf(a.prs)
+	e.history.plan(a.traceID, "base_changed", 0, nums)
+	e.requeue(e.batchLogger(a), "requeued after base branch advanced", nums)
 }
 
 func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
@@ -2701,7 +2716,9 @@ func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
 	}
 	e.markBatchSuperseded(a, "a PR head changed")
 	e.cleanupBatch(ctx, a)
-	e.requeue(e.batchLogger(a), "requeued after PR head changed", numbersOf(a.prs))
+	nums := numbersOf(a.prs)
+	e.history.plan(a.traceID, "revalidation", 0, nums)
+	e.requeue(e.batchLogger(a), "requeued after PR head changed", nums)
 }
 
 // markBatchSuperseded records that a staging attempt ended without a source
@@ -2711,6 +2728,11 @@ func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
 func (e *Engine) markBatchSuperseded(a *activeBatch, reason string) {
 	if a.stagingBranch == "" {
 		return
+	}
+	// Only count measured execution for successful gates that released no PR.
+	if a.outcome == "success" && a.testRuntime > 0 && a.releasedAt.IsZero() && e.cfg.Metrics != nil {
+		e.cfg.Metrics.ObserveCost(e.metricLabels(), "wasted", a.testRuntime)
+		a.testRuntime = 0
 	}
 	if e.logger.Enabled(context.Background(), slog.LevelDebug) {
 		e.batchLogger(a).Debug("staging attempt replaced", "event", "node_superseded", "prs", numbersOf(a.prs), "reason", reason)

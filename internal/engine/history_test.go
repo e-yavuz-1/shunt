@@ -13,6 +13,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 func traceEngine(m *mock, limit int) *Engine {
@@ -263,6 +264,13 @@ func TestTraceTreeComparison(t *testing.T) {
 		}
 	}
 	check("equal", 1)
+	st := &treeStager{mock: newMock(-1), mode: "invalid"}
+	e.st = st
+	check("unknown", 1)
+	if st.reads != 1 {
+		t.Fatal("expected Git verification")
+	}
+	e.st = st.mock
 	a.TreeSHA = sha
 	check("unknown", 1)
 	a.TreeSHA = strings.Repeat("c", 40)
@@ -295,7 +303,8 @@ func TestTraceRestoresHeldLeaf(t *testing.T) {
 }
 
 func TestExplainWithoutControls(t *testing.T) {
-	m := newMock(-1, 1)
+	m := newMock(-1, 1, 2)
+	m.prs[2].Base.Ref, m.prs[2].Head.Sha = "other", m.prs[1].Head.Sha
 	e := traceEngine(m, 0)
 	drive(e, 1)
 	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
@@ -308,5 +317,30 @@ func TestExplainWithoutControls(t *testing.T) {
 	e.cfg.Reports.Forget(e.metricLabels())
 	if _, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels()); !errors.Is(err, ErrNoReport) {
 		t.Fatal("served forgotten report")
+	}
+}
+
+func TestExplainPendingRunNowAfterPush(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger = time.Hour
+	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+	drive(e, 1)
+	c := hold.Command{ID: "once", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	m.stageErr = errors.New("offline")
+	if err := e.Reconcile(t.Context()); err == nil || len(e.pending) != 1 {
+		t.Fatal("expected a pending manual retry", err)
+	}
+	m.prs[1].Head.Sha = "later"
+	report, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := report.(preview)
+	if len(out.Rows) != 2 || out.Rows[0].Eligible || out.Rows[0].Code != "head_changed" || fmt.Sprint(out.Batch) != "[2]" {
+		t.Fatal(out)
 	}
 }

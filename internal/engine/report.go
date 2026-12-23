@@ -124,18 +124,24 @@ func (e *Engine) publishReport() {
 func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string, first map[int]bool, dry bool) (any, error) {
 	q := e.holdQueue()
 	var state hold.State
+	base := q.Base
 	if store := e.cfg.Policy.Holds; store != nil {
+		base = ""
+		ctx = forge.WithHeadCheck(ctx, 0, "")
 		var err error
 		state, err = store.WithContext(ctx).ReadOwned(q)
 		if err != nil {
 			return nil, err
 		}
 	}
-	prs, err := e.fc.ListOpenPRs(forge.WithHeadCheck(ctx, 0, ""), q.Owner, q.Repo, "")
+	prs, err := e.fc.ListOpenPRs(ctx, q.Owner, q.Repo, base)
 	if err != nil {
 		return nil, err
 	}
-	owners := headOwners(prs)
+	var owners map[string]int
+	if e.cfg.Policy.Holds != nil {
+		owners = headOwners(prs)
+	}
 	protection, err := e.fc.ProtectedBranch(ctx, q.Owner, q.Repo, q.Base)
 	if err != nil {
 		return nil, err
@@ -164,7 +170,9 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			row.Code, row.Reason, row.Next = "held", e.treeHold, "Resolve merge tree verification"
 		case state.Match(n, sha).Held:
 			row.Code, row.Next = "held", "Wait for release of the hold"
-		case owners[sha] != n:
+		case state.Manual[n] != "" && state.Manual[n] != sha:
+			row.Code, row.Next = "head_changed", "Wait for the next window after the manual run"
+		case owners != nil && owners[sha] != n:
 			row.Code, row.Next = "shared_head", "Use a unique head commit or close the other pull request"
 		default:
 			status, err := e.schedule(ctx, n)

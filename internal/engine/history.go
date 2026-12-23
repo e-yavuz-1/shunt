@@ -266,8 +266,8 @@ func (e *Engine) trimHistory() {
 		}
 		a.Decision, a.Ended = "superseded", e.now()
 		switch a.Gate {
-		case "cancelled":
-			a.Decision = "cancelled"
+		case "cancelled", "infrastructure_error":
+			a.Decision = a.Gate
 		case "failure", "error":
 			a.Decision = "gate_failed"
 		}
