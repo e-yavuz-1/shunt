@@ -279,6 +279,13 @@ operator store across restarts and leadership transfers. Upgrade all
 replicas before use. Resume drains before reverting to an older binary
 that ignores the new field.
 
+Shunt saves admitted heads before the first staging push. With no queue
+checkpoint configured, the local hold file records only the admitted groups
+and their exact heads for drain recovery. A restart during drain rechecks
+eligibility and stages the remaining work again. Finish outstanding work
+before switching checkpoint settings, migrating holds or downgrading.
+Earlier local hold files cannot recover groups admitted before the upgrade.
+
 ## Confirmation
 
 With operator storage enabled, pending manual and automatic cancellations

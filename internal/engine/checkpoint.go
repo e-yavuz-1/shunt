@@ -17,6 +17,9 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return nil
 	}
 	if e.cfg.Checkpoint == nil {
+		if err := e.restoreDrain(ctx); err != nil {
+			return err
+		}
 		e.checkpointLoaded = true
 		return nil
 	}
@@ -46,8 +49,11 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) saveCheckpoint(ctx context.Context) error {
-	if e.cfg.Checkpoint == nil || !e.checkpointLoaded {
+	if !e.checkpointLoaded {
 		return nil
+	}
+	if e.cfg.Checkpoint == nil {
+		return e.saveDrain(ctx)
 	}
 	if e.emptyCheckpoint() {
 		if !e.checkpointExists {

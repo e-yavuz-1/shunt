@@ -58,7 +58,15 @@ type Event struct {
 
 type Decision struct{ Held, Cancel bool }
 
+// AdmittedHead pins a local drain to the selection made before staging.
+type AdmittedHead struct {
+	PR  int
+	SHA string
+}
+
 type State struct {
+	Admitted [][]AdmittedHead `json:"admitted,omitempty"`
+
 	Outage  *Outage  `json:"outage,omitempty"`
 	Drain   *Event   `json:"drain,omitempty"`
 	Holds   []Event  `json:"holds"`
@@ -303,6 +311,19 @@ func put(b bucket, key string, v any) error {
 		return err
 	}
 	return b.Put([]byte(key), data)
+}
+
+// SaveAdmitted updates only the local recovery data, keeping concurrent
+// operator decisions intact.
+func (s *Store) SaveAdmitted(q Queue, groups [][]AdmittedHead) error {
+	return s.access(q, true, func(b bucket) error {
+		state, err := readState(b)
+		if err != nil {
+			return err
+		}
+		state.Admitted = groups
+		return put(b, "state", state)
+	})
 }
 
 func (s *Store) Apply(q Queue, actor string, c Command) (Event, error) {

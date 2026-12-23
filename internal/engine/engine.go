@@ -649,6 +649,14 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
+	if admitting && e.cfg.Holds != nil {
+		// A drain may arrive during the push, before the end-of-tick save.
+		e.pending[0] = numbersOf(prs)
+		if err := e.saveCheckpoint(ctx); err != nil {
+			e.pending = nil
+			return false, err
+		}
+	}
 	stagingBranch := e.stagingBranch()
 	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
