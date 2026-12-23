@@ -33,6 +33,7 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 	snap := checkpoint.QueueSnapshot{Key: key, Pending: [][]int{{1}}, FormatVersion: checkpoint.CurrentFormatVersion}
 	snap.LingerSince = time.Unix(1700000000, 123456789).UTC()
 	snap.PendingMergeLabels = map[int]string{5: "head-5"}
+	snap.Trace = json.RawMessage(`{"Attempts":[{"id":"initial"}]}`)
 	first := checkpoint.WithLeaseHolder(ctx, "first")
 	second := checkpoint.WithLeaseHolder(ctx, "second")
 	if ok, err := store.AcquireLease(ctx, key, "first", time.Minute); err != nil || !ok {
@@ -51,13 +52,16 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 		t.Fatalf("stale renewal: %v, %v", ok, err)
 	}
 	snap.Pending = [][]int{{2}}
+	snap.Trace = nil
 	if err := store.SaveQueue(first, snap); err == nil {
 		t.Fatal("stale owner overwrote the checkpoint")
 	}
 	if err := store.DeleteQueue(first, key); err == nil {
 		t.Fatal("stale owner removed the checkpoint")
 	}
+	var history map[string][]map[string]string
 	if got, ok, err := store.LoadQueue(ctx, key); err != nil || !ok ||
+		json.Unmarshal(got.Trace, &history) != nil || len(history["Attempts"]) != 1 || history["Attempts"][0]["id"] != "initial" ||
 		!got.LingerSince.Equal(snap.LingerSince) || !reflect.DeepEqual(got.Pending, [][]int{{1}}) || got.PendingMergeLabels[5] != "head-5" {
 		t.Fatalf("checkpoint after takeover: %v, %v", got, err)
 	}
