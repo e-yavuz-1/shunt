@@ -133,6 +133,8 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
+	Mergeable *bool `json:"mergeable,omitempty"`
+
 	Body   string  `json:"body,omitempty"`
 	Labels []label `json:"labels,omitempty"`
 	Number int     `json:"number"`

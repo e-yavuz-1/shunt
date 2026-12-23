@@ -104,6 +104,9 @@ func (me *managedEngine) drain() {
 	if eng, ok := me.engine.(*engine.Engine); ok {
 		eng.StopLabels()
 	}
+	if s := me.cfg.Holds; s != nil {
+		s.Unpublish(hold.Queue{Owner: me.cfg.Owner, Repo: me.cfg.Repo, Base: me.cfg.Base})
+	}
 	me.mu.Unlock()
 }
 

@@ -169,12 +169,16 @@ func TestContractPreviewRunNow(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.prs[1].Head.Sha = "new"
+	m.prs[1].Mergeable = new(bool)
 	m.addPR(3)
 	v, err := s.Report(q)(t.Context(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(v.(map[string]any)["batch"]) != "[2]" || len(m.staged) != 0 {
+	out := v.(map[string]any)
+	rows := out["prs"].([]Explanation)
+	if fmt.Sprint(out["batch"]) != "[2]" || len(m.staged) != 0 || out["merge_authorized"] != false ||
+		len(rows) != 3 || rows[0].Mergeable == nil || *rows[0].Mergeable || rows[1].Mergeable != nil {
 		t.Fatalf("preview included a later head or staged work: %v", v)
 	}
 	drive(e, 1)

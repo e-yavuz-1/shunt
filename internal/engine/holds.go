@@ -33,13 +33,15 @@ func (e *Engine) publishBatches() {
 	}
 	e.cfg.Holds.Publish(e.holdQueue(), batches)
 	if reports := e.cfg.Reports; reports != nil {
-		key := e.metricLabels()
+		key, store, queue := e.metricLabels(), e.cfg.Holds, e.holdQueue()
 		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, preview bool) (any, error) {
 			rows, err := reports.Explain(ctx, key)
 			if err != nil || !preview {
 				return rows, err
 			}
 			batch := []int{}
+			heads := make(map[int]string)
+			lingering := false
 			for _, row := range rows {
 				if row.Code == "cancelling" || row.Code == "unknown" {
 					batch = []int{}
@@ -47,6 +49,20 @@ func (e *Engine) publishBatches() {
 				}
 				if row.Code == "ready" || row.Code == "linger" {
 					batch = append(batch, row.PR)
+					heads[row.PR] = row.SHA
+					lingering = lingering || row.Code == "linger"
+				}
+			}
+			if lingering && len(batch) > 0 {
+				state, err := store.WithContext(ctx).Read(queue)
+				if err != nil {
+					return nil, err
+				}
+				for _, req := range state.Pending {
+					if req.Action == "run_now" {
+						batch, _ = windowSelection(ctx, store, queue, req, batch, heads, true)
+						break
+					}
 				}
 			}
 			return map[string]any{"batch": batch, "prs": rows, "conflicts": "unknown until staging", "merge_authorized": false}, nil
@@ -140,7 +156,7 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 			continue
 		}
 		s, q := e.cfg.Holds.WithContext(ctx), e.holdQueue()
-		selected, result := e.windowSelection(ctx, request, prs)
+		selected, result := windowSelection(ctx, s, q, request, prs, e.readyHeads, !e.lingerSince.IsZero())
 		request.Result = result
 		if err := s.Finish(request); err != nil {
 			return nil, false, err
@@ -188,16 +204,15 @@ func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string)
 	return e.cfg.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
 }
 
-func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []int) ([]int, string) {
-	s, q := e.cfg.Holds, e.holdQueue()
+func windowSelection(ctx context.Context, s *hold.Store, q hold.Queue, request hold.Event, prs []int, heads map[int]string, lingering bool) ([]int, string) {
 	result := "expired"
 	var selected []int
-	if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
+	if request.Window == s.Window(q).ID && lingering && len(prs) > 0 {
 		result = "forbidden"
 		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
 			result = "expired"
 			for _, pr := range prs {
-				if sha := e.readyHeads[pr]; sha != "" && request.Members[pr] == sha {
+				if sha := heads[pr]; sha != "" && request.Members[pr] == sha {
 					selected = append(selected, pr)
 				}
 			}

@@ -17,6 +17,9 @@ type Reports struct {
 }
 
 type Explanation struct {
+	Mergeable *bool    `json:"mergeable,omitempty"`
+	Required  []string `json:"required,omitempty"`
+
 	PR       int    `json:"pr"`
 	SHA      string `json:"sha"`
 	Eligible bool   `json:"eligible"`
@@ -113,6 +116,14 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		}
 		n, sha := p.Number, p.Head.Sha
 		row := Explanation{PR: n, SHA: sha, Code: "unknown", Next: "Refresh forge evidence"}
+		row.Mergeable = p.Mergeable
+		if v.gate.protection.EnableStatusCheck {
+			for _, check := range v.gate.protection.StatusCheckContexts {
+				if check != v.gate.statusCtx {
+					row.Required = append(row.Required, check)
+				}
+			}
+		}
 		scheduled, err := schedule(ctx, v.fc, key.Owner, key.Repo, key.Base, n)
 		switch {
 		case err != nil || sha == "":
