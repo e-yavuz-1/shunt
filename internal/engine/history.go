@@ -177,7 +177,7 @@ func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, err
 	a := e.history.find(batch.traceID)
 	var runs []forge.RunEvidence
 	if a != nil {
-		ctx = forge.WithRunEvidence(ctx, &runs)
+		ctx = forge.WithRunEvidence(ctx, &runs, repositoryURL(e.cfg.PublicURL, e.metricLabels()))
 	}
 	status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, batch.stagingSHA, batch.stagingBranch)
 	if err == nil && a != nil {
@@ -298,17 +298,31 @@ func (r *Reports) History(key metrics.Labels, f HistoryFilter) (HistoryPage, err
 	return page, nil
 }
 
-func (a *Attempt) links(base string, key metrics.Labels) {
+func repositoryURL(base string, key metrics.Labels) string {
 	u, err := url.Parse(base)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return
+		return ""
 	}
 	for _, part := range []string{key.Owner, key.Repo} {
 		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "/\\%") {
-			return
+			return ""
 		}
 	}
-	root := u.JoinPath(url.PathEscape(key.Owner), url.PathEscape(key.Repo)).String()
+	return u.JoinPath(url.PathEscape(key.Owner), url.PathEscape(key.Repo)).String()
+}
+
+func (a *Attempt) links(base string, key metrics.Labels) {
+	root := repositoryURL(base, key)
+	for i := range a.Runs {
+		run := &a.Runs[i]
+		run.URL = ""
+		if root != "" && run.Index > 0 {
+			run.URL = fmt.Sprintf("%s/actions/runs/%d", root, run.Index)
+		}
+	}
+	if root == "" {
+		return
+	}
 	commit := func(sha string) string {
 		if (len(sha) == 40 || len(sha) == 64) && strings.Trim(sha, "0123456789abcdefABCDEF") == "" {
 			return root + "/commit/" + sha
