@@ -61,6 +61,9 @@ func TestQueuePages(t *testing.T) {
 					p, _ := strconv.Atoi(r.URL.Query().Get("page"))
 					items, _ := m.ListOpenPRs(r.Context(), "", "", "")
 					limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+					if os.Getenv("REPORT_TOTAL") == "true" {
+						w.Header().Set("X-Total-Count", strconv.Itoa(len(items)))
+					}
 					size := min(capacity, limit)
 					lo := min((p-1)*size, len(items))
 					json.NewEncoder(w).Encode(append([]forge.PullRequest{}, items[lo:min(lo+size, len(items))]...))
