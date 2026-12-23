@@ -94,7 +94,6 @@ jobs:
         run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION="$(<REVISION)"
 
   forge-integration:
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -111,7 +110,7 @@ jobs:
             -e FORGEJO__security__INSTALL_LOCK=true \
             -e FORGEJO__server__ROOT_URL=http://127.0.0.1:3000/ \
             -e FORGEJO__service__DISABLE_REGISTRATION=true \
-            -e FORGEJO__actions__ENABLED=false \
+            -e FORGEJO__actions__ENABLED=true \
             -e FORGEJO__log__LEVEL=Warn \
             code.forgejo.org/forgejo/forgejo:17.0.4@sha256:e48e91547a2d7dcfc32e667d27a5b168e3e38d08e8d242dcfdc3d945d725ea66
           OWNER_PW=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
@@ -194,6 +193,24 @@ jobs:
               "SHUNT_FORGE_BASE": "main",
               "SHUNT_FORGE_BOT_USER": "shuntowner",
           }
+          repo = "shunt-batch"
+          req("POST", "/api/v1/user/repos", {
+              "name": repo, "private": True, "auto_init": True, "default_branch": "main",
+          }, token=token)
+          api = "/api/v1/repos/" + owner["login"] + "/" + repo
+          _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
+          key = registration["token"]
+          print("::add-mask::" + key, flush=True)
+          image = "code.forgejo.org/forgejo/runner:6"
+          subprocess.run([
+              "docker", "run", "-d", "--name", "shunt-gate", "--network", "container:shunt-forge-it",
+              "--entrypoint", "/bin/sh", "-e", "REGISTRATION", image, "-ec",
+              'forgejo-runner register --no-interactive --instance http://127.0.0.1:3000 '
+              '--name gate --labels queue:host --token "$REGISTRATION"; '
+              'unset REGISTRATION; exec forgejo-runner daemon',
+          ], env={**os.environ, "REGISTRATION": key}, check=True)
+          subprocess.run(["docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", image], check=True)
+          env_lines["SHUNT_BATCH_REPO"] = repo
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in env_lines.items():
                   f.write(f"{k}={v}\n")
@@ -205,7 +222,9 @@ jobs:
             -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestHoldControlIntegration)$' -count=1 -v
       - name: Print Forgejo logs on failure
         if: failure()
-        run: docker logs --tail 60 shunt-forge-it || true
+        run: |
+          docker logs --tail 60 shunt-forge-it || true
+          docker inspect --format '{{.State.Status}}' shunt-gate || true
       - name: Stop disposable Forgejo
         if: always()
-        run: docker rm -f shunt-forge-it || true
+        run: docker rm -f shunt-gate shunt-forge-it || true
