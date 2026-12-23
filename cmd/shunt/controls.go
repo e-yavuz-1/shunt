@@ -60,9 +60,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	}
 	for _, rule := range h.acl {
 		for _, role := range rule.Roles {
-			switch role {
-			case "read", "write", "admin":
-			default:
+			if role != "read" && role != "write" && role != "admin" {
 				return nil, errors.New("unsupported repository role")
 			}
 		}
@@ -218,35 +216,34 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		respond(w, 200, value)
 		return
 	}
-	if c.Action == "status" && op.History {
-		page, err := h.store.WithContext(ctx).History(q, op.After)
-		if err != nil {
-			respond(w, 503, "state_unavailable")
-			return
-		}
-		showResults(page.Events...)
-		respond(w, 200, page)
-		return
-	}
-	if c.Action == "status" && op.ReceiptID != "" {
-		event, err := h.store.WithContext(ctx).Lookup(q, actor, op.ReceiptID)
-		switch {
-		case err != nil:
-			respond(w, 503, "state_unavailable")
-		case event.ID == "":
-			respond(w, 404, "unknown_command")
-		default:
-			respond(w, 200, showResults(event)[0])
-		}
-		return
-	}
 	if c.Action == "status" {
-		state, err := h.store.WithContext(ctx).Read(q)
-		if err != nil {
-			respond(w, 503, "state_unavailable")
-			return
+		store := h.store.WithContext(ctx)
+		reply := func(value any, err error) {
+			if err != nil {
+				respond(w, 503, "state_unavailable")
+				return
+			}
+			respond(w, 200, value)
 		}
-		respond(w, 200, map[string]any{"pending": showResults(state.Pending...), "holds": showResults(state.Holds...), "batches": batches, "window": h.store.Window(q), "drain": state.Drain, "outage": state.Outage})
+		switch {
+		case op.History:
+			page, err := store.History(q, op.After)
+			showResults(page.Events...)
+			reply(page, err)
+		case op.ReceiptID != "":
+			event, err := store.Lookup(q, actor, op.ReceiptID)
+			if err == nil && event.ID == "" {
+				respond(w, 404, "unknown_command")
+				return
+			}
+			reply(showResults(event)[0], err)
+		default:
+			state, err := store.Read(q)
+			reply(map[string]any{
+				"pending": showResults(state.Pending...), "holds": showResults(state.Holds...),
+				"batches": batches, "window": store.Window(q), "drain": state.Drain, "outage": state.Outage,
+			}, err)
+		}
 		return
 	}
 	if !c.Valid() || c.Cancel && h.workflows == "" {

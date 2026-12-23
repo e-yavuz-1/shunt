@@ -582,29 +582,25 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		var run bool
+		ready, run, err := e.runNow(ctx, ready)
+		if err != nil {
+			return false, err
+		}
+		linger := len(ready) > 0 && !run && e.linger(ready)
 		if s := e.cfg.Holds; s != nil {
-			ready, run, err = e.runNow(ctx, ready)
-			if err != nil {
-				return false, err
+			var window map[int]string
+			if linger {
+				window = e.readyHeads
 			}
-			if run || len(ready) == 0 {
-				s.SetWindow(e.holdQueue(), nil)
-			}
+			s.SetWindow(e.holdQueue(), window)
 		}
 		if len(ready) == 0 {
 			e.lingerSince = time.Time{}
 			return false, nil
 		}
-		if !run && e.linger(ready) {
-			if s := e.cfg.Holds; s != nil {
-				s.SetWindow(e.holdQueue(), e.readyHeads)
-			}
+		if linger {
 			e.acknowledgeQueued(ctx, ready)
 			return false, nil
-		}
-		if e.cfg.Holds != nil {
-			e.cfg.Holds.SetWindow(e.holdQueue(), nil)
 		}
 		e.enqueue(ready)
 		if !e.lingerSince.IsZero() {

@@ -15,17 +15,21 @@ func (e *Engine) holdQueue() hold.Queue {
 	return hold.Queue{Owner: e.cfg.Owner, Repo: e.cfg.Repo, Base: e.cfg.Base}
 }
 
+func (a *activeBatch) members() map[int]string {
+	heads := make(map[int]string, len(a.prs))
+	for _, pr := range a.prs {
+		heads[pr.Number] = pr.Head.Sha
+	}
+	return heads
+}
+
 func (e *Engine) publishBatches() {
 	batches := make(map[string]hold.Batch)
 	for _, a := range e.active {
 		if a.releasedPR != 0 {
 			continue
 		}
-		members := make(map[int]string)
-		for _, pr := range a.prs {
-			members[pr.Number] = pr.Head.Sha
-		}
-		batch := hold.Batch{Members: members}
+		batch := hold.Batch{Members: a.members()}
 		if a.outcome == "" && strings.HasPrefix(a.stagingBranch, e.cfg.StagingBranch+"-") {
 			batch.SHA = a.stagingSHA
 		}
@@ -196,6 +200,7 @@ func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []
 	}
 	return selected, result
 }
+
 func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	s, c := e.cfg.Holds, e.cfg
 	if s == nil || c.StaleWorkflows == "" || a.outcome != "" || !strings.HasPrefix(a.stagingBranch, c.StagingBranch+"-") {
@@ -210,10 +215,7 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	if !ok {
 		return nil
 	}
-	members := make(map[int]string)
-	for _, pr := range a.prs {
-		members[pr.Number] = pr.Head.Sha
-	}
+	members := a.members()
 	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, func(id int64) error {
 		return s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
 	})
