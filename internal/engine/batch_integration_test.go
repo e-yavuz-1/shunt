@@ -25,7 +25,7 @@ func TestNativeBatchIntegration(t *testing.T) {
 	owner := liveCleanupEnv(t, "SHUNT_FORGE_OWNER")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	cfg := Config{Owner: owner, Repo: repo, Base: "main", BotUser: owner, InstanceURL: instance,
+	cfg := Config{Reports: &Reports{TraceAttempts: 8}, Owner: owner, Repo: repo, Base: "main", BotUser: owner, InstanceURL: instance,
 		MergeStyle: "merge", StagingBranch: "mq/main/staging", StatusCtx: "merge-queue", Policy: Policy{VerifyMergeTrees: true}}
 	fc := forge.New(instance, token)
 	st := gitops.NewStager(instance+"/"+owner+"/"+repo+".git", owner, token, owner, "queue@example.org")
@@ -94,6 +94,13 @@ func TestNativeBatchIntegration(t *testing.T) {
 	}
 	if !slices.Equal(landed, want) || e.stagingSeq != 1 || len(e.pending)+len(e.active) != 0 {
 		t.Fatalf("landed %v, attempts %d", landed, e.stagingSeq)
+	}
+	if len(e.history.Attempts) != 1 {
+		t.Fatalf("unexpected attempt count: %d", len(e.history.Attempts))
+	}
+	page, err := cfg.Reports.History(ctx, e.metricLabels(), HistoryFilter{Verify: true, Attempt: e.history.Attempts[0].ID})
+	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].TreeComparison != "equal" || page.Attempts[0].StagingSHA != staged {
+		t.Fatalf("unexpected merge evidence: %v, %v", page, err)
 	}
 	for i, n := range want {
 		pr, err := fc.GetPR(ctx, owner, repo, n)

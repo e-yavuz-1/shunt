@@ -487,7 +487,9 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 	var latest, push timelineComment
 	var lastID int64
 	var lastAt time.Time
-	next := pages[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit)
+	var header http.Header
+	read, total := 0, -1
+	next := pagesWithHeaders[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit, &header)
 	for {
 		comments, err := next()
 		if err != nil {
@@ -513,10 +515,17 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 				latest = comment
 			}
 		}
-		// Forgejo drops entries the caller may not see (and those it cannot load) from a
-		// timeline page after paging, so a short page is not the last one: only an empty
-		// page ends the timeline.
-		if len(comments) == 0 {
+		// Forgejo can return null past the last page. A short page alone
+		// proves nothing because filtering happens after pagination.
+		count, err := strconv.Atoi(header.Get("X-Total-Count"))
+		if err == nil && len(header.Values("X-Total-Count")) == 1 && read == 0 {
+			total = count
+		}
+		read += len(comments)
+		if total >= 0 && (err != nil || len(header.Values("X-Total-Count")) != 1 || count != total || read > total) {
+			return AutomergeState{}, errors.New("inconsistent timeline count")
+		}
+		if len(comments) == 0 || read == total {
 			break
 		}
 	}
