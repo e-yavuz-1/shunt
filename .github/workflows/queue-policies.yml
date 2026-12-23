@@ -3,143 +3,18 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  render:
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ['codeberg.org/forgejo/forgejo:11', 'docker.gitea.com/gitea:1.24']
-    services:
-      forge:
-        image: ${{ matrix.image }}
-        ports:
-          - 127.0.0.1:3000:3000
-        env:
-          GITEA__service__ENABLE_CAPTCHA: 'false'
-          FORGEJO__service__ENABLE_CAPTCHA: 'false'
-          GITEA__security__INSTALL_LOCK: 'true'
-          FORGEJO__security__INSTALL_LOCK: 'true'
-          GITEA__database__DB_TYPE: sqlite3
-          FORGEJO__database__DB_TYPE: sqlite3
-          GITEA__server__OFFLINE_MODE: 'true'
-          FORGEJO__server__OFFLINE_MODE: 'true'
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 2a4d262accb3b1d8625c9ab0363fb86f04133079
+          ref: 85df686ccc111b46668bf69dd3930781fa6318d7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Validate the queue comment as a regular user
+      - name: Reproduce stale releases and incorrect staging results
         run: |
-          git rev-parse HEAD
-          git apply <<'PATCH'
-          --- /dev/null
-          +++ b/internal/engine/disposable_render_test.go
-          @@ -0,0 +1,102 @@
-          +package engine
-          +
-          +import (
-          +    "crypto/rand"
-          +    "encoding/base64"
-          +    "fmt"
-          +    "encoding/json"
-          +    "io"
-          +    "net/http"
-          +    "net/http/cookiejar"
-          +    "net/url"
-          +    "regexp"
-          +    "strings"
-          +    "testing"
-          +    "time"
-          +)
-          +
-          +func TestDisposableRenderer(t *testing.T) {
-          +    const host = "http://127.0.0.1:3000"
-          +    client := &http.Client{Timeout: 10*time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-          +    read := func(r *http.Response, err error) (int,string) {
-          +        t.Helper()
-          +        if err != nil { t.Fatal(err) }
-          +        defer r.Body.Close()
-          +        b,err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-          +        if err != nil { t.Fatal(err) }
-          +        return r.StatusCode,string(b)
-          +    }
-          +    code,version := read(client.Get(host+"/api/v1/version"))
-          +    if code != 200 { t.Fatal("version",code) }
-          +    t.Log("provider",version)
-          +    signup := func(name string) string {
-          +        jar,_ := cookiejar.New(nil)
-          +        c := *client
-          +        c.Jar = jar
-          +        path := host+"/user/sign_up"
-          +        code,form := read(c.Get(path))
-          +        match := regexp.MustCompile("name=\"_csrf\"[^>]*value=\"([^\"]+)\"").FindStringSubmatch(form)
-          +        if code != 200 || match == nil { t.Fatal("registration form",code) }
-          +        pass := rand.Text()+"1aA!"
-          +        code,body := read(c.PostForm(path,url.Values{"_csrf":{match[1]}, "user_name":{name},"email":{name+"@example.org"},"password":{pass},"retype":{pass}}))
-          +        if code != 302 && code != 303 {
-          +            t.Fatalf("registration returned %d, captcha=%t, form error=%t",code,strings.Contains(body,"captcha"),strings.Contains(body,"negative message"))
-          +        }
-          +        return pass
-          +    }
-          +    signup("fixturefirst")
-          +    const name = "renderreader"
-          +    password := signup(name)
-          +    api := func(method,path,body string, result any) {
-          +        req,err := http.NewRequest(method,host+"/api/v1/"+path,strings.NewReader(body))
-          +        if err != nil { t.Fatal(err) }
-          +        req.SetBasicAuth(name,password)
-          +        req.Header.Set("Content-Type","application/json")
-          +        code,data := read(client.Do(req))
-          +        if code < 200 || code >= 300 || json.Unmarshal([]byte(data),result) != nil { t.Fatal(path,code) }
-          +    }
-          +    var me struct {Login string; Admin *bool `json:"is_admin"` }
-          +    api("GET","user","",&me)
-          +    if me.Login != name || me.Admin == nil || *me.Admin { t.Fatal("expected ordinary user") }
-          +    t.Log("verified non-admin test account")
-          +    var token struct { SHA1 string }
-          +    api("POST","users/"+name+"/tokens","{\"name\":\"render\",\"scopes\":[\"write:misc\",\"read:user\"]}",&token)
-          +    if token.SHA1 == "" { t.Fatal("missing test token") }
-          +    t.Setenv("SHUNT_TEST_RENDER_TOKEN",token.SHA1)
-          +    t.Setenv("SHUNT_TEST_RENDER","1")
-          +    t.Run("authenticated",TestTraceRendering)
-          +
-          +    const repo = "queue"
-          +    const project = name+"/"+repo
-          +    const path = "repos/"+project
-          +    var result map[string]any
-          +    api("POST","user/repos","{\"name\":\"queue\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}",&result)
-          +    var file struct { Commit struct { SHA string } }
-          +    api("POST",path+"/contents/check.txt",fmt.Sprintf("{\"branch\":\"main\",\"new_branch\":\"candidate\",\"message\":\"Sample change\",\"content\":\"%s\"}",base64.StdEncoding.EncodeToString([]byte("example"))),&file)
-          +    if !validRevision(file.Commit.SHA) { t.Fatal("invalid fixture commit") }
-          +    var pr struct { Number int }
-          +    api("POST",path+"/pulls","{\"title\":\"Example change\",\"head\":\"candidate\",\"base\":\"main\"}",&pr)
-          +    if pr.Number != 1 { t.Fatal("unexpected pull request") }
-          +
-          +    m := newMock(-1,1)
-          +    e := traceEngine(m,3)
-          +    e.cfg.Owner, e.cfg.Repo, e.cfg.PublicURL = name,repo,"https://forge.example.org"
-          +    drive(e,1)
-          +    if len(e.history.Attempts) != 1 { t.Fatal("expected a staged attempt") }
-          +    a := &e.history.Attempts[0]
-          +    a.StagingSHA = file.Commit.SHA
-          +    rows,err := e.queueCommentStatuses(t.Context())
-          +    if err != nil || len(rows) != 1 { t.Fatal("no comment") }
-          +    data,_ := json.Marshal(map[string]string{"body":e.queueCommentBody(rows[0])})
-          +    api("POST",path+"/issues/1/comments",string(data),&result)
-          +    code,page := read(client.Get(host+"/"+project+"/pulls/1"))
-          +    dest := "/"+project+"/commit/"+file.Commit.SHA
-          +    if code != 200 || !strings.Contains(page,"href=\""+e.cfg.PublicURL+dest+"\"") || !strings.Contains(page,"MQ-"+a.Batch[:10]) {
-          +        t.Fatalf("PR link or batch missing, HTTP %d",code)
-          +    }
-          +    code,page = read(client.Get(host+dest))
-          +    if code != 200 || !strings.Contains(page,"Sample change") || !strings.Contains(page,file.Commit.SHA) {
-          +        t.Fatalf("expected commit page, HTTP %d",code)
-          +    }
-          +    t.Log("verified PR comment, batch ID, commit href and destination commit page")
-          +}
-          PATCH
-          go test ./internal/engine -run '^TestDisposableRenderer$' -count=1 -v
+          gofmt -l .
+          go test ./internal/engine ./internal/forge -count=1 -run 'Test(FirstReleaseRechecksGateAfterClaim|LandingVerifiesTestedBase|DefaultGateIgnoresUnrelatedEvents|LegacyGateLatestTasksPerWorkflow)$'
