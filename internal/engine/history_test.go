@@ -384,3 +384,17 @@ func TestTraceRendering(t *testing.T) {
 		t.Fatalf("render failed: %s, %v, %.250s", resp.Status, err, html)
 	}
 }
+
+func TestTraceGateTransitions(t *testing.T) {
+	m := newMock(-1, 1)
+	e := traceEngine(m, 8)
+	m.runStatus = "running"
+	drive(e, 4)
+	m.runStatus = "success"
+	drive(e, 1)
+	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	raw, _ := json.Marshal(page)
+	if err != nil || strings.Count(string(raw), `"status":"running"`) != 1 || !strings.Contains(string(raw), `"status":"success"`) {
+		t.Fatalf("missing or repeated transitions: %s, %v", raw, err)
+	}
+}

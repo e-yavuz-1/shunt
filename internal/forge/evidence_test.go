@@ -2,7 +2,10 @@ package forge
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -41,5 +44,32 @@ func TestTraceEvidenceLimits(t *testing.T) {
 	var pr PullRequest
 	if err := json.Unmarshal([]byte(`{"merge_commit_sha":"merged"}`), &pr); err != nil || pr.MergeCommitSHA != "merged" {
 		t.Fatalf("missing merge revision %q, %v", pr.MergeCommitSHA, err)
+	}
+}
+
+func TestTraceRequiredJobs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/actions/runs":
+			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{
+				{ID: 5, Attempt: 2, IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
+			}})
+		case "/api/v1/repos/o/r/actions/runs/5/jobs":
+			_ = json.NewEncoder(w).Encode([]gateJob{
+				{5, 1, "old", "success"}, {5, 2, "unit", "success"}, {5, 2, "unused", "skipped"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "test")
+	c.cfg.Gate, _ = ParseGate("", "build:unit", "")
+	var got []RunEvidence
+	status, err := c.RunStatus(WithRunEvidence(t.Context(), &got, ""), "o", "r", "sha", "stage")
+	raw, _ := json.Marshal(got)
+	if err != nil || status != "success" || !strings.Contains(string(raw), `"workflow":"build"`) ||
+		!strings.Contains(string(raw), `"unit":"success"`) || strings.Contains(string(raw), "old") {
+		t.Fatalf("wrong attempt evidence: %s, %s, %v", status, raw, err)
 	}
 }

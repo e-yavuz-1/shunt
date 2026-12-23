@@ -73,6 +73,8 @@ func TestHistoryReports(t *testing.T) {
 		{"", "", 401}, {"other", "&pr=0", 401}, {"test", "", 404},
 		{"test", "&pr=%2B1", 400}, {"test", "&limit=%2B1", 400},
 		{"test", "&limit=51", 400}, {"test", "&pr=-1", 400},
+		{"test", "&verify=tree", 400}, {"test", "&attempt=a&verify=tree", 404},
+		{"test", "&attempt=a&verify=other", 400},
 		{"test", "&repo=elsewhere", 400}, {"test", "&unknown=value", 400},
 	} {
 		req := httptest.NewRequest("GET", path+tc.extra, nil)
