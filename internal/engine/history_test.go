@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,5 +106,84 @@ func BenchmarkTrace(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestTraceParallelRetention(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := traceEngine(m, 1)
+	e.cfg.BisectFanout = 2
+	e.enqueue([]int{1}, []int{2})
+	m.runStatus = "running"
+	drive(e, 2)
+	key := e.metricLabels()
+	page, err := e.cfg.Reports.History(key, HistoryFilter{})
+	if err != nil || len(page.Attempts) != 2 || page.Attempts[0].ID == page.Attempts[1].ID {
+		t.Fatal(page, err)
+	}
+	v, _ := e.cfg.Reports.queues.Load(key)
+	expired := v.(view)
+	expired.expires = time.Now().Add(-time.Second)
+	e.cfg.Reports.queues.Store(key, expired)
+	if _, err := e.cfg.Reports.History(key, HistoryFilter{}); !errors.Is(err, ErrNoReport) {
+		t.Fatal("served expired view")
+	}
+}
+
+func TestTracePartialLanding(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := traceEngine(m, 8)
+	e.cfg.PublicURL = "https://forge.example.org/sub"
+	m.prs[1].MergeCommitSHA = strings.Repeat("a", 40)
+	drive(e, 2)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	key := e.metricLabels()
+	page, err := e.cfg.Reports.History(key, HistoryFilter{Commit: m.prs[1].MergeCommitSHA})
+	if err != nil || len(page.Attempts) != 1 || len(page.Attempts[0].Members) != 2 {
+		t.Fatal(page, err)
+	}
+	a := page.Attempts[0]
+	first, second := a.Members[0], a.Members[1]
+	if first.MergedAt.IsZero() || first.ReleasedAt.IsZero() || !second.MergedAt.IsZero() ||
+		first.MergedURL != "https://forge.example.org/sub/example/project/commit/"+first.MergedSHA ||
+		second.URL != "https://forge.example.org/sub/example/project/pulls/2" || second.HeadURL != "" {
+		t.Fatal(a)
+	}
+	e = New(e.cfg, m, m)
+	drive(e, 1)
+	page, err = e.cfg.Reports.History(key, HistoryFilter{Attempt: a.ID})
+	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].Decision != "interrupted" ||
+		!page.Attempts[0].Members[1].MergedAt.IsZero() || page.Attempts[0].Members[0] != first {
+		t.Fatal(page, err)
+	}
+}
+
+func TestTraceCancellation(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.Reports = &Reports{TraceAttempts: 3}
+	m.runStatus = "cancelled"
+	drive(e, 2)
+	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].Decision != "cancelled" ||
+		page.Attempts[0].Gate != "cancelled" || len(m.bounced) != 0 {
+		t.Fatal(page, err)
+	}
+}
+
+func TestTraceConflict(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := traceEngine(m, 8)
+	m.conflictPR = 2
+	drive(e, 2)
+	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	if err != nil || len(page.Attempts) != 2 {
+		t.Fatal(page, err)
+	}
+	parent, child := page.Attempts[1], page.Attempts[0]
+	if parent.Conflict != 2 || parent.Gate != "" || child.Parent != parent.ID || child.Reason != "conflict" {
+		t.Fatal(parent, child)
 	}
 }
