@@ -4,7 +4,7 @@ on:
     inputs:
       suite:
         type: choice
-        options: [all, endurance, interruptions, comparison, sustained, controls, capacity]
+        options: [all, endurance, interruptions, comparison, sustained, controls, capacity, contention]
         default: all
 permissions:
   contents: read
@@ -48,6 +48,9 @@ jobs:
             echo "{\"Replace\":{\"internal/hold/reservation_load_test.go\":\"$PWD/internal/hold/reservation_load_test.go\"}}" > "$RUNNER_TEMP/before.json"
             (cd before && go test -overlay="$RUNNER_TEMP/before.json" -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold)
             go test -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold
+            ;;
+          contention)
+            pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race -timeout 8m -count=1 -v -run '^TestConcurrentReservations$' ./internal/hold
             ;;
           controls)
             go test -race -count=100 -timeout 14m -run '^Test(RunNowWindow|DrainKeepsAdmittedWork|InfrastructureProbe|DependencyOrderAndCycle|PreviewRespectsPendingCancellation|DryRunLeavesQueueUntouched|InterruptedCancellation|RestartReconcilesUncheckpointedSlot|CapacityAcrossEngines|TimeoutKeepsBusySlot|MissingGateReusesSingleSlot|SharedCapacity|CancellationViews)$' ./internal/engine ./internal/hold ./cmd/shunt
