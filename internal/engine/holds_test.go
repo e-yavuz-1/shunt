@@ -527,3 +527,28 @@ func TestInfrastructureProbe(t *testing.T) {
 		t.Fatalf("probe did not recover: %v %v", state, err)
 	}
 }
+
+func TestExplainReadsOnly(t *testing.T) {
+	m := newMock(-1, 1, 2, 3, 4)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger = time.Hour
+	m.automerge[3] = false
+	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"build"}}
+	m.prStatuses[1] = []forge.CommitStatus{{Context: "build", Status: "success"}}
+	if _, err := s.Apply(q, "alice", hold.Command{ID: "one", Action: "hold", Scope: "pr", PR: 4, Reason: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	before := s.Window(q).ID
+	report, err := s.Report(q)(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := report.([]explanation)
+	if len(rows) != 4 || rows[0].Position != 1 || rows[0].Code != "linger" ||
+		rows[1].Code != "blocked" || !strings.Contains(rows[1].Reason, "build") ||
+		rows[2].Code != "unscheduled" || rows[3].Code != "held" ||
+		before == "" || s.Window(q).ID != before || len(m.staged) != 0 {
+		t.Fatalf("unexpected explanation: %+v", rows)
+	}
+}

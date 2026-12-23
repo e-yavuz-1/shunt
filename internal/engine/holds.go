@@ -33,6 +33,7 @@ func (e *Engine) publishBatches() {
 		batches[a.stagingBranch] = batch
 	}
 	e.cfg.Policy.Holds.Publish(e.holdQueue(), batches)
+	e.publishReport()
 }
 
 func (e *Engine) refreshHolds(ctx context.Context) error {

@@ -483,6 +483,18 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Explain admission
+
+With operator controls enabled (Helm `holds.enabled`), run
+`shunt explain '{"owner":"org","repo":"app","base":"main"}'` or POST
+the same object with `"action":"explain"` to `/api/v1/holds` on the queue
+owner. The normal operator ACL applies. Each open PR targeting that branch
+has a SHA, eligibility, reason code and next action. Positions count eligible
+heads, with existing batches first. The reason identifies the first blocker.
+An unknown result means evidence was unavailable. This read-only view uses
+the last published queue order and live forge checks. It grants no merge
+permission and adds no persistent state or migration.
+
 ## Schedule actors
 
 Set `SHUNT_SCHEDULE_ACTORS` (Helm `config.scheduleActors`) to a JSON string

@@ -155,6 +155,7 @@ type backend struct {
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
 	windows   map[Queue]Window
+	reports   map[Queue]Report
 	Allowed   func(context.Context, Queue, string) bool
 	// Notify runs after commit. Configure it once before serving requests.
 	Notify   func(Event)
@@ -168,6 +169,7 @@ type backend struct {
 }
 
 func newStore(b *backend) *Store {
+	b.reports = make(map[Queue]Report)
 	b.windows = make(map[Queue]Window)
 	b.batches = make(map[Queue]map[string]Batch)
 	return &Store{backend: b, ctx: context.Background()}
@@ -213,11 +215,29 @@ func (s *Store) SetWindow(q Queue, members map[int]string) {
 	}
 }
 
+// Report reads live evidence against an immutable engine snapshot.
+type Report func(context.Context) (any, error)
+
+func (s *Store) Report(q Queue) Report {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reports[q]
+}
+
+func (s *Store) SetReport(q Queue, report Report) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reports[q] = report
+}
+
 // Publish replaces an immutable snapshot of currently addressable batches.
 func (s *Store) Publish(q Queue, batches map[string]Batch) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.batches[q] = batches
+	if batches == nil {
+		delete(s.reports, q)
+	}
 	if batches == nil || len(batches) > 0 {
 		delete(s.windows, q)
 	}
@@ -238,6 +258,7 @@ func (s *Store) Unpublish(q Queue) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.batches, q)
+	delete(s.reports, q)
 	delete(s.windows, q)
 }
 

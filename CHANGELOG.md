@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Explain queue eligibility and next steps on demand through the CLI or API.
+
 - Limit schedule actors by repository and target branch with full head checks.
 
 - Configure alternative staging checks alongside mandatory workflows and jobs.
