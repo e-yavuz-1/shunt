@@ -145,7 +145,7 @@ type Engine struct {
 	mergeStrikes     map[string]int
 	checkpointLoaded bool
 	checkpointExists bool
-	leaseHeld        bool
+	leaseUntil       time.Time
 	durableLease     bool
 }
 
@@ -301,6 +301,7 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 }
 
 func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
+	start := e.now()
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
 		if e.cfg.Holds != nil {
@@ -308,13 +309,14 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 		}
 		e.StopLabels()
 		e.cfg.Reports.Forget(e.metricLabels())
-		e.leaseHeld = false
+		e.leaseUntil = time.Time{}
 		return held, err
 	}
-	if !e.leaseHeld && e.durableLease {
+	// A different owner may have run between two successful acquisitions.
+	if e.durableLease && !e.now().Before(e.leaseUntil) {
 		e.resetVolatileQueueState()
 	}
-	e.leaseHeld = true
+	e.leaseUntil = start.Add(e.cfg.LeaseTTL)
 	return true, nil
 }
 
