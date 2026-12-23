@@ -65,6 +65,7 @@ type AdmittedHead struct {
 }
 
 type State struct {
+	Manual   map[int]string   `json:"manual,omitempty"`
 	Admitted [][]AdmittedHead `json:"admitted,omitempty"`
 
 	Outage  *Outage  `json:"outage,omitempty"`
@@ -173,6 +174,7 @@ type backend struct {
 	InfraThreshold int
 	Cooldown       time.Duration
 	ResetOnSuccess bool
+	BisectRunNow   bool
 	Retention      time.Duration
 }
 
@@ -322,6 +324,9 @@ func (s *Store) SaveAdmitted(q Queue, groups [][]AdmittedHead) error {
 			return err
 		}
 		state.Admitted = groups
+		if len(groups) == 0 {
+			state.Manual = nil
+		}
 		return put(b, "state", state)
 	})
 }
@@ -410,6 +415,9 @@ func (s *Store) Finish(e Event) error {
 			if p.Actor != e.Actor || p.ID != e.ID {
 				continue
 			}
+			if saved.Action == "run_now" && saved.Result == "linger_ended" {
+				state.Manual = e.Members
+			}
 			state.recordResult(i, &saved, e.Run == 0 || e.Result == "cancelled" || e.Result == "completed")
 			e = saved
 			return s.saveEvent(b, saved, &state)
@@ -479,6 +487,13 @@ func (c Command) canRelease(h Event) bool {
 	return ok && err == nil && oldErr == nil && a > b
 }
 
+func (s *Store) HoldRunNow(q Queue, batch string, members map[int]string) (Event, error) {
+	return s.apply(Event{
+		Queue: q, Actor: "system:run-now", At: time.Now().UTC(), Members: members,
+		Command: Command{ID: batch, Action: "hold", Scope: "batch", Batch: batch, Reason: "Manual staging check failed"},
+	}, nil, "")
+}
+
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
 	var resolved *Event
 	changed := false
@@ -526,7 +541,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			if !e.Until.IsZero() && !e.Until.After(e.At) {
 				return ErrInvalid
 			}
-			if e.Scope == "batch" {
+			if e.Scope == "batch" && e.Members == nil {
 				batches, _ := s.Batches(e.Queue)
 				e.Members = batches[e.Batch].Members
 				if len(e.Members) == 0 {

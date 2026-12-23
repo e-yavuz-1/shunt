@@ -262,3 +262,67 @@ func TestDrainExcludesReplacementHead(t *testing.T) {
 		t.Fatalf("replacement admitted during drain: %v", m.staged)
 	}
 }
+
+func TestRunNowFailure(t *testing.T) {
+	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error", "bisect"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(1, 1)
+			if mode != "single" {
+				m.addPR(2)
+			}
+			e, s, q := holdEngine(t, 0, m)
+			e.cfg.BatchLinger = time.Hour
+			s.BisectRunNow = mode == "bisect"
+			if mode == "checkpoint" {
+				e.cfg.Checkpoint = &memoryCheckpointStore{}
+			}
+			s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+			drive(e, 1)
+			c := hold.Command{ID: "start", Action: "run_now", Scope: "queue", Reason: "test", Window: s.Window(q).ID}
+			if _, err := s.Apply(q, "alice", c); err != nil {
+				t.Fatal(err)
+			}
+			drive(e, 1)
+			if len(m.staged) != 1 {
+				t.Fatal("manual batch did not start")
+			}
+			if mode == "restart" || mode == "checkpoint" {
+				e = New(e.cfg, m, m)
+				drive(e, 1)
+			}
+			if mode == "error" {
+				m.runStatus = "error"
+			}
+			builds := len(m.staged)
+			e.cfg.BatchLinger = 0
+			drive(e, 4)
+			state, err := s.Read(q)
+			if mode == "bisect" {
+				if err != nil || len(state.Holds) != 0 || len(m.staged) <= builds || !m.bounced[1] {
+					t.Fatalf("expected isolation: %v %v %v", m.staged, state.Holds, err)
+				}
+				return
+			}
+			if err != nil || len(state.Holds) != 1 || len(m.staged) != builds || len(m.bounced) != 0 || len(e.pending)+len(e.active) != 0 {
+				t.Fatalf("manual failure continued: staged=%v holds=%v err=%v", m.staged, state.Holds, err)
+			}
+			h := state.Holds[0]
+			if h.Scope != "batch" || len(h.Members) != len(m.prs) || !state.Match(1, "head-1").Held || state.Match(1, "changed").Held {
+				t.Fatal(h)
+			}
+			m.runStatus = ""
+			m.addPR(3)
+			drive(e, 4)
+			if !m.prs[3].Merged {
+				t.Fatal("unrelated work blocked")
+			}
+			if _, err := s.Apply(q, "alice", hold.Command{ID: "retry", Action: "unhold", Scope: "batch", Batch: h.Batch, IfHold: h.Actor + "/" + h.ID, Reason: "isolate"}); err != nil {
+				t.Fatal(err)
+			}
+			drive(e, 8)
+			if !m.bounced[1] {
+				t.Fatal("normal queue inherited manual failure policy")
+			}
+		})
+	}
+}

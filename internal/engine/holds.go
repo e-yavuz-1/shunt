@@ -30,7 +30,7 @@ func (e *Engine) restoreDrain(ctx context.Context) error {
 		return nil
 	}
 	state, err := s.WithContext(ctx).ReadOwned(e.holdQueue())
-	if err != nil || state.Drain == nil {
+	if err != nil || state.Drain == nil && len(state.Manual) == 0 {
 		return err
 	}
 	e.readyHeads = make(map[int]string)
@@ -227,6 +227,13 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 // Consume the request before staging. A crash may lose the acceleration,
 // but a later batch can never inherit it.
 func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
+	// Fresh admission must not inherit an earlier manual start.
+	if len(e.holds.Manual) > 0 {
+		if err := e.cfg.Holds.WithContext(ctx).SaveAdmitted(e.holdQueue(), nil); err != nil {
+			return nil, false, err
+		}
+		e.holds.Manual = nil
+	}
 	for _, request := range e.holds.Pending {
 		if request.Action != "run_now" {
 			continue
@@ -234,11 +241,19 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 		s, q := e.cfg.Holds.WithContext(ctx), e.holdQueue()
 		selected, result := windowSelection(ctx, s, q, request, prs, e.readyHeads, !e.lingerSince.IsZero())
 		request.Result = result
+		request.Members = nil
+		if !s.BisectRunNow && len(selected) > 0 {
+			request.Members = make(map[int]string)
+			for _, n := range limitBatch(selected, e.cfg.MaxBatch) {
+				request.Members[n] = e.readyHeads[n]
+			}
+		}
 		if err := s.Finish(request); err != nil {
 			return nil, false, err
 		}
 		s.SetWindow(q, nil)
 		if len(selected) > 0 {
+			e.holds.Manual = request.Members
 			return selected, true, nil
 		}
 	}
@@ -276,6 +291,18 @@ func (e *Engine) heldBatch(a *activeBatch) hold.Decision {
 }
 
 func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string) (bool, error) {
+	if len(e.holds.Manual) > 0 && (outcome == "failure" || outcome == "error") {
+		for _, pr := range a.prs {
+			if e.holds.Manual[pr.Number] != pr.Head.Sha {
+				return false, nil
+			}
+		}
+		h, err := e.cfg.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), a.stagingBranch, a.members())
+		if err == nil {
+			e.holds.Holds = append(e.holds.Holds, h)
+		}
+		return err == nil, err
+	}
 	if e.cfg.Holds == nil || outcome != "failure" || len(a.prs) != 1 {
 		return false, nil
 	}
