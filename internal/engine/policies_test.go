@@ -139,3 +139,46 @@ func TestContractPreviewRespectsPendingCancellation(t *testing.T) {
 		t.Fatalf("preview %v, staged %v", out, m.staged)
 	}
 }
+
+func TestUnavailableHoldStorageStopsAdmissionAndRelease(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, _ := holdEngine(t, 0, m)
+		if staged {
+			drive(e, 1)
+		}
+		before := len(m.staged)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != before || len(m.statuses) != 0 {
+			t.Fatalf("advanced without holds: staged=%v statuses=%v err=%v", m.staged, m.statuses, err)
+		}
+	}
+}
+
+func TestContractPreviewRunNow(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.Reports = &Reports{}
+	e.cfg.BatchLinger = time.Hour
+	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+	drive(e, 1)
+	c := hold.Command{ID: "one", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	m.prs[1].Head.Sha = "new"
+	m.addPR(3)
+	v, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(v.(map[string]any)["batch"]) != "[2]" || len(m.staged) != 0 {
+		t.Fatalf("preview included a later head or staged work: %v", v)
+	}
+	drive(e, 1)
+	if fmt.Sprint(m.staged) != "[[2]]" {
+		t.Fatal("preview consumed the request")
+	}
+}
