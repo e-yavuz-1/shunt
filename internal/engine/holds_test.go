@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -561,5 +562,38 @@ func TestExplainReadsOnly(t *testing.T) {
 		rows[2].Code != "unscheduled" || rows[3].Code != "held" ||
 		before == "" || s.Window(q).ID != before || len(m.staged) != 0 {
 		t.Fatalf("unexpected explanation: %+v", rows)
+	}
+}
+
+func TestDeclaredDependency(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	// Exercise the public JSON shape, including a prerequisite with a higher PR number.
+	if err := json.Unmarshal([]byte(`{"body":"Depends-On: #2"}`), m.prs[1]); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if fmt.Sprint(m.staged) != "[[1 2]]" {
+		t.Fatal("disabled dependency policy changed admission")
+	}
+	if data, err := json.Marshal(m.prs[1]); err != nil || !strings.Contains(string(data), "Depends-On: #2") {
+		t.Fatal("lost the dependency declaration")
+	}
+}
+
+func TestDependencyOrderAndCycle(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.Policy.Dependencies = true
+	m.prs[1].Body, m.prs[2].Body = "Depends-On: #2", "Depends-On: #1"
+	drive(e, 1)
+	why, err := dependencyBlocker(t.Context(), m, "o", "r", *m.prs[1])
+	if err != nil || !strings.Contains(why, "cycle") || len(m.staged) != 0 {
+		t.Fatalf("cycle: %q %v staged=%v", why, err, m.staged)
+	}
+	m.prs[2].Body = ""
+	drive(e, 8)
+	if fmt.Sprint(m.merged) != "[2 1]" || fmt.Sprint(m.staged) != "[[2] [1]]" {
+		t.Fatalf("dependency order: %v %v", m.merged, m.staged)
 	}
 }

@@ -30,6 +30,7 @@ type Policy struct {
 	Holds              *hold.Store
 	RejectBouncedHeads bool
 	ExternalMerger     bool
+	Dependencies       bool
 	StaleWorkflows     string
 	RequeueCancelled   bool
 	VerifyMergeTrees   bool
@@ -562,7 +563,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		if blocked, _, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
+		if blocked, _, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p); err != nil {
 			return nil, err
 		} else if blocked {
 			e.observeQueueExit(p.Number, "ineligible")
@@ -625,7 +626,8 @@ func (g admissionGate) requiredContexts() []string {
 // non-dismissed, and (when IgnoreStaleApprovals) non-stale; a live
 // REQUEST_CHANGES blocks when BlockOnRejectedReviews; an outstanding official
 // review request blocks when BlockOnOfficialReviewRequests.
-func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, headSHA string) (bool, string, error) {
+func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, pr forge.PullRequest) (bool, string, error) {
+	num, headSHA := pr.Number, pr.Head.Sha
 	blocked := func(reason, check, status string) (bool, string, error) {
 		logger := g.logger
 		if check != "" {
@@ -648,6 +650,13 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		}
 		if ok && guard && isRejection(status) {
 			return blocked(rejectedHead, "", "")
+		}
+	}
+	if g.policy.Dependencies && g.release == nil {
+		if reason, err := dependencyBlocker(ctx, fc, owner, repo, pr); err != nil {
+			return false, "", err
+		} else if reason != "" {
+			return blocked(reason, "", "")
 		}
 	}
 	p := g.protection
@@ -751,7 +760,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, pr); err != nil {
 			return nil, err
 		} else if blocked {
 			if reason == rejectedHead {
@@ -1360,7 +1369,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 			e.discardIneligibleActive(ctx, a, staged.Number, "auto-merge cancelled")
 			return true, nil
 		}
-		blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, current.Head.Sha)
+		blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, current)
 		if err != nil {
 			return false, err
 		}
@@ -1481,7 +1490,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// and any rerun before the final live read, not on both sides of it.
 		var status forge.CommitStatus
 		gate.release = &status
-		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, staged.Head.Sha)
+		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged)
 		released := status.Status == "success" && status.Description == landingSuccessDescription
 		rerun := !blocked && gateErr == nil && !released && (!freshGate || merged > 0)
 		var result string
@@ -1536,6 +1545,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 
+		if gateErr == nil && !blocked && e.cfg.Policy.Dependencies {
+			reason, gateErr = dependencyBlocker(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, current)
+			blocked = reason != ""
+		}
 		if gateErr != nil {
 			return false, merged, gateErr
 		}
@@ -1564,11 +1577,12 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		if !freshGate || released {
 			// Recheck the head and schedule before either release or recovery.
+			body := current.Body
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
 				return false, merged, err
 			}
-			if current.Merged || current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
+			if current.Merged || current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha || e.cfg.Policy.Dependencies && current.Body != body {
 				continue
 			}
 			state, err := e.schedule(ctx, staged.Number)

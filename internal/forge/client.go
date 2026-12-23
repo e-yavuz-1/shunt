@@ -135,6 +135,7 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
+	Body   string `json:"body,omitempty"`
 	Number int    `json:"number"`
 	Title  string `json:"title"`
 	State  string `json:"state"`
