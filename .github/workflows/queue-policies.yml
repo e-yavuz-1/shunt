@@ -10,11 +10,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 051e7a48bb1dbb82fa5f537f024d9331713839bf
+          ref: b6ebb7880949a0ec284a28f10fe98e5a30ff875d
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Check timeout recovery and history
+      - name: Confirm final queue recovery and workflow checks
         run: |
           gofmt -l .
-          go test ./internal/engine -count=1 -run 'TestTraceRetry|TestTimeoutRestart' -v
+          make lint test build GOTOOLCHAIN=go1.26.12
+      - name: Standby command routing
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
+      - name: Lease takeover and capacity
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres|InterruptedProbeBeforePush|InfrastructureRetryPreservesQueueOrder|TimeoutRestartWaitsForBusyStage|ResolvedCleanup)' -count=1 -v
