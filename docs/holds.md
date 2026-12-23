@@ -4,11 +4,23 @@ Holds are optional. For one daemon, set `SHUNT_HOLD_DB` to a dedicated
 persistent bbolt file separate from the checkpoint file. For PostgreSQL
 checkpoints, set `SHUNT_HOLD_POSTGRES=true` on every replica instead.
 The shared store uses the existing checkpoint pool and queue lease.
-A replica without controls relinquishes a newly acquired queue with active
-shared holds. Upgrade every replica before enabling holds. Older binaries
-cannot enforce this check. After polling, standby replicas can read shared holds and receipts.
-Their batch list is null. Standbys pass authenticated commands through a single PostgreSQL slot per queue (`shunt_control_requests`). Only the queue owner rechecks permissions and applies the command on its next poll. No operator token is stored. Prefer direct routing for poll intervals over 25 seconds. HTTP 503 means busy or unconfirmed. Check the receipt and retry with the same ID. Expired slots are overwritten on reuse. Loss of storage stops
-new staging and native releases until ownership and holds can be read. The database user needs permission to
+Upgrade and configure every replica before accepting holds. A replica
+without controls can acquire a lease and start work without reading holds.
+Keep the same settings on all replicas during upgrades and failover.
+
+Send requests to the current queue owner after its first successful poll.
+A standby can return HTTP 403 for a queue it has not published. If the owner
+changes, check the receipt on the new owner and reuse the same decision ID
+when retrying. HTTP 503 means the operation could not be confirmed.
+
+When a queue is published with a null batch list, authenticated commands
+can be forwarded through one PostgreSQL slot per queue. The slot expires
+after 25 seconds. Only the queue owner rechecks permissions and applies the
+command on its next poll. The slot never stores the operator token.
+
+When the configured hold store is unavailable, new staging and native
+releases wait until ownership and holds can be read.
+The database user needs permission to
 create the `shunt_holds` and `shunt_control_requests` tables. Local files cannot be combined with
 PostgreSQL checkpoints. To migrate an existing hold file, stop the old daemon and all destination
 replicas. Wait for their leases to expire. Set only the destination
@@ -192,7 +204,8 @@ holds:
 Enable comments with `holds.comments` and `webhookSecret.existingSecret`.
 For signed events set `holds.events.url`, `holds.events.existingSecret`
 and `holds.events.key`. Keep credential values out of chart values.
-Use `config.requeueCancelled` for standalone cancellation handling.
+With controls enabled, Shunt requeues a cancelled batch for revalidation
+without counting it as a test failure or splitting it.
 
 ### Interrupted cancellation delivery
 
