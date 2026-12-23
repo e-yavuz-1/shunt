@@ -161,7 +161,8 @@ type Engine struct {
 	orphanChecks  map[string]time.Time
 	waitRecorded  map[int]bool
 
-	holds hold.State
+	holds    hold.State
+	treeHold string
 
 	cfg     Config
 	fc      ForgeAPI
@@ -350,6 +351,10 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		e.observeQueue()
 		return err
 	}
+	if e.treeHold != "" {
+		e.observeQueue()
+		return nil
+	}
 	if len(e.orphanChecks) > 0 {
 		for _, a := range e.active {
 			delete(e.orphanChecks, a.stagingBranch)
@@ -387,6 +392,10 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		defer e.publishBatches()
 	}
 	resolved, err := e.checkHolds(ctx)
+	if e.treeHold != "" {
+		// Save the green batch but do not admit more work.
+		resolved, err = true, nil
+	}
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
 		for len(e.active) < e.activeLimit() {
@@ -506,6 +515,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.pendingRejections = nil
 	e.mergeStrikes = map[int]mergeStrike{}
 	e.outbox = nil
+	e.treeHold = ""
 	e.checkpointLoaded = false
 	e.checkpointExists = false
 }
@@ -1545,6 +1555,31 @@ func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, cu
 	e.cleanupBatch(ctx, a)
 }
 
+func (e *Engine) readTrees(ctx context.Context, sha string, heads []string) []string {
+	reader, ok := e.st.(interface {
+		CommitTrees(context.Context, string, []string) ([]string, error)
+	})
+	if !ok || sha == "" {
+		return nil
+	}
+	trees, err := reader.CommitTrees(ctx, sha, heads)
+	if err != nil || len(trees) != len(heads)+1 {
+		return nil
+	}
+	for _, tree := range trees {
+		if tree == "" || tree == sha {
+			return nil
+		}
+	}
+	return trees
+}
+
+func (e *Engine) holdTrees(a *activeBatch, event, reason string, fields ...any) error {
+	e.treeHold = fmt.Sprintf("%s: PR #%d: %s", event, a.prs[0].Number, reason)
+	e.batchLogger(a).With("event", event, "pr", a.prs[0].Number, "reason", reason).Error("queue held", fields...)
+	return errors.New(e.treeHold)
+}
+
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
 // The next PR is not released until the previous one is observed merged.
 // After each release it waits within a bounded grace window for the forge to
@@ -1555,24 +1590,19 @@ func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, cu
 // for events even after their old root has been retired.
 func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshGate bool) (resolved bool, merged int, err error) {
 	if e.cfg.Policy.VerifyMergeTrees && a.testedTrees == nil && len(a.prs) > 0 {
-		reader, ok := e.fc.(interface {
-			StagingTrees(context.Context, string, string, string, []forge.PullRequest) (map[int]string, error)
-		})
-		if !ok {
-			return false, 0, errors.New("forge cannot read staging trees")
+		heads := make([]string, len(a.prs))
+		for i, pr := range a.prs {
+			heads[i] = pr.Head.Sha
 		}
-		trees, err := reader.StagingTrees(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.prs)
-		if errors.Is(err, forge.ErrNotFound) || errors.Is(err, forge.ErrInvalidTree) {
-			const reason = "missing or inconsistent staging history"
-			e.markBatchSuperseded(a, reason)
-			e.cleanupBatch(ctx, a)
-			e.requeue(e.batchLogger(a), reason, numbersOf(a.prs))
-			return true, 0, nil
+		trees := e.readTrees(ctx, a.stagingSHA, heads)
+		base := e.readTrees(ctx, e.rootAnchor[rootID], nil)
+		if trees == nil || base == nil || trees[0] != base[0] {
+			return false, 0, e.holdTrees(a, "merge_tree_unavailable", "cannot verify staging history or base commit with Git")
 		}
-		if err != nil {
-			return false, 0, err
+		a.testedTrees = make(map[int]string, len(heads))
+		for i, pr := range a.prs {
+			a.testedTrees[pr.Number] = trees[i+1]
 		}
-		a.testedTrees = trees
 	}
 	var gate admissionGate
 	if len(a.prs) > 0 {
@@ -1910,15 +1940,21 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	}
 	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
 	verified := released && sameHead
-	if verified && e.cfg.Policy.VerifyMergeTrees {
+	expected := e.rootAnchor[rootID]
+	if verified && e.cfg.Policy.VerifyMergeTrees && current.MergeParentSHA == "" {
+		return false, e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")
+	}
+	if verified && expected != "" && current.MergeParentSHA == expected && e.cfg.Policy.VerifyMergeTrees {
 		want := a.testedTrees[staged.Number]
-		if want == "" || current.MergeTreeSHA != want {
-			verified = false
-			e.batchLogger(a).Error("merge tree differs from staging", "event", "merge_tree_mismatch",
-				"pr", staged.Number, "tested_tree", want, "merged_tree", current.MergeTreeSHA)
+		got := e.readTrees(ctx, current.MergeCommitSHA, nil)
+		if want == "" || got == nil {
+			return false, e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge tree with Git")
+		}
+		if got[0] != want {
+			return false, e.holdTrees(a, "merge_tree_mismatch", fmt.Sprintf("tested_tree=%s merged_tree=%s", want, got[0]),
+				"tested_tree", want, "merged_tree", got[0])
 		}
 	}
-	expected := e.rootAnchor[rootID]
 	if !verified || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
 		e.observeQueueExit(staged.Number, "dropped")
 		e.requeue(e.batchLogger(a), "requeued after an unexpected merge", numbersOf(a.prs[1:]))
@@ -3059,6 +3095,7 @@ func (e *Engine) observeQueue() {
 	}
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.ObserveQueueStatus(e.metricLabels(), pending, active, e.lingerSince, cfg)
+		e.cfg.Metrics.ObserveTreeHold(e.metricLabels(), e.treeHold)
 		e.cfg.Metrics.ObserveQueueAge(e.metricLabels(), e.oldestQueueAge())
 	}
 }

@@ -111,11 +111,11 @@ jobs:
             -e FORGEJO__security__INSTALL_LOCK=true \
             -e FORGEJO__server__ROOT_URL=http://127.0.0.1:3000/ \
             -e FORGEJO__service__DISABLE_REGISTRATION=true \
-            -e FORGEJO__actions__ENABLED=false \
+            -e FORGEJO__actions__ENABLED=true \
             -e FORGEJO__log__LEVEL=Warn \
             code.forgejo.org/forgejo/forgejo:17.0.4@sha256:e48e91547a2d7dcfc32e667d27a5b168e3e38d08e8d242dcfdc3d945d725ea66
-          ADMIN_PW=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
-          export ADMIN_PW
+          OWNER_PW=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+          export OWNER_PW
           python3 - <<'PY'
           import base64, json, os, subprocess, time, urllib.request
 
@@ -132,22 +132,22 @@ jobs:
               time.sleep(2)
 
           cid = subprocess.check_output(["docker", "ps", "-q", "--filter", "name=shunt-forge-it"], text=True).strip()
-          print("::add-mask::" + os.environ["ADMIN_PW"])
+          print("::add-mask::" + os.environ["OWNER_PW"])
           try:
               subprocess.run([
                   "docker", "exec", "--user", "git", cid, "gitea", "admin", "user", "create",
                   "--config", "/data/gitea/conf/app.ini",
-                  "--username", "shuntadmin", "--password", os.environ["ADMIN_PW"],
-                  "--email", "shuntadmin@example.com", "--admin",
+                  "--username", "shuntowner", "--password", os.environ["OWNER_PW"],
+                  "--email", "shuntowner@example.com", "--must-change-password=false",
               ], check=True)
           except subprocess.CalledProcessError as e:
-              raise SystemExit(f"admin user create failed (exit {e.returncode})") from None
+              raise SystemExit(f"test user create failed (exit {e.returncode})") from None
 
           try:
               out = subprocess.check_output([
                   "docker", "exec", "--user", "git", cid, "gitea", "admin", "user", "generate-access-token",
                   "--config", "/data/gitea/conf/app.ini",
-                  "--username", "shuntadmin", "--token-name", "shunt-it", "--scopes", "all", "--raw",
+                  "--username", "shuntowner", "--token-name", "shunt-it", "--scopes", "all", "--raw",
               ], text=True)
           except subprocess.CalledProcessError as e:
               raise SystemExit(f"token generate failed (exit {e.returncode})") from None
@@ -166,6 +166,9 @@ jobs:
               body = resp.read().decode()
               return resp.status, json.loads(body) if body.strip() else None
 
+          _, owner = req("GET", "/api/v1/user", token=token)
+          if owner.get("is_admin") is not False:
+              raise SystemExit("expected a non-admin test account")
           status, _ = req("POST", "/api/v1/user/repos", {
               "name": "shunt-live-int", "private": True, "auto_init": True, "default_branch": "main",
           }, token=token)
@@ -174,7 +177,7 @@ jobs:
 
           for _ in range(20):
               try:
-                  s, b = req("GET", "/api/v1/repos/shuntadmin/shunt-live-int/branches/main", token=token)
+                  s, b = req("GET", "/api/v1/repos/shuntowner/shunt-live-int/branches/main", token=token)
                   if s == 200 and b and b.get("commit", {}).get("id"):
                       break
               except Exception:
@@ -186,11 +189,43 @@ jobs:
           env_lines = {
               "SHUNT_FORGE_INSTANCE": base,
               "SHUNT_FORGE_TOKEN": token,
-              "SHUNT_FORGE_OWNER": "shuntadmin",
+              "SHUNT_FORGE_OWNER": "shuntowner",
               "SHUNT_FORGE_REPO": "shunt-live-int",
               "SHUNT_FORGE_BASE": "main",
-              "SHUNT_FORGE_BOT_USER": "shuntadmin",
+              "SHUNT_FORGE_BOT_USER": "shuntowner",
           }
+          repo = "shunt-batch"
+          req("POST", "/api/v1/user/repos", {
+              "name": repo, "private": True, "auto_init": True, "default_branch": "main",
+          }, token=token)
+          api = "/api/v1/repos/" + owner["login"] + "/" + repo
+          _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
+          key = registration["token"]
+          print("::add-mask::" + key, flush=True)
+          image = "code.forgejo.org/forgejo/runner:6@sha256:e8dd2880f2fc81984d2308b93f1bc064dfb41187942300676536c09a3b30043d"
+          subprocess.run([
+              "docker", "run", "-d", "--name", "shunt-gate", "--network", "container:shunt-forge-it",
+              "--entrypoint", "/bin/sh", "-e", "REGISTRATION", image, "-ec",
+              'forgejo-runner register --no-interactive --instance http://127.0.0.1:3000 '
+              '--name gate --labels queue:host --token "$REGISTRATION"; '
+              'unset REGISTRATION; exec forgejo-runner daemon',
+          ], env={**os.environ, "REGISTRATION": key}, check=True)
+          with open("internal/engine/testdata/batch.yml") as f:
+              workflow = f.read()
+
+          def write_file(path, content, branch=None):
+              body = {"branch": "main", "message": "Add " + path,
+                      "content": base64.b64encode(content.encode()).decode()}
+              if branch:
+                  body["new_branch"] = branch
+              req("POST", api + "/contents/" + path, body, token)
+
+          write_file(".forgejo/workflows/queue.yml", workflow)
+          for i in range(1, 4):
+              name = "change-" + str(i)
+              write_file(name, name, name)
+              req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
+          env_lines["SHUNT_BATCH_REPO"] = repo
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in env_lines.items():
                   f.write(f"{k}={v}\n")
@@ -199,10 +234,18 @@ jobs:
         run: |
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
             go test ./internal/forge ./internal/engine ./cmd/shunt \
-            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestHoldControlIntegration)$' -count=1 -v
+            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v
+      - name: Verify a single gate execution on the disposable runner
+        run: |
+          docker exec shunt-gate sh -ec '
+            test "$(wc -l < /tmp/shunt-gate-attempts)" -eq 1
+            cat /tmp/shunt-gate-attempts
+          '
       - name: Print Forgejo logs on failure
         if: failure()
-        run: docker logs --tail 60 shunt-forge-it || true
+        run: |
+          docker logs --tail 60 shunt-forge-it || true
+          docker inspect --format '{{.State.Status}}' shunt-gate || true
       - name: Stop disposable Forgejo
         if: always()
-        run: docker rm -f shunt-forge-it || true
+        run: docker rm -f shunt-gate shunt-forge-it || true
