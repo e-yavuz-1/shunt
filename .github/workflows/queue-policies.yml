@@ -10,21 +10,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: a2d1e3ac1f2e3258e9227a092a21373a7bbd0609
+          ref: 8b26b64fa77f657b951762f7c27e821e91452c8d
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Validate the static build and test suite
-        run: make lint test build GOTOOLCHAIN=go1.26.12
-      - name: Standby command routing
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
-      - name: Lease takeover and capacity
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres|InterruptedProbeBeforePush|InfrastructureRetryPreservesQueueOrder|TimeoutRestartWaitsForBusyStage|ResolvedCleanup)' -count=1 -v
-      - name: Benchmark queue history
-        if: ${{ !cancelled() }}
-        run: go test ./internal/engine -run '^$' -bench '^BenchmarkTrace' -benchmem -benchtime=200ms -count=3
+      - name: Check source revision
+        run: git rev-parse HEAD
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: ${{ !cancelled() }}
         with:

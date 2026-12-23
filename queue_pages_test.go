@@ -76,7 +76,7 @@ func TestQueuePages(t *testing.T) {
 				config := e.cfg
 				config.MaxBatch = 10
 				if !enabled {
-					config.Holds = nil
+					config.Policy.Holds = nil
 				}
 				e = New(config, pagedQueue{m, client}, m)
 				e.logger = slog.New(slog.DiscardHandler)
