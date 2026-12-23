@@ -154,6 +154,12 @@ On task-only servers, identical rows without IDs on separate pages cannot
 be distinguished from repeated results. Shunt waits for clear evidence.
 At least one check must succeed. Skipped checks alone
 cannot pass the gate, and an empty task status keeps the gate waiting.
+When independent workflows report multiple terminal problems, shunt
+selects `error` before `cancelled` before `failure`, regardless of order.
+
+Shunt checks for schedule withdrawals through the first empty timeline
+page. A short page can still precede a withdrawal. A missing or repeated
+page stops that schedule lookup.
 
 When the server reports a positive
 `total_count`, shunt reads all pages of runs or tasks even if a page is short.
