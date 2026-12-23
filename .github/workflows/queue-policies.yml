@@ -10,14 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: cdeaa8a5836facd86bf6647a181d5311c323a520
+          ref: 5a22ce0af0982d19b90f92d7ed2dbd4a8ed5c58d
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Verify standby forwarding and drain after an interrupted push
+      - name: Validate gate release and partial batch decisions
         run: |
           gofmt -l .
-          go test ./internal/engine -count=1 -run '^TestDrainRestartAfterPush$'
-      - name: Standby command routing
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
+          go test ./internal/forge ./internal/engine ./internal/gitops -count=1 -run 'Test(FirstRelease|Landing|DefaultGate|LegacyGate|SpeculativeFailure|LiveRevisions|StagingRecords|RunStatus|Burn)'
