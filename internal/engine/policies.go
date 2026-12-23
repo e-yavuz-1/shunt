@@ -166,7 +166,7 @@ func (e *Engine) buildStage(ctx context.Context, branch string, refs []gitops.Me
 	slot := s != nil && s.MaxTests > 0
 	probe := s != nil && o != nil && !o.Until.IsZero()
 	checkpoint := replacing != nil && e.cfg.Checkpoint != nil
-	initial := replacing == nil && !slot && e.cfg.GateTimeout > 0
+	initial := replacing == nil && !slot
 	if slot || probe || checkpoint || initial {
 		mark := func() error {
 			if slot {

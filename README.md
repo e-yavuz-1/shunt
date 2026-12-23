@@ -281,8 +281,8 @@ capacity limit. An empty or incomplete run list does not confirm this.
 Retries never cancel existing CI runs. With timeouts enabled, restart waits
 for checkpointed attempts to stop before staging again. This requires a
 runs endpoint with branch filtering. Restart resets the gate retry budget.
-With gate timeouts enabled, Shunt checks both initial and replacement
-branches after a lost push response before retrying. Checkpoints record
+Shunt checks initial and replacement branches after a lost push response
+before retrying, even when gate timeouts are disabled. Checkpoints record
 the branch before push so this also survives a restart. Drain pending
 pushes before rollback because older readers require an acknowledged SHA.
 Without operator storage an inconclusive run list needs forge-side recovery.
