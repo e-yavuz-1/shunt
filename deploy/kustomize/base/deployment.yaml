@@ -23,7 +23,7 @@ spec:
         fsGroup: 65534
       containers:
         - name: shunt
-          image: registry.example.com/shunt:replace-me
+          image: ghcr.io/rbtr/shunt:replace-me
           env:
             - name: SHUNT_INSTANCE
               value: "https://forge.example.com"

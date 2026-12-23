@@ -10,6 +10,6 @@ resources:
 
 images:
   # Set newName and newTag to the image repository and tag for your release.
-  - name: registry.example.com/shunt
-    newName: registry.example.com/shunt
+  - name: ghcr.io/rbtr/shunt
+    newName: ghcr.io/rbtr/shunt
     newTag: replace-me
