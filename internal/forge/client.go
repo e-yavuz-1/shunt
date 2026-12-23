@@ -205,6 +205,7 @@ type timelineComment struct {
 }
 
 type workflowTask struct {
+	ID           int64  `json:"id"`
 	TriggerEvent string `json:"trigger_event"`
 
 	HeadSHA    string `json:"head_sha"`
@@ -450,7 +451,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 			if event != "push" {
 				continue
 			}
-			if task.RunNumber <= 0 {
+			if task.RunNumber <= 0 || task.WorkflowID == "" {
 				return "", nil
 			}
 			latest[task.WorkflowID] = max(latest[task.WorkflowID], task.RunNumber)
@@ -546,6 +547,7 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 
 func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
+	indices := make(map[int]bool)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
 			continue
@@ -557,10 +559,11 @@ func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 		default:
 			continue
 		}
-		key := run.WorkflowID
-		if key == "" {
-			key = fmt.Sprintf("run-%d", run.IndexInRepo)
+		if run.IndexInRepo <= 0 || indices[run.IndexInRepo] || run.WorkflowID == "" {
+			return ""
 		}
+		indices[run.IndexInRepo] = true
+		key := run.WorkflowID
 		if previous, ok := latest[key]; !ok || later(int64(run.IndexInRepo), time.Time{}, int64(previous.IndexInRepo), time.Time{}) {
 			latest[key] = run
 		}
@@ -638,6 +641,7 @@ func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]wor
 func listActions[T any](ctx context.Context, c *Client, prefix string, limit int, requireCount bool) ([]T, error) {
 	var out []T
 	var seen map[int64]bool
+	var taskPages map[workflowTask]int
 	var total int
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("%slimit=%d&page=%d", prefix, limit, page)
@@ -677,6 +681,21 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 					return nil, errors.New("ambiguous workflow run page")
 				}
 				seen[key] = true
+			}
+		}
+		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok && (page > 1 || total > len(tasks) || len(tasks) == limit) {
+			if taskPages == nil {
+				taskPages = make(map[workflowTask]int)
+			}
+			for _, task := range tasks {
+				// Legacy tasks lack IDs. Identical jobs on one page are valid.
+				if task.ID > 0 {
+					task = workflowTask{ID: task.ID}
+				}
+				if prev := taskPages[task]; prev != 0 && (prev != page || task.ID > 0) {
+					return nil, errors.New("overlapping workflow task pages")
+				}
+				taskPages[task] = page
 			}
 		}
 		out = append(out, result.WorkflowRuns...)

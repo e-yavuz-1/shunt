@@ -37,3 +37,23 @@ func TestLegacyGateLatestTasksPerWorkflow(t *testing.T) {
 		})
 	}
 }
+
+func TestAmbiguousStagingEvidence(t *testing.T) {
+	run := workflowRun{ID: 1, IndexInRepo: 9, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: "push", Status: "success"}
+	conflict := run
+	conflict.ID, conflict.Status = 2, "failure"
+	task := workflowTask{HeadSHA: "sha", HeadBranch: "stage", RunNumber: 9, Status: "success", Event: "push"}
+	other := task
+	other.RunNumber, other.Status = 8, "failure"
+	page := tasksResponse{TotalCount: 2, WorkflowRuns: []workflowTask{task}}
+	page.WorkflowRuns[0].WorkflowID = "ci"
+	for name, c := range map[string]*Client{
+		"duplicate index": newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: []workflowRun{run, conflict}}, tasksResponse{}),
+		"no workflow":     newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{other, task}}),
+		"repeated task":   newRunStatusPagedTestClient(t, page, page),
+	} {
+		if got, _ := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); got != "" {
+			t.Errorf("%s: got %q, want pending", name, got)
+		}
+	}
+}
