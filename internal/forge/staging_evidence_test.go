@@ -86,3 +86,19 @@ func TestNullPageCannotConfirmSchedule(t *testing.T) {
 		t.Fatalf("incomplete timeline: %+v, %v", state, err)
 	}
 }
+
+func TestScheduleStopsAtCompleteTimeline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "1")
+		if r.URL.Query().Get("page") == "1" {
+			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+			return
+		}
+		fmt.Fprint(w, "null")
+	}))
+	defer srv.Close()
+	state, err := New(srv.URL, "").AutomergeState(t.Context(), "o", "r", 1)
+	if err != nil || !state.Scheduled {
+		t.Fatalf("complete timeline: %+v, %v", state, err)
+	}
+}
