@@ -716,21 +716,19 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
-	changed, err := e.activeHeadChanged(ctx, a)
-	if err != nil || !changed {
-		return changed, err
-	}
-	e.requeueChangedActive(ctx, a)
-	return true, nil
-}
-
-func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
 	for _, staged := range a.prs {
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, err
 		}
+		if current.Merged {
+			// No PR has been released while this batch is awaiting its gate.
+			e.baseGen++
+			e.requeueStaleActives(ctx)
+			return true, nil
+		}
 		if current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
+			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
 	}
@@ -754,20 +752,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.requeueChangedActive(ctx, a)
 			return true, merged, nil
 		}
-		if current.Merged && (current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha) {
-			e.requeueChangedActive(ctx, a)
-			return true, merged + 1, nil
-		}
 		if current.Merged {
-			released, err := e.releasedByShunt(ctx, a, staged)
-			if err != nil {
-				return false, merged, err
+			if a.releasedPR != staged.Number || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
+				e.requeueStaleActive(ctx, a)
+				return true, merged + 1, nil
 			}
-			if released {
-				e.recordLanded(ctx, a, staged)
-			} else {
-				e.observeQueueExit(staged.Number, "dropped")
-			}
+			e.recordLanded(ctx, a, staged)
 			a.prs = a.prs[1:]
 			a.releasedPR = 0
 			a.releasedAt = time.Time{}
@@ -983,10 +973,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 					e.requeueChangedActive(ctx, a)
 					return true, merged + 1, nil
 				}
-				released, _ := e.releasedByShunt(ctx, a, staged)
-				if released {
-					e.recordLanded(ctx, a, staged)
-				}
+				e.recordLanded(ctx, a, staged)
 				a.prs = a.prs[1:]
 				a.releasedPR = 0
 				a.releasedAt = time.Time{}
@@ -1081,17 +1068,6 @@ func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.
 		true,
 	)
 	e.logger.Info("PR merged", "pr", staged.Number)
-}
-
-func (e *Engine) releasedByShunt(ctx context.Context, a *activeBatch, staged forge.PullRequest) (bool, error) {
-	if a.releasedPR == staged.Number {
-		return true, nil
-	}
-	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
-	if err != nil {
-		return false, err
-	}
-	return ok && status.Status == "success" && status.Description == landingSuccessDescription, nil
 }
 
 func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {

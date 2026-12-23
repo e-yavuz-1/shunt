@@ -191,7 +191,9 @@ Shunt checks the current target branch, head and admission rules again before
 staging a retry. The built-in stager verifies each fetched pull ref against
 the admitted SHA. Custom stagers should check `MergedRef.HeadSHA` too.
 A missing or moved ref keeps the group queued. Only an actual merge conflict
-can split a group during staging. To require a new commit after rejection,
+can split a group during staging. If a PR merges outside the current release,
+shunt tests the remainder against the updated base before releasing it.
+To require a new commit after rejection,
 set `SHUNT_REJECT_BOUNCED_HEADS=true` (Helm `config.rejectBouncedHeads`).
 This uses the queue status context on the commit, shared by PRs with that SHA.
 
