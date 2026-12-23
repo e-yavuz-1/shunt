@@ -7,7 +7,9 @@
 package checkpoint
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"time"
@@ -49,6 +51,8 @@ type QueueSnapshot struct {
 	PendingCancellations map[string]string `json:"PendingCancellations,omitempty"`
 	// MergeStrikes tracks consecutive native merge failures for each head.
 	MergeStrikes map[int]MergeStrike `json:"MergeStrikes,omitempty"`
+	// Trace holds optional history and never grants merge authority.
+	Trace json.RawMessage `json:"trace,omitempty"`
 }
 
 type MergeStrike struct {
@@ -277,6 +281,7 @@ func (k QueueKey) Validate() error {
 // Clone returns a deep copy of the snapshot.
 func (s QueueSnapshot) Clone() QueueSnapshot {
 	out := s
+	out.Trace = bytes.Clone(s.Trace)
 	out.Pending = clonePending(s.Pending)
 	out.PendingNodes = make([]PendingNodeSnapshot, len(s.PendingNodes))
 	for i, node := range s.PendingNodes {

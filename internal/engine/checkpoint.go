@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 	"time"
 
@@ -59,23 +61,34 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 	if e.durableLease {
 		ctx = checkpoint.WithLeaseHolder(ctx, e.cfg.LeaseHolderID)
 	}
-	if e.emptyCheckpoint() {
+	if e.emptyCheckpoint() && len(e.history.raw) == 0 && !e.history.dirty {
 		if !e.checkpointExists {
 			return nil
 		}
 		if err := e.cfg.Checkpoint.DeleteQueue(ctx, e.queueKey()); err != nil {
 			return e.checkpointError("delete", fmt.Errorf("delete queue checkpoint: %w", err))
 		}
+		e.history.saved = nil
 		e.checkpointExists = false
 		e.logger.Debug("empty queue checkpoint deleted", "event", "checkpoint_deleted")
 		return nil
 	}
 	snapshot := e.snapshot()
+	// The trace shares immutable bytes between updates. Skip rewriting a
+	// potentially large journal on unchanged polls.
+	if last := e.history.saved; last != nil && reflect.DeepEqual(*last, snapshot) {
+		return nil
+	}
 	if err := snapshot.Validate(); err != nil {
 		return e.checkpointError("validate_save", err)
 	}
 	if err := e.cfg.Checkpoint.SaveQueue(ctx, snapshot); err != nil {
 		return e.checkpointError("save", fmt.Errorf("save queue checkpoint: %w", err))
+	}
+	e.history.saved = nil
+	// Tree snapshots borrow live result maps and cannot be cached.
+	if len(snapshot.Trace) > 0 && len(snapshot.Trees) == 0 {
+		e.history.saved = &snapshot
 	}
 	e.checkpointExists = true
 	e.logger.Debug("queue checkpoint saved", "event", "checkpoint_saved")
@@ -163,6 +176,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		}
 	}
 	snapshot := checkpoint.QueueSnapshot{
+		Trace:            e.history.encode(),
 		FormatVersion:    checkpoint.CurrentFormatVersion,
 		Key:              e.queueKey(),
 		GatePolicy:       e.gatePolicy(),
@@ -319,6 +333,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
+	trace := snapshot.Trace
 	cleanup := snapshot.PendingCancellations
 	var current restoredPRs
 	// A cached pass cannot satisfy checks introduced after the restart.
@@ -396,6 +411,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		}
 	}
 
+	e.restoreHistory(trace)
 	for branch, sha := range cleanup {
 		suffix, ok := strings.CutPrefix(branch, e.cfg.StagingBranch+"-")
 		if run, _, found := strings.Cut(suffix, "-"); ok && found {
@@ -422,6 +438,40 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			"active_batches", len(e.active), "pending_batches", len(e.pending), "trees", len(e.trees), "outbox_events", len(e.outbox))
 	}
 	return nil
+}
+
+// Reattach only to work that independently passed checkpoint validation.
+func (e *Engine) restoreHistory(raw json.RawMessage) {
+	e.history = journal{raw: raw}
+	if len(raw) == 0 || e.traceLimit() <= 0 {
+		return
+	}
+	if err := json.Unmarshal(raw, &e.history); err != nil {
+		e.history = journal{}
+		e.logger.Warn("could not restore history", "event", "history_unavailable")
+		return
+	}
+	e.history.dirty = true // Apply the current retention limit on the next save.
+	live := make(map[string]*activeBatch, len(e.active))
+	for _, batch := range e.active {
+		live[batch.stagingBranch] = batch
+	}
+	for _, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			live[leaf.batch.stagingBranch] = leaf.batch
+		}
+	}
+	for i := range e.history.Attempts {
+		a := &e.history.Attempts[i]
+		if !a.Ended.IsZero() {
+			continue
+		}
+		if batch := live[a.Stage]; batch != nil && batch.stagingSHA == a.StagingSHA {
+			batch.traceID = a.ID
+		} else {
+			a.Decision, a.Ended = "interrupted", e.now()
+		}
+	}
 }
 
 func (e *Engine) discardSnapshotBranches(ctx context.Context, snapshot checkpoint.QueueSnapshot) {
