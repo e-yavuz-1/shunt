@@ -560,7 +560,7 @@ func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 			continue
 		}
 		if run.IndexInRepo <= 0 || indices[run.IndexInRepo] || run.WorkflowID == "" {
-			return ""
+			return nil
 		}
 		indices[run.IndexInRepo] = true
 		key := run.WorkflowID
