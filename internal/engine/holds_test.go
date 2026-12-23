@@ -462,8 +462,13 @@ func TestRunNowWindow(t *testing.T) {
 				m.prs = map[int]*forge.PullRequest{}
 			}
 			drive(e, 1)
-			if _, err := s.Apply(q, "alice", c); err != nil {
+			event, err := s.Apply(q, "alice", c)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "ready" && (len(event.Members) != 1 || event.Members[2] != "head-2") ||
+				mode != "ready" && len(event.Members) != 0 {
+				t.Fatalf("receipt includes unselected heads: %v", event.Members)
 			}
 			m.addPR(4)
 			drive(e, 1)

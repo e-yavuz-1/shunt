@@ -103,3 +103,23 @@ func TestReleaseScan(t *testing.T) {
 		})
 	}
 }
+
+type advancingList struct{ *mock }
+
+func (m advancingList) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	m.branchHead = "advanced"
+	return m.mock.ListOpenPRs(ctx, owner, repo, base)
+}
+
+func TestBaseChangesDuringReleaseScan(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	e.fc = advancingList{m}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if m.branchHead != "advanced" || m.nativePending[1] != "" {
+		t.Fatalf("base=%s release=%v", m.branchHead, m.nativePending)
+	}
+}
