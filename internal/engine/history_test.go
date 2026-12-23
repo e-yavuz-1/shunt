@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +94,7 @@ func BenchmarkTrace(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					m := newMock(-1, ids...)
 					e := traceEngine(m, limit)
+					e.logger = slog.New(slog.DiscardHandler)
 					if err := e.Reconcile(b.Context()); err != nil {
 						b.Fatal(err)
 					}
