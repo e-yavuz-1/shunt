@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
 )
 
@@ -90,12 +91,23 @@ func (f *busyBranchForge) StageBusy(_ context.Context, _, _, branch, _ string) (
 	return branch == f.branch, nil
 }
 
-func TestTimeoutTracksUncertainReplacement(t *testing.T) {
-	t.Run("live", func(t *testing.T) { checkUncertainReplacement(t, false) })
-	t.Run("restart", func(t *testing.T) { checkUncertainReplacement(t, true) })
+type interruptedPush struct {
+	Stager
+	cancel context.CancelFunc
 }
 
-func checkUncertainReplacement(t *testing.T, restart bool) {
+func (s interruptedPush) BuildStaging(ctx context.Context, base, branch string, refs []gitops.MergedRef) (string, int, error) {
+	defer s.cancel()
+	return s.Stager.BuildStaging(ctx, base, branch, refs)
+}
+
+func TestTimeoutTracksUncertainReplacement(t *testing.T) {
+	t.Run("live", func(t *testing.T) { checkUncertainReplacement(t, false, false) })
+	t.Run("restart", func(t *testing.T) { checkUncertainReplacement(t, true, false) })
+	t.Run("interrupted", func(t *testing.T) { checkUncertainReplacement(t, true, true) })
+}
+
+func checkUncertainReplacement(t *testing.T, restart, interrupt bool) {
 	m := newMock(-1, 1)
 	f := &busyBranchForge{infraForge: infraForge{m}}
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Second}
@@ -108,8 +120,13 @@ func checkUncertainReplacement(t *testing.T, restart bool) {
 	m.runStatus = "pending"
 	drive(e, 1)
 	e.st = lostPushReply{m}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if interrupt {
+		e.st = interruptedPush{e.st, cancel}
+	}
 	now = now.Add(time.Minute)
-	if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != 2 {
+	if err := e.Reconcile(ctx); err == nil || len(m.staged) != 2 {
 		t.Fatal(m.staged, err)
 	}
 	e.st, f.branch = m, m.stagingBranches[1]
