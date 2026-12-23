@@ -228,4 +228,53 @@ func TestCancellationViews(t *testing.T) {
 			}
 		}
 	}
+	var visible atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if visible.Load() {
+			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"commit_sha":"tip","status":"running"}],"total_count":1}`)
+			return
+		}
+		if r.Method != http.MethodGet {
+			t.Error("unexpected write")
+		}
+		fmt.Fprint(w, `{"workflow_runs":[],"total_count":0}`)
+	}))
+	defer srv.Close()
+	h.client, err = forge.NewWithConfig(srv.URL, "bot", forge.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(run int64, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.execute(t.Context(), w, "user", operation{Queue: q, Command: hold.Command{
+			Action: "resolve_cancel", Scope: "queue", ID: "confirm", Reason: "verified stopped", IfHold: "user/one", Run: run,
+		}})
+		if w.Code != want {
+			t.Fatalf("resolve: %d %s", w.Code, w.Body)
+		}
+	}
+	resolve(42, 409)
+	state, err := s.Read(q)
+	if err != nil || len(state.Pending) != 1 {
+		t.Fatal(state, err)
+	}
+	p := state.Pending[0]
+	p.Result = "unknown"
+	if err := s.Finish(p); err != nil {
+		t.Fatal(err)
+	}
+	resolve(43, 409)
+	visible.Store(true)
+	resolve(42, 409)
+	visible.Store(false)
+	resolve(42, 200)
+	resolve(42, 200)
+	if err := s.Finish(p); err == nil {
+		t.Fatal("accepted stale poll after resolution")
+	}
+	state, err = s.Read(q)
+	if err != nil || len(state.Pending) != 0 || len(state.Holds) != 1 || state.Holds[0].Result != "resolved" {
+		t.Fatal(state, err)
+	}
 }
