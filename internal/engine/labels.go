@@ -34,6 +34,8 @@ type labelQueue struct {
 	mu       sync.Mutex
 	deadline time.Time
 	restored map[int]string
+	expiry   time.Time
+	lastRead time.Time
 	waiting  map[int]string
 	landed   map[int]string
 	current  map[int]labelTarget
@@ -147,13 +149,26 @@ func (e *Engine) syncLabels() {
 		}
 	}
 	// Checkpoint receipts also cover releases awaiting native merge.
-	// An open, admitted head takes precedence over an old receipt.
+	// Re-staging an open head does not revoke the previous release. Keep
+	// its receipt through one native merge window, using existing ticks.
+	if len(q.restored) > 0 && q.expiry.IsZero() {
+		q.expiry = now.Add(nativeMergeTimeout)
+	}
+	recheck := q.lastRead.IsZero() || now.Sub(q.lastRead) >= 30*time.Second
+	if recheck {
+		q.lastRead = now
+	}
 	for n, sha := range q.restored {
-		if _, open := next[n]; open {
-			delete(q.restored, n)
-		} else {
-			next[n] = labelTarget{sha, "restore"}
+		if target, open := next[n]; open {
+			if target.sha != sha || !now.Before(q.expiry) {
+				delete(q.restored, n)
+			}
+			continue
 		}
+		if recheck && q.active[n] == nil && q.current[n].state == "restore" {
+			delete(q.current, n)
+		}
+		next[n] = labelTarget{sha, "restore"}
 	}
 	for n, sha := range q.landed {
 		next[n] = labelTarget{sha, "merged"}
@@ -263,11 +278,13 @@ func (q *labelQueue) apply(ctx context.Context, cfg Config, logger *slog.Logger,
 	}
 	merged := target.state == "merged" || target.state == "restore"
 	var err error
-	write := true
+	write, awaiting := true, false
 	if target.state == "restore" {
 		var pr forge.PullRequest
 		pr, err = q.client.GetPR(ctx, cfg.Owner, cfg.Repo, n)
-		write = err == nil && pr.Merged && pr.Base.Ref == cfg.Base && pr.Head.Sha == target.sha
+		match := err == nil && pr.Base.Ref == cfg.Base && pr.Head.Sha == target.sha
+		write = match && pr.Merged
+		awaiting = match && !pr.Merged && pr.State == "open"
 	}
 	if write {
 		err = q.client.SyncPRLabels(ctx, cfg.Owner, cfg.Repo, cfg.Base, n, target.sha, merged, q.managed, want)
@@ -280,7 +297,7 @@ func (q *labelQueue) apply(ctx context.Context, cfg Config, logger *slog.Logger,
 		if err != nil {
 			q.failed[n] = true
 			logger.Warn("label update failed", "event", "label_update_failed", "pr", n)
-		} else if merged {
+		} else if merged && (!awaiting || !q.lastRead.Before(q.expiry)) {
 			if target.state == "restore" {
 				delete(q.restored, n)
 			} else {

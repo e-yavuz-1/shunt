@@ -96,6 +96,30 @@ func TestNativeMergeCompletesAfterLabelRecovery(t *testing.T) {
 	}
 }
 
+func TestOpenMergeReceiptExpiresWithoutPolling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &labelMock{newMock(-1, 1), make(chan string, 1)}
+		reads := 0
+		m.beforeGetPR = func(int) { reads++ }
+		e := New(Config{Base: "main", QueueLabels: &QueueLabels{Merged: []string{"done"}}}, m, m)
+		defer e.StopLabels()
+		e.labels.restored = map[int]string{1: "head-1"}
+		for range 3 {
+			e.syncLabels()
+			synctest.Wait()
+		}
+		if reads != 1 {
+			t.Fatalf("got %d immediate reads, want one", reads)
+		}
+		time.Sleep(nativeMergeTimeout)
+		e.syncLabels()
+		synctest.Wait()
+		if reads != 2 || len(e.labels.receipts()) != 0 || len(m.updates) != 0 {
+			t.Fatalf("open release did not expire cleanly: reads=%d, receipts=%v, updates=%d", reads, e.labels.receipts(), len(m.updates))
+		}
+	})
+}
+
 func TestMergedLabelsAfterRestart(t *testing.T) {
 	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
 	cfg := Config{

@@ -264,7 +264,10 @@ superseded before delivery. Leave all three empty to disable label work.
 
 Merged labels require a confirmed merge of the released head. With durable
 checkpoints, even merged-only configurations recover recorded releases and
-unfinished writes after restart. A crash before the release is saved cannot
+unfinished writes after restart. If the same head is still open, recovery
+keeps its receipt for up to five minutes from restart. Existing reconcile
+ticks recheck outstanding open releases at 30-second intervals when no
+admission result is available. A crash before the release is saved cannot
 be reconstructed from a green gate. There is no historical backfill.
 PostgreSQL adds a `merge_labels` column at startup. Drain pending updates
 before rollback. Disabling labels leaves existing associations in place.
