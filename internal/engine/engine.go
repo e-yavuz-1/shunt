@@ -143,6 +143,7 @@ type Engine struct {
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
 	bisectOrigins map[int]bool
 
+	commentScan           *commentScan
 	queueComments         map[int]string
 	terminalQueueComments map[int]string
 	requeueStates         map[int]string
@@ -246,6 +247,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if e.labels != nil {
 		defer e.syncLabels()
+	}
+	if e.cfg.QueueComments {
+		defer func() { e.commentScan = nil }()
 	}
 	e.retireOne(ctx)
 	resolved, err := e.checkActive(ctx)
@@ -642,10 +646,13 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 		ready, err := e.readyNumbers(ctx, true)
-		if err != nil {
-			return false, err
+		var run bool
+		if err == nil {
+			ready, run, err = e.runNow(ctx, ready)
 		}
-		ready, run, err := e.runNow(ctx, ready)
+		if e.cfg.QueueComments {
+			e.commentScan = &commentScan{ready, err}
+		}
 		if err != nil {
 			return false, err
 		}
@@ -665,6 +672,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			e.acknowledgeQueued(ctx, ready)
 			return false, nil
 		}
+		e.commentScan = nil
 		e.enqueue(ready)
 		if !e.lingerSince.IsZero() {
 			if e.cfg.Metrics != nil {
@@ -1711,6 +1719,12 @@ type queueCommentStatus struct {
 	activeSummary string
 }
 
+// Only idle and lingering admissions can supply the same tick's comments.
+type commentScan struct {
+	ready []int
+	err   error
+}
+
 func (e *Engine) syncQueueComments(ctx context.Context) error {
 	if !e.cfg.QueueComments {
 		return nil
@@ -1789,7 +1803,13 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 	}
 	if len(states) == 0 && e.holds.Drain == nil {
-		ready, err := e.readyNumbers(ctx, false)
+		var ready []int
+		var err error
+		if scan := e.commentScan; scan != nil {
+			ready, err = scan.ready, scan.err
+		} else {
+			ready, err = e.readyNumbers(ctx, false)
+		}
 		if err != nil {
 			return nil, err
 		}

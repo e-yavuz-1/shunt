@@ -93,6 +93,7 @@ func (c Config) Validate() error {
 type Client struct {
 	background bool
 	catalog    atomic.Pointer[labelCatalog]
+	smallPages atomic.Bool
 
 	apiBase      string
 	instanceBase string
@@ -276,7 +277,7 @@ var ErrSharedHead = errors.New("forge: another open pull request shares the head
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
 	limit := 50
-	if base == "" {
+	if base == "" && !c.smallPages.Load() {
 		limit = 100
 	}
 	target, _ := ctx.Value(releaseHead{}).(releaseHead)
@@ -295,8 +296,13 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 			return nil, err
 		}
 		for _, p := range prs {
-			if base == "" && target.sha != "" && p.Head.Sha == target.sha && p.Number != target.number {
-				return nil, ErrSharedHead
+			if base == "" && target.sha != "" {
+				if p.Number <= 0 || p.Head.Sha == "" {
+					return nil, errors.New("incomplete pull request in release scan")
+				}
+				if p.Head.Sha == target.sha && p.Number != target.number {
+					return nil, ErrSharedHead
+				}
 			}
 			if seen[p.Number] {
 				return nil, fmt.Errorf("repeated PR #%d during pagination", p.Number)
@@ -310,6 +316,9 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 		// A server may cap each page below the requested limit.
 		if base == "" && prs == nil {
 			return nil, errors.New("missing pull request page")
+		}
+		if base == "" && page == 1 && limit == 50 {
+			c.smallPages.Store(true)
 		}
 		if len(prs) == 0 || base != "" && len(prs) < limit {
 			return out, nil

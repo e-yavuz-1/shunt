@@ -1,5 +1,12 @@
 # Queue holds
 
+Shunt reads every open PR page before confirming a unique head. It stops
+early on a conflict and blocks release if a PR number or head SHA is missing.
+The scan and the status write are separate API calls. A PR created after the
+scan can still inherit the status. A smaller server page limit increases
+the number of reads. Shunt remembers a working fallback page size for the
+client lifetime, but never reuses a release decision across PRs.
+
 Holds are optional. For one daemon, set `SHUNT_HOLD_DB` to a dedicated
 persistent bbolt file separate from the checkpoint file. For PostgreSQL
 checkpoints, set `SHUNT_HOLD_POSTGRES=true` on every replica instead.
