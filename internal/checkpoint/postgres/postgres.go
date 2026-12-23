@@ -54,6 +54,7 @@ type sqlExecutor interface {
 type activeBatchJSON struct {
 	PRs            []pullRequestJSON `json:"prs"`
 	StagingBranch  string            `json:"staging_branch"`
+	RetryBranch    string            `json:"retry_branch,omitempty"`
 	StagingSHA     string            `json:"staging_sha"`
 	BaseGeneration int               `json:"base_generation"`
 	Outcome        string            `json:"outcome,omitempty"`
@@ -372,6 +373,7 @@ func activeToJSON(in []checkpoint.ActiveBatchSnapshot) []activeBatchJSON {
 			prs[j] = pullRequestJSON{Number: pr.Number, HeadSHA: pr.HeadSHA}
 		}
 		out[i] = activeBatchJSON{
+			RetryBranch:    active.RetryBranch,
 			PRs:            prs,
 			StagingBranch:  active.StagingBranch,
 			StagingSHA:     active.StagingSHA,
@@ -393,6 +395,7 @@ func activeFromJSON(in []activeBatchJSON) []checkpoint.ActiveBatchSnapshot {
 			prs[j] = checkpoint.PullRequestSnapshot{Number: pr.Number, HeadSHA: pr.HeadSHA}
 		}
 		out[i] = checkpoint.ActiveBatchSnapshot{
+			RetryBranch:    active.RetryBranch,
 			PRs:            prs,
 			StagingBranch:  active.StagingBranch,
 			StagingSHA:     active.StagingSHA,

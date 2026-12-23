@@ -55,6 +55,7 @@ type QueueSnapshot struct {
 type ActiveBatchSnapshot struct {
 	PRs            []PullRequestSnapshot `json:"PRs"`
 	StagingBranch  string                `json:"StagingBranch"`
+	RetryBranch    string                `json:"RetryBranch,omitempty"`
 	StagingSHA     string                `json:"StagingSHA"`
 	BaseGeneration int                   `json:"BaseGeneration"`
 	Outcome        string                `json:"Outcome"`
