@@ -100,18 +100,13 @@ reschedules, including across successful checks. Set
 singleton check of that exact head. This does not release a hold.
 Group failures and cancellations do not count.
 
-By default in-flight checks may finish. Head changes, missing checks and
-`SHUNT_GATE_TIMEOUT` still retire stale attempts. A zero timeout leaves
-running checks unbounded. Only eligible members are retested. Held work
+By default in-flight checks may finish. Head changes retire stale attempts. A held check can continue past the retry timeout. Only eligible members are retested. Held work
 is excluded from retries and new groups. Set `cancel` to true on a hold to request
 best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the
-original bot push, branch, SHA and job attempts. Up to 64 additional
-requests can wait for a free cancellation slot per queue. Overflow is
-logged. Pending cleanup stops on shutdown or loss of queue ownership. With durable
-checkpoints, outstanding attempts from the last save are checked again on
-restore using the current workflow policy.
+original bot push, branch, SHA and job attempts. Cleanup runs in the queue reconcile context. A pending cancellation
+blocks a replacement for the affected heads until confirmed or resolved.
 
 For a single run use `shunt cancel` or `shunt cancel-hold`. Supply
 `scope: "sha"`, `pr`, `sha`, the active branch in `stage` and numeric

@@ -1075,8 +1075,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		var finish func() error
 		if s := e.cfg.Holds; s != nil {
-			if err := s.WithContext(ctx).Success(e.holdQueue(), staged.Number, staged.Head.Sha); err != nil {
-				return false, merged, err
+			if len(a.prs) == 1 {
+				if err := s.WithContext(ctx).Success(e.holdQueue(), staged.Number, staged.Head.Sha); err != nil {
+					return false, merged, err
+				}
 			}
 			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
 			if err != nil || finish == nil {
@@ -1457,6 +1459,9 @@ func (e *Engine) removeActive(a *activeBatch) {
 // branch. Called on every path that finishes with a batch (land, skip, bounce).
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.removeActive(a)
+	if s := e.cfg.Holds; s != nil {
+		s.Retire(e.holdQueue(), a.stagingBranch)
+	}
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
 		e.logger.Warn("failed to delete staging branch",
 			"branch", a.stagingBranch, "error", err)

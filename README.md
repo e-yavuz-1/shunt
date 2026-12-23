@@ -450,3 +450,10 @@ as a webhook backstop, single replica) and the plan to address them are tracked 
 ## License
 
 [MIT](LICENSE).
+
+## Operator controls
+
+See [queue holds](docs/holds.md) for authenticated Hold, Unhold, Run now,
+Drain, Resume and cancellation commands. These controls are off by default.
+Enable a dedicated local database or use the queue's PostgreSQL store.
+Review active decisions before disabling the feature or rolling back.
