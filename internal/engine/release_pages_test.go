@@ -30,6 +30,7 @@ func TestReleaseScan(t *testing.T) {
 		{"late conflict", 72, 20, 4},
 		{"unique", 0, 100, 2},
 		{"capped", 0, 20, 5},
+		{"rejected limit", 0, 0, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMock(-1, 1)
@@ -48,6 +49,13 @@ func TestReleaseScan(t *testing.T) {
 				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 				size := min(tc.cap, limit)
+				if tc.cap == 0 {
+					if limit > 50 {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						return
+					}
+					size = limit
+				}
 				items := []forge.PullRequest{}
 				for n := (page-1)*size + 1; n <= min(page*size, 72); n++ {
 					items = append(items, *m.prs[n])
