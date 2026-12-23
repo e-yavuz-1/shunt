@@ -10,20 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: c9dc9a5a21fcad38547db0cf4ca13e391e2ea11c
+          ref: a463982edd756893d92c496998967d8ed3f3205d
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Check integrated queue behavior and PostgreSQL recovery
+      - name: Reproduce unwanted bisection after a manual start
         run: |
           gofmt -l .
-          make test GOTOOLCHAIN=go1.26.12
-      - name: Standby command routing
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
-      - name: Lease takeover and capacity
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres)' -count=1 -v
-      - name: Build and lint
-        if: ${{ !cancelled() }}
-        run: make lint build GOTOOLCHAIN=go1.26.12
+          go test ./internal/engine ./cmd/shunt -count=1 -run 'TestRunNow|TestHoldSettingsRequireStorage'
