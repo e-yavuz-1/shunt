@@ -313,7 +313,10 @@ cancellation is sent by the confirmation check.
 
 `sent` records acceptance, `active` means still running, `failed` means
 still running after ten minutes and `unknown` means missing or unreadable
-evidence. Only `cancelled` or `completed` automatically releases the guard. Check the
+evidence. The results `cancelled_waiting` and `completed_waiting` mean the
+selected run stopped but another workflow on the same staging branch and
+commit has no terminal evidence. This also blocks manual resolution of a
+purged run. Only `cancelled` or `completed` automatically releases the guard. Check the
 run on the forge, stop it there if needed and restore API access for
 confirmation. Unholding alone cannot bypass confirmation. Let pending
 requests settle before downgrade. Existing Helm and storage settings apply.

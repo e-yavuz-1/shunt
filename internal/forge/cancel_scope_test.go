@@ -40,6 +40,9 @@ func TestStoppedRunDoesNotClearBusyStage(t *testing.T) {
 			if err := c.CancelStaleRuns(t.Context(), "o", "r", "stage", "tip", "bot", "gate", nil, nil); (err != nil) != wait {
 				t.Errorf("cleanup: %v", err)
 			}
+			if err := c.VerifyMissingRun(t.Context(), "o", "r", "stage", "tip", 44); (err != nil) != wait {
+				t.Errorf("purged run: %v", err)
+			}
 			result, err := c.CancellationResult(t.Context(), "o", "r", "stage", "tip", 42)
 			want := "cancelled"
 			if wait {

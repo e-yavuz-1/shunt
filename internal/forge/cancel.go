@@ -34,7 +34,7 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 	if err != nil {
 		return err
 	}
-	var observed, visible, finishedPush bool
+	var submitted, visible, finishedPush bool
 	for _, run := range runs {
 		if run.CommitSHA == sha && run.PrettyRef == branch {
 			visible = true
@@ -53,7 +53,6 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			}
 			switch run.Status {
 			case "success", "failure", "error", "skipped", "cancelled":
-				observed = true
 				continue
 			case "waiting", "running", "queued":
 				if run.Attempt > 1 {
@@ -91,30 +90,45 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			if err != nil || id != 0 {
 				return err
 			}
-			observed = true
+			submitted = true
 			break
 		}
 	}
 	if id == 0 && !visible {
 		return ErrNoStagingRuns
 	}
-	// A conditional workflow may not run. Confirm the whole stage is idle.
-	if id == 0 && !observed && finishedPush {
-		busy, err := c.StageBusy(ctx, owner, repo, branch, sha)
-		if err != nil || !busy {
-			return err
-		}
-	}
-	if id != 0 || !observed {
+	// Submitted cancellations retain their durable guard until confirmation.
+	// Without an intent, cleanup itself must wait for the entire stage.
+	if id != 0 || !submitted && (!finishedPush || stageRunning(runs, branch, sha)) {
 		return ErrIneligibleRun
 	}
 	return nil
 }
 
-func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, id int64) error {
+func stageRunning(runs []workflowRun, branch, sha string) bool {
+	for _, run := range runs {
+		if run.CommitSHA != sha || run.PrettyRef == "" || run.ID <= 0 {
+			return true
+		}
+		if run.PrettyRef != branch {
+			continue
+		}
+		switch run.Status {
+		case "success", "failure", "error", "skipped", "cancelled":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, branch, sha string, id int64) error {
 	runs, err := c.cancellationRuns(ctx, owner, repo, sha, true)
 	if err != nil {
 		return err
+	}
+	if stageRunning(runs, branch, sha) {
+		return ErrIneligibleRun
 	}
 	seen := make(map[int64]bool)
 	for _, run := range runs {
@@ -128,20 +142,25 @@ func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, 
 
 // CancellationResult inspects the selected attempt without repeating a POST.
 func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
-	runs, err := c.cancellationRuns(ctx, owner, repo, sha, false)
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, true)
 	if err != nil {
 		return "", err
 	}
 	for _, run := range runs {
 		if run.ID == id && run.CommitSHA == sha && run.PrettyRef == branch {
+			var result string
 			switch run.Status {
 			case "cancelled":
-				return "cancelled", nil
+				result = "cancelled"
 			case "success", "failure", "error", "skipped":
-				return "completed", nil
+				result = "completed"
 			default:
 				return "active", nil
 			}
+			if stageRunning(runs, branch, sha) {
+				return result + "_waiting", nil
+			}
+			return result, nil
 		}
 	}
 	return "unknown", nil

@@ -31,7 +31,7 @@ func TestRetiredStageRequiresTerminalEvidence(t *testing.T) {
 			}
 			// A manual acknowledgement needs a complete absence check.
 			complete := body == `{"total_count":0,"workflow_runs":[]}`
-			if err := c.VerifyMissingRun(t.Context(), "o", "r", "tip", 1); (err == nil) != complete {
+			if err := c.VerifyMissingRun(t.Context(), "o", "r", "stage", "tip", 1); (err == nil) != complete {
 				t.Errorf("missing run: %v", err)
 			}
 		})
