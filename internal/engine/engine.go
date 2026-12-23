@@ -1299,6 +1299,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					continue
 				}
 				if a.missingGateRetries >= missingGateMaxRetries {
+					if held, err := e.holdManualFailure(ctx, a.stagingBranch, a.prs, "Manual staging gate produced no result after retries"); err != nil {
+						return false, err
+					} else if held {
+						e.cleanupBatch(ctx, a)
+						return true, nil
+					}
 					// A missing gate result cannot decide a source PR.
 					// Requeue the root when the retry limit is reached.
 					if e.requeuedTreeNode(ctx, a, "staging gate produced no result after retries",
