@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -349,5 +351,36 @@ func TestTracePostgresLeadership(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_trace_load SET expires_at = now()"); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestTraceRendering(t *testing.T) {
+	m := newMock(-1, 1)
+	e := traceEngine(m, 3)
+	e.cfg.PublicURL = "https://forge.example.org"
+	drive(e, 1)
+	sha := strings.Repeat("a", 40)
+	e.history.Attempts[0].StagingSHA = sha
+	rows, err := e.queueCommentStatuses(t.Context())
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	body := e.queueCommentBody(rows[0])
+	link := "https://forge.example.org/example/project/commit/" + sha
+	if !strings.Contains(body, link) {
+		t.Error("missing staging link in active PR comment")
+	}
+	if os.Getenv("SHUNT_TEST_RENDER") != "1" {
+		return
+	}
+	resp, err := http.Post("http://127.0.0.1:3000/api/v1/markdown/raw", "text/plain", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	html, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != 200 || !strings.Contains(string(html), "MQ-") ||
+		!strings.Contains(string(html), "href=\""+link+"\"") {
+		t.Fatalf("render failed: %s, %v, %.250s", resp.Status, err, html)
 	}
 }
