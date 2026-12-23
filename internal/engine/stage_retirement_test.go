@@ -38,7 +38,7 @@ func TestRetirementSkipsOtherQueuesAndUnknownNames(t *testing.T) {
 	other.Base = "release"
 	store.Publish(other, map[string]hold.Batch{"stage-100-1": {SHA: "sha"}})
 	for _, branch := range []string{"stage-100-1", "stage-unknown"} {
-		e.retireStage(t.Context(), retiredStage{branch: branch, sha: "sha"})
+		e.retireStage(t.Context(), retiredStage{Branch: branch, SHA: "sha"})
 		if f.heads[branch] != "sha" {
 			t.Errorf("unexpected cleanup of %s", branch)
 		}
@@ -112,7 +112,7 @@ func TestCleanupSurvivesRepeatedRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 0 {
-			e.retireStage(t.Context(), retiredStage{branch: "stage-100-1", sha: "sha"})
+			e.retireStage(t.Context(), retiredStage{Branch: "stage-100-1", SHA: "sha"})
 		} else {
 			e.retireOne(t.Context())
 		}
