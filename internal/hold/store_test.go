@@ -352,6 +352,10 @@ func TestCleanupNotifications(t *testing.T) {
 	if err := s.Finish(p); err != nil {
 		t.Fatal(err)
 	}
+	p, err = s.Lookup(q, p.Actor, p.ID)
+	if err != nil || p.Result != "unknown" {
+		t.Fatal(p, err)
+	}
 	events = nil
 	c := Command{Action: "resolve_cancel", Scope: "queue", ID: "confirm", Reason: "verified stopped", Run: p.Run, IfHold: p.Actor + "/" + p.ID}
 	for range 2 {
