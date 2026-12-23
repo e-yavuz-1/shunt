@@ -26,3 +26,25 @@ func TestSharedHeadHoldBeforeRelease(t *testing.T) {
 		t.Fatal(m.merged)
 	}
 }
+
+func TestSharedHeadDoesNotBlockOtherHeads(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	m.prs[2].Base.Ref = "other"
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.Reports = &Reports{}
+	drive(e, 1)
+	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
+	if err != nil || len(rows) != 2 {
+		t.Fatal(rows, err)
+	}
+	for _, row := range rows {
+		if row.PR == 1 && (row.Eligible || row.Code != "shared_head") {
+			t.Fatal(row)
+		}
+	}
+	drive(e, 4)
+	if !m.prs[3].Merged || len(m.merged) != 1 {
+		t.Fatal(m.merged)
+	}
+}

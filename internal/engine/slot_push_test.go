@@ -21,13 +21,16 @@ func (s lostPushReply) BuildStaging(ctx context.Context, base, branch string, re
 }
 
 func TestUncertainInitialPush(t *testing.T) {
-	for _, mode := range []string{"live", "restart", "interrupted"} {
+	for _, mode := range []string{"live", "restart", "interrupted", "default", "checkpoint"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			f := &busyBranchForge{infraForge: infraForge{m}}
 			cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Minute}
-			if mode != "live" {
+			if mode != "live" && mode != "default" {
 				cfg.Checkpoint = &memoryCheckpointStore{}
+			}
+			if mode == "default" || mode == "checkpoint" {
+				cfg.GateTimeout = 0
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -40,7 +43,7 @@ func TestUncertainInitialPush(t *testing.T) {
 			}
 			f.branch = m.stagingBranches[0]
 			e.st = m
-			if mode != "live" {
+			if mode != "live" && mode != "default" {
 				saved := cfg.Checkpoint.(*memoryCheckpointStore).saved
 				if saved == nil || len(saved.Active) != 1 || len(saved.Pending) != 0 {
 					t.Fatalf("expected exactly one guarded push: %+v", saved)
