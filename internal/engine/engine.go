@@ -1760,7 +1760,11 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 				}
 			}
 			if attempt := e.history.find(a.traceID); attempt != nil {
-				prState += fmt.Sprintf(" (MQ-%.10s, attempt %d)", attempt.Batch, attempt.Number)
+				hint := fmt.Sprintf("MQ-%.10s, attempt %d", attempt.Batch, attempt.Number)
+				if root := repositoryURL(e.cfg.PublicURL, e.metricLabels()); root != "" && validRevision(attempt.StagingSHA) {
+					hint = fmt.Sprintf("[%s](<%s/commit/%s>)", hint, root, attempt.StagingSHA)
+				}
+				prState += " (" + hint + ")"
 			}
 			states[pr.Number] = prState
 		}

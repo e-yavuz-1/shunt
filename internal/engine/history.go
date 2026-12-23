@@ -315,6 +315,10 @@ func repositoryURL(base string, key metrics.Labels) string {
 	return u.JoinPath(url.PathEscape(key.Owner), url.PathEscape(key.Repo)).String()
 }
 
+func validRevision(sha string) bool {
+	return (len(sha) == 40 || len(sha) == 64) && strings.Trim(sha, "0123456789abcdefABCDEF") == ""
+}
+
 func (a *Attempt) links(base string, key metrics.Labels) {
 	root := repositoryURL(base, key)
 	for i := range a.Runs {
@@ -328,7 +332,7 @@ func (a *Attempt) links(base string, key metrics.Labels) {
 		return
 	}
 	commit := func(sha string) string {
-		if (len(sha) == 40 || len(sha) == 64) && strings.Trim(sha, "0123456789abcdefABCDEF") == "" {
+		if validRevision(sha) {
 			return root + "/commit/" + sha
 		}
 		return ""
