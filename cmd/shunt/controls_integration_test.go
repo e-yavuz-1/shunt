@@ -80,6 +80,12 @@ func TestHoldImportPostgres(t *testing.T) {
 	if _, err := s.Failure(q, 1, "head", "first"); err != nil {
 		t.Fatal(err)
 	}
+	s.MaxTests, s.RetryBudget = 1, 1
+	for _, branch := range []string{"first", "second", ""} {
+		if ok, err := s.Capacity(q, branch, "ab01", map[string]bool{}, time.Now()); err != nil || ok != (branch != "") {
+			t.Fatal(branch, ok, err)
+		}
+	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +140,12 @@ func TestHoldImportPostgres(t *testing.T) {
 	dst, err := hold.OpenPostgres(pg.db, "new", 2)
 	if err != nil {
 		t.Fatal(err)
+	}
+	dst.MaxTests, dst.RetryBudget = 1, 1
+	for _, key := range []string{"ab01", "ab02", "cd01"} {
+		if ok, err := dst.Capacity(q, "stage", key, map[string]bool{}, time.Now()); err != nil || ok != (key != "ab01") {
+			t.Fatal(key, ok, err)
+		}
 	}
 	if state, err := dst.ReadOwned(q); err != nil || !state.Match(1, "head").Held {
 		t.Fatal("missing hold")

@@ -16,9 +16,22 @@ type capacityEntry struct {
 	At     time.Time
 }
 
+type retryHistory map[string][]time.Time
+
+func (h retryHistory) expire(now time.Time) {
+	for key, times := range h {
+		times = slices.DeleteFunc(times, func(t time.Time) bool { return now.Sub(t) >= time.Hour })
+		if len(times) == 0 {
+			delete(h, key)
+		} else {
+			h[key] = times
+		}
+	}
+}
+
 type capacity struct {
 	Limit   int
-	Retries map[string][]time.Time
+	Retries retryHistory // Inline history from earlier snapshots.
 	Active  []capacityEntry
 	Waiting []capacityEntry
 }
@@ -99,19 +112,20 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 		c.Waiting = slices.DeleteFunc(c.Waiting, func(slot capacityEntry) bool {
 			return now.Sub(slot.At) > 2*time.Minute
 		})
+		var history retryHistory
+		var shard string
 		if branch != "" && s.RetryBudget > 0 {
-			if c.Retries == nil {
-				c.Retries = make(map[string][]time.Time)
-			}
-			for key, times := range c.Retries {
-				times = slices.DeleteFunc(times, func(t time.Time) bool { return now.Sub(t) >= time.Hour })
-				if len(times) == 0 {
-					delete(c.Retries, key)
-				} else {
-					c.Retries[key] = times
+			// Use one byte of the hex digest. Releases never read retry history.
+			shard = "retry:" + fingerprint[:min(2, len(fingerprint))]
+			history = make(retryHistory)
+			if data := global.Get([]byte(shard)); data != nil {
+				if json.Unmarshal(data, &history) != nil || history == nil {
+					return ErrInvalid
 				}
 			}
-			if len(c.Retries[fingerprint]) > s.RetryBudget {
+			history.expire(now)
+			c.Retries.expire(now)
+			if len(c.Retries[fingerprint])+len(history[fingerprint]) > s.RetryBudget {
 				c.Waiting = slices.DeleteFunc(c.Waiting, func(slot capacityEntry) bool { return slot.Queue == q })
 				branch = ""
 			}
@@ -124,7 +138,10 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 				c.Waiting = c.Waiting[1:]
 				c.Active = append(c.Active, capacityEntry{q, branch, now})
 				if s.RetryBudget > 0 {
-					c.Retries[fingerprint] = append(c.Retries[fingerprint], now)
+					history[fingerprint] = append(history[fingerprint], now)
+					if err := put(global, shard, history); err != nil {
+						return err
+					}
 				}
 				granted = true
 			}
