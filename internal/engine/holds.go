@@ -86,13 +86,13 @@ func (e *Engine) saveDrain(ctx context.Context) error {
 
 func (e *Engine) publishBatches() {
 	batches := make(map[string]hold.Batch)
-	for _, a := range e.recovering {
-		if a.StagingSHA == "" {
-			batches[a.StagingBranch] = hold.Batch{}
-		}
-	}
 	for branch := range e.orphanChecks {
 		batches[branch] = hold.Batch{}
+	}
+	// A checkpoint can identify the commit even after the branch and
+	// workflow history disappear. Keep that identity for resolve_stage.
+	for _, a := range e.recovering {
+		batches[a.StagingBranch] = hold.Batch{SHA: a.StagingSHA}
 	}
 	for _, a := range e.active {
 		if a.retryBranch != "" && a.retryBranch != a.stagingBranch {

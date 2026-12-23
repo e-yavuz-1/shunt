@@ -190,13 +190,32 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 			}
 			return ErrConflict
 		}
+		// A retired queue can return after discovery has reclaimed its
+		// slot. Only a pre-push probe is known never to have run.
+		probeCleared := false
+		saveRemoved := func() error {
+			if err := put(global, "slots", c); err != nil || !probeCleared {
+				return err
+			}
+			if b, ok := local.(*pgBucket); ok {
+				b.key = q.key()
+			}
+			return put(local, "state", state)
+		}
+		clearPreparingProbe := func(slot Reservation) {
+			if o := state.Outage; slot.Preparing && o != nil && o.Probe == slot.Branch {
+				o.Probe = ""
+				probeCleared = true
+			}
+		}
 		if retired != nil {
 			i := slices.Index(c.Active, *retired)
 			if i < 0 {
 				return nil
 			}
+			clearPreparingProbe(c.Active[i])
 			c.Active = slices.Delete(c.Active, i, i+1)
-			return put(global, "slots", c)
+			return saveRemoved()
 		}
 		if slots != nil {
 			if phase == "recover" {
@@ -205,19 +224,11 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 					if slot.Queue != q || !slot.Preparing {
 						return false
 					}
-					if o := state.Outage; o != nil && o.Probe == slot.Branch {
-						o.Probe = ""
-					}
+					clearPreparingProbe(slot)
 					return true
 				})
 				if len(c.Active) != before {
-					if err := put(global, "slots", c); err != nil {
-						return err
-					}
-					if b, ok := local.(*pgBucket); ok {
-						b.key = q.key()
-					}
-					if err := put(local, "state", state); err != nil {
+					if err := saveRemoved(); err != nil {
 						return err
 					}
 				}
