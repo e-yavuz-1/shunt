@@ -104,6 +104,10 @@ func forgeConfigFromEnv() (forge.Config, error) {
 			return cfg, err
 		}
 	}
+	cfg.Required, err = cfg.Required.WithAlternatives(os.Getenv("SHUNT_GATE_ALTERNATIVES"))
+	if err != nil {
+		return cfg, err
+	}
 	cfg.RatePerSecond, err = strconv.ParseFloat(env("SHUNT_FORGE_RATE_PER_SECOND", strconv.FormatFloat(cfg.RatePerSecond, 'f', -1, 64)), 64)
 	if err != nil {
 		return cfg, errors.New("invalid SHUNT_FORGE_RATE_PER_SECOND")

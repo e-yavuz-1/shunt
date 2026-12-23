@@ -483,6 +483,19 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Alternative staging gates
+
+Set `SHUNT_GATE_ALTERNATIVES='full|quick:lint,quick:unit'` or Helm
+`config.gateAlternatives` to accept a successful full workflow or a
+successful quick workflow with both named jobs passing. Use workflow IDs.
+A comma means AND and a pipe means OR. List alternatives explicitly.
+Workflows outside the alternatives retain normal aggregation. Required
+workflows and jobs apply independently, even when also named in an alternative.
+Only the latest matching staging push and its current job attempt count.
+Without a run attempt field, Shunt uses the highest reported job attempt.
+Remove this setting before rolling back. A policy change invalidates cached
+gate evidence. The default is empty.
+
 ## Infrastructure failures
 
 With operator storage enabled, set `SHUNT_INFRA_WORKFLOW` to a dedicated

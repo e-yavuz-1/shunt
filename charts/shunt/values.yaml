@@ -34,6 +34,7 @@ config:
   infraWorkflow: ""
   infraThreshold: 3
   infraCooldown: 10m
+  gateAlternatives: ""
   requiredWorkflows: ""
   requiredJobs: ""
   queuedLabels: ""

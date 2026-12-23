@@ -1287,3 +1287,90 @@ func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
 		t.Fatalf("missing page: status=%q err=%v", got, err)
 	}
 }
+
+func TestRequiredJobCannotReuseOldAttempt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/jobs") {
+			fmt.Fprint(w, `[{"run_id":7,"name":"lint","attempt":1,"status":"success"},{"run_id":7,"name":"build","attempt":2,"status":"success"}]`)
+			return
+		}
+		fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":7,"index_in_repo":1,"workflow_id":"check","prettyref":"stage","commit_sha":"tip","event":"push","status":"success"}]}`)
+	}))
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.Required, _ = ParseRequiredChecks("", "check:lint")
+	c, err := NewWithConfig(srv.URL, "test", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, err := c.RunStatus(t.Context(), "org", "repo", "tip", "stage"); err != nil || status == "success" {
+		t.Fatalf("stale job: %q %v", status, err)
+	}
+}
+
+func TestGateAlternatives(t *testing.T) {
+	for _, tc := range []struct {
+		full, fast, other, job string
+		pass                   bool
+	}{
+		{"success", "failure", "success", "skipped", true},
+		{"skipped", "success", "success", "success", true},
+		{"skipped", "success", "success", "skipped", false},
+		{"running", "success", "failure", "success", false},
+		{"success", "success", "skipped", "success", false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/jobs") {
+				fmt.Fprintf(w, `[{"run_id":2,"attempt":1,"name":"a","status":"success"},{"run_id":2,"attempt":1,"name":"b","status":%q}]`, tc.job)
+				return
+			}
+			var runs []workflowRun
+			for i, id := range []string{"full", "fast", "other"} {
+				runs = append(runs, workflowRun{ID: int64(i + 1), IndexInRepo: i + 1, WorkflowID: id, Event: "push",
+					CommitSHA: "tip", PrettyRef: "stage", Status: []string{tc.full, tc.fast, tc.other}[i]})
+			}
+			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: len(runs), WorkflowRuns: runs})
+		}))
+		cfg := DefaultConfig()
+		required, _ := ParseRequiredChecks("other", "")
+		cfg.Required, _ = required.WithAlternatives("full|fast:a,fast:b")
+		c, err := NewWithConfig(srv.URL, "test", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, err := c.RunStatus(t.Context(), "org", "repo", "tip", "stage")
+		srv.Close()
+		if err != nil || (status == "success") != tc.pass {
+			t.Errorf("%+v: %q %v", tc, status, err)
+		}
+	}
+}
+
+func TestAlternativeOutcomes(t *testing.T) {
+	for _, tc := range []struct{ a, b, want string }{
+		{"running", "failure", "running"},
+		{"failure", "failure", "failure"},
+		{"failure", "error", "error"},
+		{"failure", "cancelled", "cancelled"},
+		{"skipped", "failure", ""},
+		{"success", "running", "success"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+				{ID: 1, IndexInRepo: 1, WorkflowID: "a", Event: "push", CommitSHA: "tip", PrettyRef: "stage", Status: tc.a},
+				{ID: 2, IndexInRepo: 2, WorkflowID: "b", Event: "push", CommitSHA: "tip", PrettyRef: "stage", Status: tc.b},
+			}})
+		}))
+		cfg := DefaultConfig()
+		cfg.Required, _ = cfg.Required.WithAlternatives("a|b")
+		c, err := NewWithConfig(srv.URL, "test", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.RunStatus(t.Context(), "org", "app", "tip", "stage")
+		srv.Close()
+		if err != nil || got != tc.want {
+			t.Errorf("%+v: got %q, %v", tc, got, err)
+		}
+	}
+}
