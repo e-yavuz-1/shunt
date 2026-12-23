@@ -5,6 +5,9 @@ import (
 	"log/slog"
 	"maps"
 	"sort"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 )
 
 type preview struct {
@@ -31,6 +34,9 @@ type explanation struct {
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
 	view := &Engine{cfg: e.cfg, fc: e.fc, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
+	e.staleMu.Lock()
+	view.staleRuns = maps.Clone(e.staleRuns)
+	e.staleMu.Unlock()
 	order := make(map[int]int)
 	active := make(map[int]string)
 	for _, a := range e.active {
@@ -74,6 +80,8 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 		return prs[i].Number < prs[j].Number
 	})
 	rows := make([]explanation, 0, len(prs))
+	var candidates []forge.PullRequest
+	uncertain := false
 	position := 0
 	for _, p := range prs {
 		if p.Base.Ref != q.Base || p.Merged || p.State != "open" {
@@ -124,6 +132,12 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Next = "ready", "Wait for admission"
 			}
 		}
+		if row.Code == "unknown" && (first[n] || len(order) == 0 && (e.cfg.MaxBatch <= 0 || position < e.cfg.MaxBatch)) {
+			uncertain = true
+		}
+		if dry && (row.Code == "ready" || row.Code == "linger" || row.Code == "pending" && first[n]) {
+			candidates = append(candidates, p)
+		}
 		rows = append(rows, row)
 	}
 	if !dry {
@@ -131,13 +145,29 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	}
 	out := preview{Rows: rows, Batch: []int{}, Checks: gate.requiredContexts(), Approvals: protection.RequiredApprovals,
 		Gate: e.gatePolicy(), Combined: "unknown"}
-	for _, row := range rows {
-		if row.Code == "unknown" {
-			out.Batch = nil
-			break
+	if uncertain {
+		out.Batch = nil
+		return out, ctx.Err()
+	}
+	if len(order) == 0 {
+		for _, p := range state.Pending {
+			if p.Action == "run_now" {
+				if selected, _ := e.windowSelection(ctx, p, candidates); len(selected) > 0 {
+					candidates = selected
+				}
+			}
 		}
-		if row.Code == "ready" || row.Code == "linger" || row.Code == "pending" && first[row.PR] {
-			out.Batch = append(out.Batch, row.PR)
+	}
+	var refs []gitops.MergedRef
+	for _, p := range candidates {
+		refs = append(refs, gitops.MergedRef{PR: p.Number, ExpectedSHA: p.Head.Sha})
+		out.Batch = append(out.Batch, p.Number)
+	}
+	if len(refs) > 0 {
+		if held, err := e.heldInput(ctx, refs); err != nil {
+			return nil, err
+		} else if held {
+			out.Batch = []int{}
 		}
 	}
 	return out, ctx.Err()

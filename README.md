@@ -527,6 +527,8 @@ Use `shunt dry-run '{"owner":"org","repo":"app","base":"main"}'` or the
 `dry_run` action with the same credentials, Helm settings and endpoint as
 explain. The candidate list previews the next group in queue order. It is
 null if missing evidence prevents a prediction. A lingering batch may grow.
+The preview honors captured Run now heads and pending cancellation guards.
+It does not consume a request or reserve test capacity.
 Review required contexts, approval count, the configured staging policy
 and each forge mergeability flag. False means the forge reports the head
 cannot merge. Null means unknown. Combined conflicts and actual test

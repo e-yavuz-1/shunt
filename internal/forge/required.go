@@ -185,11 +185,19 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		Attempt int    `json:"attempt"`
 	}
 	cache := make(map[int64][]jobResult)
-	passes := func(group map[string][]string) (bool, error) {
+	evaluate := func(group map[string][]string) (string, error) {
+		statuses := []string{"success"}
+		add := func(status string) {
+			if status == "skipped" {
+				status = ""
+			}
+			statuses = append(statuses, status)
+		}
 		for workflow, names := range group {
 			run := latest[workflow]
 			if run.Status != "success" {
-				return false, nil
+				add(run.Status)
+				continue
 			}
 			if len(names) == 0 {
 				continue
@@ -197,14 +205,14 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 			jobs, ok := cache[run.ID]
 			if !ok {
 				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
-					return false, err
+					return "", err
 				}
 				cache[run.ID] = jobs
 			}
 			attempt := run.Attempt
 			for _, job := range jobs {
 				if job.RunID != run.ID || job.Attempt < 1 || run.Attempt > 0 && job.Attempt > run.Attempt {
-					return false, nil
+					return "", nil
 				}
 				attempt = max(attempt, job.Attempt)
 			}
@@ -212,31 +220,39 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 				found := false
 				for _, job := range jobs {
 					if job.Name == name && job.Attempt == attempt {
-						if found || job.Status != "success" {
-							return false, nil
+						if found {
+							return "", nil
 						}
+						add(job.Status)
 						found = true
 					}
 				}
 				if !found {
-					return false, nil
+					add("")
 				}
 			}
 		}
-		return true, nil
+		return gateStatus(statuses), nil
 	}
-	if ok, err := passes(required.jobs); err != nil || !ok {
+	if status, err := evaluate(required.jobs); err != nil || status != "success" {
 		return "", err
 	}
 	if len(required.groups) == 0 {
 		return "success", nil
 	}
+	// Only isolate a product failure if every alternative failed.
+	priority := []string{"failure", "cancelled", "error", "", "running"}
+	outcome := 0
 	for _, group := range required.groups {
-		if ok, err := passes(group); err != nil {
-			return "", err
-		} else if ok {
-			return "success", nil
+		status, err := evaluate(group)
+		if err != nil || status == "success" {
+			return status, err
 		}
+		rank := slices.Index(priority, status)
+		if rank < 0 {
+			rank = len(priority) - 1
+		}
+		outcome = max(outcome, rank)
 	}
-	return "", nil
+	return priority[outcome], nil
 }

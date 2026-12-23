@@ -214,7 +214,7 @@ func main() {
 				os.Exit(1)
 			}
 			return
-		case "dry-run", "explain", "reset-budget", "drain", "resume", "run-now", "hold", "unhold", "holds", "cancel", "cancel-hold":
+		case "dry-run", "explain", "reset-budget", "drain", "resume", "run-now", "hold", "unhold", "holds", "cancel", "cancel-hold", "resolve-cancel":
 			if err := runControl(os.Args[1:]); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
