@@ -454,6 +454,14 @@ type admissionGate struct {
 	statusCtx  string
 }
 
+func (g *admissionGate) rejected(ctx context.Context, fc ForgeAPI, owner, repo, sha string) (bool, error) {
+	if !g.rejectBouncedHeads {
+		return false, nil
+	}
+	status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, sha, g.statusCtx)
+	return ok && (status.Status == "failure" || status.Status == "error") && status.Description == statusDescription("Bounced from merge queue"), err
+}
+
 // blocks reports whether the PR is barred from the queue by base-branch
 // protection. Required statuses other than shunt's own must be successful.
 // Review semantics mirror HasEnoughApprovals, MergeBlockedByRejectedReview,
@@ -463,14 +471,10 @@ func (g *admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo str
 	if sha == "" {
 		return true, "missing head SHA", nil
 	}
-	if g.rejectBouncedHeads {
-		status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, sha, g.statusCtx)
-		if err != nil {
-			return false, "", err
-		}
-		if ok && (status.Status == "failure" || status.Status == "error") && status.Description == statusDescription("Bounced from merge queue") {
-			return true, rejectedHead, nil
-		}
+	if rejected, err := g.rejected(ctx, fc, owner, repo, sha); err != nil {
+		return false, "", err
+	} else if rejected {
+		return true, rejectedHead, nil
 	}
 	p := g.protection
 	if p.EnableStatusCheck {
