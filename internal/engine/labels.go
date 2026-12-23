@@ -359,10 +359,21 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 	ctx := forge.WithTransientLabel(q.ctx, &q.landing)
 	prs := snapshot.prs
 	if prs == nil {
+		if cfg.Policy.Holds != nil {
+			ctx = forge.WithHeadCheck(ctx, 0, "")
+		}
 		var err error
 		prs, err = c.OpenLabelPRs(ctx, cfg.Owner, cfg.Repo)
 		if err != nil {
 			return err
+		}
+	}
+	// A status belongs to the commit across all target branches.
+	var heads map[string]int
+	if cfg.Policy.Holds != nil {
+		heads = make(map[string]int, len(prs))
+		for _, pr := range prs {
+			heads[pr.Head.Sha]++
 		}
 	}
 	var gate *admissionGate
@@ -378,12 +389,17 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 			continue
 		}
 		open[n] = pr.Head.Sha
-		if snapshot.after > 0 && (n <= snapshot.after || q.seen[n] == pr.Head.Sha) {
+		shared := heads[pr.Head.Sha] > 1
+		if !shared && snapshot.after > 0 && (n <= snapshot.after || q.seen[n] == pr.Head.Sha) {
 			continue
 		}
 		q.mu.Lock()
 		held := q.holds.Match(n, pr.Head.Sha).Held
 		target, tracked := q.previous[n]
+		// Number-only entries are queued. Keep active testing labels intact.
+		if shared && target.sha == "" {
+			target.names = nil
+		}
 		pending := q.hasUpdate(n)
 		// Reuse the list response to detect drift. SyncPRLabels reads the
 		// current head and labels again before making any change.
@@ -400,7 +416,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		// Never use a negative admission result to remove a label. A new
 		// head or an existing managed label needs fresh evidence.
 		skipped := pr.Head.Sha != "" && snapshot.unscheduled[n] == pr.Head.Sha && !pr.NeedsLabels(q.managed, nil)
-		if len(cfg.QueueLabels.Queued) > 0 && !skipped && !held {
+		if len(cfg.QueueLabels.Queued) > 0 && !skipped && !held && !shared {
 			// Interleave tracked updates with discovery so neither backlog blocks the other.
 			if checked {
 				q.mu.Lock()
