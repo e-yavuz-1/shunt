@@ -793,3 +793,30 @@ func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
 		t.Fatalf("missing page: status=%q err=%v", got, err)
 	}
 }
+
+func TestStagingEventEvidence(t *testing.T) {
+	for _, tc := range []struct{ event, trigger, want string }{
+		{"", "", ""},
+		{"", "schedule", ""},
+		{"push", "schedule", ""},
+		{"schedule", "push", ""},
+		{"", "push", "success"},
+		{"push", "", "success"},
+	} {
+		run := workflowRun{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: tc.event, TriggerEvent: tc.trigger, Status: "success"}
+		var task workflowTask
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"event":%q,"trigger_event":%q}`, tc.event, tc.trigger)), &task); err != nil {
+			t.Fatal(err)
+		}
+		task.HeadSHA, task.HeadBranch, task.Status, task.RunNumber = "sha", "stage", "success", 1
+		for name, c := range map[string]*Client{
+			"runs":  newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: []workflowRun{run}}, tasksResponse{}),
+			"tasks": newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{task}}),
+		} {
+			got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != tc.want {
+				t.Errorf("%s event=%q trigger=%q: got %q, %v, want %q", name, tc.event, tc.trigger, got, err, tc.want)
+			}
+		}
+	}
+}

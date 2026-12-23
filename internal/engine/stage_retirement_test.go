@@ -100,3 +100,31 @@ func TestInterruptedStageRetirement(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupSurvivesRepeatedRestart(t *testing.T) {
+	f := &retirementForge{mock: newMock(-1, 1), heads: map[string]string{"stage-100-1": "sha"}, fail: true}
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", Checkpoint: &memoryCheckpointStore{}}
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		e := New(cfg, f, f)
+		e.now = func() time.Time { return now }
+		if err := e.loadCheckpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			e.retireStage(t.Context(), retiredStage{branch: "stage-100-1", sha: "sha"})
+		} else {
+			e.retireOne(t.Context())
+		}
+		if err := e.saveCheckpoint(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 && len(f.heads) == 0 {
+			t.Fatal("restart bypassed retry delay")
+		}
+		now = now.Add(16 * time.Second)
+	}
+	if len(f.heads) != 0 {
+		t.Fatal("lost deferred cleanup across restarts")
+	}
+}
