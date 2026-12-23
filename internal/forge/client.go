@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -324,7 +325,9 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 	if guard && !c.smallPages.Load() {
 		limit = 100
 	}
-	next := pages[[]T](ctx, c, path, limit)
+	var header http.Header
+	total := -1
+	next := pagesWithHeaders[[]T](ctx, c, path, limit, &header)
 	var prs []T
 	seen := make(map[int]bool)
 	for {
@@ -332,7 +335,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		var status *httpStatusError
 		if limit == 100 && len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
 			limit = issuePageLimit
-			next = pages[[]T](ctx, c, path, limit)
+			next = pagesWithHeaders[[]T](ctx, c, path, limit, &header)
 			continue
 		}
 		if err != nil {
@@ -343,6 +346,16 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		}
 		if guard && limit == issuePageLimit && len(seen) == 0 {
 			c.smallPages.Store(true)
+		}
+		// Only a consistent total can replace the final empty page.
+		count, parseErr := strconv.Atoi(header.Get("X-Total-Count"))
+		valid := parseErr == nil && count >= 0 && len(header.Values("X-Total-Count")) == 1
+		if len(seen) == 0 && !c.cfg.StrictPagination && valid {
+			total = count
+		}
+		read := len(seen) + len(batch)
+		if total >= 0 && (!valid || count != total || read > total || len(batch) == 0 && read < total) {
+			return nil, errors.New("inconsistent open pull request count")
 		}
 		if len(batch) == 0 {
 			return prs, nil
@@ -365,6 +378,9 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		}
 		if target.sha == "" {
 			prs = append(prs, batch...)
+		}
+		if len(seen) == total && !strings.Contains(strings.ToLower(strings.Join(header.Values("Link"), ",")), "next") {
+			return prs, nil
 		}
 	}
 }
@@ -919,6 +935,10 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 // Keep one digest per response so a forge that cycles through pages cannot
 // trap a worker. Each endpoint still decides when its listing is complete.
 func pages[T any](ctx context.Context, c *Client, path string, limit int) func() (T, error) {
+	return pagesWithHeaders[T](ctx, c, path, limit, nil)
+}
+
+func pagesWithHeaders[T any](ctx context.Context, c *Client, path string, limit int, headers *http.Header) func() (T, error) {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
@@ -929,7 +949,7 @@ func pages[T any](ctx context.Context, c *Client, path string, limit int) func()
 		var batch T
 		page++
 		u := fmt.Sprintf("%s%slimit=%d&page=%d", path, sep, limit, page)
-		data, status, err := c.request(ctx, http.MethodGet, u, nil)
+		data, status, err := c.requestHeaders(ctx, http.MethodGet, u, nil, headers)
 		if status == http.StatusNotFound {
 			return batch, fmt.Errorf("%w: %w", ErrNotFound, err)
 		}
