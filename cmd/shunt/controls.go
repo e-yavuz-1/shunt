@@ -66,6 +66,10 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 			}
 		}
 	}
+	failure := env("SHUNT_RUN_NOW_FAILURE", "hold")
+	if failure != "hold" && failure != "bisect" {
+		return nil, errors.New("SHUNT_RUN_NOW_FAILURE must be hold or bisect")
+	}
 	n, err := strconv.Atoi(env("SHUNT_QUARANTINE_FAILURES", "0"))
 	if err != nil || n < 0 {
 		return nil, errors.New("invalid SHUNT_QUARANTINE_FAILURES")
@@ -92,7 +96,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	}
 	if path == "" && !shared {
 		durable, err := envBool("SHUNT_HOLD_EVENTS_DURABLE", false)
-		if err != nil || limit > 0 || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+		if err != nil || limit > 0 || failure == "bisect" || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
 			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
 		}
 		return nil, nil
@@ -113,6 +117,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 		h.store.MaxTests, h.store.RetryBudget = limit, retries
 		h.store.Allowed = h.allowed
 		h.store.ResetOnSuccess = reset
+		h.store.BisectRunNow = failure == "bisect"
 		h.store.Retention = retention
 	}
 	return h, err

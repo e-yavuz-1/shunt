@@ -264,7 +264,7 @@ func TestDrainExcludesReplacementHead(t *testing.T) {
 }
 
 func TestRunNowFailure(t *testing.T) {
-	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error"} {
+	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error", "bisect"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(1, 1)
 			if mode != "single" {
@@ -272,6 +272,7 @@ func TestRunNowFailure(t *testing.T) {
 			}
 			e, s, q := holdEngine(t, 0, m)
 			e.cfg.BatchLinger = time.Hour
+			s.BisectRunNow = mode == "bisect"
 			if mode == "checkpoint" {
 				e.cfg.Checkpoint = &memoryCheckpointStore{}
 			}
@@ -296,6 +297,12 @@ func TestRunNowFailure(t *testing.T) {
 			e.cfg.BatchLinger = 0
 			drive(e, 4)
 			state, err := s.Read(q)
+			if mode == "bisect" {
+				if err != nil || len(state.Holds) != 0 || len(m.staged) <= builds || !m.bounced[1] {
+					t.Fatalf("expected isolation: %v %v %v", m.staged, state.Holds, err)
+				}
+				return
+			}
 			if err != nil || len(state.Holds) != 1 || len(m.staged) != builds || len(m.bounced) != 0 || len(e.pending)+len(e.active) != 0 {
 				t.Fatalf("manual failure continued: staged=%v holds=%v err=%v", m.staged, state.Holds, err)
 			}
