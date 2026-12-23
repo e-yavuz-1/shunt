@@ -129,10 +129,10 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 
 type PullRequest struct {
 	Labels []label `json:"labels,omitempty"`
-	Number int    `json:"number"`
-	Title  string `json:"title"`
-	State  string `json:"state"`
-	Merged bool   `json:"merged"`
+	Number int     `json:"number"`
+	Title  string  `json:"title"`
+	State  string  `json:"state"`
+	Merged bool    `json:"merged"`
 	Head   struct {
 		Sha string `json:"sha"`
 		Ref string `json:"ref"`
