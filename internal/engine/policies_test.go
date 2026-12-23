@@ -80,18 +80,20 @@ func (m *mock) StageBusy(context.Context, string, string, string, string) (bool,
 }
 
 func TestTimeoutKeepsBusySlot(t *testing.T) {
-	m := newMock(-1, 1)
-	m.runStatus = "running"
-	e, s, _ := holdEngine(t, 0, m)
-	s.MaxTests = 1
-	e.cfg.GateTimeout = time.Second
-	now := time.Now()
-	e.now = func() time.Time { return now }
-	drive(e, 1)
-	now = now.Add(time.Minute)
-	drive(e, 1)
-	if len(m.staged) != 1 {
-		t.Fatalf("duplicated running test: %v", m.staged)
+	for _, limit := range []int{0, 1} {
+		m := newMock(-1, 1)
+		m.runStatus = "running"
+		e, s, _ := holdEngine(t, 0, m)
+		s.MaxTests = limit
+		e.cfg.GateTimeout = time.Second
+		now := time.Now()
+		e.now = func() time.Time { return now }
+		drive(e, 1)
+		now = now.Add(time.Minute)
+		drive(e, 1)
+		if len(m.staged) != 1 {
+			t.Fatalf("duplicated running test: %v", m.staged)
+		}
 	}
 }
 
@@ -224,5 +226,34 @@ func TestRecoverInterruptedProbe(t *testing.T) {
 	m.runStatus = "cancelled"
 	if ok, err := e.reserveProbe(t.Context(), "next", nil, nil); !ok || err != nil {
 		t.Fatalf("could not replace stopped probe: %v %v", ok, err)
+	}
+}
+
+func TestInfraRetryNeedsDistinctGroups(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.fc = infraForge{m}
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	m.runStatus = "infrastructure_error"
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	for range 4 {
+		drive(e, 1)
+		now = now.Add(2 * time.Minute)
+	}
+	st, err := s.Read(q)
+	if err != nil || len(m.staged) < 2 || st.Outage == nil || !st.Outage.Until.IsZero() {
+		t.Fatal(m.staged, st.Outage, err)
+	}
+}
+
+func TestDependencyWaitDoesNotHideCycle(t *testing.T) {
+	m := newMock(-1, 1, 2, 3, 4)
+	m.prs[1].Body = "Depends-On: #2, #3"
+	m.prs[2].Body = "Depends-On: #4"
+	m.prs[3].Body = "Depends-On: #1"
+	why, err := dependencyBlocker(t.Context(), m, "o", "r", *m.prs[1])
+	if err != nil || !strings.Contains(why, "cycle") {
+		t.Fatal(why, err)
 	}
 }

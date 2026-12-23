@@ -22,3 +22,19 @@ func TestQueueCostExcludesPreviousTest(t *testing.T) {
 	assertMetric(t, c, `shunt_cost_seconds_count{owner="o",repo="r",base="main",phase="queue"} 3`)
 	assertMetric(t, c, `shunt_cost_seconds_sum{owner="o",repo="r",base="main",phase="queue"} 2`)
 }
+
+func TestTimeoutRetryCost(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	c := metrics.New()
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", Metrics: c, GateTimeout: time.Second}, m, m)
+	now := time.Unix(100, 0)
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(30 * time.Second)
+	drive(e, 2)
+	if len(m.staged) != 2 {
+		t.Fatal(m.staged)
+	}
+	assertMetric(t, c, `shunt_cost_seconds_sum{owner="o",repo="r",base="main",phase="retired"} 30`)
+}

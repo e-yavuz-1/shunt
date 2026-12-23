@@ -56,12 +56,27 @@ func TestTracePostgres(t *testing.T) {
 	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_history SET expires_at = now() WHERE owner = 'owner' AND repo = 'project' AND base = 'main'"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := next.AcquireLease(ctx, key, "second", time.Microsecond); err != nil || !ok {
+	if ok, err := next.AcquireLease(ctx, key, "second", time.Minute); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 	got, ok, err := next.LoadQueue(ctx, key)
 	if err != nil || !ok || len(got.Trace) == 0 || len(got.Retired) != 1 || got.Retired[0].Retries != 2 {
 		t.Fatalf("missing history or cleanup after takeover: %v", err)
+	}
+	stale := got.Clone()
+	got.Retired[0].Retries = 3
+	if err := next.SaveQueue(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveQueue(ctx, stale); err == nil {
+		t.Error("former leader overwrote checkpoint")
+	}
+	if err := store.DeleteQueue(ctx, key); err == nil {
+		t.Error("former leader deleted checkpoint")
+	}
+	saved, ok, err := next.LoadQueue(ctx, key)
+	if err != nil || !ok || len(saved.Retired) != 1 || saved.Retired[0].Retries != 3 {
+		t.Fatal("lost new owner's checkpoint", err)
 	}
 }
 

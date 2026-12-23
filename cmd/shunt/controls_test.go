@@ -17,6 +17,7 @@ import (
 
 func TestOperatorControls(t *testing.T) {
 	var posts atomic.Int32
+	var revoked, once atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v1"); {
 		case path == "/user":
@@ -24,6 +25,10 @@ func TestOperatorControls(t *testing.T) {
 		case path == "/repos/o/r/collaborators/o/permission":
 			fmt.Fprint(w, `{"permission":"owner"}`)
 		case path == "/repos/o/r/collaborators/admin/permission":
+			if revoked.Load() {
+				fmt.Fprint(w, `{"permission":"read"}`)
+				return
+			}
 			fmt.Fprint(w, `{"permission":"admin"}`)
 		case path == "/teams/42/members/member":
 			w.WriteHeader(204)
@@ -32,6 +37,9 @@ func TestOperatorControls(t *testing.T) {
 		case path == "/repos/o/r/actions/runs":
 			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
 		case path == "/repos/o/r/actions/runs/42/jobs":
+			if !once.Swap(true) {
+				revoked.Store(true)
+			}
 			fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
 		case path == "/repos/o/r/actions/runs/42/cancel":
 			posts.Add(1)
@@ -56,6 +64,7 @@ func TestOperatorControls(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
 	c := hold.Command{Action: "hold", Scope: "pr", PR: 1, Reason: "review", ID: "one"}
+	var last string
 	send := func(actor string, want int) {
 		t.Helper()
 		body, _ := json.Marshal(operation{Queue: q, Command: c})
@@ -65,6 +74,7 @@ func TestOperatorControls(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
+		last = w.Body.String()
 		if w.Code != want || !json.Valid(w.Body.Bytes()) {
 			t.Fatalf("%s: %d %s", actor, w.Code, w.Body)
 		}
@@ -101,8 +111,23 @@ func TestOperatorControls(t *testing.T) {
 	c.PR = 5
 	send("writer", 200)
 	c = hold.Command{ID: "two", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "investigate"}
+	t.Run("revoked", func(t *testing.T) {
+		req, _ := json.Marshal(operation{Queue: q, Command: c})
+		r := httptest.NewRequest("POST", "/api/v1/holds", bytes.NewReader(req))
+		r.Header.Set("Authorization", "Bearer admin")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 403 || posts.Load() != 0 {
+			t.Error(w.Code, posts.Load())
+		}
+	})
+	revoked.Store(false)
 	send("admin", 200)
+	first := last
 	send("admin", 200)
+	if first != last {
+		t.Error("initial receipt differs from replay")
+	}
 	state, err := s.Read(q)
 	if err != nil || posts.Load() != 1 || len(state.Holds) != 6 {
 		t.Fatalf("duplicate cancellation or missing hold: %d %+v %v", posts.Load(), state, err)

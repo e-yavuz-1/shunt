@@ -92,3 +92,34 @@ func TestResolvedCleanupRetiresHeldGroup(t *testing.T) {
 		t.Fatalf("wrong retry or lost hold: %v", m.staged)
 	}
 }
+
+func TestDrainPreservesCancellationRemainder(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	a := e.active[0]
+	for _, c := range []hold.Command{{ID: "d", Action: "drain", Scope: "queue", Reason: "maintenance"}, {ID: "h", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}} {
+		if _, err := s.Apply(q, "op", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := s.TrackCleanup(q, a.stagingBranch, a.stagingSHA, 42, a.members())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.requeueChangedActive(t.Context(), a)
+	m.addPR(3)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatal(m.staged)
+	}
+	e = New(e.cfg, m, m)
+	p.Result = "cancelled"
+	if err := s.Finish(p); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 4)
+	if fmt.Sprint(m.merged) != "[2]" {
+		t.Fatal(m.merged)
+	}
+}

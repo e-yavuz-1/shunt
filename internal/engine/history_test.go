@@ -574,3 +574,26 @@ func TestTraceLandingRecovery(t *testing.T) {
 		t.Fatalf("missing recovery link: %v, %v", page, err)
 	}
 }
+
+type prePushFailure struct{}
+
+func (prePushFailure) BuildStaging(context.Context, string, string, []gitops.MergedRef) (string, int, error) {
+	return "", 0, gitops.ErrBeforePush
+}
+
+func TestTraceRetryAfterPrePushFailure(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e := traceEngine(m, 8)
+	drive(e, 2)
+	e.st = prePushFailure{}
+	if err := e.Reconcile(t.Context()); !errors.Is(err, gitops.ErrBeforePush) {
+		t.Fatal(err)
+	}
+	e = New(e.cfg, m, m)
+	drive(e, 1)
+	a := e.history.Attempts
+	if len(a) != 3 || a[1].Parent != a[0].ID || a[2].Parent != a[0].ID ||
+		a[2].Previous != a[1].ID || a[2].Batch != a[1].Batch || a[2].Number != 2 || a[2].Split != 1 || a[2].Reason != "staging_retry" {
+		t.Fatal(a)
+	}
+}
