@@ -146,6 +146,10 @@ to report `push`. If both are present they must agree. Other events are
 ignored. Missing or conflicting evidence on the staging SHA and branch
 blocks release, even with an earlier successful push. Check the server's
 Actions API before upgrading. Servers omitting both fields need an upgrade.
+Each matching workflow needs an identifier and a positive run number.
+Conflicting staging indices or overlapping task pages prevent release.
+On task-only servers, identical rows without IDs on separate pages cannot
+be distinguished from repeated results. Shunt waits for clear evidence.
 At least one check must succeed. Skipped checks alone
 cannot pass the gate, and an empty task status keeps the gate waiting.
 
@@ -240,6 +244,10 @@ After a native merge, the new tip must be the confirmed merge commit and
 its first parent must be the previous tested tip. Missing merge evidence
 or a multi-commit rebase causes a fresh test of the remaining PRs.
 Custom forge adapters without branch lookup retain their existing checks.
+
+With PostgreSQL leases, Shunt locks and verifies the acquired lease term
+before updating or removing a checkpoint. A standby cannot replace the
+current owner's state. Keep holder IDs distinct across processes.
 
 The built-in client checks the staging branch name and SHA before cleanup.
 On restart, interrupted branches from the active checkpoint are retired.
