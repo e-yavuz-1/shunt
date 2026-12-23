@@ -557,7 +557,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if cancelling(e.holds, n, pr.Head.Sha) {
 			continue
 		}
-		if sha := e.readyHeads[n]; sha != "" && sha != pr.Head.Sha {
+		if sha := e.readyHeads[n]; sha != pr.Head.Sha && (sha != "" || e.holds.Drain != nil) {
 			continue
 		}
 		if e.holds.Match(n, pr.Head.Sha).Held || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
@@ -634,6 +634,14 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
+	// Drain cannot readmit heads discarded while a cancellation is pending.
+	if e.holds.Drain != nil {
+		for _, n := range cand {
+			if sha := e.readyHeads[n]; sha != "" && cancelling(e.holds, n, sha) {
+				return false, nil
+			}
+		}
+	}
 	prs, err := e.resolve(ctx, cand)
 	if err != nil {
 		return false, err
@@ -1697,7 +1705,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 			states[pr.Number] = prState
 		}
 	}
-	if len(states) == 0 {
+	if len(states) == 0 && e.holds.Drain == nil {
 		ready, err := e.readyNumbers(ctx, false)
 		if err != nil {
 			return nil, err
