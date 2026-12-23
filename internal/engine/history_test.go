@@ -611,7 +611,7 @@ func TestTraceEvictedSubmission(t *testing.T) {
 	a := e.active[0]
 	refs, from := stagingRefs(a.prs), origin{From: a.traceID, Reason: "gate_timeout"}
 	e.st = unavailableStager{}
-	_, _, err, lost := e.buildAttempt(t.Context(), "retry", refs, from)
+	_, _, err, lost := e.buildAttempt(t.Context(), "retry", refs, from, a)
 	if err == nil {
 		t.Fatal("expected an unknown push result")
 	}
@@ -622,7 +622,7 @@ func TestTraceEvictedSubmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.st = m
-	_, _, err, id := e.buildAttempt(t.Context(), "next", refs, from)
+	_, _, err, id := e.buildAttempt(t.Context(), "next", refs, from, a)
 	if next := e.history.find(id); err != nil || next == nil || next.Number != 3 || next.Previous != lost {
 		t.Fatal(next, err)
 	}

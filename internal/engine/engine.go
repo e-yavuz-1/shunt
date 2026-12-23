@@ -764,7 +764,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if ok, err := e.reserveProbe(ctx, stagingBranch, refs, nil); !ok || err != nil {
 		return false, err
 	}
-	sha, conflictPR, err, id := e.buildAttempt(ctx, stagingBranch, refs, e.history.Pending[cand[0]])
+	sha, conflictPR, err, id := e.buildAttempt(ctx, stagingBranch, refs, e.history.Pending[cand[0]], nil)
 	delete(e.history.Pending, cand[0])
 	if err != nil {
 		if conflictPR > 0 || errors.Is(err, gitops.ErrBeforePush) {
@@ -878,7 +878,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	if ok, err := e.reserveProbe(ctx, branch, stagingRefs(prs), a); !ok || err != nil {
 		return err
 	}
-	sha, conflict, err, id := e.buildAttempt(ctx, branch, stagingRefs(prs), origin{From: a.traceID, Reason: "gate_timeout"})
+	sha, conflict, err, id := e.buildAttempt(ctx, branch, stagingRefs(prs), origin{From: a.traceID, Reason: "gate_timeout"}, a)
 	if err != nil {
 		if conflict > 0 || errors.Is(err, gitops.ErrBeforePush) {
 			if releaseErr := e.releaseUnused(ctx, branch); releaseErr != nil || conflict == 0 {

@@ -152,10 +152,10 @@ func (j *journal) mark(id string, pr forge.PullRequest, merged bool, now time.Ti
 }
 
 // Preserve the stager interface for hosts that do not supply local Git facts.
-func (e *Engine) buildAttempt(ctx context.Context, stage string, refs []gitops.MergedRef, from origin) (string, int, error, string) {
+func (e *Engine) buildAttempt(ctx context.Context, stage string, refs []gitops.MergedRef, from origin, replacing *activeBatch) (string, int, error, string) {
 	limit := e.traceLimit()
 	if limit <= 0 {
-		sha, n, err := e.buildStage(ctx, e.cfg.Base, stage, refs)
+		sha, n, err := e.buildStage(ctx, stage, refs, replacing)
 		return sha, n, err, ""
 	}
 	j := &e.history
@@ -178,7 +178,7 @@ func (e *Engine) buildAttempt(ctx context.Context, stage string, refs []gitops.M
 		}
 	}
 	facts := gitops.Trace{Batch: a.Batch, Number: a.Number, Split: a.Split, Compact: e.cfg.Reports.CompactTitles}
-	sha, n, err := e.buildStage(gitops.WithTrace(ctx, &facts), e.cfg.Base, stage, refs)
+	sha, n, err := e.buildStage(gitops.WithTrace(ctx, &facts), stage, refs, replacing)
 	a.BaseSHA, a.StagingSHA, a.TreeSHA = facts.BaseSHA, sha, facts.TreeSHA
 	if err != nil {
 		a.Ended, a.Decision = e.now(), "staging_unknown"
