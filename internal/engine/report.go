@@ -63,10 +63,11 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	if err != nil {
 		return nil, err
 	}
-	prs, err := e.fc.ListOpenPRs(ctx, q.Owner, q.Repo, q.Base)
+	prs, err := e.fc.ListOpenPRs(forge.WithHeadCheck(ctx, 0, ""), q.Owner, q.Repo, "")
 	if err != nil {
 		return nil, err
 	}
+	owners := headOwners(prs)
 	protection, err := e.fc.ProtectedBranch(ctx, q.Owner, q.Repo, q.Base)
 	if err != nil {
 		return nil, err
@@ -93,6 +94,8 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 		case sha == "":
 		case state.Match(n, sha).Held:
 			row.Code, row.Next = "held", "Wait for release of the hold"
+		case owners[sha] != n:
+			row.Code, row.Next = "shared_head", "Use a unique head commit or close the other pull request"
 		default:
 			status, err := e.schedule(ctx, n)
 			if err != nil {

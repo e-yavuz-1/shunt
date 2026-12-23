@@ -106,6 +106,7 @@ type Client struct {
 	background   bool
 	outage       outageCircuit
 	catalog      atomic.Pointer[labelCatalog]
+	smallPages   atomic.Bool
 }
 
 func New(instanceURL, token string) *Client {
@@ -298,22 +299,69 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	return out, nil
 }
 
-func (pr PullRequest) prNumber() int { return pr.Number }
+type headCheck struct {
+	number int
+	sha    string
+}
 
-func openPRs[T interface{ prNumber() int }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
-	prs, err := listPages[T](ctx, c, "/repos/"+repoPath(owner, repo)+"/pulls?state=open")
-	if err != nil || !c.cfg.StrictPagination {
-		return prs, err
+// WithHeadCheck requires a complete listing even on forges that cap pages.
+// A nonempty release target allows early rejection, never early approval.
+func WithHeadCheck(ctx context.Context, number int, sha string) context.Context {
+	return context.WithValue(ctx, headCheck{}, headCheck{number, sha})
+}
+
+var ErrSharedHead = errors.New("forge: another open pull request shares the head")
+
+func (pr PullRequest) head() (int, string) { return pr.Number, pr.Head.Sha }
+
+func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
+	path := "/repos/" + repoPath(owner, repo) + "/pulls?state=open"
+	target, guard := ctx.Value(headCheck{}).(headCheck)
+	if !guard && !c.cfg.StrictPagination {
+		return listPages[T](ctx, c, path)
 	}
-	seen := make(map[int]bool, len(prs))
-	for _, pr := range prs {
-		n := pr.prNumber()
-		if n <= 0 || seen[n] {
-			return nil, errors.New("missing or duplicate open PR number")
+	limit := issuePageLimit
+	if guard && !c.smallPages.Load() {
+		limit = 100
+	}
+	next := pages[[]T](ctx, c, path, limit)
+	var prs []T
+	seen := make(map[int]bool)
+	for {
+		batch, err := next()
+		var status *httpStatusError
+		if limit == 100 && len(prs) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+			limit = issuePageLimit
+			next = pages[[]T](ctx, c, path, limit)
+			continue
 		}
-		seen[n] = true
+		if err != nil {
+			return nil, err
+		}
+		if batch == nil {
+			return nil, errors.New("missing pull request page")
+		}
+		if guard && limit == issuePageLimit && len(prs) == 0 {
+			c.smallPages.Store(true)
+		}
+		if len(batch) == 0 {
+			return prs, nil
+		}
+		for _, pr := range batch {
+			n, sha := pr.head()
+			if n <= 0 || seen[n] {
+				return nil, errors.New("missing or duplicate open PR number")
+			}
+			if guard && sha == "" {
+				return nil, errors.New("missing pull request head")
+			}
+			if target.sha != "" && sha == target.sha && n != target.number {
+				return nil, ErrSharedHead
+			}
+			seen[n] = true
+		}
+		prs = append(prs, batch...)
 	}
-	return prs, nil
 }
 
 type gitCommit struct {

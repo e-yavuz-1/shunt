@@ -540,6 +540,20 @@ func (e *Engine) schedule(ctx context.Context, number int) (forge.AutomergeState
 	return e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, number)
 }
 
+// Commit statuses are shared across target branches. A zero owner means
+// another open PR could also be released by the same status.
+func headOwners(prs []forge.PullRequest) map[string]int {
+	owners := make(map[string]int, len(prs))
+	for _, p := range prs {
+		if _, exists := owners[p.Head.Sha]; exists || p.Head.Sha == "" || p.Merged || p.State != "open" {
+			owners[p.Head.Sha] = 0
+		} else {
+			owners[p.Head.Sha] = p.Number
+		}
+	}
+	return owners
+}
+
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
 func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.PullRequest, error) {
 	admission := ctx
@@ -558,22 +572,31 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		}
 		q.mu.Unlock()
 	}
+	base := e.cfg.Base
+	if e.cfg.Policy.Holds != nil {
+		base = ""
+		ctx = forge.WithHeadCheck(ctx, 0, "")
+	}
 	if c, ok := e.fc.(*forge.Client); ok && scan {
 		var listed []forge.LabelPR
 		listed, err = c.OpenLabelPRs(ctx, e.cfg.Owner, e.cfg.Repo)
 		e.labels.scan.prs = listed
 		for _, p := range listed {
-			if p.Base.Ref == e.cfg.Base {
+			if base == "" || p.Base.Ref == base {
 				prs = append(prs, p.PullRequest)
 			}
 		}
 	} else {
-		prs, err = e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+		prs, err = e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 	}
 	if err != nil {
 		return nil, err
 	}
 	e.lastOpen = len(prs)
+	var owners map[string]int
+	if e.cfg.Policy.Holds != nil {
+		owners = headOwners(prs)
+	}
 	// Fetch the base-branch protection rule once per admission pass. A PR
 	// that cannot satisfy its review policy or required status checks must
 	// not enter the queue at all — it would otherwise waste a full staging/CI
@@ -589,7 +612,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for i, p := range prs {
-		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
+		if owners != nil && owners[p.Head.Sha] != p.Number || p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -784,13 +807,21 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		return nil, err
 	}
 	gate := e.admissionGate(protection, e.logger.With("phase", "requeue"))
+	var owners map[string]int
+	if e.cfg.Policy.Holds != nil {
+		prs, err := e.fc.ListOpenPRs(forge.WithHeadCheck(ctx, 0, ""), e.cfg.Owner, e.cfg.Repo, "")
+		if err != nil {
+			return nil, err
+		}
+		owners = headOwners(prs)
+	}
 	var out []forge.PullRequest
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || e.holds.Match(n, pr.Head.Sha).Held {
+		if owners != nil && owners[pr.Head.Sha] != n || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || e.holds.Match(n, pr.Head.Sha).Held {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -1828,6 +1859,25 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		var finish func() error
 		if s := e.cfg.Policy.Holds; s != nil {
+			scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
+			open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
+			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
+				return false, merged, err
+			}
+			unique := false
+			for _, p := range open {
+				if p.Head.Sha == staged.Head.Sha {
+					if unique || p.Number != staged.Number || p.Base.Ref != e.cfg.Base || p.Merged || p.State != "open" {
+						unique = false
+						break
+					}
+					unique = true
+				}
+			}
+			if err != nil || !unique {
+				e.requeueChangedActive(ctx, a)
+				return true, merged, nil
+			}
 			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
 			if finish == nil {
 				return false, merged, err
