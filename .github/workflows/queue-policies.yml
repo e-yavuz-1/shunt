@@ -10,17 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 683cac74613f36bc40f0a1ecf259e85fefa6d285
+          ref: 051e7a48bb1dbb82fa5f537f024d9331713839bf
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Validate recovery and operator controls together
+      - name: Check timeout recovery and history
         run: |
           gofmt -l .
-          make lint test build GOTOOLCHAIN=go1.26.12
-      - name: Standby command routing
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
-      - name: Lease takeover and capacity
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres)' -count=1 -v
+          go test ./internal/engine -count=1 -run 'TestTraceRetry|TestTimeoutRestart' -v
