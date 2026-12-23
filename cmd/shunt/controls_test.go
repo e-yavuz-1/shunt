@@ -16,8 +16,13 @@ import (
 )
 
 func TestOperatorControls(t *testing.T) {
+	t.Run("revoked", func(t *testing.T) { testOperatorControls(t, true) })
+	t.Run("replay", func(t *testing.T) { testOperatorControls(t, false) })
+}
+
+func testOperatorControls(t *testing.T, revoke bool) {
 	var posts atomic.Int32
-	var revoked, once atomic.Bool
+	var revoked atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v1"); {
 		case path == "/user":
@@ -37,7 +42,7 @@ func TestOperatorControls(t *testing.T) {
 		case path == "/repos/o/r/actions/runs":
 			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
 		case path == "/repos/o/r/actions/runs/42/jobs":
-			if !once.Swap(true) {
+			if revoke {
 				revoked.Store(true)
 			}
 			fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
@@ -111,17 +116,13 @@ func TestOperatorControls(t *testing.T) {
 	c.PR = 5
 	send("writer", 200)
 	c = hold.Command{ID: "two", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "investigate"}
-	t.Run("revoked", func(t *testing.T) {
-		req, _ := json.Marshal(operation{Queue: q, Command: c})
-		r := httptest.NewRequest("POST", "/api/v1/holds", bytes.NewReader(req))
-		r.Header.Set("Authorization", "Bearer admin")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != 403 || posts.Load() != 0 {
-			t.Error(w.Code, posts.Load())
+	if revoke {
+		send("admin", 403)
+		if posts.Load() != 0 {
+			t.Fatal("cancelled after revocation")
 		}
-	})
-	revoked.Store(false)
+		return
+	}
 	send("admin", 200)
 	first := last
 	send("admin", 200)
