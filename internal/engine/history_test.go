@@ -616,6 +616,11 @@ func TestTraceEvictedSubmission(t *testing.T) {
 		t.Fatal("expected an unknown push result")
 	}
 	e.trimHistory()
+	raw := e.history.encode()
+	e.history = journal{}
+	if err := json.Unmarshal(raw, &e.history); err != nil {
+		t.Fatal(err)
+	}
 	e.st = m
 	_, _, err, id := e.buildAttempt(t.Context(), "next", refs, from)
 	if next := e.history.find(id); err != nil || next == nil || next.Number != 3 || next.Previous != lost {

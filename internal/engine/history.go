@@ -46,6 +46,10 @@ type Attempt struct {
 	Runs       []forge.RunEvidence `json:"runs,omitempty"`
 	BaseURL    string              `json:"base_url,omitempty"`
 	StagingURL string              `json:"staging_url,omitempty"`
+
+	// Keep the last submission on the live gate even if a failed push ages out.
+	LastPush   string `json:"last_push,omitempty"`
+	LastNumber int    `json:"last_number,omitempty"`
 }
 
 type GateTransition struct {
@@ -166,16 +170,10 @@ func (e *Engine) buildAttempt(ctx context.Context, stage string, refs []gitops.M
 		} else {
 			a.Previous = from.From
 			if old := j.find(from.From); old != nil && slices.EqualFunc(old.Members, a.Members, sameInput) {
-				// A lost push response leaves the original gate active. Count
-				// later submissions without assigning that gate to a failed push.
-				for i := len(j.Attempts) - 1; i >= 0 && j.Attempts[i].ID != old.ID; i-- {
-					next := &j.Attempts[i]
-					if next.Batch == old.Batch && next.Decision == "staging_unknown" {
-						old, a.Previous = next, next.ID
-						break
-					}
-				}
 				a.Batch, a.Number, a.Parent, a.Split = old.Batch, old.Number+1, old.Parent, old.Split
+				if old.LastPush != "" {
+					a.Previous, a.Number = old.LastPush, old.LastNumber+1
+				}
 			}
 		}
 	}
@@ -186,6 +184,8 @@ func (e *Engine) buildAttempt(ctx context.Context, stage string, refs []gitops.M
 		a.Ended, a.Decision = e.now(), "staging_unknown"
 		if n > 0 {
 			a.Decision, a.Conflict = "conflict", n
+		} else if old := j.find(from.From); old != nil && old.Batch == a.Batch {
+			old.LastPush, old.LastNumber = a.ID, a.Number
 		}
 	}
 
@@ -334,6 +334,7 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 			a.verifyTree(ctx, v.fc, key)
 		}
 		a.links(v.linkBase, key)
+		a.LastPush, a.LastNumber = "", 0
 		page.Attempts = append(page.Attempts, a)
 	}
 	if f.Before != "" {
