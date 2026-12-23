@@ -116,3 +116,33 @@ func TestQueuePages(t *testing.T) {
 		}
 	}
 }
+
+func TestAdmissionCost(t *testing.T) {
+	for _, n := range []int{72, 250} {
+		for _, comments := range []bool{false, true} {
+			for _, linger := range []bool{false, true} {
+				m := newMock(-1)
+				for i := 1; i <= n; i++ {
+					m.addPR(i)
+					m.automerge[i] = linger
+					m.scheduleLive[i] = linger
+				}
+				e, _, _ := holdEngine(t, 0, m)
+				e.logger = slog.New(slog.DiscardHandler)
+				e.cfg.QueueComments = comments
+				e.cfg.BatchLinger, e.cfg.BatchTarget = time.Hour, n+1
+				reads := 0
+				m.beforeAutomergeState = func(int) { reads++ }
+				for range 10 {
+					if err := e.Reconcile(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(m.staged) != 0 {
+					t.Fatal("unexpected staging")
+				}
+				t.Logf("idle open=%d comments=%t linger=%t lists=%d schedules=%d", n, comments, linger, m.listCalls, reads)
+			}
+		}
+	}
+}

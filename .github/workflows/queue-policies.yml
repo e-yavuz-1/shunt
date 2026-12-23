@@ -36,6 +36,7 @@ jobs:
         run: |
           git rev-parse HEAD
           cp fixtures/queue_pages_test.go internal/engine/
+          go test ./internal/engine -run '^TestAdmissionCost$' -count=1 -v
           for PAGE_CAP in 50 100; do
             export PAGE_CAP
             go test ./internal/engine -run '^TestQueuePages$/_100000' -count=3 -v
