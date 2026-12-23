@@ -289,14 +289,33 @@ func TestCancellationViews(t *testing.T) {
 		t.Fatal(state, err)
 	}
 	p := state.Pending[0]
-	p.Result = "unknown"
-	if err := s.Finish(p); err != nil {
-		t.Fatal(err)
+	for _, result := range []string{"active", "failed", "unknown"} {
+		p.Result = result
+		p, err = s.FinishEvent(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.execute(t.Context(), w, "user", operation{Queue: q, Command: c})
+		var got hold.Event
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Result != result || got.Sequence != p.Sequence {
+			t.Fatalf("replay %s: %d %s", result, w.Code, w.Body)
+		}
 	}
 	resolve(43, 409)
 	visible.Store(true)
 	resolve(42, 409)
 	visible.Store(false)
+	// Access was lost after the request passed the initial ACL check.
+	code, result := h.apply(t.Context(), q, "former-operator", hold.Command{
+		Action: "resolve_cancel", Scope: "queue", ID: "denied", Reason: "verified stopped", IfHold: "user/one", Run: 42,
+	})
+	if code != 403 || result != "forbidden" {
+		t.Fatalf("revoked permission: %d %v", code, result)
+	}
+	if state, err := s.Read(q); err != nil || len(state.Pending) != 1 || state.Pending[0].Result != "unknown" {
+		t.Fatalf("denied resolution changed cancellation: %+v %v", state, err)
+	}
 	resolve(42, 200)
 	resolve(42, 200)
 	w := httptest.NewRecorder()

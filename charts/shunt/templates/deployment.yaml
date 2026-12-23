@@ -1,3 +1,14 @@
+{{- $limit := toString .Values.config.maxActiveTests }}
+{{- $budget := toString .Values.config.retryBudget }}
+{{- if or (not (regexMatch "^[0-9]+$" $limit)) (not (regexMatch "^[0-9]+$" $budget)) }}
+{{- fail "config.maxActiveTests and config.retryBudget must be nonnegative integers" }}
+{{- end }}
+{{- if and (not (regexMatch "^0+$" $budget)) (regexMatch "^0+$" $limit) }}
+{{- fail "config.retryBudget requires a positive config.maxActiveTests" }}
+{{- end }}
+{{- if and (not (regexMatch "^0+$" $limit)) (not .Values.holds.enabled) }}
+{{- fail "config.maxActiveTests requires holds.enabled=true" }}
+{{- end }}
 {{- with .Values.holds }}
 {{- if and (not .enabled) (or (ne .runNowFailure "hold") .comments .acl .requireIfHold .resetOnSuccess (ne (int .quarantineFailures) 0) (ne (toString .retention) "0") .events.url .events.existingSecret .events.durable) }}
 {{- fail "operator settings require holds.enabled=true" }}
@@ -50,6 +61,13 @@ spec:
               value: {{ .Values.config.mergedLabels | quote }}
             - name: SHUNT_LOG_LEVEL
               value: {{ .Values.config.logLevel | quote }}
+            {{- if and (not .Values.explainSecret.existingSecret) (ne (int .Values.config.traceAttempts) 0) }}
+            {{- fail "config.traceAttempts requires explainSecret.existingSecret" }}
+            {{- end }}
+            - name: SHUNT_TRACE_ATTEMPTS
+              value: {{ .Values.config.traceAttempts | quote }}
+            - name: SHUNT_TRACE_TITLES
+              value: {{ .Values.config.traceTitles | quote }}
             {{- if .Values.explainSecret.existingSecret }}
             - name: SHUNT_EXPLAIN_TOKEN
               valueFrom:

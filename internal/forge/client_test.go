@@ -31,7 +31,7 @@ func TestRetiredStageRequiresTerminalEvidence(t *testing.T) {
 			}
 			// A manual acknowledgement needs a complete absence check.
 			complete := body == `{"total_count":0,"workflow_runs":[]}`
-			if err := c.VerifyMissingRun(t.Context(), "o", "r", "tip", 1); (err == nil) != complete {
+			if err := c.VerifyMissingRun(t.Context(), "o", "r", "stage", "tip", 1); (err == nil) != complete {
 				t.Errorf("missing run: %v", err)
 			}
 		})
@@ -196,6 +196,8 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+		case "3":
+			_, _ = w.Write([]byte("[]"))
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}

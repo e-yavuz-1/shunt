@@ -86,7 +86,18 @@ func (e *Engine) saveDrain(ctx context.Context) error {
 
 func (e *Engine) publishBatches() {
 	batches := make(map[string]hold.Batch)
+	for branch := range e.orphanChecks {
+		batches[branch] = hold.Batch{}
+	}
+	// A checkpoint can identify the commit even after the branch and
+	// workflow history disappear. Keep that identity for resolve_stage.
+	for _, a := range e.recovering {
+		batches[a.StagingBranch] = hold.Batch{SHA: a.StagingSHA}
+	}
 	for _, a := range e.active {
+		if a.retryBranch != "" && a.retryBranch != a.stagingBranch {
+			batches[a.retryBranch] = hold.Batch{}
+		}
 		if a.releasedPR != 0 {
 			continue
 		}
@@ -98,7 +109,7 @@ func (e *Engine) publishBatches() {
 	}
 	e.cfg.Holds.Publish(e.holdQueue(), batches)
 	if reports := e.cfg.Reports; reports != nil {
-		key, store, queue := e.metricLabels(), e.cfg.Holds, e.holdQueue()
+		key := e.metricLabels()
 		limit := e.cfg.MaxBatch
 		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, preview bool) (any, error) {
 			rows, err := reports.Explain(ctx, key)
@@ -106,8 +117,7 @@ func (e *Engine) publishBatches() {
 				return rows, err
 			}
 			batch := []int{}
-			heads := make(map[int]string)
-			lingering, pending := false, false
+			pending := false
 			for _, row := range rows {
 				if !row.candidate {
 					continue
@@ -118,24 +128,7 @@ func (e *Engine) publishBatches() {
 				}
 				if row.Code == "pending" || row.Code == "ready" || row.Code == "linger" || row.Code == "waiting" {
 					batch = append(batch, row.PR)
-					heads[row.PR] = row.SHA
-					lingering = lingering || row.Code == "linger"
 					pending = pending || row.Code == "pending"
-				}
-			}
-			if lingering && len(batch) > 0 {
-				state, err := store.WithContext(ctx).Read(queue)
-				if err != nil {
-					return nil, err
-				}
-				for _, req := range state.Pending {
-					if req.Action == "run_now" {
-						// Like runNow, retain normal admission if the request no longer applies.
-						if selected, _ := windowSelection(ctx, store, queue, req, batch, heads, true); len(selected) > 0 {
-							batch = selected
-						}
-						break
-					}
 				}
 			}
 			if !pending {
@@ -247,7 +240,8 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 			continue
 		}
 		s, q := e.cfg.Holds.WithContext(ctx), e.holdQueue()
-		selected, result := windowSelection(ctx, s, q, request, prs, e.readyHeads, !e.lingerSince.IsZero())
+		lingering := !e.lingerSince.IsZero() && e.now().Before(e.lingerSince.Add(e.cfg.BatchLinger))
+		selected, result := windowSelection(ctx, s, q, request, prs, e.readyHeads, lingering)
 		request.Result = result
 		request.Members = nil
 		if !s.BisectRunNow && len(selected) > 0 {
@@ -374,7 +368,10 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	var intent hold.Event
 	record := func(id int64) error {
 		var err error
-		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
+		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members, e.holds.Holds...)
+		if err == hold.ErrConflict {
+			return forge.ErrIneligibleRun
+		}
 		if err == nil {
 			a.cleanupID = intent.ID
 		}

@@ -7,7 +7,9 @@
 package checkpoint
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -31,6 +33,9 @@ type RetiredStage struct {
 
 // QueueSnapshot is the durable shape of queue state.
 type QueueSnapshot struct {
+	// Trace holds the optional history journal for this queue.
+	Trace json.RawMessage `json:"trace,omitempty"`
+
 	Retired            []RetiredStage `json:"Retired,omitempty"`
 	PendingHeads       map[int]string `json:"PendingHeads,omitempty"`
 	PendingMergeLabels map[int]string `json:"PendingMergeLabels,omitempty"`
@@ -50,6 +55,7 @@ type QueueSnapshot struct {
 type ActiveBatchSnapshot struct {
 	PRs            []PullRequestSnapshot `json:"PRs"`
 	StagingBranch  string                `json:"StagingBranch"`
+	RetryBranch    string                `json:"RetryBranch,omitempty"`
 	StagingSHA     string                `json:"StagingSHA"`
 	BaseGeneration int                   `json:"BaseGeneration"`
 	Outcome        string                `json:"Outcome"`
@@ -108,7 +114,9 @@ func (s QueueSnapshot) Validate() error {
 		if active.StagingBranch == "" {
 			return fmt.Errorf("queue checkpoint active batch %d missing staging branch", i)
 		}
-		if active.StagingSHA == "" {
+		// Before a push is acknowledged the branch itself blocks retries.
+		// This record cannot carry a gate result or authorize a release.
+		if active.StagingSHA == "" && (active.RetryBranch != active.StagingBranch || active.Outcome != "") {
 			return fmt.Errorf("queue checkpoint active batch %d missing staging SHA", i)
 		}
 		if active.BaseGeneration < 0 {
@@ -149,6 +157,7 @@ func (k QueueKey) Validate() error {
 // Clone returns a deep copy of the snapshot.
 func (s QueueSnapshot) Clone() QueueSnapshot {
 	out := s
+	out.Trace = bytes.Clone(s.Trace)
 	out.Retired = slices.Clone(s.Retired)
 	out.PendingHeads = maps.Clone(s.PendingHeads)
 	out.PendingMergeLabels = maps.Clone(s.PendingMergeLabels)

@@ -105,6 +105,8 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
 | `SHUNT_LOG_LEVEL` | `info` | Minimum JSON log level (`debug`, `info`, `warn`, `error`). Invalid values stop startup. |
 | `SHUNT_EXPLAIN_TOKEN` | — | Enable read-only reports for all managed queues with a dedicated bearer token. |
+| `SHUNT_TRACE_ATTEMPTS` | `0` | Retain [queue history](docs/history.md) per queue (1–256). Requires the Explain token. |
+| `SHUNT_TRACE_TITLES` | `legacy` | Use `compact` with history enabled for short staging subjects. |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
@@ -152,6 +154,12 @@ On task-only servers, identical rows without IDs on separate pages cannot
 be distinguished from repeated results. Shunt waits for clear evidence.
 At least one check must succeed. Skipped checks alone
 cannot pass the gate, and an empty task status keeps the gate waiting.
+When independent workflows report multiple terminal problems, shunt
+selects `error` before `cancelled` before `failure`, regardless of order.
+
+Shunt checks for schedule withdrawals through the first empty timeline
+page. A short page can still precede a withdrawal. A missing or repeated
+page stops that schedule lookup.
 
 When the server reports a positive
 `total_count`, shunt reads all pages of runs or tasks even if a page is short.
@@ -273,6 +281,11 @@ capacity limit. An empty or incomplete run list does not confirm this.
 Retries never cancel existing CI runs. With timeouts enabled, restart waits
 for checkpointed attempts to stop before staging again. This requires a
 runs endpoint with branch filtering. Restart resets the gate retry budget.
+Shunt checks initial and replacement branches after a lost push response
+before retrying, even when gate timeouts are disabled. Checkpoints record
+the branch before push so this also survives a restart. Drain pending
+pushes before rollback because older readers require an acknowledged SHA.
+Without operator storage an inconclusive run list needs forge-side recovery.
 
 With checkpoints enabled, restart restores queue order and native merge
 timeout counts per head. Active work is tested again. Existing snapshots
@@ -319,9 +332,22 @@ Gate and native merge durations are in milliseconds. Look for
 Debug logging adds passing checks, unscheduled PRs and checkpoint writes.
 Webhook events use `webhook_event` for the incoming event type.
 
+### Find a previous staging attempt
+
+With [history](docs/history.md) enabled, run `shunt history org app main pr=42`
+to find the tested head, its ordered batch, observed runs and merge outcome.
+Use `commit=<full-sha>` to trace a staging revision back to its PRs.
+For a completed batch, `shunt history org app main attempt="$id" verify=tree`
+compares the tested tree with the final observed merge on demand.
+
 ### Explain a queue
 
-Leave `SHUNT_EXPLAIN_TOKEN` unset to disable the endpoint. Use a separate
+With [operator controls](docs/holds.md#operator-reports), use
+`shunt explain '{"owner":"org","repo":"app","base":"main"}'` for a
+repository-scoped report. This uses the same credentials as Dry-run.
+
+Leave `SHUNT_EXPLAIN_TOKEN` unset to disable the separate `GET /explain`
+endpoint. To enable it, use a separate
 secret on the server and CLI. It grants read access to **all** queues on
 that process. Keep the listener private and use TLS outside loopback.
 For Helm set `explainSecret.existingSecret` and `explainSecret.key`.
@@ -335,6 +361,9 @@ The CLI calls `GET /explain?owner=org&repo=app&base=main` with a bearer token
 and prints JSON. The default URL is `http://127.0.0.1:8080`. Each open PR
 targeting the branch has a SHA, eligibility, code and next action. Positions
 count eligible heads in the last published batch order, then by PR number.
+A valid Run now request gives its selected heads the first positions.
+During infrastructure backoff, `retry_delay` shows the retry time for the
+affected group. Dry-run excludes that group until the delay ends.
 The `required` list includes branch checks and staging workflows. A colon
 names a job, commas combine checks and `|` separates alternative groups.
 `changed` indicates a new head on an active PR or a pending selection. `unknown` means evidence was
@@ -414,22 +443,28 @@ complete its scheduled merge receive an error status and an explanatory outcome.
 
 ## Deploy
 
-Download a binary from the GitHub release, run the GHCR image, or deploy with
-Helm/Kustomize. The container intentionally includes native `git` rather than a
-pure-Go git library so staging merges match real Git behavior.
+Choose a published release containing the features you need. Set
+`IMAGE_NAME` to its full image repository, `CHART` to the OCI chart URL
+and `VERSION` to the published version without the leading `v`. The
+packaged chart defaults to the image built for that release. The
+container includes native `git` for staging merges.
 
 ```sh
 cp examples/.env.example .env
 $EDITOR .env
-docker run --rm --env-file .env ghcr.io/rbtr/shunt:0.8.0
+docker run --rm --env-file .env "${IMAGE_NAME:?}:${VERSION:?}"
 
-helm install shunt oci://ghcr.io/rbtr/charts/shunt \
-  --version 0.8.0 \
+helm install shunt "${CHART:?}" --version "${VERSION:?}" \
   --set config.instance=https://forge.example.com \
   --set token.existingSecret=shunt-bot
-
-kubectl apply -k deploy/kustomize/base
 ```
+
+For a contribution branch, use an image built from the same commit.
+The source chart defaults do not track branch builds. Set `image.repository`
+and `image.tag` explicitly when installing from `./charts/shunt`.
+For Kustomize, set `newName` and `newTag` in
+[`deploy/kustomize/base/kustomization.yaml`](deploy/kustomize/base/kustomization.yaml)
+before running `kubectl apply -k deploy/kustomize/base`.
 
 - Kubernetes manifest: [`examples/kubernetes.yaml`](examples/kubernetes.yaml)
 - Docker Compose: [`examples/docker-compose.yml`](examples/docker-compose.yml)
@@ -560,7 +595,10 @@ preview cannot reserve capacity, predict combined conflicts or authorize
 a merge. Check the live gate before acting. The `shunt_cost_seconds`
 histogram separates queue wait, observed workflow runtime (including
 infrastructure errors), cancellation confirmation and elapsed time for
-retired attempts. Use runner billing records for actual charges.
+retired attempts. The `wasted` phase is a subset of `test`. It counts
+observed workflow runtime for successful gates discarded before any member
+was released or merged. It excludes unknown runtime and partial landings.
+Use runner billing records for actual charges.
 
 Before rollback, stop admission and let outstanding tests and cancellations
 finish. Clear pauses and verify there are no active reservations before

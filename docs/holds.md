@@ -1,5 +1,18 @@
 # Queue holds
 
+Commit statuses apply to all pull requests with the same head SHA.
+With holds enabled, Shunt waits for each open head to be unique across
+the repository, even across target branches. It checks open requests
+again before publishing success. Close the duplicate or push a new head
+to clear `shared_head`. An existing status cannot be scoped to one PR.
+
+Shunt reads every open PR page before confirming a unique head. It stops
+early on a conflict and blocks release if a PR number or head SHA is missing.
+The scan and the status write are separate API calls. A PR created after the
+scan can still inherit the status. A smaller server page limit increases
+the number of reads. Shunt remembers a working fallback page size for the
+client lifetime, but never reuses a release decision across PRs.
+
 Holds are optional. For one daemon, set `SHUNT_HOLD_DB` to a dedicated
 persistent bbolt file separate from the checkpoint file. For PostgreSQL
 checkpoints, set `SHUNT_HOLD_POSTGRES=true` on every replica instead.
@@ -136,6 +149,29 @@ For cancellation, `sent` means Forgejo accepted the request, and
 `unconfirmed` means no acknowledgement was recorded. Querying a receipt
 never sends a second cancellation. Check Forgejo for the final run state.
 
+## Operator reports
+
+Send these commands to the queue owner with `SHUNT_API_URL` and
+`SHUNT_OPERATOR_TOKEN`. Both are read-only and use the repository ACL.
+They work without the separate process-wide `SHUNT_EXPLAIN_TOKEN`.
+
+```sh
+shunt explain '{"owner":"org","repo":"app","base":"main"}'
+shunt dry-run '{"owner":"org","repo":"app","base":"main"}'
+```
+
+For HTTP, POST the same JSON to `/api/v1/holds` with `"action":"explain"`
+or `"action":"dry_run"`. Explain lists open PRs. Dry-run previews the
+next selection without reserving capacity or granting merge permission.
+
+After restoring infrastructure, inspect `outage.id` in `shunt holds`.
+To reset the matching pause, use that exact ID in `if_hold`. This is a
+separate operator decision. The HTTP action is `reset_budget`.
+
+```sh
+shunt reset-budget '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"reset-1","reason":"Runner recovered","if_hold":"<outage.id>"}'
+```
+
 ## Optional PR commands and events
 
 Set `SHUNT_HOLD_COMMENTS=true` and a strong `SHUNT_WEBHOOK_SECRET`. Use
@@ -213,6 +249,16 @@ holds:
       roles: [write]
 ```
 
+For example, add these settings alongside the `holds` block above to
+limit concurrent staging attempts to four and allow two additional
+reservations per ordered head set per queue per hour.
+
+```yaml
+config:
+  maxActiveTests: 4
+  retryBudget: 2
+```
+
 Enable comments with `holds.comments` and `webhookSecret.existingSecret`.
 For signed events set `holds.events.url`, `holds.events.existingSecret`
 and `holds.events.key`. Keep credential values out of chart values.
@@ -254,7 +300,9 @@ The owner rechecks access and normal admission. Only unchanged, eligible
 heads from the observed window can start early. Shunt applies the batch limit
 after selecting these heads in queue order. New arrivals wait their turn.
 The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
-does not guarantee that staging succeeded. A crash or takeover can discard
+does not guarantee that staging succeeded. A request processed at or after
+the linger deadline expires. Normal ordering and failure handling then
+apply. A crash or takeover can discard
 the acceleration. Read a fresh window before requesting another start.
 Let outstanding requests settle before rolling back to a version without
 this command. Back up both stores before changing versions.
@@ -311,7 +359,10 @@ cancellation is sent by the confirmation check.
 
 `sent` records acceptance, `active` means still running, `failed` means
 still running after ten minutes and `unknown` means missing or unreadable
-evidence. Only `cancelled` or `completed` automatically releases the guard. Check the
+evidence. The results `cancelled_waiting` and `completed_waiting` mean the
+selected run stopped but another workflow on the same staging branch and
+commit has no terminal evidence. This also blocks manual resolution of a
+purged run. Only `cancelled` or `completed` automatically releases the guard. Check the
 run on the forge, stop it there if needed and restore API access for
 confirmation. Unholding alone cannot bypass confirmation. Let pending
 requests settle before downgrade. Existing Helm and storage settings apply.
@@ -329,7 +380,31 @@ the staging commit and refuses visible runs, failed lookups or changed
 decisions. The audit result is `resolved`. With a test limit, this also permits
 release of the matching slot once no other runs or cancellations remain. This acknowledges the operator's
 confirmation, never sends a cancellation and leaves any hold in effect.
+
 Replaying the original cancellation returns its updated `resolved` receipt.
 Event subscribers receive the original cancellation update and the separate
 resolution decision. Automatic cleanup (`cancel_auto`) also records intent
 before each POST and reports `sent` or `unconfirmed` while awaiting confirmation.
+
+### Interrupted staging push
+
+A crash after recording push intent or a rejected push can leave a reservation
+without a run. An empty Actions response alone cannot release it. Before
+confirming, stop the old worker and verify independently that the push cannot
+complete and no run is active. Use the exact stage from `holds.batches` with
+empty members or from `holds.outage.probe`. For a capacity reservation, allow
+at least 30 seconds after reservation.
+
+```sh
+shunt resolve-stage '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"check-2","reason":"worker stopped and push rejected","stage":"stage-123-1"}'
+```
+
+The equivalent action is `resolve_stage`. Operator permissions, audit and
+idempotency apply. Shunt checks for an accessible base, an absent stage ref
+and no runs. Active batches and pending cancellations cannot be cleared this
+way. The next reconciliation checks runs again before releasing capacity.
+After a restart or leadership change, interrupted checkpoints appear with
+empty members. If the checkpoint recorded a staging SHA, confirmation is
+bound to that SHA. A queue removed from discovery before the push boundary
+automatically releases its unused probe with the reservation. Rediscovery
+still respects the remaining cooldown.

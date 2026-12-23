@@ -36,7 +36,7 @@ func TestCleanupDeliveryResult(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /api/v1/repos/o/r/actions/runs":
-					fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage-1","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
+					fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage-1","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
 				case "GET /api/v1/repos/o/r/actions/runs/42/jobs":
 					fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
 				case "POST /api/v1/repos/o/r/actions/runs/42/cancel":
@@ -361,5 +361,26 @@ func TestLegacyPendingDuringDrain(t *testing.T) {
 	drive(e, 1)
 	if fmt.Sprint(m.staged) != "[[2]]" {
 		t.Fatal(m.staged)
+	}
+}
+
+func TestRequeueReasonAfterHoldOrCancellation(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		m := newMock(-1, 1, 2)
+		e, s, q := holdEngine(t, 0, m)
+		drive(e, 1)
+		want := "requeued after test cancellation"
+		if held {
+			if _, err := s.Apply(q, "alice", hold.Command{ID: "pause", Scope: "pr", PR: 1, Action: "hold", Reason: "review"}); err != nil {
+				t.Fatal(err)
+			}
+			want = "requeued after hold"
+		} else {
+			m.runStatus = "cancelled"
+		}
+		drive(e, 1)
+		if got := e.requeueStates[2]; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
 	}
 }

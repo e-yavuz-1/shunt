@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
 )
@@ -149,7 +150,7 @@ func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.
 	if ok, err := e.capacity(ctx, branch, refs, replacing); err != nil || !ok {
 		return false, err
 	}
-	if o != nil && !o.Until.IsZero() {
+	if o != nil && !o.Until.IsZero() && e.cfg.Holds.MaxTests > 0 {
 		ok, err := e.cfg.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
 		if ok && err == nil {
 			o.Probe = branch
@@ -160,14 +161,69 @@ func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.
 }
 
 // Custom stagers do not expose a pre-push hook. Mark them before entry.
-func (e *Engine) buildStage(ctx context.Context, base, branch string, refs []gitops.MergedRef) (string, int, error) {
-	if s := e.cfg.Holds; s != nil && s.MaxTests > 0 {
-		mark := func() error { return s.WithContext(ctx).BeginPush(e.holdQueue(), branch) }
+func (e *Engine) buildStage(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (string, int, error) {
+	s, o := e.cfg.Holds, e.holds.Outage
+	slot := s != nil && s.MaxTests > 0
+	probe := s != nil && o != nil && !o.Until.IsZero()
+	checkpoint := replacing != nil && e.cfg.Checkpoint != nil
+	initial := replacing == nil && !slot
+	if slot || probe || checkpoint || initial {
+		mark := func() error {
+			if slot {
+				return s.WithContext(ctx).BeginPush(e.holdQueue(), branch)
+			}
+			if initial {
+				// The first candidate has no active batch to carry a retry guard.
+				e.guardInitialPush(branch, refs)
+				if e.cfg.Checkpoint != nil {
+					if err := e.saveCheckpoint(ctx); err != nil {
+						return err
+					}
+				}
+				if !probe {
+					return nil
+				}
+			}
+			// A lost lease can prevent the end-of-tick checkpoint after push.
+			if checkpoint {
+				replacing.retryBranch = branch
+				err := e.saveCheckpoint(ctx)
+				replacing.retryBranch = ""
+				if err != nil || !probe {
+					return err
+				}
+			}
+			// Without slots, reserve only at the push boundary.
+			ok, err := s.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("probe no longer available")
+			}
+			o.Probe = branch
+			return nil
+		}
 		if _, ok := e.st.(*gitops.Stager); ok {
 			ctx = gitops.BeforePush(ctx, mark)
 		} else if err := mark(); err != nil {
+			if initial {
+				e.recovering = nil
+			}
 			return "", 0, fmt.Errorf("%w: %w", gitops.ErrBeforePush, err)
 		}
 	}
-	return e.st.BuildStaging(ctx, base, branch, refs)
+	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, refs)
+	if initial && (err == nil || conflict > 0 || errors.Is(err, gitops.ErrBeforePush)) {
+		e.recovering = nil
+	}
+	return sha, conflict, err
+}
+
+func (e *Engine) guardInitialPush(branch string, refs []gitops.MergedRef) {
+	a := checkpoint.ActiveBatchSnapshot{StagingBranch: branch, RetryBranch: branch, BaseGeneration: e.baseGen}
+	for _, ref := range refs {
+		a.PRs = append(a.PRs, checkpoint.PullRequestSnapshot{Number: ref.PR, HeadSHA: ref.HeadSHA})
+	}
+	e.recovering = []checkpoint.ActiveBatchSnapshot{a}
 }

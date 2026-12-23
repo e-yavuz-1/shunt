@@ -77,6 +77,13 @@ type State struct {
 	Pending []Event  `json:"pending,omitempty"`
 }
 
+func (s *State) confirm(branch, sha string) {
+	if s.Resolved == nil {
+		s.Resolved = make(map[string]string)
+	}
+	s.Resolved[branch] = sha
+}
+
 func (s State) Match(pr int, sha string) Decision {
 	var d Decision
 	for _, h := range s.Holds {
@@ -108,6 +115,9 @@ func (c Command) Valid() bool {
 		return queue && c.Run == 0 && c.IfHold == ""
 	case "resume", "reset_budget":
 		return queue && c.Run == 0 && c.IfHold != ""
+	case "resolve_stage":
+		return plain && c.Scope == "queue" && c.Stage != "" && c.Run == 0 && c.IfHold == "" &&
+			c.PR == 0 && c.SHA == "" && c.Batch == ""
 	case "resolve_cancel":
 		return queue && c.Run > 0 && c.IfHold != ""
 	case "cancel", "cancel_hold":
@@ -171,6 +181,7 @@ type backend struct {
 	Replay   func(Queue)
 	Dispatch func(context.Context, Queue, func()) error
 
+	PollInterval   time.Duration
 	MaxTests       int
 	RetryBudget    int
 	InfraThreshold int
@@ -572,18 +583,32 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			e.Members = window.Members
 			state.Pending = append(state.Pending, e)
 			changed = true
+		case "resolve_stage":
+			batches, _ := s.Batches(e.Queue)
+			if stagingSHA != e.Stage || len(batches[e.Stage].Members) != 0 || state.Resolved[e.Stage] != "" ||
+				slices.ContainsFunc(state.Pending, func(p Event) bool { return p.Stage == e.Stage }) {
+				return ErrConflict
+			}
+			if s.MaxTests > 0 {
+				if !interrupted(b, e.Queue, e.Stage) {
+					return ErrConflict
+				}
+			} else if _, known := batches[e.Stage]; !known && (state.Outage == nil || state.Outage.Probe != e.Stage) {
+				return ErrConflict
+			}
+			sha := batches[e.Stage].SHA
+			if sha == "" {
+				sha = "missing"
+			}
+			state.confirm(e.Stage, sha)
+			e.Result, changed = "resolved", true
 		case "resolve_cancel":
 			for i, p := range state.Pending {
 				if p.Run != e.Run || p.Actor+"/"+p.ID != e.IfHold || p.Result != "unknown" || previous == nil ||
 					p.Checks != previous.Checks || !p.At.Equal(previous.At) || p.StagingSHA != previous.StagingSHA || p.Stage != previous.Stage {
 					continue
 				}
-				if s.MaxTests > 0 {
-					if state.Resolved == nil {
-						state.Resolved = make(map[string]string)
-					}
-					state.Resolved[p.Stage] = p.StagingSHA
-				}
+				state.confirm(p.Stage, p.StagingSHA)
 				p.Result, e.Result = "resolved", "resolved"
 				state.recordResult(i, &p, true)
 				resolved = &p
@@ -806,7 +831,8 @@ func (s State) hasRun(id int64) bool {
 }
 
 // TrackCleanup fences replacement staging before the asynchronous cancel POST.
-func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string) (Event, error) {
+// Compare the hold snapshot used for selection inside the intent transaction.
+func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string, expected ...Event) (Event, error) {
 	e := Event{Queue: q, Actor: "system:cleanup", At: time.Now().UTC(), Members: members, StagingSHA: sha,
 		Command: Command{ID: fmt.Sprintf("cleanup-%d", id), Action: "cancel_auto", Stage: branch, Run: id, Reason: "retired staging attempt"}}
 	err := s.access(q, true, func(b bucket) error {
@@ -819,6 +845,11 @@ func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[
 			return err
 		}
 		if state.hasRun(id) {
+			return ErrConflict
+		}
+		if len(expected) > 0 && !slices.EqualFunc(expected, state.Holds, func(a, b Event) bool {
+			return a.Actor == b.Actor && a.ID == b.ID && a.At.Equal(b.At)
+		}) {
 			return ErrConflict
 		}
 		state.Pending = append(state.Pending, e)

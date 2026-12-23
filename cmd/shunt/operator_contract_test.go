@@ -7,6 +7,15 @@ import (
 	"testing"
 )
 
+func TestUnknownCommandDoesNotStartDaemon(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestContractControlCredentials$")
+	cmd.Env = []string{"SHUNT_TEST_ACTION=dry_run"}
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "unknown command") {
+		t.Fatalf("expected a command error, got %s", out)
+	}
+}
+
 func TestContractControlCredentials(t *testing.T) {
 	if action := os.Getenv("SHUNT_TEST_ACTION"); action != "" {
 		os.Args = []string{"shunt", action, "{}"}

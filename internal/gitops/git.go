@@ -121,21 +121,39 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	if out, err := run("checkout", "-B", stagingBranch, "origin/"+base); err != nil {
 		return "", 0, fmt.Errorf("checkout base %q: %v: %s", base, err, out)
 	}
-	if dst, ok := ctx.Value(baseKey{}).(*string); ok {
+	trace, _ := ctx.Value(traceKey{}).(*Trace)
+	dst, _ := ctx.Value(baseKey{}).(*string)
+	var subject string
+	if dst != nil || trace != nil {
 		baseSHA, err := run("rev-parse", "HEAD")
 		if err != nil {
 			return "", 0, fmt.Errorf("read staging base: %w", err)
 		}
-		*dst = baseSHA
+		if dst != nil {
+			*dst = baseSHA
+		}
+		if trace != nil {
+			trace.BaseSHA, trace.TreeSHA = baseSHA, ""
+			if trace.Compact {
+				subject = trace.subject(refs)
+			}
+		}
 	}
-	for _, r := range refs {
+	for i, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
 			return "", 0, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
 		}
 		if head, err := run("rev-parse", "FETCH_HEAD"); err != nil || head != r.HeadSHA {
 			return "", 0, fmt.Errorf("unexpected head for PR #%d: got %q, want %q", r.PR, head, r.HeadSHA)
 		}
-		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
+		message := fmt.Sprintf("mq: merge PR #%d", r.PR)
+		if subject != "" {
+			message = subject
+			if i+1 < len(refs) {
+				message = fmt.Sprintf("MQ-%.10s part %d/%d", trace.Batch, i+1, len(refs))
+			}
+		}
+		if out, err := run("merge", "--no-ff", "-m", message, "FETCH_HEAD"); err != nil {
 			if files, diffErr := run("diff", "--name-only", "--diff-filter=U"); diffErr != nil || files == "" {
 				return "", 0, fmt.Errorf("merge pr %d: %w: %s", r.PR, err, out)
 			}
@@ -145,6 +163,11 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	sha, err = run("rev-parse", "HEAD")
 	if err != nil {
 		return "", 0, err
+	}
+	if trace != nil {
+		if id, err := run("rev-parse", "HEAD^{tree}"); err == nil {
+			trace.TreeSHA = id
+		}
 	}
 	if mark, ok := ctx.Value(pushKey{}).(func() error); ok {
 		if err := mark(); err != nil {

@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -95,6 +97,7 @@ func (c Config) Validate() error {
 type Client struct {
 	background bool
 	catalog    atomic.Pointer[labelCatalog]
+	smallPages atomic.Bool
 
 	apiBase      string
 	instanceBase string
@@ -275,18 +278,48 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 	return data, nil
 }
 
+type releaseHead struct {
+	number int
+	sha    string
+}
+
+// WithReleaseHead allows early rejection, never early approval.
+func WithReleaseHead(ctx context.Context, pr PullRequest) context.Context {
+	return context.WithValue(ctx, releaseHead{}, releaseHead{pr.Number, pr.Head.Sha})
+}
+
+var ErrSharedHead = errors.New("forge: another open pull request shares the head")
+
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
-	const limit = 50
+	limit := 50
+	if base == "" && !c.smallPages.Load() {
+		limit = 100
+	}
+	target, _ := ctx.Value(releaseHead{}).(releaseHead)
 	var out []PullRequest
 	seen := make(map[int]bool)
 	for page := 1; ; page++ {
 		var prs []PullRequest
 		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), limit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &prs); err != nil {
+			var status *httpStatusError
+			if page == 1 && limit == 100 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+				limit = 50
+				page--
+				continue
+			}
 			return nil, err
 		}
 		for _, p := range prs {
+			if base == "" && target.sha != "" {
+				if p.Number <= 0 || p.Head.Sha == "" {
+					return nil, errors.New("incomplete pull request in release scan")
+				}
+				if p.Head.Sha == target.sha && p.Number != target.number {
+					return nil, ErrSharedHead
+				}
+			}
 			if seen[p.Number] {
 				return nil, fmt.Errorf("repeated PR #%d during pagination", p.Number)
 			}
@@ -295,7 +328,15 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 				out = append(out, p)
 			}
 		}
-		if len(prs) < limit {
+		// An unfiltered scan establishes unique ownership of commit statuses.
+		// A server may cap each page below the requested limit.
+		if base == "" && prs == nil {
+			return nil, errors.New("missing pull request page")
+		}
+		if base == "" && page == 1 && limit == 50 {
+			c.smallPages.Store(true)
+		}
+		if len(prs) == 0 || base != "" && len(prs) < limit {
 			return out, nil
 		}
 	}
@@ -334,12 +375,25 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 	var latest, push timelineComment
 	var lastID int64
 	var lastAt time.Time
+	seen := make(map[int64]bool)
 	for page := 1; ; page++ {
 		var comments []timelineComment
 		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
 			return AutomergeState{}, err
 		}
+		if comments == nil {
+			return AutomergeState{}, errors.New("missing timeline page")
+		}
+		// Forgejo filters entries after paging. Only an empty page ends the timeline.
+		if len(comments) == 0 {
+			break
+		}
+		// Detect servers that ignore the page parameter, including cycles.
+		if seen[comments[0].ID] {
+			return AutomergeState{}, errors.New("repeated timeline page")
+		}
+		seen[comments[0].ID] = true
 		for _, comment := range comments {
 			if strict && (comment.Type == "pull_push" || comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") {
 				if comment.ID <= lastID || comment.CreatedAt.IsZero() || comment.CreatedAt.Before(lastAt) {
@@ -356,12 +410,6 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 			if later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
 				latest = comment
 			}
-		}
-		// Forgejo drops entries the caller may not see (and those it cannot load) from a
-		// timeline page after paging, so a short page is not the last one: only an empty
-		// page ends the timeline.
-		if len(comments) == 0 || !strict && len(comments) < issuePageLimit {
-			break
 		}
 	}
 	state := AutomergeState{Scheduled: latest.Type == "pull_scheduled_merge", UpdatedAt: latest.CreatedAt}
@@ -472,6 +520,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 
 	result := ""
+	terminal := ""
 	pendingStatus := ""
 	missing := false
 	for _, task := range tasks {
@@ -480,7 +529,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		}
 		switch task.Status {
 		case "failure", "cancelled", "error":
-			return task.Status, nil
+			terminal = terminalOutcome(terminal, task.Status)
 		case "success":
 			result = task.Status
 		case "skipped":
@@ -492,6 +541,9 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 				pendingStatus = task.Status
 			}
 		}
+	}
+	if terminal != "" {
+		return terminal, nil
 	}
 	if missing {
 		return "", nil
@@ -586,12 +638,13 @@ func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 
 func aggregateStatus(latest map[string]workflowRun) string {
 	result := ""
+	terminal := ""
 	pending := ""
 	missing := false
 	for _, run := range latest {
 		switch run.Status {
 		case "failure", "cancelled", "error":
-			return run.Status
+			terminal = terminalOutcome(terminal, run.Status)
 		case "success":
 			result = run.Status
 		case "skipped":
@@ -599,10 +652,13 @@ func aggregateStatus(latest map[string]workflowRun) string {
 		case "":
 			missing = true
 		default:
-			if pending == "" {
+			if pending == "" || run.Status == "running" || pending != "running" && run.Status < pending {
 				pending = run.Status
 			}
 		}
+	}
+	if terminal != "" {
+		return terminal
 	}
 	if missing {
 		return ""
@@ -696,7 +752,7 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 				seen[key] = true
 			}
 		}
-		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok && (page > 1 || total > len(tasks) || len(tasks) == limit) {
+		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok {
 			if seen == nil {
 				seen = make(map[int64]bool)
 			}
@@ -888,6 +944,33 @@ type API interface {
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
 }
 
+// RunEvidence identifies the execution observed by one gate poll.
+// A missing attempt number means the forge did not supply one.
+type RunEvidence struct {
+	Incomplete bool              `json:"incomplete,omitempty"`
+	Workflow   string            `json:"workflow,omitempty"`
+	Jobs       map[string]string `json:"jobs,omitempty"`
+
+	ID      int64  `json:"id"`
+	Attempt int    `json:"attempt,omitempty"`
+	Index   int    `json:"index,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Status  string `json:"status"`
+}
+
+type evidenceKey struct{}
+
+type evidenceTarget struct {
+	runs *[]RunEvidence
+	root string
+}
+
+// WithRunEvidence captures the latest matched runs without another forge read.
+// Use a separate destination for each RunStatus call.
+func WithRunEvidence(ctx context.Context, runs *[]RunEvidence, root string) context.Context {
+	return context.WithValue(ctx, evidenceKey{}, evidenceTarget{runs, root})
+}
+
 type timingKey struct{}
 
 // WithRunTime reports only observed workflow execution, excluding runner wait.
@@ -896,6 +979,32 @@ func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
 }
 
 func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	if dst, ok := ctx.Value(evidenceKey{}).(evidenceTarget); ok && dst.runs != nil {
+		observed := make([]RunEvidence, 0, len(runs))
+		for _, run := range runs {
+			if run.ID <= 0 {
+				continue
+			}
+			status := run.Status
+			switch status {
+			case "waiting", "queued", "running", "success", "failure", "error", "cancelled", "skipped":
+			default:
+				status = "unknown"
+			}
+			v := RunEvidence{ID: run.ID, Attempt: max(0, run.Attempt), Status: status}
+			if len(run.WorkflowID) <= 256 {
+				v.Workflow = run.WorkflowID
+			} else {
+				v.Incomplete = true
+			}
+			if dst.root != "" && run.IndexInRepo > 0 && run.HTMLURL == fmt.Sprintf("%s/actions/runs/%d", dst.root, run.IndexInRepo) {
+				v.Index = run.IndexInRepo
+			}
+			observed = append(observed, v)
+		}
+		slices.SortFunc(observed, func(a, b RunEvidence) int { return cmp.Compare(a.ID, b.ID) })
+		*dst.runs = observed
+	}
 	d, _ := ctx.Value(timingKey{}).(*time.Duration)
 	if d == nil {
 		return
@@ -907,4 +1016,20 @@ func measureRuns(ctx context.Context, runs map[string]workflowRun) {
 			*d += stop.Sub(start)
 		}
 	}
+}
+
+// CommitTree resolves a specific observed merge, never a moving branch.
+func (c *Client) CommitTree(ctx context.Context, owner, repo, sha string) (string, error) {
+	var result struct {
+		SHA    string
+		Commit struct{ Tree struct{ SHA string } }
+	}
+	path := fmt.Sprintf("/repos/%s/git/commits/%s", repoPath(owner, repo), url.PathEscape(sha))
+	if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+		return "", err
+	}
+	if result.SHA != sha {
+		return "", errors.New("unexpected commit revision")
+	}
+	return result.Commit.Tree.SHA, nil
 }

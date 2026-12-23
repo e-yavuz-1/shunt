@@ -1,0 +1,94 @@
+package forge
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestTraceRunEvidence(t *testing.T) {
+	gate, err := ParseGate("build", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []*Gate{nil, gate} {
+		c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: 4, WorkflowRuns: []workflowRun{
+			{ID: 5, Attempt: 2, HTMLURL: "https://forge.example.org/o/r/actions/runs/9", IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
+			{ID: 4, IndexInRepo: 4, Event: "push", CommitSHA: "sha", PrettyRef: "other", WorkflowID: "build", Status: "failure"},
+			{ID: 3, IndexInRepo: 3, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "failure"},
+			{ID: 2, IndexInRepo: 2, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "docs", Status: "skipped"},
+		}}, tasksResponse{})
+		c.cfg.Gate = g
+		var got []RunEvidence
+		ctx := WithRunEvidence(t.Context(), &got, "https://forge.example.org/o/r")
+		status, err := c.RunStatus(ctx, "o", "r", "sha", "stage")
+		want := []RunEvidence{{ID: 2, Workflow: "docs", Status: "skipped"}, {ID: 5, Workflow: "build", Attempt: 2, Index: 9, Status: "success"}}
+		if err != nil || status != "success" || !reflect.DeepEqual(got, want) {
+			t.Fatalf("status %q, evidence %v, error %v", status, got, err)
+		}
+	}
+}
+
+func TestTraceEvidenceLimits(t *testing.T) {
+	var got []RunEvidence
+	measureRuns(WithRunEvidence(t.Context(), &got, "https://forge.example.org/o/r"), map[string]workflowRun{
+		"a": {ID: 7, IndexInRepo: 9, HTMLURL: "https://other.example.org/o/r/actions/runs/9", Status: "@someone"},
+		"b": {Status: "success"},
+	})
+	if !reflect.DeepEqual(got, []RunEvidence{{ID: 7, Status: "unknown"}}) {
+		t.Fatalf("unexpected evidence %v", got)
+	}
+	var pr PullRequest
+	if err := json.Unmarshal([]byte(`{"merge_commit_sha":"merged"}`), &pr); err != nil || pr.MergeCommitSHA != "merged" {
+		t.Fatalf("missing merge revision %q, %v", pr.MergeCommitSHA, err)
+	}
+}
+
+func TestTraceRequiredJobs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/actions/runs":
+			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{
+				{ID: 5, IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
+			}})
+		case "/api/v1/repos/o/r/actions/runs/5/jobs":
+			_ = json.NewEncoder(w).Encode([]gateJob{
+				{5, 1, "old", "success"}, {5, 2, "unit", "success"}, {5, 2, "unused", "skipped"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "test")
+	c.cfg.Gate, _ = ParseGate("", "build:unit", "")
+	var got []RunEvidence
+	status, err := c.RunStatus(WithRunEvidence(t.Context(), &got, ""), "o", "r", "sha", "stage")
+	raw, _ := json.Marshal(got)
+	if err != nil || status != "success" || !strings.Contains(string(raw), `"workflow":"build"`) ||
+		len(got) != 1 || got[0].Attempt != 2 || !strings.Contains(string(raw), `"unit":"success"`) || strings.Contains(string(raw), "old") {
+		t.Fatalf("wrong attempt evidence: %s, %s, %v", status, raw, err)
+	}
+}
+
+func TestTraceInvalidJobAttempt(t *testing.T) {
+	run := workflowRun{ID: 5, Attempt: 1}
+	got := []RunEvidence{{ID: 5, Attempt: 1}}
+	ctx := WithRunEvidence(t.Context(), &got, "")
+	jobs := currentJobs(ctx, run, []gateJob{{5, 2, "unit", "success"}})
+	if jobs != nil || !got[0].Incomplete || got[0].Jobs != nil {
+		t.Fatal("invalid jobs indistinguishable from an omitted lookup", got)
+	}
+}
+
+func TestTraceStablePendingState(t *testing.T) {
+	runs := map[string]workflowRun{"a": {Status: "queued"}, "b": {Status: "running"}}
+	for range 100 {
+		if got := aggregateStatus(runs); got != "running" {
+			t.Fatalf("active run hidden by %q", got)
+		}
+	}
+}

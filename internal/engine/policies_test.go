@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
 )
 
@@ -79,6 +80,169 @@ func TestDependencyOrderAndCycle(t *testing.T) {
 
 func (m *mock) StageBusy(context.Context, string, string, string, string) (bool, error) {
 	return m.runStatus == "running", m.runStatusErr
+}
+
+type busyBranchForge struct {
+	infraForge
+	branch string
+	err    error
+}
+
+func (f *busyBranchForge) StageBusy(_ context.Context, _, _, branch, _ string) (bool, error) {
+	if branch == f.branch && f.err != nil {
+		return false, f.err
+	}
+	return branch == f.branch, nil
+}
+
+type interruptedPush struct {
+	Stager
+	cancel context.CancelFunc
+}
+
+func (s interruptedPush) BuildStaging(ctx context.Context, base, branch string, refs []gitops.MergedRef) (string, int, error) {
+	defer s.cancel()
+	return s.Stager.BuildStaging(ctx, base, branch, refs)
+}
+
+func TestTimeoutTracksUncertainReplacement(t *testing.T) {
+	t.Run("live", func(t *testing.T) { checkUncertainReplacement(t, false, false) })
+	t.Run("restart", func(t *testing.T) { checkUncertainReplacement(t, true, false) })
+	t.Run("interrupted", func(t *testing.T) { checkUncertainReplacement(t, true, true) })
+}
+
+func checkUncertainReplacement(t *testing.T, restart, interrupt bool) {
+	m := newMock(-1, 1)
+	f := &busyBranchForge{infraForge: infraForge{m}}
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Second}
+	if restart {
+		cfg.Checkpoint = &memoryCheckpointStore{}
+	}
+	e := New(cfg, f, m)
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "pending"
+	drive(e, 1)
+	e.st = lostPushReply{m}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if interrupt {
+		e.st = interruptedPush{e.st, cancel}
+	}
+	now = now.Add(time.Minute)
+	if err := e.Reconcile(ctx); err == nil || len(m.staged) != 2 {
+		t.Fatal(m.staged, err)
+	}
+	e.st, f.branch = m, m.stagingBranches[1]
+	if restart {
+		e = New(cfg, f, m)
+		e.now = func() time.Time { return now }
+	}
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 2 {
+		t.Fatal("duplicated uncertain replacement", m.staged)
+	}
+	f.branch = ""
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 3 {
+		t.Fatal("retry never resumed", m.staged)
+	}
+}
+
+func TestInfraRetryWaitsForOtherWorkflows(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, _ := holdEngine(t, 0, m)
+	f := &busyBranchForge{infraForge: infraForge{m}}
+	e.fc = f
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "infrastructure_error"
+	drive(e, 1)
+	f.branch = m.stagingBranches[0]
+	drive(e, 1)
+	now = now.Add(2 * time.Minute)
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatal("duplicated running workflow", m.staged)
+	}
+	f.branch = ""
+	now = now.Add(2 * time.Minute)
+	drive(e, 2)
+	if len(m.staged) != 2 {
+		t.Fatal("retry never resumed", m.staged)
+	}
+}
+
+func TestPendingSplitCannotEvictBusyRetry(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, s, _ := holdEngine(t, 0, m)
+	e.cfg.BisectFanout = 2
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	e.enqueue([]int{1}, []int{3})
+	drive(e, 1)
+	waiting := m.stagingBranches[1]
+	e.fc = &busyBranchForge{infraForge: infraForge{m}, branch: waiting}
+	m.beforeRunStatus = func(sha string) {
+		m.runStatus = "running"
+		if m.batchOf[sha][0] == 3 {
+			m.runStatus = "infrastructure_error"
+		}
+	}
+	e.enqueue([]int{2})
+	drive(e, 2)
+	if len(e.active) != 2 || e.active[1].retryBranch != waiting {
+		t.Fatal("lost busy retry while making room for an earlier split")
+	}
+}
+
+func TestBusyTimeoutReleasesCompletedSiblingSlot(t *testing.T) {
+	checkSiblingSlot(t, nil)
+}
+
+func TestTimeoutLookupErrorReleasesCompletedSiblingSlot(t *testing.T) {
+	checkSiblingSlot(t, fmt.Errorf("run lookup failed"))
+}
+
+func checkSiblingSlot(t *testing.T, lookupErr error) {
+	t.Helper()
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests, e.cfg.BisectFanout, e.cfg.GateTimeout = 2, 2, time.Second
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	e.enqueue([]int{1}, []int{2})
+	drive(e, 1)
+	e.fc = &busyBranchForge{infraForge: infraForge{m}, branch: m.stagingBranches[0], err: lookupErr}
+	m.beforeRunStatus = func(sha string) {
+		m.runStatus = "success"
+		if m.batchOf[sha][0] == 1 {
+			m.runStatus = "running"
+		}
+	}
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if slots, err := s.Reservations(q); err != nil || len(slots) != 1 || slots[m.stagingBranches[0]].IsZero() || len(m.merged) != 0 {
+		t.Fatal(slots, m.merged, err)
+	}
+}
+
+func TestSpeculativeConflictWaitsForEarlierBatch(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.conflictPR, m.conflictFirst, m.runStatus = 2, true, "running"
+	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", BisectFanout: 2}, m, m)
+	e.enqueue([]int{1}, []int{2})
+	drive(e, 3)
+	if len(m.bounced) != 0 || len(m.staged) != 2 {
+		t.Fatal(m.bounced, m.staged)
+	}
+	m.conflictFirst, m.runStatus = false, "success"
+	drive(e, 8)
+	if fmt.Sprint(m.merged) != "[1 2]" {
+		t.Fatal(m.merged)
+	}
 }
 
 func TestTimeoutKeepsBusySlot(t *testing.T) {
