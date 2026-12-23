@@ -44,8 +44,14 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if e.labels != nil {
 		e.labels.restored = maps.Clone(snapshot.PendingMergeLabels)
 	}
-	if e.cfg.GateTimeout > 0 && (e.cfg.Holds == nil || e.cfg.Holds.MaxTests == 0) {
-		e.recovering = snapshot.Active
+	waitForActive := e.cfg.GateTimeout > 0 && (e.cfg.Holds == nil || e.cfg.Holds.MaxTests == 0)
+	for _, a := range snapshot.Active {
+		if waitForActive || a.RetryBranch == a.StagingBranch {
+			e.recovering = append(e.recovering, a)
+		}
+		if a.RetryBranch != "" && a.RetryBranch != a.StagingBranch {
+			e.recovering = append(e.recovering, checkpoint.ActiveBatchSnapshot{StagingBranch: a.RetryBranch})
+		}
 	}
 	e.applySnapshot(snapshot)
 	e.logger.Info("checkpoint restored", "event", "checkpoint_restored", "active", len(snapshot.Active), "pending", len(snapshot.Pending))
@@ -111,6 +117,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		active[i] = checkpoint.ActiveBatchSnapshot{
 			PRs:            prs,
 			StagingBranch:  a.stagingBranch,
+			RetryBranch:    a.retryBranch,
 			StagingSHA:     a.stagingSHA,
 			BaseGeneration: a.baseGen,
 			Outcome:        a.outcome,

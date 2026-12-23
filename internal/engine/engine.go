@@ -60,6 +60,7 @@ type Config struct {
 
 type activeBatch struct {
 	traceID       string
+	retryBranch   string // wait for this attempt to stop before retrying
 	gateRetries   int
 	partial       bool // the staging gate includes PRs that have already landed
 	prs           []forge.PullRequest
@@ -124,6 +125,8 @@ type Stager interface {
 
 type Engine struct {
 	history journal
+
+	deferredConflict int
 
 	orphanChecks  map[string]time.Time
 	capacityDirty bool
@@ -372,6 +375,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.history = journal{}
 	e.pending = nil
 	e.active = nil
+	e.deferredConflict = 0
 	e.orphanChecks = nil
 	e.readyHeads = nil
 	e.retired = nil
@@ -694,6 +698,12 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
+	if cand[0] == e.deferredConflict {
+		if !e.atFront(cand[0]) {
+			return false, nil
+		}
+		e.deferredConflict = 0
+	}
 	// Drain cannot readmit heads discarded while a cancellation is pending.
 	if e.holds.Drain != nil {
 		for _, n := range cand {
@@ -746,6 +756,12 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			if releaseErr := e.releaseUnused(ctx, stagingBranch); releaseErr != nil || conflictPR == 0 {
 				e.history.plan(id, "staging_retry", 0, cand)
 				return false, errors.Join(err, releaseErr)
+			}
+			// An earlier merge can resolve this speculative conflict.
+			if conflictPR == prs[0].Number && !e.atFront(cand[0]) {
+				e.deferredConflict = cand[0]
+				e.history.plan(id, "staging_retry", 0, cand)
+				return false, nil
 			}
 			e.pending = e.pending[1:]
 			if e.cfg.Metrics != nil {
@@ -858,6 +874,8 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 		}
 		if e.orphanChecks != nil {
 			e.orphanChecks[branch] = e.now()
+		} else {
+			a.retryBranch = branch
 		}
 		return err
 	}
@@ -877,8 +895,37 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	return nil
 }
 
+func (e *Engine) requeueInfrastructure(ctx context.Context, a *activeBatch) {
+	a.outcome = "infrastructure_error"
+	e.cleanupBatch(ctx, a)
+	e.history.plan(a.traceID, "infrastructure_retry", 0, numbersOf(a.prs))
+	e.enqueue(numbersOf(a.prs))
+}
+
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
+	var stalled *activeBatch
 	for _, a := range e.active {
+		if a.retryBranch != "" {
+			sha := ""
+			if a.retryBranch == a.stagingBranch {
+				sha = a.stagingSHA
+			}
+			if busy, err := e.stageBusy(ctx, a.retryBranch, sha); busy || err != nil {
+				if err != nil {
+					e.batchLogger(a).Warn("waiting for retry evidence", "branch", a.retryBranch)
+				}
+				continue
+			}
+			if a.retryBranch == a.stagingBranch {
+				e.requeueInfrastructure(ctx, a)
+				return true, nil
+			}
+			a.retryBranch = ""
+			if a.baseGen != e.baseGen {
+				e.requeueStaleActive(ctx, a)
+				return true, nil
+			}
+		}
 		decision := e.heldBatch(a)
 		if decision.Cancel && e.cfg.StaleWorkflows != "" && a.releasedPR == 0 && a.outcome == "" {
 			if err := e.cancelUnused(ctx, a); errors.Is(err, forge.ErrIneligibleRun) {
@@ -923,13 +970,16 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					return false, err
 				}
 				if status == "infrastructure_error" {
-					a.outcome = status
 					if runtime > 0 && e.cfg.Metrics != nil {
 						e.cfg.Metrics.ObserveCost(e.metricLabels(), "test", runtime)
 					}
-					e.cleanupBatch(ctx, a)
-					e.history.plan(a.traceID, "infrastructure_retry", 0, numbersOf(a.prs))
-					e.enqueue(numbersOf(a.prs))
+					if s.MaxTests == 0 {
+						if busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA); busy || err != nil {
+							a.retryBranch = a.stagingBranch
+							continue
+						}
+					}
+					e.requeueInfrastructure(ctx, a)
 					return true, nil
 				}
 			}
@@ -967,7 +1017,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 			default:
 				if !decision.Held && e.cfg.GateTimeout > 0 && a.gateRetries < 3 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout && e.readyToResolve(a) {
-					return true, e.retryGate(ctx, a)
+					stalled = a
 				}
 				continue
 			}
@@ -1045,6 +1095,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			}
 		}
 		return true, nil
+	}
+	if stalled != nil {
+		return true, e.retryGate(ctx, stalled)
 	}
 	return false, nil
 }
@@ -1678,14 +1731,17 @@ func (e *Engine) enqueueWithState(state string, cands ...[]int) {
 }
 
 func (e *Engine) readyToResolve(a *activeBatch) bool {
-	first := firstPR(a.prs)
+	return e.atFront(firstPR(a.prs))
+}
+
+func (e *Engine) atFront(first int) bool {
 	for _, cand := range e.pending {
 		if len(cand) > 0 && cand[0] < first {
 			return false
 		}
 	}
 	for _, other := range e.active {
-		if other != a && firstPR(other.prs) < first {
+		if firstPR(other.prs) < first {
 			return false
 		}
 	}
@@ -1734,7 +1790,7 @@ func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
 
 func (e *Engine) requeueStaleActives(ctx context.Context) {
 	for _, a := range append([]*activeBatch(nil), e.active...) {
-		if a.baseGen != e.baseGen {
+		if a.baseGen != e.baseGen && a.retryBranch == "" {
 			e.requeueStaleActive(ctx, a)
 		}
 	}
