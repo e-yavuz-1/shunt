@@ -801,15 +801,22 @@ type API interface {
 type RunEvidence struct {
 	ID      int64  `json:"id"`
 	Attempt int    `json:"attempt,omitempty"`
+	Index   int    `json:"index,omitempty"`
+	URL     string `json:"url,omitempty"`
 	Status  string `json:"status"`
 }
 
 type evidenceKey struct{}
 
+type evidenceTarget struct {
+	runs *[]RunEvidence
+	root string
+}
+
 // WithRunEvidence captures the latest matched runs without another forge read.
 // Use a separate destination for each RunStatus call.
-func WithRunEvidence(ctx context.Context, runs *[]RunEvidence) context.Context {
-	return context.WithValue(ctx, evidenceKey{}, runs)
+func WithRunEvidence(ctx context.Context, runs *[]RunEvidence, root string) context.Context {
+	return context.WithValue(ctx, evidenceKey{}, evidenceTarget{runs, root})
 }
 
 type timingKey struct{}
@@ -820,7 +827,7 @@ func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
 }
 
 func measureRuns(ctx context.Context, runs map[string]workflowRun) {
-	if dst, _ := ctx.Value(evidenceKey{}).(*[]RunEvidence); dst != nil {
+	if dst, ok := ctx.Value(evidenceKey{}).(evidenceTarget); ok && dst.runs != nil {
 		observed := make([]RunEvidence, 0, len(runs))
 		for _, run := range runs {
 			if run.ID <= 0 {
@@ -832,10 +839,14 @@ func measureRuns(ctx context.Context, runs map[string]workflowRun) {
 			default:
 				status = "unknown"
 			}
-			observed = append(observed, RunEvidence{run.ID, max(0, run.Attempt), status})
+			v := RunEvidence{ID: run.ID, Attempt: max(0, run.Attempt), Status: status}
+			if dst.root != "" && run.IndexInRepo > 0 && run.HTMLURL == fmt.Sprintf("%s/actions/runs/%d", dst.root, run.IndexInRepo) {
+				v.Index = run.IndexInRepo
+			}
+			observed = append(observed, v)
 		}
 		slices.SortFunc(observed, func(a, b RunEvidence) int { return cmp.Compare(a.ID, b.ID) })
-		*dst = observed
+		*dst.runs = observed
 	}
 	d, _ := ctx.Value(timingKey{}).(*time.Duration)
 	if d == nil {
