@@ -68,6 +68,8 @@ func TestCleanupRechecksHoldAndOptionalWorkflow(t *testing.T) {
 						t.Error(err)
 					}
 					fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
+				case "GET /api/v1/repos/o/r/branches/" + a.stagingBranch, "DELETE /api/v1/repos/o/r/branches/" + a.stagingBranch:
+					http.NotFound(w, r)
 				default:
 					t.Error("unexpected cancellation")
 				}
