@@ -1,0 +1,109 @@
+package engine
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+)
+
+func traceEngine(m *mock, limit int) *Engine {
+	return New(Config{Owner: "example", Repo: "project", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		Reports: &Reports{TraceAttempts: limit}, Checkpoint: &memoryCheckpointStore{}}, m, m)
+}
+
+func TestTraceSplitAndHistory(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e := traceEngine(m, 12)
+	drive(e, 2)
+	key, reports := e.metricLabels(), e.cfg.Reports
+	page, err := reports.History(key, HistoryFilter{})
+	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].Gate != "failure" {
+		t.Fatalf("failed parent: %+v %v", page, err)
+	}
+	parent := page.Attempts[0]
+	if parent.ID == "" || parent.Batch == "" || len(parent.Members) != 2 {
+		t.Fatal(parent)
+	}
+	// The children have not been staged yet. Recover from the pending split.
+	e = New(e.cfg, m, m)
+	drive(e, 14)
+	m.prs[1].Head.Sha = "later"
+	page, err = reports.History(key, HistoryFilter{PR: 1, Limit: 1})
+	if err != nil || len(page.Attempts) != 1 || page.Next == "" {
+		t.Fatalf("missing child or cursor: %+v %v", page, err)
+	}
+	child := page.Attempts[0]
+	if child.ID == parent.ID || child.Parent != parent.ID || child.Batch == parent.Batch || child.Split != 1 ||
+		len(child.Members) != 1 || child.Members[0].SHA != "head-1" || child.Members[0].MergedAt.IsZero() {
+		t.Fatal(child)
+	}
+	page, err = reports.History(key, HistoryFilter{PR: 1, Before: page.Next})
+	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].ID != parent.ID {
+		t.Fatalf("wrong previous page: %+v %v", page, err)
+	}
+	page, err = reports.History(key, HistoryFilter{Commit: "head-2", Attempt: child.ID})
+	if err != nil || len(page.Attempts) != 0 {
+		t.Fatal("filters did not intersect")
+	}
+	key.Base = "other"
+	if _, err := reports.History(key, HistoryFilter{}); !errors.Is(err, ErrNoReport) {
+		t.Fatal("cross-queue history")
+	}
+}
+
+func TestTraceRetry(t *testing.T) {
+	m := newMock(-1, 1)
+	e := traceEngine(m, 2)
+	e.cfg.GateTimeout = time.Second
+	m.runStatus = "running"
+	drive(e, 1)
+	first, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	if err != nil || len(first.Attempts) != 1 {
+		t.Fatal(first, err)
+	}
+	for range 2 {
+		e.active[0].phaseSince = time.Now().Add(-time.Minute)
+		drive(e, 1)
+	}
+	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	if err != nil || len(page.Attempts) != 2 {
+		t.Fatal(page, err)
+	}
+	a, b := page.Attempts[0], page.Attempts[1]
+	if a.Previous != b.ID || a.Number != 3 || a.Batch != first.Attempts[0].Batch || b.ID == first.Attempts[0].ID {
+		t.Fatal(page)
+	}
+	if _, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{Before: first.Attempts[0].ID}); !errors.Is(err, ErrHistoryCursor) {
+		t.Fatal("evicted cursor accepted")
+	}
+}
+
+func BenchmarkTrace(b *testing.B) {
+	for _, size := range []int{3, 44, 250} {
+		for _, limit := range []int{0, 32} {
+			b.Run(fmt.Sprintf("members=%d/retain=%d", size, limit), func(b *testing.B) {
+				b.ReportAllocs()
+				ids := make([]int, size)
+				for i := range ids {
+					ids[i] = i + 1
+				}
+				for i := 0; i < b.N; i++ {
+					m := newMock(-1, ids...)
+					e := traceEngine(m, limit)
+					if err := e.Reconcile(b.Context()); err != nil {
+						b.Fatal(err)
+					}
+					raw, err := json.Marshal(e.snapshot())
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.ReportMetric(float64(len(raw)), "checkpoint-B")
+					b.ReportMetric(float64(m.listCalls), "lists/op")
+					b.ReportMetric(float64(len(m.calls)), "writes/op")
+				}
+			})
+		}
+	}
+}

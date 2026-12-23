@@ -175,8 +175,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if len(os.Args) > 1 && os.Args[1] == "explain" && len(os.Args) != 3 {
-		if err := explain(ctx, os.Args[2:], os.Stdout); err != nil {
+	if len(os.Args) > 1 && (os.Args[1] == "history" || os.Args[1] == "explain" && len(os.Args) != 3) {
+		if err := readReport(ctx, os.Args[1], os.Args[2:], os.Stdout); err != nil {
 			fatal(logger, err.Error())
 		}
 		return
@@ -316,10 +316,9 @@ func main() {
 		fatal(logger, "invalid SHUNT_PR_DEPENDENCIES")
 	}
 	mux := newHTTPMux(metricsCollector, webhook)
-	var reports *engine.Reports
-	if token := strings.TrimSpace(os.Getenv("SHUNT_EXPLAIN_TOKEN")); token != "" {
-		reports = &engine.Reports{}
-		mux.HandleFunc("GET /explain", explainHandler(reports, token))
+	reports, err := reportsFromEnv(mux)
+	if err != nil {
+		fatal(logger, "invalid report settings", "error", err)
 	}
 
 	if holds != nil && reports == nil {

@@ -13,6 +13,9 @@ config:
   queuedLabels: ""
   testingLabels: ""
   mergedLabels: ""
+  # Queue history requires explainSecret.existingSecret and 1 to 256 attempts.
+  traceAttempts: 0
+  traceTitles: "legacy"
   logLevel: "info"
   instance: "https://forge.example.com"
   publicUrl: ""

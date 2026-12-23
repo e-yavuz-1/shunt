@@ -13,7 +13,9 @@ import (
 
 // Reports holds immutable queue views. Forge reads happen only on request.
 type Reports struct {
-	queues sync.Map
+	TraceAttempts int
+	CompactTitles bool
+	queues        sync.Map
 }
 
 type Explanation struct {
@@ -34,6 +36,8 @@ type Explanation struct {
 }
 
 type view struct {
+	trace        []byte
+	linkBase     string
 	dependencies bool
 	holds        *hold.Store
 
@@ -60,6 +64,9 @@ func (e *Engine) publishReport() {
 	}
 	v := view{fc: e.fc, maxBatch: e.cfg.MaxBatch, lingering: !e.lingerSince.IsZero(),
 		active: make(map[int]string), order: make(map[int]int)}
+	if e.traceLimit() > 0 {
+		v.trace, v.linkBase = e.history.encode(), e.cfg.PublicURL
+	}
 	v.dependencies, v.holds = e.cfg.Dependencies, e.cfg.Holds
 	v.gate.statusCtx, v.gate.rejectBouncedHeads = e.cfg.StatusCtx, e.cfg.RejectBouncedHeads
 	if e.durableLease {
