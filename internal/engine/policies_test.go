@@ -85,9 +85,13 @@ func (m *mock) StageBusy(context.Context, string, string, string, string) (bool,
 type busyBranchForge struct {
 	infraForge
 	branch string
+	err    error
 }
 
 func (f *busyBranchForge) StageBusy(_ context.Context, _, _, branch, _ string) (bool, error) {
+	if branch == f.branch && f.err != nil {
+		return false, f.err
+	}
 	return branch == f.branch, nil
 }
 
@@ -172,7 +176,38 @@ func TestInfraRetryWaitsForOtherWorkflows(t *testing.T) {
 	}
 }
 
+func TestPendingSplitCannotEvictBusyRetry(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, s, _ := holdEngine(t, 0, m)
+	e.cfg.BisectFanout = 2
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	e.enqueue([]int{1}, []int{3})
+	drive(e, 1)
+	waiting := m.stagingBranches[1]
+	e.fc = &busyBranchForge{infraForge: infraForge{m}, branch: waiting}
+	m.beforeRunStatus = func(sha string) {
+		m.runStatus = "running"
+		if m.batchOf[sha][0] == 3 {
+			m.runStatus = "infrastructure_error"
+		}
+	}
+	e.enqueue([]int{2})
+	drive(e, 2)
+	if len(e.active) != 2 || e.active[1].retryBranch != waiting {
+		t.Fatal("lost busy retry while making room for an earlier split")
+	}
+}
+
 func TestBusyTimeoutReleasesCompletedSiblingSlot(t *testing.T) {
+	checkSiblingSlot(t, nil)
+}
+
+func TestTimeoutLookupErrorReleasesCompletedSiblingSlot(t *testing.T) {
+	checkSiblingSlot(t, fmt.Errorf("run lookup failed"))
+}
+
+func checkSiblingSlot(t *testing.T, lookupErr error) {
+	t.Helper()
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
 	s.MaxTests, e.cfg.BisectFanout, e.cfg.GateTimeout = 2, 2, time.Second
@@ -180,7 +215,7 @@ func TestBusyTimeoutReleasesCompletedSiblingSlot(t *testing.T) {
 	e.now = func() time.Time { return now }
 	e.enqueue([]int{1}, []int{2})
 	drive(e, 1)
-	e.fc = &busyBranchForge{infraForge: infraForge{m}, branch: m.stagingBranches[0]}
+	e.fc = &busyBranchForge{infraForge: infraForge{m}, branch: m.stagingBranches[0], err: lookupErr}
 	m.beforeRunStatus = func(sha string) {
 		m.runStatus = "success"
 		if m.batchOf[sha][0] == 1 {
