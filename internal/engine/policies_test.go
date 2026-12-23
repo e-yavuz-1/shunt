@@ -91,9 +91,18 @@ func (f *busyStage) StageBusy(_ context.Context, _, _, branch, _ string) (bool, 
 }
 
 func TestTimeoutTracksUncertainReplacement(t *testing.T) {
+	t.Run("live", func(t *testing.T) { checkUncertainReplacement(t, false) })
+	t.Run("restart", func(t *testing.T) { checkUncertainReplacement(t, true) })
+}
+
+func checkUncertainReplacement(t *testing.T, restart bool) {
 	m := newMock(-1, 1)
 	f := &busyStage{infraForge: infraForge{m}}
-	e := New(Config{Base: "main", StagingBranch: "stage", GateTimeout: time.Second}, f, m)
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Second}
+	if restart {
+		cfg.Checkpoint = &memoryCheckpointStore{}
+	}
+	e := New(cfg, f, m)
 	now := time.Now()
 	e.now = func() time.Time { return now }
 	m.runStatus = "pending"
@@ -104,6 +113,10 @@ func TestTimeoutTracksUncertainReplacement(t *testing.T) {
 		t.Fatal(m.staged, err)
 	}
 	e.st, f.branch = m, m.stagingBranches[1]
+	if restart {
+		e = New(cfg, f, m)
+		e.now = func() time.Time { return now }
+	}
 	now = now.Add(time.Minute)
 	drive(e, 1)
 	if len(m.staged) != 2 {
