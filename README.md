@@ -483,6 +483,133 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Pull request dependencies
+
+Enable `SHUNT_PR_DEPENDENCIES=true` (Helm `config.prDependencies`) to
+recognize a standalone line such as `Depends-On: #12, #15` in a PR body.
+Each prerequisite must merge into the same target branch in this repository
+before its dependent can stage. Splits and release recheck dependencies.
+Use `explain` to diagnose cycles, missing or closed PRs and malformed
+declarations. A traversal stops at 32 levels or 128 distinct prerequisites.
+An editable PR description expresses ordering only. It grants no permissions.
+Disabled by default. Finish dependent work before rollback. No migration.
+
+## Cancellation tracking
+
+With operator storage enabled, [cancellation receipts](docs/holds.md#confirmation)
+survive restarts and prevent replacement staging until termination is confirmed.
+
+## Shared test capacity
+
+Set `SHUNT_MAX_ACTIVE_TESTS` (Helm `config.maxActiveTests`) to a positive
+number to cap staging attempts across queues using the same operator store.
+Use durable checkpoints. Each branch counts once, even with multiple jobs.
+A missing gate can reuse its slot only after a successful check for active runs.
+After restart, reservations missing from the checkpoint block fresh staging
+for that queue until the initial ten-minute indexing grace has elapsed and
+a complete run listing shows no live work on the reserved branch. Unreadable
+listings keep the reservation. Checks reuse reconciliation at most once per
+30 seconds per unresolved branch. No extra worker or schema change is needed.
+An optional `SHUNT_RETRY_BUDGET` (`config.retryBudget`) limits additional
+reservations per identical ordered set of heads per hour. Both default to
+zero (off). Retry history is partitioned by digest prefix and imported
+with the operator store. Earlier inline records still count until expiry.
+Before reverting to an inline-only build, drain and wait one retry window
+(one hour) after the last reservation. Reservations include failed pushes. Queues waiting for slots
+take turns in request order. Unused waiting tickets expire after two minutes.
+
+Drain all queues before changing limits, removing queues, importing state or
+rolling back. Use identical settings on all replicas. Capacity is stored in
+the operator database. A removed queue with active reservations may need
+its owner restarted to reconcile them. This controls Shunt staging requests,
+not external jobs or processes still running after a lost forge response.
+
+`shunt_cost_seconds` reports queue wait before staging, summed workflow runtime
+when start and stop timestamps are available, elapsed time to observe a
+cancellation outcome and elapsed time of retired attempts. Retired time
+estimates wasted time and includes runner wait. It is not billed CPU time.
+
+## Dry run
+
+Use `shunt dry-run '{"owner":"org","repo":"app","base":"main"}'` or the
+`dry_run` action with the same credentials, Helm settings and endpoint as
+explain. The candidate list previews the next group in queue order. It is
+null if missing evidence prevents a prediction. A lingering batch may grow.
+The preview honors captured Run now heads and pending cancellation guards.
+It does not consume a request or reserve test capacity.
+Review required contexts, approval count, the configured staging policy
+and each forge mergeability flag. False means the forge reports the head
+cannot merge. Null means unknown. Combined conflicts and actual test
+results remain unknown without staging. This operation neither writes
+queue state nor grants permission to merge. No migration is required.
+
+## Explain admission
+
+With operator controls enabled (Helm `holds.enabled`), run
+`shunt explain '{"owner":"org","repo":"app","base":"main"}'` or POST
+the same object with `"action":"explain"` to `/api/v1/holds` on the queue
+owner. The normal operator ACL applies. Each open PR targeting that branch
+has a SHA, eligibility, reason code and next action. Positions count eligible
+heads, with existing batches first. The reason identifies the first blocker.
+An unknown result means evidence was unavailable. This read-only view uses
+the last published queue order and live forge checks. It grants no merge
+permission and adds no persistent state or migration.
+
+## Schedule actors
+
+Set `SHUNT_SCHEDULE_ACTORS` (Helm `config.scheduleActors`) to a JSON string
+such as `{"org/app@main":{"users":["alice"],"bots":["queue-bot"],"teams":[7]}}`.
+Keys match the exact repository and target branch. Unlisted queues retain
+their existing behavior. Users and bots are exact forge logins. Teams are
+numeric forge team IDs. This policy does not grant merge or operator access.
+
+The latest schedule must follow a visible push with the full current SHA.
+Missing actor data, ambiguous timeline order, cancellation or a later push
+blocks admission. Forges without this evidence cannot use this option.
+The same checks apply with an external merger. Disable scheduling before
+rolling back to a version that ignores this policy. No migration is required.
+
+## Alternative staging gates
+
+Set `SHUNT_GATE_ALTERNATIVES='full|quick:lint,quick:unit'` or Helm
+`config.gateAlternatives` to accept a successful full workflow or a
+successful quick workflow with both named jobs passing. Use workflow IDs.
+A comma means AND and a pipe means OR. List alternatives explicitly.
+Workflows outside the alternatives retain normal aggregation. Required
+workflows and jobs apply independently, even when also named in an alternative.
+Only the latest matching staging push and its current job attempt count.
+Without a run attempt field, Shunt uses the highest reported job attempt.
+Remove this setting before rolling back. A policy change invalidates cached
+gate evidence. The default is empty.
+
+## Infrastructure failures
+
+With operator storage enabled, set `SHUNT_INFRA_WORKFLOW` to a dedicated
+infrastructure check. This makes the workflow required. Only the latest
+matching staging push with an explicit `error` counts. A test `failure`
+still takes the normal isolation path. Do not use a general test workflow.
+
+After `SHUNT_INFRA_THRESHOLD` distinct staging attempts (default 3), the
+queue pauses new staging for `SHUNT_INFRA_COOLDOWN` (default 10m). One
+retry can probe recovery per interval. Success clears the incident.
+Helm uses `config.infraWorkflow`, `infraThreshold` and `infraCooldown`.
+
+Read `outage.id` from operator status and use `shunt reset-budget` with
+queue scope, a new ID, a reason and that ID as `if_hold`. The HTTP action
+is `reset_budget`. Reset before disabling the policy or rolling back.
+The existing operator store persists incidents without a schema change.
+
+## Drain a queue
+
+Use [drain and resume](docs/holds.md#drain-and-resume) to finish pending and
+active work while keeping new arrivals out of the queue.
+
+## Start a waiting batch
+
+With [operator controls](docs/holds.md#run-now) enabled, use `shunt holds` to read
+the current window and `shunt run-now` to end its wait once. Existing tests,
+holds, admission rules and batch limits still apply.
+
 ## Upgrading with checkpoints
 
 Stop all replicas and back up the checkpoint and hold stores together before

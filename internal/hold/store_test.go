@@ -234,3 +234,39 @@ func TestFailureCounterRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedCapacity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "operators.db")
+	open := func() *Store {
+		s, err := Open(path, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.MaxTests, s.RetryBudget = 1, 1
+		return s
+	}
+	s := open()
+	now := time.Now()
+	a, b := Queue{"org", "a", "main"}, Queue{"org", "b", "main"}
+	check := func(q Queue, branch string, want bool) {
+		t.Helper()
+		ok, err := s.Capacity(q, branch, q.Repo, map[string]bool{}, now)
+		if err != nil || ok != want {
+			t.Fatalf("%v %q: got %v, %v", q, branch, ok, err)
+		}
+	}
+	check(a, "first", true)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	defer s.Close()
+	check(b, "second", false)
+	check(a, "third", false)
+	check(b, "second", true)
+	check(b, "", false)
+	check(a, "third", true)
+	check(a, "fourth", false)
+	now = now.Add(time.Hour)
+	check(a, "fourth", true)
+}

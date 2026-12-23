@@ -86,9 +86,14 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	if err != nil {
 		return nil, err
 	}
+	limit, limitErr := strconv.Atoi(env("SHUNT_MAX_ACTIVE_TESTS", "0"))
+	retries, retryErr := strconv.Atoi(env("SHUNT_RETRY_BUDGET", "0"))
+	if limitErr != nil || retryErr != nil || limit < 0 || retries < 0 || retries > 0 && limit == 0 {
+		return nil, errors.New("invalid staging capacity or retry budget")
+	}
 	if path == "" && !shared {
 		durable, err := envBool("SHUNT_HOLD_EVENTS_DURABLE", false)
-		if err != nil || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+		if err != nil || limit > 0 || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
 			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
 		}
 		return nil, nil
@@ -106,6 +111,8 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 		h.store, err = hold.Open(path, n)
 	}
 	if err == nil {
+		h.store.MaxTests, h.store.RetryBudget = limit, retries
+		h.store.Allowed = h.allowed
 		h.store.ResetOnSuccess = reset
 		h.store.Retention = retention
 	}
@@ -197,6 +204,20 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		respond(w, 403, "forbidden")
 		return
 	}
+	if c.Action == "explain" || c.Action == "dry_run" {
+		report := h.store.Report(q)
+		if report == nil {
+			respond(w, 503, "queue_owner_required")
+			return
+		}
+		value, err := report(ctx, c.Action == "dry_run")
+		if err != nil {
+			respond(w, 503, "evidence_unavailable")
+			return
+		}
+		respond(w, 200, value)
+		return
+	}
 	if c.Action == "status" && op.History {
 		page, err := h.store.WithContext(ctx).History(q, op.After)
 		if err != nil {
@@ -225,7 +246,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 			respond(w, 503, "state_unavailable")
 			return
 		}
-		respond(w, 200, map[string]any{"holds": showResults(state.Holds...), "batches": batches})
+		respond(w, 200, map[string]any{"pending": showResults(state.Pending...), "holds": showResults(state.Holds...), "batches": batches, "window": h.store.Window(q), "drain": state.Drain, "outage": state.Outage})
 		return
 	}
 	if !c.Valid() || c.Cancel && h.workflows == "" {
@@ -246,7 +267,9 @@ func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold
 	}
 	var event hold.Event
 	var err error
-	if c.Run != 0 {
+	if c.Action == "resolve_cancel" {
+		event, err = h.resolveCancel(ctx, q, actor, c)
+	} else if c.Run != 0 {
 		event, err = h.cancel(ctx, q, actor, c)
 	} else {
 		event, err = h.store.WithContext(ctx).Apply(q, actor, c)
@@ -264,6 +287,29 @@ func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold
 	default:
 		return 503, "operation_incomplete"
 	}
+}
+
+func (h *controls) resolveCancel(ctx context.Context, q hold.Queue, actor string, c hold.Command) (hold.Event, error) {
+	s := h.store.WithContext(ctx)
+	if e, err := s.Receipt(q, actor, c); err != nil || e.ID != "" {
+		return e, err
+	}
+	state, err := s.ReadOwned(q)
+	if err != nil {
+		return hold.Event{}, err
+	}
+	for _, p := range state.Pending {
+		if p.Run == c.Run && p.Actor+"/"+p.ID == c.IfHold && p.Result == "unknown" {
+			if err := h.client.VerifyMissingRun(ctx, q.Owner, q.Repo, p.StagingSHA, p.Run); err != nil {
+				return hold.Event{}, err
+			}
+			if !h.allowed(ctx, q, actor) {
+				return hold.Event{}, hold.ErrConflict
+			}
+			return s.ResolveCancel(q, actor, c, p)
+		}
+	}
+	return hold.Event{}, hold.ErrConflict
 }
 
 func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hold.Command) (hold.Event, error) {
@@ -299,7 +345,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 
 func runControl(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: shunt <hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
+		return errors.New("usage: shunt <dry-run|explain|reset-budget|drain|resume|run-now|hold|unhold|cancel|cancel-hold|resolve-cancel|holds> '<JSON>'")
 	}
 	op, err := decodeOperation(strings.NewReader(args[1]))
 	if err != nil {

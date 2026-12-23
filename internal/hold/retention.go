@@ -60,6 +60,9 @@ func (s *Store) prune(q Queue, cutoff time.Time) error {
 			return err
 		}
 		active := make(map[string]bool)
+		if d := state.Drain; d != nil {
+			active[receiptKey(d.Actor, d.ID)] = true
+		}
 		for _, h := range state.Holds {
 			active[receiptKey(h.Actor, h.ID)] = true
 		}

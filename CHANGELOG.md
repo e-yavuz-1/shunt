@@ -26,6 +26,24 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Share staging slots, bound retries and report queue resource timings.
+
+- Preview the next candidate batch and known mergeability without staging.
+
+- Optionally wait for same-branch PR dependencies before staging and release.
+
+- Explain queue eligibility and next steps on demand through the CLI or API.
+
+- Limit schedule actors by repository and target branch with full head checks.
+
+- Configure alternative staging checks alongside mandatory workflows and jobs.
+
+- Optionally pause staging on repeated errors from an infrastructure workflow.
+
+- Drain admitted batches and resume a queue independently of operator holds.
+
+- Operators can end one batch linger window with `shunt run-now`.
+
 - Pause queues, batches, PRs or exact heads through the API, CLI or
   signed PR comments. Configure access, expiry, quarantine and signed
   notifications with [operator controls](docs/holds.md). All are opt-in.
@@ -54,6 +72,8 @@ All notable changes to this project are documented here. The format is based on
   Fork builds use the upstream version followed by a revision such as `-r1`.
 
 ### Fixed
+
+- Keep tracking accepted cancellation requests until the run stops.
 
 - Preserve pending cancellations, merge retry budgets and deferred conflicts
   across restarts. Check ownership before sending obsolete-run cancellations.

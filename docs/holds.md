@@ -206,3 +206,74 @@ run by ID, staging branch and commit. The receipt reports `cancelled`,
 `completed`, `active` or `unknown` at that check. A read error leaves it
 pending for the next poll. Shunt never blindly repeats an uncertain POST.
 Inspect active or unknown runs before submitting a new command.
+
+## Run now
+
+Use the existing operator ACL and credentials. For Helm, enable `holds.enabled`
+with the same persistent store as other controls. No extra scheduler or schema
+migration is needed. Read the window from the current queue owner.
+
+```sh
+shunt holds '{"owner":"org","repo":"app","base":"main"}'
+shunt run-now '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"start-1","reason":"Ready for testing","window":"<window.id>"}'
+```
+
+For HTTP, POST the same JSON with `"action":"run_now"` to `/api/v1/holds`.
+An empty window ID means there is no waiting batch on this replica. A stale
+window or competing request returns HTTP 409. Reuse the ID for retries.
+The owner rechecks access and normal admission. Only unchanged, eligible
+heads from the observed window can start early. New arrivals wait their turn.
+The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
+does not guarantee that staging succeeded. A crash or takeover can discard
+the acceleration. Read a fresh window before requesting another start.
+Let outstanding requests settle before rolling back to a version without
+this command. Back up both stores before changing versions.
+
+## Drain and resume
+
+Use the same operator permissions, Helm settings and API as Run now.
+POST with action `drain` or `resume`, or use the CLI.
+
+```sh
+shunt drain '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"stop-1","reason":"maintenance"}'
+shunt resume '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"resume-1","reason":"maintenance complete","if_hold":"alice/stop-1"}'
+```
+
+Read the current `drain` from status. Use its exact actor and ID for
+`if_hold`. A mismatch returns 409. A queue hold and a drain can coexist.
+Only unhold removes a hold. Only resume removes a drain.
+
+Drain closes fresh admission. Existing pending work, retries and split
+children follow normal revalidation, test and merge rules. New arrivals
+and waiting batches stay outside until resume. A drain persists in the
+operator store across restarts and leadership transfers. Upgrade all
+replicas before use. Resume drains before reverting to an older binary
+that ignores the new field. No schema change is required.
+
+## Confirmation
+
+With operator storage enabled, pending manual and automatic cancellations
+block replacement staging of overlapping heads. A recovered attempt without
+membership data conservatively blocks the queue. The existing reconcile
+loop checks after 30 seconds and backs off to eight minutes. No second
+cancellation is sent by the confirmation check.
+
+`sent` records acceptance, `active` means still running, `failed` means
+still running after ten minutes and `unknown` means missing or unreadable
+evidence. Only `cancelled` or `completed` automatically releases the guard. Check the
+run on the forge, stop it there if needed and restore API access for
+confirmation. Unholding alone cannot bypass confirmation. Let pending
+requests settle before downgrade. Existing Helm and storage settings apply.
+
+If a run was purged, first independently verify it has stopped. An authorized
+operator can acknowledge an `unknown` entry from `holds.pending` with
+`resolve_cancel` on the same endpoint or the CLI equivalent.
+
+```sh
+shunt resolve-cancel '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"check-1","reason":"runner confirmed stopped","run":42,"if_hold":"alice/stop-1"}'
+```
+
+Use the original actor/decision ID and run ID. Shunt rechecks absence on
+the staging commit and refuses visible runs, failed lookups or changed
+decisions. The audit result is `resolved`. This acknowledges the operator's
+confirmation, never sends a cancellation and leaves any hold in effect.

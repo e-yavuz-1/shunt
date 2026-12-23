@@ -3,6 +3,7 @@ package hold
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ type Queue struct {
 }
 
 type Command struct {
+	Window string    `json:"window,omitempty"`
 	ID     string    `json:"id"`
 	Action string    `json:"action"`
 	Scope  string    `json:"scope"`
@@ -47,12 +49,16 @@ type Event struct {
 	At      time.Time      `json:"at"`
 	Members map[int]string `json:"members,omitempty"`
 
-	StagingSHA string `json:"staging_sha,omitempty"`
+	StagingSHA string    `json:"staging_sha,omitempty"`
+	CheckAfter time.Time `json:"check_after,omitzero"`
+	Checks     int       `json:"checks,omitempty"`
 }
 
 type Decision struct{ Held, Cancel bool }
 
 type State struct {
+	Outage  *Outage  `json:"outage,omitempty"`
+	Drain   *Event   `json:"drain,omitempty"`
 	Holds   []Event  `json:"holds"`
 	Release *Release `json:"release,omitempty"`
 	Pending []Event  `json:"pending,omitempty"`
@@ -78,6 +84,26 @@ var (
 )
 
 func (c Command) Valid() bool {
+	if c.Action == "resolve_cancel" {
+		if c.Run <= 0 || c.IfHold == "" || c.Scope != "queue" {
+			return false
+		}
+		c.Action, c.Run, c.IfHold = "unhold", 0, ""
+	}
+	if c.Action == "drain" || c.Action == "resume" || c.Action == "reset_budget" {
+		if c.Scope != "queue" || c.Cancel || !c.Until.IsZero() || (c.Action != "drain") != (c.IfHold != "") {
+			return false
+		}
+		c.Action, c.IfHold = "hold", ""
+	}
+	if c.Action == "run_now" {
+		if c.Scope != "queue" || c.Window == "" || len(c.Window) > 128 || c.Cancel || !c.Until.IsZero() || c.IfHold != "" {
+			return false
+		}
+		c.Action = "hold"
+	} else if c.Window != "" {
+		return false
+	}
 	if c.IfHold != "" && c.Action != "unhold" {
 		return false
 	}
@@ -136,16 +162,25 @@ type backend struct {
 	threshold int
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
+	windows   map[Queue]Window
+	reports   map[Queue]Report
+	Allowed   func(context.Context, Queue, string) bool
 	// Notify runs after commit. Configure it once before serving requests.
 	Notify   func(Event)
 	Replay   func(Queue)
 	Dispatch func(context.Context, Queue, func()) error
 
+	MaxTests       int
+	RetryBudget    int
+	InfraThreshold int
+	Cooldown       time.Duration
 	ResetOnSuccess bool
 	Retention      time.Duration
 }
 
 func newStore(b *backend) *Store {
+	b.reports = make(map[Queue]Report)
+	b.windows = make(map[Queue]Window)
 	b.batches = make(map[Queue]map[string]Batch)
 	return &Store{backend: b, ctx: context.Background()}
 }
@@ -168,11 +203,54 @@ func (s *Store) Close() error {
 	return nil
 }
 
+// Window binds a one-shot request to a leader and its last admitted heads.
+type Window struct {
+	ID      string         `json:"id"`
+	Members map[int]string `json:"members"`
+}
+
+func (s *Store) Window(q Queue) Window {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.windows[q]
+}
+
+func (s *Store) SetWindow(q Queue, members map[int]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(members) == 0 {
+		delete(s.windows, q)
+	} else if !maps.Equal(s.windows[q].Members, members) {
+		s.windows[q] = Window{ID: rand.Text(), Members: members}
+	}
+}
+
+// Report reads live evidence against an immutable engine snapshot.
+type Report func(context.Context, bool) (any, error)
+
+func (s *Store) Report(q Queue) Report {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reports[q]
+}
+
+func (s *Store) SetReport(q Queue, report Report) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reports[q] = report
+}
+
 // Publish replaces an immutable snapshot of currently addressable batches.
 func (s *Store) Publish(q Queue, batches map[string]Batch) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.batches[q] = batches
+	if batches == nil {
+		delete(s.reports, q)
+	}
+	if batches == nil || len(batches) > 0 {
+		delete(s.windows, q)
+	}
 }
 
 // Retire withdraws a branch before cleanup can block on the forge.
@@ -190,6 +268,8 @@ func (s *Store) Unpublish(q Queue) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.batches, q)
+	delete(s.reports, q)
+	delete(s.windows, q)
 }
 
 func (s *Store) Batches(q Queue) (map[string]Batch, bool) {
@@ -239,6 +319,13 @@ func (s *Store) Apply(q Queue, actor string, c Command) (Event, error) {
 	return s.ApplySelected(q, actor, c, "")
 }
 
+func (s *Store) ResolveCancel(q Queue, actor string, c Command, checked Event) (Event, error) {
+	if !c.Valid() || c.Action != "resolve_cancel" || actor == "" || strings.HasPrefix(actor, "system:") {
+		return Event{}, ErrInvalid
+	}
+	return s.apply(Event{Queue: q, Command: c, Actor: actor, At: time.Now().UTC()}, &checked, "")
+}
+
 func (s *Store) ApplySelected(q Queue, actor string, c Command, stagingSHA string) (Event, error) {
 	c.Until = c.Until.UTC()
 	if !c.Valid() || actor == "" || strings.HasPrefix(actor, "system:") {
@@ -277,20 +364,28 @@ func (s *Store) Finish(e Event) error {
 	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		var saved Event
-		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || saved.Run == 0 || saved.Command != e.Command || !saved.At.Equal(e.At) {
+		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || (saved.Run == 0 && saved.Action != "run_now") || saved.Command != e.Command || !saved.At.Equal(e.At) {
 			return ErrConflict
 		}
-		if saved.Result != "" && saved.Result != "unconfirmed" {
+		if saved.Result == "resolved" || saved.Result == "completed" || saved.Result == "cancelled" || saved.Checks != e.Checks ||
+			saved.Action == "run_now" && saved.Result != "" {
 			return ErrConflict
 		}
-		if e.Result != "unconfirmed" {
+		if e.Run != 0 || e.Action == "run_now" {
 			state, err := readState(b)
 			if err != nil {
 				return err
 			}
 			for i, pending := range state.Pending {
 				if pending.Actor == e.Actor && pending.ID == e.ID {
-					state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+					if e.Run == 0 || e.Result == "cancelled" || e.Result == "completed" {
+						state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+					} else {
+						saved.Checks++
+						saved.CheckAfter = time.Now().UTC().Add(30 * time.Second << min(saved.Checks-1, 4))
+						saved.Result = e.Result
+						state.Pending[i] = saved
+					}
 					for j, h := range state.Holds {
 						if h.Actor == e.Actor && h.ID == e.ID {
 							state.Holds[j].Result = e.Result
@@ -425,17 +520,79 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				return ErrConflict
 			}
 		}
-		if e.Run != 0 {
+		if e.Action == "run_now" {
+			window := s.Window(e.Queue)
+			if state.Drain != nil || window.ID != e.Window || state.Match(0, "").Held {
+				return ErrConflict
+			}
+			for _, p := range state.Pending {
+				if p.Action == "run_now" {
+					return ErrConflict
+				}
+			}
+			e.Members = window.Members
+			state.Pending = append(state.Pending, e)
+			changed = true
+		}
+		if e.Action == "resolve_cancel" {
+			for i, p := range state.Pending {
+				if p.Run != e.Run || p.Actor+"/"+p.ID != e.IfHold || p.Result != "unknown" || previous == nil ||
+					p.Checks != previous.Checks || !p.At.Equal(previous.At) || p.StagingSHA != previous.StagingSHA || p.Stage != previous.Stage {
+					continue
+				}
+				p.Result, e.Result = "resolved", "resolved"
+				state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+				for j, h := range state.Holds {
+					if h.Actor == p.Actor && h.ID == p.ID {
+						state.Holds[j].Result = p.Result
+					}
+				}
+				if err := s.saveEvent(b, receiptKey(p.Actor, p.ID), p); err != nil {
+					return err
+				}
+				changed = true
+				break
+			}
+			if !changed {
+				return ErrConflict
+			}
+		} else if e.Run != 0 {
+			for _, p := range state.Pending {
+				if p.Run == e.Run {
+					return ErrConflict
+				}
+			}
 			batches, _ := s.Batches(e.Queue)
 			b := batches[e.Stage]
 			if stagingSHA == "" || b.SHA != stagingSHA || b.Members[e.PR] != e.SHA {
 				return ErrBatch
 			}
+			e.Members = b.Members
 			e.StagingSHA = stagingSHA
 			state.Pending = append(state.Pending, e)
 			changed = true
 		}
-		if e.Action == "cancel" {
+		switch e.Action {
+		case "reset_budget":
+			if state.Outage == nil || e.IfHold != state.Outage.ID {
+				return ErrConflict
+			}
+			state.Outage = nil
+			changed = true
+		case "drain":
+			if state.Drain != nil {
+				return ErrConflict
+			}
+			state.Drain = &e
+			changed = true
+		case "resume":
+			if state.Drain == nil || !e.canRelease(*state.Drain) {
+				return ErrConflict
+			}
+			state.Drain = nil
+			changed = true
+		}
+		if e.Action == "resolve_cancel" || e.Action == "cancel" || e.Action == "run_now" || e.Action == "drain" || e.Action == "resume" || e.Action == "reset_budget" {
 			if err := put(b, "state", state); err != nil {
 				return err
 			}
@@ -599,4 +756,30 @@ func (s *Store) Deliver(q Queue, send func(Event) bool) error {
 		}
 	}
 	return nil
+}
+
+// TrackCleanup fences replacement staging before the asynchronous cancel POST.
+func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string) error {
+	e := Event{Queue: q, Actor: "system:cleanup", At: time.Now().UTC(), Members: members, StagingSHA: sha,
+		Command: Command{ID: fmt.Sprintf("cleanup-%d", id), Action: "cancel_auto", Stage: branch, Run: id, Reason: "retired staging attempt"}}
+	return s.access(q, true, func(b bucket) error {
+		key := receiptKey(e.Actor, e.ID)
+		if b.Get([]byte(key)) != nil {
+			return ErrConflict
+		}
+		state, err := readState(b)
+		if err != nil {
+			return err
+		}
+		for _, p := range state.Pending {
+			if p.Run == id {
+				return ErrConflict
+			}
+		}
+		state.Pending = append(state.Pending, e)
+		if err := put(b, "state", state); err != nil {
+			return err
+		}
+		return s.saveEvent(b, key, e)
+	})
 }

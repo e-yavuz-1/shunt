@@ -56,6 +56,7 @@ type Config struct {
 	OutageMax     time.Duration
 	Required      *RequiredChecks
 
+	ScheduleActors      *ScheduleRules
 	RequireScheduleHead bool
 	StrictPagination    bool
 	HoldComments        bool
@@ -134,6 +135,9 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
+	Mergeable *bool `json:"mergeable,omitempty"`
+
+	Body   string `json:"body,omitempty"`
 	Number int    `json:"number"`
 	Title  string `json:"title"`
 	State  string `json:"state"`
@@ -201,6 +205,9 @@ type CommitStatus struct {
 }
 
 type timelineComment struct {
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
 	Body      string    `json:"body"`
 	ID        int64     `json:"id"`
 	Type      string    `json:"type"`
@@ -221,6 +228,10 @@ type workflowTask struct {
 type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
+	Started json.RawMessage `json:"started_at,omitempty"`
+	Stopped json.RawMessage `json:"stopped_at,omitempty"`
+
+	Attempt      int    `json:"run_attempt,omitempty"`
 	TriggerEvent string `json:"trigger_event"`
 	TriggerUser  struct {
 		Login string `json:"login"`
@@ -377,7 +388,21 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // AutomergeState returns the latest scheduled-auto-merge transition recorded in
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
+	return c.ScheduleForBase(ctx, owner, repo, "", index)
+}
+
+func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, index int) (AutomergeState, error) {
+	var rule ScheduleRule
+	var strict bool
+	if rules := c.cfg.ScheduleActors; rules != nil {
+		if base == "" {
+			return AutomergeState{}, errors.New("schedule policy requires a target branch")
+		}
+		rule, strict = (*rules)[owner+"/"+repo+"@"+base]
+	}
 	var latest, push timelineComment
+	var lastID int64
+	var lastAt time.Time
 	next := pages[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit)
 	for {
 		comments, err := next()
@@ -385,7 +410,13 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			return AutomergeState{}, err
 		}
 		for _, comment := range comments {
-			if c.cfg.RequireScheduleHead && comment.Type == "pull_push" && comment.ID > push.ID {
+			if strict && (comment.Type == "pull_push" || comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") {
+				if comment.ID <= lastID || comment.CreatedAt.IsZero() || comment.CreatedAt.Before(lastAt) {
+					return AutomergeState{}, nil
+				}
+				lastID, lastAt = comment.ID, comment.CreatedAt
+			}
+			if (strict || c.cfg.RequireScheduleHead) && comment.Type == "pull_push" && comment.ID > push.ID {
 				push = comment
 			}
 			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
@@ -403,7 +434,7 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 		}
 	}
 	state := AutomergeState{Scheduled: latest.Type == "pull_scheduled_merge", UpdatedAt: latest.CreatedAt}
-	if state.Scheduled && c.cfg.RequireScheduleHead {
+	if state.Scheduled && (strict || c.cfg.RequireScheduleHead) {
 		// Forgejo records commits oldest first. A subsequent push requires a new schedule.
 		var body struct {
 			Commits []string `json:"commit_ids"`
@@ -412,6 +443,9 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			state.HeadSHA = body.Commits[len(body.Commits)-1]
 		}
 		state.Scheduled = state.HeadSHA != ""
+		if strict {
+			state.Scheduled = validHead(state.HeadSHA) && rule.allows(ctx, c, latest.User.Login)
+		}
 	}
 	return state, nil
 }
@@ -489,7 +523,9 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
-		return aggregateMatchingRuns(runs, sha, branch), nil
+		latest := latestRuns(runs, sha, branch)
+		measureRuns(ctx, latest)
+		return aggregateStatus(latest), nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
@@ -706,7 +742,7 @@ func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)
 
 // CancelStaleRuns only targets the original bot push. A manual rerun can
 // retain the original event, so inspect job attempts before cancelling.
-func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func() error) error {
+func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func(int64) error) error {
 	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, check)
 }
 
@@ -717,10 +753,10 @@ func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha
 	if id <= 0 || record == nil || bot == "" || sha == "" || branch == "" {
 		return ErrIneligibleRun
 	}
-	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, record)
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, func(int64) error { return record() })
 }
 
-func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
+func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error) error {
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err != nil {
 		return err
@@ -748,7 +784,7 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			}
 			if original {
 				if record != nil {
-					if err := record(); err != nil {
+					if err := record(run.ID); err != nil {
 						return err
 					}
 				}
@@ -1062,6 +1098,65 @@ type API interface {
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
 }
 
+func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, id int64) error {
+	return c.checkRuns(ctx, owner, repo, "head_sha="+url.QueryEscape(sha), func(run workflowRun) bool {
+		return run.ID != id && run.CommitSHA == sha
+	})
+}
+
+func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string) (bool, error) {
+	filter := "branch=" + url.QueryEscape(branch)
+	if sha != "" {
+		filter = "head_sha=" + url.QueryEscape(sha)
+	}
+	busy := false
+	err := c.checkRuns(ctx, owner, repo, filter, func(run workflowRun) bool {
+		if run.PrettyRef == "" || run.CommitSHA == "" {
+			return false
+		}
+		if run.PrettyRef == branch {
+			switch run.Status {
+			case "success", "failure", "error", "skipped", "cancelled":
+			default:
+				busy = true
+			}
+		}
+		return true
+	})
+	return busy, err
+}
+
+func (c *Client) checkRuns(ctx context.Context, owner, repo, filter string, accept func(workflowRun) bool) error {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?" + filter
+	next := pages[runsResponse](ctx, c, path, runPageLimit)
+	seen := make(map[int64]bool)
+	total := -1
+	for {
+		page, err := next()
+		if err != nil {
+			return err
+		}
+		if total == -1 {
+			total = page.TotalCount
+		}
+		if page.WorkflowRuns == nil || total != page.TotalCount || total < 0 {
+			return ErrIneligibleRun
+		}
+		for _, run := range page.WorkflowRuns {
+			if run.ID <= 0 || seen[run.ID] || !accept(run) {
+				return ErrIneligibleRun
+			}
+			seen[run.ID] = true
+		}
+		if len(seen) == total {
+			return nil
+		}
+		if len(seen) > total || len(page.WorkflowRuns) == 0 {
+			return ErrIneligibleRun
+		}
+	}
+}
+
 // CancellationResult inspects the selected attempt without repeating a POST.
 func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
@@ -1081,4 +1176,25 @@ func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sh
 		}
 	}
 	return "unknown", nil
+}
+
+type timingKey struct{}
+
+// WithRunTime reports only observed workflow execution, excluding runner wait.
+func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
+	return context.WithValue(ctx, timingKey{}, d)
+}
+
+func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	d, _ := ctx.Value(timingKey{}).(*time.Duration)
+	if d == nil {
+		return
+	}
+	for _, run := range runs {
+		var start, stop time.Time
+		if json.Unmarshal(run.Started, &start) == nil && json.Unmarshal(run.Stopped, &stop) == nil &&
+			!start.IsZero() && stop.After(start) {
+			*d += stop.Sub(start)
+		}
+	}
 }

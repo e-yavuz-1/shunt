@@ -69,8 +69,23 @@ func TestOperatorControls(t *testing.T) {
 			t.Fatalf("%s: %d %s", actor, w.Code, w.Body)
 		}
 	}
+	// A valid operator cannot arm a future batch while the queue is busy.
+	req := httptest.NewRequest("POST", "/api/v1/holds", strings.NewReader(
+		`{"owner":"o","repo":"r","base":"main","action":"run_now","id":"now","scope":"queue","window":"expired","reason":"ready"}`))
+	req.Header.Set("Authorization", "Bearer admin")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 409 {
+		t.Errorf("expired window: %d %s", w.Code, w.Body)
+	}
 	send("", 401)
 	send("writer", 403)
+	for _, action := range []string{"explain", "dry_run"} {
+		c.Action = action
+		send("writer", 403)
+		send("admin", 503)
+	}
+	c.Action = "hold"
 	send("o", 200)
 	c.PR = 2
 	send("admin", 200)
@@ -92,7 +107,7 @@ func TestOperatorControls(t *testing.T) {
 	if err != nil || posts.Load() != 1 || len(state.Holds) != 6 {
 		t.Fatalf("duplicate cancellation or missing hold: %d %+v %v", posts.Load(), state, err)
 	}
-	w := httptest.NewRecorder()
+	w = httptest.NewRecorder()
 	h.execute(t.Context(), w, "admin", operation{Queue: q, ReceiptID: "two", Command: hold.Command{Action: "status"}})
 	var receipt hold.Event
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Result != "sent" || receipt.Run != 42 || posts.Load() != 1 {
@@ -142,6 +157,8 @@ func TestHoldSettingsRequireStorage(t *testing.T) {
 		"SHUNT_HOLD_ACL":                    `{"org/repo":{"roles":["write"]}}`,
 		"SHUNT_HOLD_EVENTS_URL":             "https://example.org/hook",
 		"SHUNT_HOLD_EVENTS_SECRET":          "unused",
+		"SHUNT_MAX_ACTIVE_TESTS":            "2",
+		"SHUNT_RETRY_BUDGET":                "1",
 		"SHUNT_QUARANTINE_FAILURES":         "2",
 		"SHUNT_QUARANTINE_RESET_ON_SUCCESS": "true",
 	} {
@@ -212,5 +229,54 @@ func TestCancellationViews(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+	var visible atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if visible.Load() {
+			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"commit_sha":"tip","status":"running"}],"total_count":1}`)
+			return
+		}
+		if r.Method != http.MethodGet {
+			t.Error("unexpected write")
+		}
+		fmt.Fprint(w, `{"workflow_runs":[],"total_count":0}`)
+	}))
+	defer srv.Close()
+	h.client, err = forge.NewWithConfig(srv.URL, "bot", forge.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(run int64, want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.execute(t.Context(), w, "user", operation{Queue: q, Command: hold.Command{
+			Action: "resolve_cancel", Scope: "queue", ID: "confirm", Reason: "verified stopped", IfHold: "user/one", Run: run,
+		}})
+		if w.Code != want {
+			t.Fatalf("resolve: %d %s", w.Code, w.Body)
+		}
+	}
+	resolve(42, 409)
+	state, err := s.Read(q)
+	if err != nil || len(state.Pending) != 1 {
+		t.Fatal(state, err)
+	}
+	p := state.Pending[0]
+	p.Result = "unknown"
+	if err := s.Finish(p); err != nil {
+		t.Fatal(err)
+	}
+	resolve(43, 409)
+	visible.Store(true)
+	resolve(42, 409)
+	visible.Store(false)
+	resolve(42, 200)
+	resolve(42, 200)
+	if err := s.Finish(p); err == nil {
+		t.Fatal("accepted stale poll after resolution")
+	}
+	state, err = s.Read(q)
+	if err != nil || len(state.Pending) != 0 || len(state.Holds) != 1 || state.Holds[0].Result != "resolved" {
+		t.Fatal(state, err)
 	}
 }

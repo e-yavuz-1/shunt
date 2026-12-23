@@ -33,6 +33,7 @@ func (e *Engine) publishBatches() {
 		batches[a.stagingBranch] = batch
 	}
 	e.cfg.Policy.Holds.Publish(e.holdQueue(), batches)
+	e.publishReport()
 }
 
 func (e *Engine) refreshHolds(ctx context.Context) error {
@@ -45,13 +46,25 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		CancellationResult(context.Context, string, string, string, string, int64) (string, error)
 	}); ok {
 		for _, pending := range state.Pending {
-			if e.now().Sub(pending.At) < 30*time.Second {
+			if pending.Action == "run_now" || e.now().Before(pending.CheckAfter) || e.now().Sub(pending.At) < 30*time.Second {
 				continue
 			}
 			result, err := client.CancellationResult(ctx, q.Owner, q.Repo, pending.Stage, pending.StagingSHA, pending.Run)
-			if err == nil {
-				pending.Result = result
-				err = s.Finish(pending)
+			if err != nil {
+				result = "unknown"
+			}
+			if result == "active" && e.now().Sub(pending.At) >= 10*time.Minute {
+				result = "failed"
+			}
+			pending.Result = result
+			if saveErr := s.Finish(pending); saveErr != nil {
+				return saveErr
+			}
+			if result == "cancelled" || result == "completed" {
+				e.capacityDirty = true
+				if e.cfg.Metrics != nil {
+					e.cfg.Metrics.ObserveCost(e.metricLabels(), "cancellation", e.now().Sub(pending.At))
+				}
 			}
 			if err != nil {
 				e.logger.Warn("cancellation reconciliation failed", "event", "cancel_check_failed", "error", logging.Error(err))
@@ -71,6 +84,10 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 			return err
 		}
 		state.Release = nil
+	}
+	if state.Drain != nil {
+		s.SetWindow(q, nil)
+		e.lingerSince = time.Time{}
 	}
 	if len(state.Holds) > 0 || s.Retention > 0 || s.Replay != nil {
 		now := e.now()
@@ -100,14 +117,50 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 	return err
 }
 
+// Consume the request before staging. A crash may lose the acceleration,
+// but a later batch can never inherit it.
+func (e *Engine) runNow(ctx context.Context, prs []forge.PullRequest) ([]forge.PullRequest, bool, error) {
+	for _, request := range e.holds.Pending {
+		if request.Action != "run_now" {
+			continue
+		}
+		s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
+		selected, result := e.windowSelection(ctx, request, prs)
+		request.Result = result
+		if err := s.Finish(request); err != nil {
+			return nil, false, err
+		}
+		s.SetWindow(q, nil)
+		if len(selected) > 0 {
+			return selected, true, nil
+		}
+	}
+	return prs, false, nil
+}
+
 // Check the complete staging input, including any speculative prefix.
 func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, error) {
 	if store := e.cfg.Policy.Holds; store != nil {
+		e.staleMu.Lock()
+		for _, req := range e.staleRuns {
+			for _, ref := range refs {
+				if len(req.members) == 0 || req.members[ref.PR] == ref.ExpectedSHA {
+					e.staleMu.Unlock()
+					return true, nil
+				}
+			}
+		}
+		e.staleMu.Unlock()
 		state, err := store.WithContext(ctx).ReadOwned(e.holdQueue())
 		if err != nil {
 			return false, err
 		}
 		for _, ref := range refs {
+			for _, p := range state.Pending {
+				if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[ref.PR] == ref.ExpectedSHA || p.PR == ref.PR && p.SHA == ref.ExpectedSHA) {
+					return true, nil
+				}
+			}
 			if state.Match(ref.PR, ref.ExpectedSHA).Held {
 				return true, nil
 			}
@@ -256,4 +309,25 @@ func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string)
 	}
 	pr := a.prs[0]
 	return e.cfg.Policy.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
+}
+
+func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []forge.PullRequest) ([]forge.PullRequest, string) {
+	s, q := e.cfg.Policy.Holds, e.holdQueue()
+	result := "expired"
+	var selected []forge.PullRequest
+	if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
+		result = "forbidden"
+		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
+			result = "expired"
+			for _, pr := range prs {
+				if pr.Head.Sha != "" && request.Members[pr.Number] == pr.Head.Sha {
+					selected = append(selected, pr)
+				}
+			}
+			if len(selected) > 0 {
+				result = "linger_ended"
+			}
+		}
+	}
+	return selected, result
 }

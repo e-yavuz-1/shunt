@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -369,6 +370,9 @@ func TestHoldReplacementDuringRefresh(t *testing.T) {
 }
 
 func (m *mock) CancellationResult(_ context.Context, _, _, branch, sha string, run int64) (string, error) {
+	if run == 7 && branch != "" && sha != "" && m.runStatus == "cancelled" {
+		return "cancelled", nil
+	}
 	if branch != "stage" || sha != "tip" || run != 42 {
 		return "", fmt.Errorf("wrong cancellation target")
 	}
@@ -381,8 +385,16 @@ func TestInterruptedCancellation(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
 	c := hold.Command{ID: "stop", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
-	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+	event, err := s.ApplySelected(q, "operator", c, "tip")
+	if err != nil {
 		t.Fatal(err)
+	}
+	event.Result = "sent"
+	if err := s.Finish(event); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := s.Read(q); err != nil || len(state.Pending) != 1 {
+		t.Fatalf("accepted POST lost its pending confirmation: %v %v", state, err)
 	}
 	restored := New(e.cfg, m, m)
 	restored.now = func() time.Time { return time.Now().Add(time.Minute) }
@@ -412,5 +424,301 @@ func TestQuarantineResetStorageFailure(t *testing.T) {
 		if err := e.Reconcile(t.Context()); err == nil || a.outcome != "" || len(e.active) != 1 {
 			t.Fatalf("advanced before reset: held=%v outcome=%q err=%v", held, a.outcome, err)
 		}
+	}
+}
+
+func TestRunNowWindow(t *testing.T) {
+	for _, mode := range []string{"ready", "revoked", "restart", "held", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e, s, q := holdEngine(t, 0, m)
+			e.cfg.BatchLinger = time.Hour
+			s.Allowed = func(_ context.Context, queue hold.Queue, actor string) bool {
+				return mode != "revoked" && actor == "alice" && queue == q
+			}
+			drive(e, 1)
+			c := hold.Command{ID: "one", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
+			if _, err := s.Apply(q, "alice", c); err != nil {
+				t.Fatal(err)
+			}
+			m.prs[1].Head.Sha = "new"
+			m.addPR(3)
+			want := "[]"
+			switch mode {
+			case "ready":
+				want = "[[2]]"
+				value, err := s.Report(q)(t.Context(), true)
+				if err != nil || fmt.Sprint(value.(preview).Batch) != "[2]" {
+					t.Errorf("preview ignored captured heads: %+v %v", value, err)
+				}
+			case "restart":
+				e = New(e.cfg, m, m)
+				s.SetWindow(q, nil)
+			case "held":
+				if _, err := s.Apply(q, "alice", hold.Command{ID: "pause", Scope: "pr", PR: 2, Action: "hold", Reason: "review"}); err != nil {
+					t.Fatal(err)
+				}
+			case "empty":
+				m.prs = map[int]*forge.PullRequest{}
+			}
+			drive(e, 1)
+			if _, err := s.Apply(q, "alice", c); err != nil {
+				t.Fatal(err)
+			}
+			m.addPR(4)
+			drive(e, 1)
+			if fmt.Sprint(m.staged) != want {
+				t.Fatalf("staged %v, want %s", m.staged, want)
+			}
+			state, err := s.Read(q)
+			if err != nil || len(state.Pending) != 0 {
+				t.Fatalf("request carried over: %v %v", state, err)
+			}
+		})
+	}
+}
+
+func TestDrainKeepsAdmittedWork(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	m.addPR(3)
+	apply := func(id, action, target string) error {
+		_, err := s.Apply(q, "alice", hold.Command{ID: id, Action: action, Scope: "queue", Reason: "maintenance", IfHold: target})
+		return err
+	}
+	if err := apply("stop", "drain", ""); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 12)
+	if fmt.Sprint(m.merged) != "[1]" || !m.bounced[2] {
+		t.Fatalf("drain: merged %v bounced %v", m.merged, m.bounced)
+	}
+	if apply("bad", "resume", "alice/other") != hold.ErrConflict {
+		t.Fatal("resumed a different drain")
+	}
+	if apply("pause", "hold", "") != nil || apply("start", "resume", "alice/stop") != nil {
+		t.Fatal("hold and drain could not coexist")
+	}
+	drive(e, 2)
+	if len(m.merged) != 1 {
+		t.Fatal("resume cleared a queue hold")
+	}
+	if err := apply("release", "unhold", "alice/pause"); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 5)
+	if fmt.Sprint(m.merged) != "[1 3]" {
+		t.Fatalf("resume: %v", m.merged)
+	}
+}
+
+type infraForge struct{ *mock }
+
+func (infraForge) GatePolicy() string { return "signal" }
+
+func TestInfrastructureProbe(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.fc = infraForge{m}
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "infrastructure_error"
+	drive(e, 10)
+	state, err := s.Read(q)
+	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 2 ||
+		fmt.Sprint(m.staged) != "[[1 2] [1 2]]" || len(m.bounced) != 0 {
+		t.Fatalf("budget: %+v %v staged=%v bounced=%v", state, err, m.staged, m.bounced)
+	}
+	now = now.Add(time.Minute)
+	m.runStatus = "running"
+	drive(e, 3)
+	if len(m.staged) != 3 {
+		t.Fatalf("expected one probe: %v", m.staged)
+	}
+	m.runStatus = "success"
+	drive(e, 1)
+	if state, err := s.Read(q); err != nil || state.Outage != nil {
+		t.Fatalf("probe did not recover: %v %v", state, err)
+	}
+}
+
+func TestExplainReadsOnly(t *testing.T) {
+	m := newMock(-1, 1, 2, 3, 4)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger = time.Hour
+	m.automerge[3] = false
+	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"build"}}
+	m.prStatuses[1] = []forge.CommitStatus{{Context: "build", Status: "success"}}
+	if _, err := s.Apply(q, "alice", hold.Command{ID: "one", Action: "hold", Scope: "pr", PR: 4, Reason: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	before := s.Window(q).ID
+	report, err := s.Report(q)(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := report.([]explanation)
+	if len(rows) != 4 || rows[0].Position != 1 || rows[0].Code != "linger" ||
+		rows[1].Code != "blocked" || !strings.Contains(rows[1].Reason, "build") ||
+		rows[2].Code != "unscheduled" || rows[3].Code != "held" ||
+		before == "" || s.Window(q).ID != before || len(m.staged) != 0 {
+		t.Fatalf("unexpected explanation: %+v", rows)
+	}
+}
+
+func TestDeclaredDependency(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	// Exercise the public JSON shape, including a prerequisite with a higher PR number.
+	if err := json.Unmarshal([]byte(`{"body":"Depends-On: #2"}`), m.prs[1]); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if fmt.Sprint(m.staged) != "[[1 2]]" {
+		t.Fatal("disabled dependency policy changed admission")
+	}
+	if data, err := json.Marshal(m.prs[1]); err != nil || !strings.Contains(string(data), "Depends-On: #2") {
+		t.Fatal("lost the dependency declaration")
+	}
+}
+
+func TestDependencyOrderAndCycle(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.Policy.Dependencies = true
+	m.prs[1].Body, m.prs[2].Body = "Depends-On: #2", "Depends-On: #1"
+	drive(e, 1)
+	why, err := dependencyBlocker(t.Context(), m, "o", "r", *m.prs[1])
+	if err != nil || !strings.Contains(why, "cycle") || len(m.staged) != 0 {
+		t.Fatalf("cycle: %q %v staged=%v", why, err, m.staged)
+	}
+	m.prs[2].Body = ""
+	drive(e, 8)
+	if fmt.Sprint(m.merged) != "[2 1]" || fmt.Sprint(m.staged) != "[[2] [1]]" {
+		t.Fatalf("dependency order: %v %v", m.merged, m.staged)
+	}
+}
+
+func TestPreviewRespectsPendingCancellation(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	sha := strings.Repeat("a", 40)
+	m.prs[1].Head.Sha = sha
+	e.publishBatches()
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{ID: "stop", Action: "cancel", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
+	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	value, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if out := value.(preview); len(out.Batch) != 0 || len(m.staged) != 0 {
+		t.Fatalf("preview %v, staged %v", out.Batch, m.staged)
+	}
+}
+
+func TestDryRunLeavesQueueUntouched(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.MaxBatch = 2
+	m.prs[1].Mergeable = new(bool)
+	e.publishBatches()
+	for range 2 {
+		report, err := s.Report(q)(t.Context(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := report.(preview)
+		if fmt.Sprint(out.Batch) != "[1 2]" || out.Rows[0].Mergeable == nil || out.Rows[1].Mergeable != nil ||
+			out.Combined != "unknown" || len(m.staged)+len(m.statuses)+len(e.pending)+len(e.active) != 0 {
+			t.Fatalf("preview: %+v", out)
+		}
+	}
+}
+
+func TestCapacityAcrossEngines(t *testing.T) {
+	m := newMock(-1, 1)
+	first, store, _ := holdEngine(t, 0, m)
+	store.MaxTests = 1
+	cfg := first.cfg
+	cfg.Repo = "other"
+	n := newMock(-1, 2)
+	second := New(cfg, n, n)
+	m.runStatus = "running"
+	drive(first, 1)
+	drive(second, 3)
+	if len(m.staged) != 1 || len(n.staged) != 0 || len(second.rootAnchor) > 0 {
+		t.Fatalf("capacity exceeded or anchor leaked: %v %v %v", m.staged, n.staged, second.rootAnchor)
+	}
+	m.runStatus = "success"
+	drive(first, 3)
+	drive(second, 1)
+	if fmt.Sprint(n.staged) != "[[2]]" {
+		t.Fatalf("slot not released: %v", n.staged)
+	}
+}
+
+func TestMissingGateReusesSingleSlot(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatusSet = true
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(missingGateGrace(0))
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.staged) != 2 || len(e.active) != 1 || e.active[0].missingGateRetries != 1 {
+		t.Fatalf("single-slot retry stalled: %v", m.staged)
+	}
+}
+
+func (m *mock) StageBusy(context.Context, string, string, string, string) (bool, error) {
+	return m.runStatus == "running", m.runStatusErr
+}
+
+func TestTimeoutKeepsBusySlot(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	e.cfg.GateTimeout = time.Second
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatalf("duplicated running test: %v", m.staged)
+	}
+}
+
+func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	if ok, err := s.Capacity(q, "orphan", "", map[string]bool{}, time.Now().Add(-time.Hour)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "running"
+	drive(e, 2)
+	if len(m.staged) != 0 {
+		t.Fatalf("reused a live reservation after restart: %v", m.staged)
+	}
+	now = now.Add(time.Minute)
+	m.runStatus = "success"
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatalf("did not release a completed reservation: %v", m.staged)
 	}
 }

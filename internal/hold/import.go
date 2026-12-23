@@ -40,6 +40,22 @@ func (s *Store) Import(ctx context.Context, path string) error {
 	}
 	err = src.View(func(source *bolt.Tx) error {
 		return source.ForEach(func(key []byte, b *bolt.Bucket) error {
+			if string(key) == "staging-capacity" {
+				var c capacity
+				if json.Unmarshal(b.Get([]byte("slots")), &c) != nil || len(c.Active) > 0 {
+					return errors.New("drain active tests before importing capacity")
+				}
+				return b.ForEach(func(k, v []byte) error {
+					if string(k) != "slots" {
+						var h retryHistory
+						if !strings.HasPrefix(string(k), "retry:") || json.Unmarshal(v, &h) != nil || h == nil {
+							return ErrInvalid
+						}
+					}
+					_, err := tx.ExecContext(ctx, "INSERT INTO shunt_holds (queue, name, value) VALUES ($1, $2, $3)", key, k, v)
+					return err
+				})
+			}
 			var q Queue
 			if json.Unmarshal(key, &q) != nil || q.Owner == "" || q.Repo == "" || q.Base == "" {
 				return ErrInvalid
@@ -66,13 +82,16 @@ func validRecord(q Queue, key string, data []byte) bool {
 		if json.Unmarshal(data, &state) != nil || state == nil {
 			return false
 		}
+		if d := state.Drain; d != nil && (d.Action != "drain" || !validEvent(q, *d)) {
+			return false
+		}
 		for _, e := range state.Holds {
 			if (e.Action != "hold" && e.Action != "cancel_hold") || !validEvent(q, e) {
 				return false
 			}
 		}
 		for _, e := range state.Pending {
-			if e.Run <= 0 || e.StagingSHA == "" || !validEvent(q, e) {
+			if !validEvent(q, e) || e.Action != "run_now" && (e.Run <= 0 || e.StagingSHA == "") {
 				return false
 			}
 		}
@@ -102,6 +121,8 @@ func validEvent(q Queue, e Event) bool {
 		return false
 	}
 	switch e.Actor {
+	case "system:cleanup":
+		return e.Action == "cancel_auto" && e.Run > 0 && e.Stage != "" && e.StagingSHA != ""
 	case "system:quarantine":
 		return (e.Action == "failure" || e.Action == "hold") && e.Scope == "sha" && e.PR > 0 && e.SHA != ""
 	case "system:timer":

@@ -62,6 +62,7 @@ type queueMetrics struct {
 	TimeInQueue           map[string]timeInQueueHistogram
 	LingerDuration        timeInQueueHistogram
 	GateDuration          map[string]timeInQueueHistogram
+	CostDuration          map[string]timeInQueueHistogram
 	NativeMergeDuration   timeInQueueHistogram
 	ReconcileDuration     timeInQueueHistogram
 }
@@ -334,6 +335,20 @@ func (c *Collector) ObserveLingerDuration(labels Labels, d time.Duration) {
 	q.LingerDuration = observeHistogram(q.LingerDuration, lingerBuckets, d.Seconds())
 }
 
+// ObserveCost keeps queue, execution and cancellation clocks independent.
+func (c *Collector) ObserveCost(labels Labels, phase string, d time.Duration) {
+	if d < 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q := c.ensureLocked(labels)
+	if q.CostDuration == nil {
+		q.CostDuration = make(map[string]timeInQueueHistogram)
+	}
+	q.CostDuration[phase] = observeHistogram(q.CostDuration[phase], gateBuckets, d.Seconds())
+}
+
 // ObserveGateDuration records how long a staged batch ran under gate test before
 // reaching a terminal outcome. Labels the observation by outcome for alignment
 // with shunt_gate_outcomes_total.
@@ -456,6 +471,8 @@ func (c *Collector) WritePrometheus(w io.Writer) {
 		"# TYPE shunt_linger_seconds histogram",
 		"# HELP shunt_gate_seconds Duration of a gate run from staging until a terminal outcome, partitioned by outcome.",
 		"# TYPE shunt_gate_seconds histogram",
+		"# HELP shunt_cost_seconds Time observed for each queue resource phase.",
+		"# TYPE shunt_cost_seconds histogram",
 		"# HELP shunt_native_merge_seconds Time from releasing a PR to the forge auto-merge worker until the PR was observed merged.",
 		"# TYPE shunt_native_merge_seconds histogram",
 		"# HELP shunt_reconcile_seconds Wall-clock time spent in one Reconcile call for this queue.",
@@ -512,6 +529,11 @@ func (c *Collector) WritePrometheus(w io.Writer) {
 
 		writeHistogram(w, q.labels, "shunt_linger_seconds", lingerBuckets, q.metrics.LingerDuration)
 
+		for _, phase := range []string{"queue", "test", "cancellation", "retired"} {
+			if h, ok := q.metrics.CostDuration[phase]; ok {
+				writeHistogramWithExtra(w, q.labels, "shunt_cost_seconds", gateBuckets, h, "phase", phase)
+			}
+		}
 		gateOutcomes := make([]string, 0, len(q.metrics.GateDuration))
 		for outcome := range q.metrics.GateDuration {
 			gateOutcomes = append(gateOutcomes, outcome)
@@ -547,6 +569,11 @@ func (c *Collector) snapshot() []snapshotQueue {
 		for outcome, h := range metrics.TimeInQueue {
 			h.Buckets = append([]uint64(nil), h.Buckets...)
 			copyMetrics.TimeInQueue[outcome] = h
+		}
+		copyMetrics.CostDuration = make(map[string]timeInQueueHistogram, len(metrics.CostDuration))
+		for phase, h := range metrics.CostDuration {
+			h.Buckets = append([]uint64(nil), h.Buckets...)
+			copyMetrics.CostDuration[phase] = h
 		}
 		copyMetrics.GateDuration = make(map[string]timeInQueueHistogram, len(metrics.GateDuration))
 		for outcome, h := range metrics.GateDuration {
