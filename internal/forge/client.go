@@ -305,7 +305,7 @@ type headCheck struct {
 }
 
 // WithHeadCheck requires a complete listing even on forges that cap pages.
-// A nonempty release target allows early rejection, never early approval.
+// A nonempty SHA retains only that head and allows early rejection, never early approval.
 func WithHeadCheck(ctx context.Context, number int, sha string) context.Context {
 	return context.WithValue(ctx, headCheck{}, headCheck{number, sha})
 }
@@ -330,7 +330,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 	for {
 		batch, err := next()
 		var status *httpStatusError
-		if limit == 100 && len(prs) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+		if limit == 100 && len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
 			limit = issuePageLimit
 			next = pages[[]T](ctx, c, path, limit)
 			continue
@@ -341,7 +341,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		if batch == nil {
 			return nil, errors.New("missing pull request page")
 		}
-		if guard && limit == issuePageLimit && len(prs) == 0 {
+		if guard && limit == issuePageLimit && len(seen) == 0 {
 			c.smallPages.Store(true)
 		}
 		if len(batch) == 0 {
@@ -355,12 +355,17 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 			if guard && sha == "" {
 				return nil, errors.New("missing pull request head")
 			}
-			if target.sha != "" && sha == target.sha && n != target.number {
-				return nil, ErrSharedHead
-			}
 			seen[n] = true
+			if target.sha != "" && sha == target.sha {
+				if n != target.number {
+					return nil, ErrSharedHead
+				}
+				prs = append(prs, pr)
+			}
 		}
-		prs = append(prs, batch...)
+		if target.sha == "" {
+			prs = append(prs, batch...)
+		}
 	}
 }
 
