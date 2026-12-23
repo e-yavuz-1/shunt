@@ -279,9 +279,6 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		BatchTarget:   settings.BatchTarget,
 		BisectFanout:  settings.BisectFanout,
 		QueueComments: m.cfg.QueueComments,
-
-		RejectBouncedHeads: m.cfg.RejectBouncedHeads,
-
 		BotUser:       m.cfg.BotUser,
 		ConfigSource:  configSource,
 		Metrics:       m.cfg.Metrics,
@@ -290,6 +287,8 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		LeaseHolderID: m.cfg.LeaseHolderID,
 		LeaseTTL:      m.cfg.LeaseTTL,
 		Logger:        m.engineLogger,
+
+		RejectBouncedHeads: m.cfg.RejectBouncedHeads,
 	}
 }
 

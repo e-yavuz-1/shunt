@@ -147,12 +147,11 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		BatchTarget:   cfg.BatchTarget,
 		BisectFanout:  cfg.BisectFanout,
 		QueueComments: cfg.QueueComments,
-
-		RejectBouncedHeads: cfg.RejectBouncedHeads,
-
 		BotUser:       cfg.BotUser,
 		Logger:        mqLogger(cfg),
 		Checkpoint:    cfg.Checkpoint,
+
+		RejectBouncedHeads: cfg.RejectBouncedHeads,
 	}
 
 	// Apply defaults
