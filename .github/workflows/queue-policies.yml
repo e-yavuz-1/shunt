@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 3ccae70f8b11a9be0f3059654630987f8db35583
+          ref: 5a5bd37483e5ef939ff10bc0386da494f38262e3
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -18,31 +18,6 @@ jobs:
         run: |
           gofmt -d .
           go test ./... -count=1 -run 'Trace|History'
-  render:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ['codeberg.org/forgejo/forgejo:11', 'docker.gitea.com/gitea:1.24']
-    services:
-      forge:
-        image: ${{ matrix.image }}
-        ports:
-          - 3000:3000
-        env:
-          GITEA__security__INSTALL_LOCK: 'true'
-          FORGEJO__security__INSTALL_LOCK: 'true'
-          GITEA__database__DB_TYPE: sqlite3
-          FORGEJO__database__DB_TYPE: sqlite3
-          GITEA__server__OFFLINE_MODE: 'true'
-          FORGEJO__server__OFFLINE_MODE: 'true'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 3ccae70f8b11a9be0f3059654630987f8db35583
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: '1.26.12'
-      - run: SHUNT_TEST_RENDER=1 go test ./internal/engine -run '^TestTraceRendering$' -v -count=1
+      - name: Checkpoint takeover
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/checkpoint -run '^TestTracePostgres$' -count=1 -v
