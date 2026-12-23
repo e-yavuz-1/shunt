@@ -18,6 +18,30 @@ func (s lostPushReply) BuildStaging(ctx context.Context, base, branch string, re
 	return "", 0, errors.New("lost push response")
 }
 
+func TestPrePushFailureReleasesReservation(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests, s.InfraThreshold, s.Cooldown = 1, 2, time.Minute
+	e.fc = infraForge{m}
+	for _, branch := range []string{"first", "second"} {
+		if _, err := s.Budget(q, "signal", branch, "infrastructure_error", time.Now().Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Fail before creating a checkout, so there cannot be any remote work.
+	t.Setenv("TMPDIR", t.TempDir()+"/absent")
+	e.st = &gitops.Stager{}
+	if err := e.Reconcile(t.Context()); err == nil {
+		t.Fatal("expected staging setup failure")
+	}
+	if slots, err := s.Reservations(q); err != nil || len(slots) != 0 {
+		t.Errorf("unused capacity: %v %v", slots, err)
+	}
+	if state, err := s.Read(q); err != nil || state.Outage == nil || state.Outage.Probe != "" {
+		t.Fatalf("unused probe: %+v %v", state.Outage, err)
+	}
+}
+
 func TestSlotSurvivesLostPushReply(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
