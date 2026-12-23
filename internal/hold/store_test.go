@@ -336,7 +336,7 @@ func TestCancellationReplayOrder(t *testing.T) {
 	if err := s.TrackCleanup(q, "stage", "sha", 1, map[int]string{1: "head"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, result := range []string{"sent", "cancelled"} {
+	for _, result := range []string{"sent", "active", "active", "cancelled"} {
 		state, err := s.Read(q)
 		if err != nil || len(state.Pending) != 1 {
 			t.Fatalf("pending: %+v %v", state.Pending, err)
@@ -351,7 +351,7 @@ func TestCancellationReplayOrder(t *testing.T) {
 	if err := s.Deliver(q, func(e Event) bool {
 		got = append(got, e.Result)
 		return true
-	}); err != nil || strings.Join(got, ",") != ",sent,cancelled" {
+	}); err != nil || strings.Join(got, ",") != ",sent,active,cancelled" {
 		t.Fatalf("replay: %v %v", got, err)
 	}
 }
