@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
 )
 
@@ -140,6 +141,58 @@ func TestRunNowWindow(t *testing.T) {
 			state, err := s.Read(q)
 			if err != nil || len(state.Pending) != 0 {
 				t.Fatalf("request carried over: %v %v", state, err)
+			}
+		})
+	}
+}
+
+type interruptedStage struct {
+	*mock
+	stop context.CancelFunc
+}
+
+func (s interruptedStage) BuildStaging(ctx context.Context, base, branch string, refs []gitops.MergedRef) (string, int, error) {
+	sha, conflict, err := s.mock.BuildStaging(ctx, base, branch, refs)
+	s.stop()
+	return sha, conflict, err
+}
+
+func TestDrainRestartAfterPush(t *testing.T) {
+	for _, checkpoint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkpoint=%t", checkpoint), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "holds.db")
+			open := func() *hold.Store {
+				store, err := hold.Open(path, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return store
+			}
+			m := newMock(-1, 1, 2)
+			cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Holds: open()}
+			if checkpoint {
+				cfg.Checkpoint = &memoryCheckpointStore{}
+			}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			e := New(cfg, m, interruptedStage{m, stop})
+			if err := e.Reconcile(ctx); err != context.Canceled || fmt.Sprint(m.staged) != "[[1 2]]" {
+				t.Fatalf("expected interruption after push: %v %v", err, m.staged)
+			}
+			if _, err := cfg.Holds.Apply(e.holdQueue(), "operator", hold.Command{ID: "stop", Action: "drain", Scope: "queue", Reason: "maintenance"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.Holds.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Holds = open()
+			defer cfg.Holds.Close()
+			m.prs[2].Head.Sha = "replacement"
+			m.addPR(3)
+			next := New(cfg, m, m)
+			drive(next, 5)
+			if fmt.Sprint(m.staged) != "[[1 2] [1]]" || fmt.Sprint(m.merged) != "[1]" {
+				t.Fatalf("expected only the unchanged admitted PR: staged=%v merged=%v", m.staged, m.merged)
 			}
 		})
 	}
