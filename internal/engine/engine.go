@@ -72,6 +72,7 @@ type activeBatch struct {
 	cleanupID     string
 	baseGen       int
 	outcome       string
+	testRuntime   time.Duration
 	releasedPR    int
 	releasedAt    time.Time
 	phase         string    // "waiting_gate", "waiting_merge", or "bisecting"
@@ -1016,6 +1017,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					return false, nil
 				}
 				a.outcome = status
+				a.testRuntime = runtime
 				e.capacityDirty = true
 				if runtime > 0 && e.cfg.Metrics != nil {
 					e.cfg.Metrics.ObserveCost(e.metricLabels(), "test", runtime)
@@ -1845,6 +1847,11 @@ func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 		e.history.finish(a.traceID, decision, e.now())
 	}
 	e.removeActive(a)
+	// A passed gate that never released a member contributed no merge.
+	// Count only observed execution, never queue time or partial landings.
+	if e.cfg.Metrics != nil && a.outcome == "success" && !a.partial && a.releasedAt.IsZero() && len(a.prs) > 0 && a.testRuntime > 0 {
+		e.cfg.Metrics.ObserveCost(e.metricLabels(), "wasted", a.testRuntime)
+	}
 	if e.cfg.Metrics != nil && a.outcome == "" {
 		e.cfg.Metrics.ObserveCost(e.metricLabels(), "retired", e.now().Sub(a.phaseSince))
 	}

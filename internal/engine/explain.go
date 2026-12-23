@@ -49,7 +49,8 @@ type view struct {
 	pending   map[int]string
 	next      int
 	maxBatch  int
-	lingering bool
+	lingerEnd time.Time
+	now       func() time.Time
 	expires   time.Time
 }
 
@@ -63,8 +64,11 @@ func (e *Engine) publishReport() {
 	if e.cfg.Reports == nil {
 		return
 	}
-	v := view{fc: e.fc, maxBatch: e.cfg.MaxBatch, lingering: !e.lingerSince.IsZero(),
+	v := view{fc: e.fc, maxBatch: e.cfg.MaxBatch, now: e.now,
 		active: make(map[int]string), order: make(map[int]int)}
+	if !e.lingerSince.IsZero() {
+		v.lingerEnd = e.lingerSince.Add(e.cfg.BatchLinger)
+	}
 	if e.traceLimit() > 0 {
 		v.trace, v.linkBase = e.history.encode(), e.cfg.PublicURL
 	}
@@ -137,6 +141,8 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		required = append(required, client.GateRequirements()...)
 	}
 	rows := make([]Explanation, 0, len(prs))
+	now := v.now()
+	lingering := now.Before(v.lingerEnd)
 	position := 0
 	for _, p := range prs {
 		if p.State != "open" || p.Merged || p.Base.Ref != key.Base {
@@ -164,7 +170,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		case scheduleErr != nil:
 		case state.Drain != nil && v.active[n] != sha && v.pending[n] != sha:
 			row.Code, row.Next = "draining", "Wait for resume"
-		case state.Outage != nil && time.Now().Before(state.Outage.Until) && v.active[n] == "":
+		case state.Outage != nil && now.Before(state.Outage.Until) && v.active[n] == "":
 			row.Code, row.Next = "outage", "Wait for a probe"
 		case !scheduled.ForHead(sha):
 			rejected, err := v.gate.rejected(ctx, v.fc, key.Owner, key.Repo, sha)
@@ -224,7 +230,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 				row.Code, row.Next = "pending", "Wait for staging"
 			case len(v.order) != 0 || v.maxBatch > 0 && position > v.maxBatch:
 				row.Code, row.Next = "waiting", "Wait for the next batch"
-			case v.lingering:
+			case lingering:
 				row.Code, row.Next = "linger", "Wait for the batch window to close"
 			default:
 				row.Code, row.Next = "ready", "Wait for admission"
@@ -232,5 +238,81 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		}
 		rows = append(rows, row)
 	}
+	if lingering && len(v.order) == 0 && v.holds != nil {
+		v.applyWindow(ctx, key, state, rows)
+	}
+	if o := state.Outage; o != nil && o.Until.IsZero() && now.Before(o.RetryAt) {
+		v.applyRetryDelay(o, rows)
+	}
 	return rows, ctx.Err()
+}
+
+// Preserve row order for existing clients. Only selected window members
+// precede other eligible heads, including newly eligible lower PR numbers.
+func (v view) applyWindow(ctx context.Context, key metrics.Labels, state hold.State, rows []Explanation) {
+	for _, request := range state.Pending {
+		if request.Action != "run_now" {
+			continue
+		}
+		var nums []int
+		heads := make(map[int]string)
+		for _, row := range rows {
+			if row.Eligible {
+				nums = append(nums, row.PR)
+				heads[row.PR] = row.SHA
+			}
+		}
+		queue := hold.Queue{Owner: key.Owner, Repo: key.Repo, Base: key.Base}
+		selected, _ := windowSelection(ctx, v.holds, queue, request, nums, heads, true)
+		if len(selected) == 0 {
+			return
+		}
+		selected = limitBatch(selected, v.maxBatch)
+		next, waiting := 0, len(selected)
+		for i := range rows {
+			row := &rows[i]
+			if !row.Eligible {
+				continue
+			}
+			if next < len(selected) && selected[next] == row.PR {
+				next++
+				row.Position, row.Code, row.Next = next, "ready", "Wait for admission"
+			} else {
+				waiting++
+				row.Position, row.Code, row.Next = waiting, "waiting", "Wait for the next batch"
+				row.candidate = false
+			}
+		}
+		return
+	}
+}
+
+// Only the exact ordered group is backed off before the outage threshold.
+func (v view) applyRetryDelay(o *hold.Outage, rows []Explanation) {
+	var group []forge.PullRequest
+	for _, row := range rows {
+		if !row.candidate || !row.Eligible || row.Code == "changed" {
+			continue
+		}
+		if v.next == 0 && v.maxBatch > 0 && len(group) == v.maxBatch {
+			break
+		}
+		var pr forge.PullRequest
+		pr.Number, pr.Head.Sha = row.PR, row.SHA
+		group = append(group, pr)
+	}
+	if len(group) == 0 || !o.Attempts[groupID(stagingRefs(group))] {
+		return
+	}
+	next := 0
+	for i := range rows {
+		row := &rows[i]
+		if row.candidate && row.Eligible && row.Code != "changed" {
+			row.candidate = false
+			if next < len(group) && row.PR == group[next].Number {
+				row.Code, row.Next = "retry_delay", "Wait for infrastructure retry at "+o.RetryAt.UTC().Format(time.RFC3339)
+				next++
+			}
+		}
+	}
 }
