@@ -795,7 +795,7 @@ func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
 }
 
 func TestInfrastructureSignalTakesPrecedence(t *testing.T) {
-	c := newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: []workflowRun{
+	c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
 		{CommitSHA: "sha", PrettyRef: "stage", ID: 9, IndexInRepo: 9, WorkflowID: "gate", Status: "failure", Event: "push"},
 		{CommitSHA: "sha", PrettyRef: "stage", ID: 8, IndexInRepo: 8, WorkflowID: "runner", Status: "error", Event: "push"},
 	}}, tasksResponse{})

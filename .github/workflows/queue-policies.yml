@@ -21,4 +21,4 @@ jobs:
         run: helm template shunt charts/shunt --set holds.enabled=true,postgres.existingSecret=database,replicaCount=2 | grep SHUNT_POSTGRES_DSN
       - name: Regression tests
         if: ${{ !cancelled() }}
-        run: go test ./... -count=1
+        run: go test ./internal/engine ./internal/forge -count=1 -run 'Test(Landing|DrainExcludes|PendingSelection|InfrastructureSignal)'

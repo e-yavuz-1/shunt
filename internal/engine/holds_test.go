@@ -144,6 +144,7 @@ func TestPendingSelectionSurvivesRestart(t *testing.T) {
 	e, _, _ := holdEngine(t, 0, m)
 	e.enqueue([]int{1})
 	e.readyHeads = map[int]string{1: m.prs[1].Head.Sha}
+	e.cfg.Lease = nil
 	next := New(e.cfg, m, m)
 	next.cfg.BatchLinger = time.Hour
 	next.applySnapshot(e.snapshot())
