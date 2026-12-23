@@ -2758,8 +2758,9 @@ func (e *Engine) removeActive(a *activeBatch) {
 }
 
 type staleRequest struct {
-	sha    string
-	cancel context.CancelFunc
+	sha     string
+	cancel  context.CancelFunc
+	members map[int]string
 }
 
 func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
@@ -2795,7 +2796,11 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 	// A poll ends before the request does. Queue removal and lease loss
 	// cancel outstanding work through StopLabels.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	e.staleRuns[branch] = staleRequest{sha, cancel}
+	members := make(map[int]string, len(a.prs))
+	for _, pr := range a.prs {
+		members[pr.Number] = pr.Head.Sha
+	}
+	e.staleRuns[branch] = staleRequest{sha, cancel, members}
 	go func() {
 		defer cancel()
 		defer func() {
@@ -2811,7 +2816,7 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 		}
 		request, stop := context.WithTimeout(ctx, 5*time.Second)
 		defer stop()
-		check := func() error {
+		check := func(id int64) error {
 			if lease, ok := cfg.Lease.(leaseRenewer); ok {
 				owned, err := lease.RenewLease(request, e.queueKey(), cfg.LeaseHolderID, cfg.LeaseTTL)
 				if err != nil {
@@ -2820,6 +2825,9 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 				if !owned {
 					return errors.New("lost queue lease")
 				}
+			}
+			if s := cfg.Policy.Holds; s != nil {
+				return s.WithContext(request).TrackCleanup(e.holdQueue(), branch, sha, id, members)
 			}
 			return request.Err()
 		}

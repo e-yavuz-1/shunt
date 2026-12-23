@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
@@ -86,6 +87,12 @@ func TestHeldBatchTakeoverPostgres(t *testing.T) {
 	second.cfg.Policy.Holds = shared
 	m.runStatus = "cancelled"
 	poll(second)
+	poll(second)
+	if len(m.staged) != 1 {
+		t.Fatal("started replacement before cancellation confirmation")
+	}
+	second.now = func() time.Time { return time.Now().Add(time.Minute) }
+	poll(second)
 	m.runStatus = "success"
 	for range 4 {
 		poll(second)
@@ -99,7 +106,7 @@ func TestHeldBatchTakeoverPostgres(t *testing.T) {
 	}
 	poll(restarted)
 	current := restarted.cfg.Policy.Holds
-	if receipt, err := current.Receipt(q, "operator", c); err != nil || receipt.Result != "sent" || len(m.staged) != 2 {
+	if receipt, err := current.Receipt(q, "operator", c); err != nil || receipt.Result != "cancelled" || len(m.staged) != 2 {
 		t.Fatal("restart lost the decision or repeated the attempt")
 	}
 	resume := hold.Command{ID: "resume", Action: "unhold", Scope: "sha", PR: 1, SHA: c.SHA, Reason: "ready", IfHold: "operator/stop"}

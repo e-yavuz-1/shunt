@@ -483,6 +483,11 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Cancellation tracking
+
+With operator storage enabled, [cancellation receipts](docs/holds.md#confirmation)
+survive restarts and prevent replacement staging until termination is confirmed.
+
 ## Explain admission
 
 With operator controls enabled (Helm `holds.enabled`), run
