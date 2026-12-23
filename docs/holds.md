@@ -4,11 +4,23 @@ Holds are optional. For one daemon, set `SHUNT_HOLD_DB` to a dedicated
 persistent bbolt file separate from the checkpoint file. For PostgreSQL
 checkpoints, set `SHUNT_HOLD_POSTGRES=true` on every replica instead.
 The shared store uses the existing checkpoint pool and queue lease.
-A replica without controls relinquishes a newly acquired queue with active
-shared holds. Upgrade every replica before enabling holds. Older binaries
-cannot enforce this check. After polling, standby replicas can read shared holds and receipts.
-Their batch list is null. Standbys pass authenticated commands through a single PostgreSQL slot per queue (`shunt_control_requests`). Only the queue owner rechecks permissions and applies the command on its next poll. No operator token is stored. Prefer direct routing for poll intervals over 25 seconds. HTTP 503 means busy or unconfirmed. Check the receipt and retry with the same ID. Expired slots are overwritten on reuse. Loss of storage stops
-new staging and native releases until ownership and holds can be read. The database user needs permission to
+Upgrade and configure every replica before accepting holds. A replica
+without controls can acquire a lease and start work without reading holds.
+Keep the same settings on all replicas during upgrades and failover.
+
+Send requests to the current queue owner after its first successful poll.
+A standby can return HTTP 403 for a queue it has not published. If the owner
+changes, check the receipt on the new owner and reuse the same decision ID
+when retrying. HTTP 503 means the operation could not be confirmed.
+
+When a queue is published with a null batch list, authenticated commands
+can be forwarded through one PostgreSQL slot per queue. The slot expires
+after 25 seconds. Only the queue owner rechecks permissions and applies the
+command on its next poll. The slot never stores the operator token.
+
+When the configured hold store is unavailable, new staging and native
+releases wait until ownership and holds can be read.
+The database user needs permission to
 create the `shunt_holds` and `shunt_control_requests` tables. Local files cannot be combined with
 PostgreSQL checkpoints. To migrate an existing hold file, stop the old daemon and all destination
 replicas. Wait for their leases to expire. Set only the destination
@@ -202,7 +214,13 @@ holds:
 Enable comments with `holds.comments` and `webhookSecret.existingSecret`.
 For signed events set `holds.events.url`, `holds.events.existingSecret`
 and `holds.events.key`. Keep credential values out of chart values.
-Use `config.requeueCancelled` for standalone cancellation handling.
+With controls enabled, Shunt requeues a cancelled batch for revalidation
+without counting it as a test failure or splitting it.
+
+With automatic cleanup enabled, an empty run list does not confirm
+cancellation. Shunt waits for a matching run before replacing the batch.
+If a workflow never starts, check the staging branch and workflow settings
+before lifting the hold.
 
 ### Interrupted cancellation delivery
 
@@ -215,8 +233,12 @@ Inspect active or unknown runs before submitting a new command.
 ## Run now
 
 Use the existing operator ACL and credentials. For Helm, enable `holds.enabled`
-with the same persistent store as other controls. No extra scheduler or schema
-migration is needed. Read the window from the current queue owner.
+with the same persistent store as other controls. Read the window from the
+current queue owner. PostgreSQL migration 005 adds the pending_heads column
+to preserve pending commit IDs on takeover. Allow the migration to finish
+before enabling controls. Older checkpoints do not identify pending heads.
+Finish pending work before upgrading or rolling back. The extra column can
+remain on rollback.
 
 ```sh
 shunt holds '{"owner":"org","repo":"app","base":"main"}'
@@ -249,11 +271,11 @@ Read the current `drain` from status. Use its exact actor and ID for
 Only unhold removes a hold. Only resume removes a drain.
 
 Drain closes fresh admission. Existing pending work, retries and split
-children follow normal revalidation, test and merge rules. New arrivals
-and waiting batches stay outside until resume. A drain persists in the
+children follow normal revalidation, test and merge rules. New arrivals,
+replacement commits and waiting batches stay outside until resume. A drain persists in the
 operator store across restarts and leadership transfers. Upgrade all
 replicas before use. Resume drains before reverting to an older binary
-that ignores the new field. No schema change is required.
+that ignores the new field.
 
 ## Confirmation
 
