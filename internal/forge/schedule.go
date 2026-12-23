@@ -57,10 +57,15 @@ func (r ScheduleRule) allows(ctx context.Context, c *Client, login string) (bool
 	if slices.Contains(r.Users, login) || slices.Contains(r.Bots, login) {
 		return true, nil
 	}
+	var lookupErr error
 	for _, id := range r.Teams {
-		if c.TeamMember(ctx, id, login) {
-			return true
+		ok, err := c.teamMember(ctx, id, login)
+		if ok {
+			return true, nil
+		}
+		if err != nil {
+			lookupErr = err
 		}
 	}
-	return false
+	return false, lookupErr
 }
