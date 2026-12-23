@@ -34,6 +34,7 @@ func TestResolvedCleanupRetiresHeldGroup(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
 	e.cfg.StaleWorkflows, e.cfg.BotUser = "gate", "bot"
+	s.MaxTests = 1
 	drive(e, 1)
 	a := e.active[0]
 	if _, err := s.Apply(q, "alice", hold.Command{ID: "pause", Scope: "pr", PR: 1, Action: "hold", Reason: "review", Cancel: true}); err != nil {
@@ -85,6 +86,9 @@ func TestResolvedCleanupRetiresHeldGroup(t *testing.T) {
 	}
 	if _, err := e.checkActive(t.Context()); err != nil || len(e.active) != 0 {
 		t.Fatalf("resolved cleanup did not retire the group: %v %v", e.active, err)
+	}
+	if err := e.recoverSlots(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	e.fc = m
 	drive(e, 1)
