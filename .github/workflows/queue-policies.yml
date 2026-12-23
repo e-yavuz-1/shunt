@@ -1,0 +1,121 @@
+name: Queue policy comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 882cbaf8ddab79fde33c07a86e07ee07719f18fb
+          fetch-depth: 11
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.25.13'
+          cache: false
+      - name: hold-state
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-1 bb441ac07e3b5c6faebe4c6703f66fe4b58524d7
+          cd check-1
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+      - name: shared-holds
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-2 ff6e0f8a935d0af48e1459e239df102b2a31f8d1
+          cd check-2
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run ^TestHoldTakeoverPostgres$ -v
+      - name: hold-history
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-3 e4a8dd90e2dd8590afe04cf9ecaf8c0dd6b0ec3b
+          cd check-3
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run ^TestHoldTakeoverPostgres$ -v
+      - name: forge-controls
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-4 0fb2aac35080012746be170df8a92e6028dabd58
+          cd check-4
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+      - name: queue-controls
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-5 acddb4bdbe2918bf74f299e55da20d51ac243a2a
+          cd check-5
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+      - name: operator-api
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-6 a35d2cb8bbd68227c1df088d10aeb3193c50c0f1
+          cd check-6
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+      - name: operator-cli
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-7 e1a67667ba1e66ace0ec8b62687a4535957fbf86
+          cd check-7
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run ^TestHoldImportPostgres$ -v
+      - name: operator-events
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-8 3cbd9aaa0af4b71a865d93155b06f904a1fb860f
+          cd check-8
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+      - name: operator-helm
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-9 1874482e087b3dbe0b0d78c72d51e3ba3e824d06
+          cd check-9
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run ^TestHoldTakeoverPostgres$ -v
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run ^TestHoldImportPostgres$ -v
+          make helm-lint
+          go test -race ./...
+      - name: operator-policies
+        if: ${{ !cancelled() }}
+        run: |
+          git -C source worktree add --detach ../check-10 882cbaf8ddab79fde33c07a86e07ee07719f18fb
+          cd check-10
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run ^TestHoldTakeoverPostgres$ -v
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run ^TestHoldImportPostgres$ -v
+          make helm-lint
+          go test -race ./...
