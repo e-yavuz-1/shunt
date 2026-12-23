@@ -254,7 +254,9 @@ The owner rechecks access and normal admission. Only unchanged, eligible
 heads from the observed window can start early. Shunt applies the batch limit
 after selecting these heads in queue order. New arrivals wait their turn.
 The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
-does not guarantee that staging succeeded. A crash or takeover can discard
+does not guarantee that staging succeeded. A request processed at or after
+the linger deadline expires. Normal ordering and failure handling then
+apply. A crash or takeover can discard
 the acceleration. Read a fresh window before requesting another start.
 Let outstanding requests settle before rolling back to a version without
 this command. Back up both stores before changing versions.

@@ -258,7 +258,8 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 			continue
 		}
 		s, q := e.cfg.Holds.WithContext(ctx), e.holdQueue()
-		selected, result := windowSelection(ctx, s, q, request, prs, e.readyHeads, !e.lingerSince.IsZero())
+		lingering := !e.lingerSince.IsZero() && e.now().Before(e.lingerSince.Add(e.cfg.BatchLinger))
+		selected, result := windowSelection(ctx, s, q, request, prs, e.readyHeads, lingering)
 		request.Result = result
 		request.Members = nil
 		if !s.BisectRunNow && len(selected) > 0 {
