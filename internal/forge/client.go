@@ -595,22 +595,7 @@ func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
 }
 
 func (c *Client) listActionRuns(ctx context.Context, owner, repo string) ([]workflowRun, error) {
-	runs, err := listActions[workflowRun](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/runs?", runPageLimit, false)
-	if err != nil {
-		return nil, err
-	}
-	// Overlapping pages can hide a run even when the row count matches.
-	seen := make(map[int64]bool, len(runs))
-	for _, run := range runs {
-		if run.ID == 0 {
-			continue // Older responses may omit the ID.
-		}
-		if seen[run.ID] {
-			return nil, errors.New("duplicate workflow run")
-		}
-		seen[run.ID] = true
-	}
-	return runs, nil
+	return listActions[workflowRun](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/runs?", runPageLimit, false)
 }
 
 func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
@@ -621,6 +606,7 @@ func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]wor
 // count and only use short pages as a stop signal on older servers.
 func listActions[T any](ctx context.Context, c *Client, prefix string, limit int, requireCount bool) ([]T, error) {
 	var out []T
+	var seen map[int64]bool
 	var total int
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("%slimit=%d&page=%d", prefix, limit, page)
@@ -637,6 +623,23 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 		}
 		if page == 1 {
 			total = result.TotalCount
+		}
+		// Count distinct runs as pages arrive. Older responses may only
+		// provide the repository index, so keep it in a separate key range.
+		if runs, ok := any(result.WorkflowRuns).([]workflowRun); ok {
+			if seen == nil {
+				seen = make(map[int64]bool, len(runs))
+			}
+			for _, run := range runs {
+				key := run.ID
+				if key == 0 {
+					key = -int64(run.IndexInRepo)
+				}
+				if seen[key] || key == 0 && (page > 1 || total > len(runs)) {
+					return nil, errors.New("ambiguous workflow run page")
+				}
+				seen[key] = true
+			}
 		}
 		out = append(out, result.WorkflowRuns...)
 		if total != result.TotalCount || total < 0 {
