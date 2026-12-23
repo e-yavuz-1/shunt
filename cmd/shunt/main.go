@@ -195,7 +195,7 @@ func main() {
 				os.Exit(1)
 			}
 			return
-		case "hold", "unhold", "holds", "cancel", "cancel-hold":
+		case "run-now", "hold", "unhold", "holds", "cancel", "cancel-hold":
 			if err := runControl(os.Args[1:]); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)

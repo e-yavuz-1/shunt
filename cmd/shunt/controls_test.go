@@ -69,6 +69,15 @@ func TestOperatorControls(t *testing.T) {
 			t.Fatalf("%s: %d %s", actor, w.Code, w.Body)
 		}
 	}
+	// A valid operator cannot arm a future batch while the queue is busy.
+	req := httptest.NewRequest("POST", "/api/v1/holds", strings.NewReader(
+		`{"owner":"o","repo":"r","base":"main","action":"run_now","id":"now","scope":"queue","window":"expired","reason":"ready"}`))
+	req.Header.Set("Authorization", "Bearer admin")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 409 {
+		t.Errorf("expired window: %d %s", w.Code, w.Body)
+	}
 	send("", 401)
 	send("writer", 403)
 	send("o", 200)
@@ -92,7 +101,7 @@ func TestOperatorControls(t *testing.T) {
 	if err != nil || posts.Load() != 1 || len(state.Holds) != 6 {
 		t.Fatalf("duplicate cancellation or missing hold: %d %+v %v", posts.Load(), state, err)
 	}
-	w := httptest.NewRecorder()
+	w = httptest.NewRecorder()
 	h.execute(t.Context(), w, "admin", operation{Queue: q, ReceiptID: "two", Command: hold.Command{Action: "status"}})
 	var receipt hold.Event
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Result != "sent" || receipt.Run != 42 || posts.Load() != 1 {

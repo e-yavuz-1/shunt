@@ -72,7 +72,7 @@ func validRecord(q Queue, key string, data []byte) bool {
 			}
 		}
 		for _, e := range state.Pending {
-			if e.Run <= 0 || e.StagingSHA == "" || !validEvent(q, e) {
+			if !validEvent(q, e) || e.Action != "run_now" && (e.Run <= 0 || e.StagingSHA == "") {
 				return false
 			}
 		}

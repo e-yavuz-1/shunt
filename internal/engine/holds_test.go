@@ -414,3 +414,50 @@ func TestQuarantineResetStorageFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestRunNowWindow(t *testing.T) {
+	for _, mode := range []string{"ready", "revoked", "restart", "held", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e, s, q := holdEngine(t, 0, m)
+			e.cfg.BatchLinger = time.Hour
+			s.Allowed = func(_ context.Context, queue hold.Queue, actor string) bool {
+				return mode != "revoked" && actor == "alice" && queue == q
+			}
+			drive(e, 1)
+			c := hold.Command{ID: "one", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
+			if _, err := s.Apply(q, "alice", c); err != nil {
+				t.Fatal(err)
+			}
+			m.prs[1].Head.Sha = "new"
+			m.addPR(3)
+			want := "[]"
+			switch mode {
+			case "ready":
+				want = "[[2]]"
+			case "restart":
+				e = New(e.cfg, m, m)
+				s.SetWindow(q, nil)
+			case "held":
+				if _, err := s.Apply(q, "alice", hold.Command{ID: "pause", Scope: "pr", PR: 2, Action: "hold", Reason: "review"}); err != nil {
+					t.Fatal(err)
+				}
+			case "empty":
+				m.prs = map[int]*forge.PullRequest{}
+			}
+			drive(e, 1)
+			if _, err := s.Apply(q, "alice", c); err != nil {
+				t.Fatal(err)
+			}
+			m.addPR(4)
+			drive(e, 1)
+			if fmt.Sprint(m.staged) != want {
+				t.Fatalf("staged %v, want %s", m.staged, want)
+			}
+			state, err := s.Read(q)
+			if err != nil || len(state.Pending) != 0 {
+				t.Fatalf("request carried over: %v %v", state, err)
+			}
+		})
+	}
+}

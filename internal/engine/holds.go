@@ -45,7 +45,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		CancellationResult(context.Context, string, string, string, string, int64) (string, error)
 	}); ok {
 		for _, pending := range state.Pending {
-			if e.now().Sub(pending.At) < 30*time.Second {
+			if pending.Action == "run_now" || e.now().Sub(pending.At) < 30*time.Second {
 				continue
 			}
 			result, err := client.CancellationResult(ctx, q.Owner, q.Repo, pending.Stage, pending.StagingSHA, pending.Run)
@@ -98,6 +98,41 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 	}
 	e.holds = state
 	return err
+}
+
+// Consume the request before staging. A crash may lose the acceleration,
+// but a later batch can never inherit it.
+func (e *Engine) runNow(ctx context.Context, prs []forge.PullRequest) ([]forge.PullRequest, bool, error) {
+	for _, request := range e.holds.Pending {
+		if request.Action != "run_now" {
+			continue
+		}
+		s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
+		request.Result = "expired"
+		var selected []forge.PullRequest
+		if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
+			request.Result = "forbidden"
+			if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
+				request.Result = "expired"
+				for _, pr := range prs {
+					if pr.Head.Sha != "" && request.Members[pr.Number] == pr.Head.Sha {
+						selected = append(selected, pr)
+					}
+				}
+				if len(selected) > 0 {
+					request.Result = "linger_ended"
+				}
+			}
+		}
+		if err := s.Finish(request); err != nil {
+			return nil, false, err
+		}
+		s.SetWindow(q, nil)
+		if len(selected) > 0 {
+			return selected, true, nil
+		}
+	}
+	return prs, false, nil
 }
 
 // Check the complete staging input, including any speculative prefix.

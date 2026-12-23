@@ -206,3 +206,25 @@ run by ID, staging branch and commit. The receipt reports `cancelled`,
 `completed`, `active` or `unknown` at that check. A read error leaves it
 pending for the next poll. Shunt never blindly repeats an uncertain POST.
 Inspect active or unknown runs before submitting a new command.
+
+## Run now
+
+Use the existing operator ACL and credentials. For Helm, enable `holds.enabled`
+with the same persistent store as other controls. No extra scheduler or schema
+migration is needed. Read the window from the current queue owner.
+
+```sh
+shunt holds '{"owner":"org","repo":"app","base":"main"}'
+shunt run-now '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"start-1","reason":"Ready for testing","window":"<window.id>"}'
+```
+
+For HTTP, POST the same JSON with `"action":"run_now"` to `/api/v1/holds`.
+An empty window ID means there is no waiting batch on this replica. A stale
+window or competing request returns HTTP 409. Reuse the ID for retries.
+The owner rechecks access and normal admission. Only unchanged, eligible
+heads from the observed window can start early. New arrivals wait their turn.
+The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
+does not guarantee that staging succeeded. A crash or takeover can discard
+the acceleration. Read a fresh window before requesting another start.
+Let outstanding requests settle before rolling back to a version without
+this command. Back up both stores before changing versions.
