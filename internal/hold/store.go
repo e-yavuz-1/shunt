@@ -53,6 +53,7 @@ type Event struct {
 	StagingSHA string    `json:"staging_sha,omitempty"`
 	CheckAfter time.Time `json:"check_after,omitzero"`
 	Checks     int       `json:"checks,omitempty"`
+	Sequence   uint64    `json:"sequence,omitempty"`
 }
 
 type Decision struct{ Held, Cancel bool }
@@ -349,6 +350,7 @@ func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 
 // Keep the visible hold in sync with the decision that requested cancellation.
 func (state *State) recordResult(i int, e *Event, done bool) {
+	e.Sequence++
 	if done {
 		state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
 	} else {
@@ -386,6 +388,7 @@ func (s *Store) Finish(e Event) error {
 				continue
 			}
 			state.recordResult(i, &saved, e.Run == 0 || e.Result == "cancelled" || e.Result == "completed")
+			e = saved
 			return s.saveEvent(b, saved, &state)
 		}
 		return s.saveEvent(b, saved, nil)
@@ -579,7 +582,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				if adding || !e.canRelease(h) {
 					return ErrConflict
 				}
-				if previous != nil && (previous.ID != h.ID || previous.Actor != h.Actor) {
+				if previous != nil && (previous.ID != h.ID || previous.Actor != h.Actor || !previous.At.Equal(h.At)) {
 					return nil
 				}
 				state.Holds = append(state.Holds[:i], state.Holds[i+1:]...)
@@ -637,7 +640,7 @@ func (s *Store) RefreshState(q Queue, state State, now time.Time, heads map[int]
 			reason = "head_changed"
 		}
 		if reason != "" {
-			c := Command{ID: fmt.Sprintf("resume:%d:%s:%s", len(h.Actor), h.Actor, h.ID), Action: "unhold", Scope: h.Scope, PR: h.PR, SHA: h.SHA, Batch: h.Batch, Reason: reason}
+			c := Command{ID: "resume:" + historyKey(h), Action: "unhold", Scope: h.Scope, PR: h.PR, SHA: h.SHA, Batch: h.Batch, Reason: reason}
 			if _, err := s.apply(Event{Queue: q, Command: c, Actor: "system:timer", At: now.UTC()}, &h, ""); err != nil {
 				return State{}, err
 			}
@@ -691,7 +694,11 @@ func (s *Store) Failure(q Queue, pr int, sha, id string) (bool, error) {
 }
 
 func deliveryKey(e Event) string {
-	return "delivery:" + historyKey(e) + ":" + e.Result
+	key := "delivery:" + historyKey(e) + ":"
+	if e.Sequence == 0 {
+		return key + e.Result // Initial events and pre-sequence outboxes.
+	}
+	return fmt.Sprintf("%s~%020d", key, e.Sequence)
 }
 
 // Persist the decision, any state change and its delivery in one transaction.
