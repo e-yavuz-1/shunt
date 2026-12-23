@@ -196,7 +196,6 @@ type timelineComment struct {
 		Login string `json:"login"`
 	} `json:"user"`
 
-
 	ID        int64     `json:"id"`
 	Type      string    `json:"type"`
 	CreatedAt time.Time `json:"created_at"`

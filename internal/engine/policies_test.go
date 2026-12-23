@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 type infraForge struct{ *mock }
@@ -112,5 +114,28 @@ func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
 	drive(e, 2)
 	if len(m.staged) != 1 {
 		t.Fatalf("did not release a completed reservation: %v", m.staged)
+	}
+}
+
+func TestContractPreviewRespectsPendingCancellation(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	sha := strings.Repeat("a", 40)
+	m.prs[1].Head.Sha = sha
+	e.cfg.Reports = &Reports{}
+	e.publishReport()
+	e.publishBatches()
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{ID: "stop", Action: "cancel", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
+	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	value, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if out := value.(map[string]any)["batch"].([]int); len(out) != 0 || len(m.staged) != 0 {
+		t.Fatalf("preview %v, staged %v", out, m.staged)
 	}
 }

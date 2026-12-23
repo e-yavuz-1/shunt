@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
