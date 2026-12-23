@@ -10,11 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 6c20756a9e3e988588fec37999d2c988169e9415
+          ref: faedf09d1ecc195e5d586e856bce3e6c7194a1b2
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Check cancellation receipt replay independently
+      - name: Check absent run capacity after operator confirmation
         run: |
           gofmt -l .
-          go test ./cmd/shunt -run TestOperatorControls -count=1
+          go test ./internal/engine -run TestResolvedCleanupRetiresHeldGroup -count=1
