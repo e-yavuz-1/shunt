@@ -145,11 +145,11 @@ func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, 
 		}
 		for _, ref := range refs {
 			for _, p := range state.Pending {
-				if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[ref.PR] == ref.ExpectedSHA || p.PR == ref.PR && p.SHA == ref.ExpectedSHA) {
+				if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[ref.PR] == ref.HeadSHA || p.PR == ref.PR && p.SHA == ref.HeadSHA) {
 					return true, nil
 				}
 			}
-			if state.Match(ref.PR, ref.ExpectedSHA).Held {
+			if state.Match(ref.PR, ref.HeadSHA).Held {
 				return true, nil
 			}
 		}
