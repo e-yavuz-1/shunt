@@ -81,6 +81,12 @@ func TestTraceRetry(t *testing.T) {
 	if err != nil || len(first.Attempts) != 1 {
 		t.Fatal(first, err)
 	}
+	e.active[0].phaseSince = time.Now().Add(-time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatal("busy attempt was replaced")
+	}
+	m.runStatus = "skipped"
 	for range 2 {
 		e.active[0].phaseSince = time.Now().Add(-time.Minute)
 		drive(e, 1)
