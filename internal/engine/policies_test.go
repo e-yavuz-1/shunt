@@ -186,3 +186,31 @@ func TestContractPreviewRunNow(t *testing.T) {
 		t.Fatal("preview consumed the request")
 	}
 }
+
+func TestRecoverInterruptedProbe(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	e.fc = infraForge{m}
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	now := time.Now()
+	for _, branch := range []string{"one", "two"} {
+		if _, err := s.Budget(q, "signal", branch, "infrastructure_error", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := s.Budget(q, "signal", "old", "", now.Add(time.Minute)); !ok || err != nil {
+		t.Fatalf("initial probe: %v %v", ok, err)
+	}
+	e.now = func() time.Time { return now.Add(3 * time.Minute) }
+	if err := e.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.runStatus = "running"
+	if ok, err := e.reserveProbe(t.Context(), "next", nil, nil); ok || err != nil {
+		t.Fatalf("duplicated running probe: %v %v", ok, err)
+	}
+	m.runStatus = "cancelled"
+	if ok, err := e.reserveProbe(t.Context(), "next", nil, nil); !ok || err != nil {
+		t.Fatalf("could not replace stopped probe: %v %v", ok, err)
+	}
+}
