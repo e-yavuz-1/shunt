@@ -52,7 +52,7 @@ func TestTraceRequiredJobs(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
 			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{
-				{ID: 5, Attempt: 2, IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
+				{ID: 5, IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
 			}})
 		case "/api/v1/repos/o/r/actions/runs/5/jobs":
 			_ = json.NewEncoder(w).Encode([]gateJob{
