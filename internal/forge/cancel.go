@@ -143,7 +143,7 @@ func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string)
 		return false, err
 	}
 	if len(runs) == 0 {
-		return false, errors.New("no staging runs to confirm completion")
+		return false, ErrNoStagingRuns
 	}
 	seen := make(map[int64]bool)
 	for _, run := range runs {

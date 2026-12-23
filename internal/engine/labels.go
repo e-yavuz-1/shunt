@@ -108,7 +108,7 @@ func (q *labelQueue) admitted(heads map[int]string, prs []forge.PullRequest, now
 
 // Seed cleanup from the list response, even after a cold restart.
 func (q *labelQueue) track(heads map[int]string, prs []forge.PullRequest) {
-	q.waiting = heads
+	q.waiting = maps.Clone(heads)
 	for _, pr := range prs {
 		n := pr.Number
 		if heads[n] == "" && q.landed[n] == "" && q.current[n].state == "" && pr.HasAnyLabel(q.managed) {
@@ -266,12 +266,12 @@ func (q *labelQueue) dispatch(cfg Config, logger *slog.Logger) {
 				ctx, cancel = context.WithDeadline(q.ctx, q.deadline)
 			}
 			q.active[n] = cancel
-			go q.apply(ctx, cfg, logger, n, target)
+			go q.apply(ctx, cfg, logger, n, target, !q.lastRead.Before(q.expiry))
 		}
 	}
 }
 
-func (q *labelQueue) apply(ctx context.Context, cfg Config, logger *slog.Logger, n int, target labelTarget) {
+func (q *labelQueue) apply(ctx context.Context, cfg Config, logger *slog.Logger, n int, target labelTarget, finalRead bool) {
 	var want []string
 	switch target.state {
 	case "testing":
@@ -302,7 +302,10 @@ func (q *labelQueue) apply(ctx context.Context, cfg Config, logger *slog.Logger,
 		if err != nil {
 			q.failed[n] = true
 			logger.Warn("label update failed", "event", "label_update_failed", "pr", n)
-		} else if merged && (!awaiting || !q.lastRead.Before(q.expiry)) {
+		} else if awaiting && !finalRead && !q.lastRead.Before(q.expiry) {
+			// A read started before expiry cannot confirm the final state.
+			delete(q.current, n)
+		} else if merged && (!awaiting || finalRead) {
 			if target.state == "restore" {
 				delete(q.restored, n)
 				if write {

@@ -100,6 +100,7 @@ func TestResolvedCleanupRetiresHeldGroup(t *testing.T) {
 func TestDrainPreservesCancellationRemainder(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
+	e.cfg.Checkpoint = &memoryCheckpointStore{}
 	drive(e, 1)
 	a := e.active[0]
 	for _, c := range []hold.Command{{ID: "d", Action: "drain", Scope: "queue", Reason: "maintenance"}, {ID: "h", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}} {

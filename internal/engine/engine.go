@@ -598,7 +598,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if cancelling(e.holds, n, pr.Head.Sha) {
 			continue
 		}
-		if sha := e.readyHeads[n]; sha != "" && sha != pr.Head.Sha {
+		if sha := e.readyHeads[n]; sha != pr.Head.Sha && (sha != "" || e.holds.Drain != nil) {
 			continue
 		}
 		if e.holds.Match(n, pr.Head.Sha).Held || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
@@ -678,6 +678,14 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
+	// Drain cannot readmit heads discarded while a cancellation is pending.
+	if e.holds.Drain != nil {
+		for _, n := range cand {
+			if sha := e.readyHeads[n]; sha != "" && cancelling(e.holds, n, sha) {
+				return false, nil
+			}
+		}
+	}
 	prs, err := e.resolve(ctx, cand)
 	if err != nil {
 		return false, err
@@ -726,7 +734,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
-			return false, e.handleStagingConflict(ctx, prs, conflictPR, id)
+			return false, e.handleStagingConflict(ctx, prs, conflictPR, id, testedBase)
 		}
 		// The remote may have accepted the push before the response was lost.
 		if e.orphanChecks != nil {
@@ -829,7 +837,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 				return errors.Join(err, releaseErr)
 			}
 			e.cleanupBatch(ctx, a)
-			return e.handleStagingConflict(ctx, prs, conflict, id)
+			return e.handleStagingConflict(ctx, prs, conflict, id, testedBase)
 		}
 		if e.orphanChecks != nil {
 			e.orphanChecks[branch] = e.now()
@@ -839,7 +847,11 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	e.history.finish(a.traceID, "superseded", e.now())
 	a.traceID = id
 	old := retiredStage{Branch: a.stagingBranch, SHA: a.stagingSHA}
-	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
+	now := e.now()
+	if e.cfg.Metrics != nil {
+		e.cfg.Metrics.ObserveCost(e.metricLabels(), "retired", now.Sub(a.phaseSince))
+	}
+	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, now
 	a.testedBase, a.mergedTip = testedBase, ""
 	a.gateRetries++
 	a.partial = false
@@ -890,7 +902,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 			}
 			if s := e.cfg.Holds; s != nil && s.InfraThreshold > 0 && (status == "infrastructure_error" || status == "success" && e.holds.Outage != nil) {
-				if _, err := s.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), a.stagingBranch, status, e.now()); err != nil {
+				if _, err := s.WithContext(ctx).GroupBudget(e.holdQueue(), e.gatePolicy(), a.stagingBranch, groupID(stagingRefs(a.prs)), status, e.now()); err != nil {
 					return false, err
 				}
 				if status == "infrastructure_error" {
@@ -900,7 +912,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					}
 					e.cleanupBatch(ctx, a)
 					e.history.plan(a.traceID, "infrastructure_retry", 0, numbersOf(a.prs))
-					e.enqueue(numbersOf(a.prs))
+					// Let the next independent group run before retrying this one.
+					e.pending = append(e.pending, numbersOf(a.prs))
 					return true, nil
 				}
 			}
@@ -1237,26 +1250,6 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.State != "open" || current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
 			continue
 		}
-		state, err := schedule(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if !state.ForHead(staged.Head.Sha) {
-			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
-		}
-		if e.cfg.Dependencies {
-			why, err := dependencyBlocker(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, current)
-			if err != nil {
-				return false, merged, err
-			}
-			if why != "" {
-				e.requeueChangedActive(ctx, a)
-				return true, merged, nil
-			}
-		}
 		// A native merge can span ticks. A rerun or an external merge
 		// while waiting invalidates the evidence for the next release.
 		// Even a fresh gate predates the claim and its schedule checks.
@@ -1290,6 +1283,36 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if !match {
 			e.requeueStaleActive(ctx, a)
 			return true, merged + 1, nil
+		}
+		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if current.Merged {
+			continue
+		}
+		if current.State != "open" || current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
+			continue
+		}
+		state, err := schedule(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if !state.ForHead(staged.Head.Sha) {
+			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
+			e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
+		if e.cfg.Dependencies {
+			why, err := dependencyBlocker(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, current)
+			if err != nil {
+				return false, merged, err
+			}
+			if why != "" {
+				e.requeueChangedActive(ctx, a)
+				return true, merged, nil
+			}
 		}
 		var finish func() error
 		if s := e.cfg.Holds; s != nil {
@@ -1464,13 +1487,17 @@ func (e *Engine) requeueActiveRemainder(a *activeBatch, state string, prs []forg
 	}
 }
 
-func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int, id string) error {
+func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int, id, testedBase string) error {
 	nums := numbersOf(prs)
 	idx := indexOfNum(nums, conflictPR)
 	if idx < 0 {
 		return fmt.Errorf("stager reported conflict on PR #%d outside candidate %v", conflictPR, nums)
 	}
 	if idx == 0 {
+		if match, err := e.baseMatches(ctx, &activeBatch{testedBase: testedBase}); err != nil || !match {
+			e.enqueue(nums)
+			return err
+		}
 		e.bounce(ctx, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
@@ -1857,7 +1884,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 			states[pr.Number] = prState
 		}
 	}
-	if len(states) == 0 {
+	if len(states) == 0 && e.holds.Drain == nil {
 		ready, _, err := e.readyNumbers(ctx, false)
 		if err != nil {
 			return nil, err

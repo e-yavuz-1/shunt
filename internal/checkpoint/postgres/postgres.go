@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -78,6 +79,7 @@ func (s stdDB) QueryRowContext(ctx context.Context, query string, args ...any) r
 // Store stores queue snapshots in a Postgres database. Call ApplyMigrations
 // before the first LoadQueue or SaveQueue.
 type Store struct {
+	leases   sync.Map // QueueKey -> lease returned by AcquireLease
 	db       sqlExecutor
 	stateTbl string
 	leaseTbl string
@@ -161,7 +163,44 @@ RETURNING expires_at
 	if err != nil {
 		return false, fmt.Errorf("state: acquire queue lease %s/%s@%s: %w", key.Owner, key.Repo, key.Base, err)
 	}
+	p.leases.Store(key, lease{holderID, expiresAt})
 	return true, nil
+}
+
+type lease struct {
+	holder  string
+	expires time.Time
+}
+
+// Lock the lease before the checkpoint row. A delayed write must not
+// overwrite a successor, even if the same holder has acquired a new term.
+func (p *Store) write(ctx context.Context, key checkpoint.QueueKey, query string, args ...any) error {
+	value, leased := p.leases.Load(key)
+	if !leased {
+		_, err := p.db.ExecContext(ctx, query, args...)
+		return err
+	}
+	l := value.(lease)
+	tx, err := p.db.(stdDB).db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var live bool
+	err = tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT true FROM %s WHERE owner=$1 AND repo=$2 AND base=$3
+AND holder_id=$4 AND expires_at=$5 AND expires_at > clock_timestamp()
+FOR UPDATE`, p.leaseTbl), key.Owner, key.Repo, key.Base, l.holder, l.expires).Scan(&live)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("state: checkpoint lease lost")
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SaveQueue upserts a complete queue snapshot.
@@ -201,7 +240,7 @@ func (p *Store) SaveQueue(ctx context.Context, snapshot checkpoint.QueueSnapshot
 	if !snapshot.LingerSince.IsZero() {
 		linger = snapshot.LingerSince.UTC()
 	}
-	_, err = p.db.ExecContext(ctx, fmt.Sprintf(`
+	err = p.write(ctx, snapshot.Key, fmt.Sprintf(`
 INSERT INTO %s (
     owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, merge_strikes, merge_labels, pending_heads, trace, retired_stages, updated_at
 ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9::jsonb, $10::jsonb, $11::jsonb, NULLIF($12, '')::jsonb, $13::jsonb, now())
@@ -292,7 +331,7 @@ func (p *Store) DeleteQueue(ctx context.Context, key checkpoint.QueueKey) error 
 	if err := key.Validate(); err != nil {
 		return err
 	}
-	_, err := p.db.ExecContext(ctx, fmt.Sprintf(`
+	err := p.write(ctx, key, fmt.Sprintf(`
 DELETE FROM %s
 WHERE owner = $1 AND repo = $2 AND base = $3
 `, p.stateTbl), key.Owner, key.Repo, key.Base)

@@ -164,6 +164,7 @@ type IssueComment struct {
 }
 
 type AutomergeState struct {
+	Reason    string
 	HeadSHA   string
 	Scheduled bool
 	UpdatedAt time.Time
@@ -343,7 +344,7 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 		for _, comment := range comments {
 			if strict && (comment.Type == "pull_push" || comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") {
 				if comment.ID <= lastID || comment.CreatedAt.IsZero() || comment.CreatedAt.Before(lastAt) {
-					return AutomergeState{}, nil
+					return AutomergeState{Reason: "ambiguous_schedule"}, nil
 				}
 				lastID, lastAt = comment.ID, comment.CreatedAt
 			}
@@ -373,7 +374,18 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 		if push.ID > 0 && push.ID < latest.ID && json.Unmarshal([]byte(push.Body), &body) == nil && len(body.Commits) > 0 {
 			state.HeadSHA = body.Commits[len(body.Commits)-1]
 		}
-		state.Scheduled = validHead(state.HeadSHA) && rule.allows(ctx, c, latest.User.Login)
+		if !validHead(state.HeadSHA) {
+			state.Scheduled, state.Reason = false, "missing_push"
+			if push.ID > latest.ID {
+				state.Reason = "stale_schedule"
+			}
+		} else if ok, err := rule.allows(ctx, c, latest.User.Login); err != nil {
+			return AutomergeState{}, err
+		} else if !ok {
+			state.Scheduled, state.Reason = false, "schedule_actor"
+		}
+	} else if latest.Type == "pull_cancel_scheduled_merge" {
+		state.Reason = "withdrawn"
 	}
 	return state, nil
 }

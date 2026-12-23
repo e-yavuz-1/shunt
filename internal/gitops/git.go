@@ -44,6 +44,13 @@ type MergedRef struct {
 	Ref     string // e.g. refs/pull/12/head
 }
 
+type pushKey struct{}
+
+// BeforePush records a durable handoff immediately before the network operation.
+func BeforePush(ctx context.Context, mark func() error) context.Context {
+	return context.WithValue(ctx, pushKey{}, mark)
+}
+
 type baseKey struct{}
 
 // WithBaseSHA records the exact commit checked out before any PR merge.
@@ -160,6 +167,11 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	if trace != nil {
 		if id, err := run("rev-parse", "HEAD^{tree}"); err == nil {
 			trace.TreeSHA = id
+		}
+	}
+	if mark, ok := ctx.Value(pushKey{}).(func() error); ok {
+		if err := mark(); err != nil {
+			return "", 0, err
 		}
 	}
 	pushing = true

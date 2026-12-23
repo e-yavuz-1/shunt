@@ -50,12 +50,12 @@ func validHead(sha string) bool {
 	return (len(sha) == 40 || len(sha) == 64) && err == nil && strings.Trim(sha, "0") != ""
 }
 
-func (r ScheduleRule) allows(ctx context.Context, c *Client, login string) bool {
+func (r ScheduleRule) allows(ctx context.Context, c *Client, login string) (bool, error) {
 	if login == "" || login == "." || login == ".." || strings.ContainsAny(login, "/\\:") {
-		return false
+		return false, nil
 	}
 	if slices.Contains(r.Users, login) || slices.Contains(r.Bots, login) {
-		return true
+		return true, nil
 	}
 	for _, id := range r.Teams {
 		if c.TeamMember(ctx, id, login) {

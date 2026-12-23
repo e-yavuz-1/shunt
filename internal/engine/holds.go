@@ -155,6 +155,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 	if client, ok := e.fc.(interface {
 		CancellationResult(context.Context, string, string, string, string, int64) (string, error)
 	}); ok {
+		refresh := false
 		for _, pending := range state.Pending {
 			if pending.Action == "run_now" || e.now().Before(pending.CheckAfter) || e.now().Sub(pending.At) < 30*time.Second {
 				continue
@@ -167,6 +168,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 				result = "failed"
 			}
 			pending.Result = result
+			refresh = refresh || result == "completed" || result == "cancelled"
 			if saveErr := s.Finish(pending); saveErr != nil {
 				return saveErr
 			}
@@ -175,6 +177,12 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 			}
 			if err != nil {
 				e.logger.Warn("cancellation reconciliation failed", "event", "cancel_check_failed", "error", logging.Error(err))
+			}
+		}
+		if refresh {
+			state, err = s.ReadOwned(q)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -271,7 +279,7 @@ func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef, admitti
 			return true, nil
 		}
 		for _, ref := range refs {
-			if cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
+			if state.Drain != nil && e.readyHeads[ref.PR] != ref.HeadSHA || cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
 				return true, nil
 			}
 		}
