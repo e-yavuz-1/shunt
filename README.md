@@ -140,8 +140,12 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_FORGE_OUTAGE_INITIAL` | `15s` | Initial quiet period after an unavailable Forge API |
 | `SHUNT_FORGE_OUTAGE_MAX` | `5m` | Maximum Forge API outage quiet period |
 
-By default shunt waits for at least one successful staging check. Skipped
-checks alone cannot pass the gate. When the server reports a positive
+By default shunt checks the latest staging run of each workflow, including
+on task-only servers. It ignores events other than pushes when the server
+reports the event. At least one check must succeed. Skipped checks alone
+cannot pass the gate, and an empty task status keeps the gate waiting.
+
+When the server reports a positive
 `total_count`, shunt reads all pages of runs or tasks even if a page is short.
 A missing page or changing count stops that poll. Older servers without a
 count must honor the requested page size.
