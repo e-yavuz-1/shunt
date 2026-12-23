@@ -164,6 +164,15 @@ RETURNING expires_at
 	return true, nil
 }
 
+type leaseKey struct{ checkpoint.QueueKey }
+
+// LeaseContext pins the current term for a single reconciliation.
+func (p *Store) LeaseContext(ctx context.Context, key checkpoint.QueueKey) context.Context {
+	v, _ := p.leases.Load(key)
+	l, _ := v.(lease)
+	return context.WithValue(ctx, leaseKey{key}, l)
+}
+
 type lease struct {
 	holder  string
 	expires time.Time
@@ -172,27 +181,31 @@ type lease struct {
 // Lock the lease before the checkpoint row. A delayed write must not
 // overwrite a successor, even if the same holder has acquired a new term.
 func (p *Store) write(ctx context.Context, key checkpoint.QueueKey, query string, args ...any) error {
-	value, leased := p.leases.Load(key)
-	if !leased {
+	db, ok := p.db.(stdDB)
+	if !ok {
 		_, err := p.db.ExecContext(ctx, query, args...)
 		return err
 	}
-	l := value.(lease)
-	tx, err := p.db.(stdDB).db.BeginTx(ctx, nil)
+	l, pinned := ctx.Value(leaseKey{key}).(lease)
+	if !pinned {
+		v, _ := p.leases.Load(key)
+		l, _ = v.(lease)
+	}
+	tx, err := db.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var live bool
 	err = tx.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT true FROM %s WHERE owner=$1 AND repo=$2 AND base=$3
-AND holder_id=$4 AND expires_at=$5 AND expires_at > clock_timestamp()
-FOR UPDATE`, p.leaseTbl), key.Owner, key.Repo, key.Base, l.holder, l.expires).Scan(&live)
-	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("state: checkpoint lease lost")
-	}
-	if err != nil {
+SELECT holder_id=$4 AND expires_at=$5 AND expires_at > clock_timestamp()
+FROM %s WHERE owner=$1 AND repo=$2 AND base=$3 FOR UPDATE`, p.leaseTbl), key.Owner, key.Repo, key.Base, l.holder, l.expires).Scan(&live)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	// Standalone stores without a lease row remain supported.
+	if !live && (err == nil || pinned || l.holder != "") {
+		return errors.New("state: checkpoint lease lost")
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return err
