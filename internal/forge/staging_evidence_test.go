@@ -7,21 +7,23 @@ import (
 	"testing"
 )
 
-func TestSkippedPushIgnoresManualSuccess(t *testing.T) {
-	runs := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
-		{ID: 1, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 1, Event: "push", Status: "skipped"},
-		{ID: 2, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 2, Event: "workflow_dispatch", Status: "success"},
-	}}
-	tasks := tasksResponse{TotalCount: 2, WorkflowRuns: []workflowTask{
-		{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Event: "push", Status: "skipped"},
-		{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Event: "workflow_dispatch", Status: "success"},
-	}}
-	for name, c := range map[string]*Client{
-		"runs":  newRunStatusDualEndpointClient(t, runs, tasksResponse{}),
-		"tasks": newRunStatusTestClient(t, tasks),
-	} {
-		if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "" {
-			t.Errorf("%s: got %q, %v, want pending", name, got, err)
+func TestUnrelatedSuccessCannotOverridePush(t *testing.T) {
+	for _, tc := range []struct{ status, event string }{{"skipped", "workflow_dispatch"}, {"failure", ""}} {
+		runs := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 1, Event: "push", Status: tc.status},
+			{ID: 2, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 2, Event: tc.event, Status: "success"},
+		}}
+		tasks := tasksResponse{TotalCount: 2, WorkflowRuns: []workflowTask{
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Event: "push", Status: tc.status},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Event: tc.event, Status: "success"},
+		}}
+		for name, c := range map[string]*Client{
+			"runs":  newRunStatusDualEndpointClient(t, runs, tasksResponse{}),
+			"tasks": newRunStatusTestClient(t, tasks),
+		} {
+			if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "" {
+				t.Errorf("%s: got %q, %v, want pending", name, got, err)
+			}
 		}
 	}
 }

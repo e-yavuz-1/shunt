@@ -34,6 +34,28 @@ func TestRunNowDeadlineKeepsNormalOrderAndFailurePolicy(t *testing.T) {
 	}
 }
 
+func TestDrainBeforeRunNowCommit(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger = time.Hour
+	drive(e, 1)
+	c := hold.Command{ID: "start", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
+	request, err := s.Apply(q, "alice", c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply(q, "alice", hold.Command{ID: "stop", Action: "drain", Scope: "queue", Reason: "maintenance"}); err != nil {
+		t.Fatal(err)
+	}
+	request.Result = "linger_ended"
+	err = s.Finish(request)
+	// Lose the engine before it can write another checkpoint.
+	drive(New(e.cfg, m, m), 2)
+	if err != hold.ErrConflict || len(m.staged) != 0 {
+		t.Fatalf("finish=%v staged during drain=%v", err, m.staged)
+	}
+}
+
 func TestRunNowFailure(t *testing.T) {
 	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error", "first-conflict", "later-conflict", "missing", "bisect"} {
 		t.Run(mode, func(t *testing.T) {
