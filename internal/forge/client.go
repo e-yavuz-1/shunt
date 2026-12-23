@@ -525,6 +525,10 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 		if total >= 0 && (err != nil || len(header.Values("X-Total-Count")) != 1 || count != total || read > total) {
 			return AutomergeState{}, errors.New("inconsistent timeline count")
 		}
+		more := strings.Contains(strings.ToLower(strings.Join(header.Values("Link"), ",")), "next")
+		if len(comments) == 0 && (more || read < total) || read == total && more {
+			return AutomergeState{}, errors.New("incomplete timeline")
+		}
 		if len(comments) == 0 || read == total {
 			break
 		}

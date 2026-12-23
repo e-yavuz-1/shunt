@@ -102,3 +102,19 @@ func TestScheduleStopsAtCompleteTimeline(t *testing.T) {
 		t.Fatalf("complete timeline: %+v, %v", state, err)
 	}
 }
+
+func TestTimelineDoesNotIgnoreNextLink(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "1")
+		if r.URL.Query().Get("page") == "1" {
+			w.Header().Set("Link", `<timeline?page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+			return
+		}
+		fmt.Fprint(w, `[{"id":2,"type":"pull_cancel_scheduled_merge"}]`)
+	}))
+	defer srv.Close()
+	if state, _ := New(srv.URL, "").AutomergeState(t.Context(), "o", "r", 1); state.Scheduled {
+		t.Fatal("accepted conflicting pagination evidence")
+	}
+}
