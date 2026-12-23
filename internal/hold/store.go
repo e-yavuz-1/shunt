@@ -154,13 +154,17 @@ type backend struct {
 	windows   map[Queue]Window
 	reports   map[Queue]Report
 	Allowed   func(context.Context, Queue, string) bool
-	Dispatch  func(context.Context, Queue, func()) error
+	// Notify runs after commit. Configure it once before serving requests.
+	Notify   func(Event)
+	Replay   func(Queue)
+	Dispatch func(context.Context, Queue, func()) error
 
 	MaxTests       int
 	RetryBudget    int
 	InfraThreshold int
 	Cooldown       time.Duration
 	ResetOnSuccess bool
+	Retention      time.Duration
 }
 
 func newStore(b *backend) *Store {
@@ -386,6 +390,9 @@ func (s *Store) Finish(e Event) error {
 		}
 		return s.saveEvent(b, saved, nil)
 	})
+	if err == nil && s.Notify != nil {
+		s.Notify(e)
+	}
 	return err
 }
 
@@ -595,6 +602,9 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 	if err != nil {
 		return Event{}, err
 	}
+	if changed && s.Notify != nil {
+		s.Notify(e)
+	}
 	return e, err
 }
 
@@ -610,6 +620,14 @@ func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
 
 // RefreshState only evaluates decisions present before the forge lookup.
 func (s *Store) RefreshState(q Queue, state State, now time.Time, heads map[int]string) (State, error) {
+	if s.Replay != nil {
+		s.Replay(q)
+	}
+	if s.Retention > 0 {
+		if err := s.prune(q, now.Add(-s.Retention)); err != nil {
+			return State{}, err
+		}
+	}
 	changed := false
 	for _, h := range state.Holds {
 		reason := ""
@@ -672,14 +690,51 @@ func (s *Store) Failure(q Queue, pr int, sha, id string) (bool, error) {
 	return e.Action == "hold", err
 }
 
-// Persist the decision, any state change in one transaction.
+func deliveryKey(e Event) string {
+	return "delivery:" + historyKey(e) + ":" + e.Result
+}
+
+// Persist the decision, any state change and its delivery in one transaction.
 func (s *Store) saveEvent(b bucket, e Event, state *State) error {
 	if state != nil {
 		if err := put(b, "state", state); err != nil {
 			return err
 		}
 	}
+	if s.Replay != nil {
+		if err := put(b, deliveryKey(e), e); err != nil {
+			return err
+		}
+	}
 	return put(b, receiptKey(e.Actor, e.ID), e)
+}
+
+// Deliver reads one page, keeping network calls outside storage transactions.
+func (s *Store) Deliver(q Queue, send func(Event) bool) error {
+	var events []Event
+	if err := s.access(q, false, func(b bucket) error {
+		var err error
+		events, err = records(b, "delivery", "")
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, e := range events {
+		if s.Shared() {
+			if _, err := s.ReadOwned(q); err != nil {
+				return err
+			}
+		}
+		if !send(e) {
+			return errors.New("event delivery failed")
+		}
+		if err := s.access(q, true, func(b bucket) error {
+			return b.Delete([]byte(deliveryKey(e)))
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s State) hasRun(id int64) bool {

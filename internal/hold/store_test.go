@@ -152,6 +152,89 @@ func TestHoldConflict(t *testing.T) {
 	}
 }
 
+func TestHoldReceiptRetention(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	c := Command{ID: "active", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	c.ID, c.Action, c.PR = "finished", "unhold", 2
+	if _, err := s.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(2 * time.Hour)
+	for _, ttl := range []time.Duration{0, time.Hour} {
+		s.Retention = ttl
+		if err := s.Refresh(q, now, nil); err != nil {
+			t.Fatal(err)
+		}
+		if e, err := s.Lookup(q, "operator", "active"); err != nil || e.ID == "" {
+			t.Fatal("active decision lost")
+		}
+		if e, err := s.Lookup(q, "operator", "finished"); err != nil || (e.ID == "") != (ttl > 0) {
+			t.Fatalf("retention %s: %v %v", ttl, e, err)
+		}
+	}
+}
+
+func TestHistoryPages(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	for n := range pageSize + 1 {
+		c := Command{ID: strings.Repeat("x", pageSize+1-n), Action: "unhold", Scope: "queue", Reason: "resume"}
+		if _, err := s.Apply(q, "user", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := s.History(q, "")
+	if err != nil || len(first.Events) != pageSize || first.Next == "" || len(first.Events[0].ID) != pageSize+1 {
+		t.Fatalf("first page: %v", err)
+	}
+	last, err := s.History(q, first.Next)
+	if err != nil || len(last.Events) != 1 || last.Next != "" || len(last.Events[0].ID) != 1 {
+		t.Fatalf("last page: %v %v", last, err)
+	}
+}
+
+func TestFailureCounterRetention(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	s.Retention = time.Hour
+	for _, pr := range []int{1, 2} {
+		if _, err := s.Failure(q, pr, "head", "first"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := time.Now()
+	if _, err := s.Failure(q, 2, "head", "second"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Refresh(q, cutoff.Add(s.Retention), nil); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := s.Failure(q, 2, "head", "third"); err != nil || !held {
+		t.Fatalf("lost recent counter: %v %v", held, err)
+	}
+	for _, run := range []string{"second", "third"} {
+		if held, err := s.Failure(q, 1, "head", run); err != nil || held {
+			t.Fatalf("retained expired counter: %v %v", held, err)
+		}
+	}
+}
+
 func TestSharedCapacity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "operators.db")
 	open := func() *Store {
