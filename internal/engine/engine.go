@@ -58,6 +58,7 @@ type Config struct {
 }
 
 type activeBatch struct {
+	traceID       string
 	gateRetries   int
 	prs           []forge.PullRequest
 	stagingBranch string
@@ -117,6 +118,8 @@ type Stager interface {
 }
 
 type Engine struct {
+	history journal
+
 	orphanChecks  map[string]time.Time
 	capacityDirty bool
 
@@ -263,6 +266,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if e.capacityDirty && err == nil {
 		_, err = e.capacity(ctx, "", nil, nil)
 	}
+	e.trimHistory()
 	if checkpointErr := e.saveCheckpoint(ctx); checkpointErr != nil {
 		e.logger.Error("checkpoint save failed", "event", "checkpoint_failed", "operation", "save")
 		if err != nil {
@@ -336,6 +340,7 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 func (e *Engine) resetVolatileQueueState() {
 	e.StopLabels()
 	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
+	e.history = journal{}
 	e.pending = nil
 	e.active = nil
 	e.orphanChecks = nil
@@ -667,15 +672,17 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if ok, err := e.reserveProbe(ctx, stagingBranch, refs, nil); !ok || err != nil {
 		return false, err
 	}
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
+	sha, conflictPR, err, id := e.buildAttempt(ctx, stagingBranch, refs, e.history.Pending[cand[0]])
+	delete(e.history.Pending, cand[0])
 	if err != nil {
 		if conflictPR > 0 {
 			e.pending = e.pending[1:]
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
-			return false, e.handleStagingConflict(ctx, prs, conflictPR)
+			return false, e.handleStagingConflict(ctx, prs, conflictPR, id)
 		}
+		e.history.plan(id, "staging_retry", 0, cand)
 		return false, err
 	}
 	e.pending = e.pending[1:]
@@ -685,6 +692,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		delete(e.bisectOrigins, cand[0])
 	}
 	a := &activeBatch{
+		traceID:       id,
 		prs:           prs,
 		stagingBranch: stagingBranch,
 		stagingSHA:    sha,
@@ -758,14 +766,16 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	if ok, err := e.reserveProbe(ctx, branch, stagingRefs(prs), a); !ok || err != nil {
 		return err
 	}
-	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, stagingRefs(prs))
+	sha, conflict, err, id := e.buildAttempt(ctx, branch, stagingRefs(prs), origin{From: a.traceID, Reason: "gate_timeout"})
 	if err != nil {
 		if conflict > 0 {
 			e.cleanupBatch(ctx, a)
-			return e.handleStagingConflict(ctx, prs, conflict)
+			return e.handleStagingConflict(ctx, prs, conflict, id)
 		}
 		return err
 	}
+	e.history.finish(a.traceID, "superseded", e.now())
+	a.traceID = id
 	old := a.stagingBranch
 	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
 	a.gateRetries++
@@ -803,7 +813,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				runCtx = forge.WithRunTime(ctx, &runtime)
 			}
-			status, err := e.fc.RunStatus(runCtx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			status, err := e.runStatus(runCtx, a)
 			if err != nil {
 				return false, err
 			}
@@ -824,6 +834,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if status == "infrastructure_error" {
 					a.outcome = status
 					e.cleanupBatch(ctx, a)
+					e.history.plan(a.traceID, "infrastructure_retry", 0, numbersOf(a.prs))
 					e.enqueue(numbersOf(a.prs))
 					return true, nil
 				}
@@ -956,7 +967,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 				e.requeueStaleActive(ctx, a)
 				return true, merged + 1, nil
 			}
-			e.recordLanded(ctx, a, staged)
+			e.recordLanded(ctx, a, current)
 			a.prs = a.prs[1:]
 			a.releasedPR = 0
 			a.releasedAt = time.Time{}
@@ -1172,7 +1183,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 			}
 		}
 		if !fresh {
-			result, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			result, err := e.runStatus(ctx, a)
 			if err != nil {
 				return false, merged, err
 			}
@@ -1209,6 +1220,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 		}
 		a.releasedPR = staged.Number
 		a.releasedAt = e.now()
+		e.history.mark(a.traceID, staged, false, a.releasedAt)
 		if finish != nil {
 			if err := finish(); err != nil {
 				return false, merged, err
@@ -1236,7 +1248,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 					e.requeueChangedActive(ctx, a)
 					return true, merged + 1, nil
 				}
-				e.recordLanded(ctx, a, staged)
+				e.recordLanded(ctx, a, current)
 				a.prs = a.prs[1:]
 				a.releasedPR = 0
 				a.releasedAt = time.Time{}
@@ -1309,6 +1321,7 @@ func (e *Engine) clearMergeFailure(headSHA string) {
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
+	e.history.mark(a.traceID, staged, true, e.now())
 	if e.labels != nil {
 		e.labels.confirm(staged.Number, staged.Head.Sha)
 	}
@@ -1347,7 +1360,7 @@ func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {
 	}
 }
 
-func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int) error {
+func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int, id string) error {
 	nums := numbersOf(prs)
 	idx := indexOfNum(nums, conflictPR)
 	if idx < 0 {
@@ -1357,6 +1370,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequ
 		e.bounce(ctx, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
+			e.history.plan(id, "conflict", 2, rest)
 			e.enqueueWithState("retrying after staging conflict; testing a smaller batch", rest)
 			e.logger.Info("batch conflict on first PR", "event", "staging_conflict", "conflict_pr", conflictPR, "prs", nums, "conflictPR", conflictPR, "requeued", rest)
 		}
@@ -1365,6 +1379,8 @@ func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequ
 
 	prefix := append([]int(nil), nums[:idx]...)
 	suffix := append([]int(nil), nums[idx:]...)
+	e.history.plan(id, "conflict", 1, prefix)
+	e.history.plan(id, "conflict", 2, suffix)
 	e.enqueueWithState("retrying after staging conflict; testing a smaller batch", prefix, suffix)
 	e.logger.Info("batch conflict split", "event", "staging_conflict", "conflict_pr", conflictPR, "prs", nums, "conflictPR", conflictPR, "prefix", prefix, "suffix", suffix)
 	return nil
@@ -1387,6 +1403,11 @@ func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest
 // recursion isolates the bad PR(s)).
 func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status string) (bool, error) {
 	nums := numbersOf(a.prs)
+	if len(nums) > 1 {
+		e.history.finish(a.traceID, "split", e.now())
+	} else {
+		e.history.finish(a.traceID, "gate_failed", e.now())
+	}
 	e.cleanupBatch(ctx, a)
 
 	if len(nums) == 1 {
@@ -1396,6 +1417,8 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 	mid := len(nums) / 2
 	first := append([]int(nil), nums[:mid]...)
 	second := append([]int(nil), nums[mid:]...)
+	e.history.plan(a.traceID, "split", 1, first)
+	e.history.plan(a.traceID, "split", 2, second)
 	e.markBisectOrigins(first[0], second[0])
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
 	e.batchLogger(a).Info("batch failed; bisecting", "event", "bisected", "prs", nums, "status", status, "first", first, "second", second)
@@ -1539,6 +1562,7 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 }
 
 func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
+	e.history.plan(a.traceID, "base_changed", 0, numbersOf(a.prs))
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after base branch advanced", numbersOf(a.prs))
 }
@@ -1568,6 +1592,18 @@ func (e *Engine) removeActive(a *activeBatch) {
 // cleanupBatch removes the batch from the active list and deletes its staging
 // branch. Called on every path that finishes with a batch (land, skip, bounce).
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
+	if a.traceID != "" {
+		decision := "retired"
+		switch {
+		case len(a.prs) == 0:
+			decision = "merged"
+		case a.outcome == "infrastructure_error", a.outcome == "cancelled":
+			decision = a.outcome
+		case e.heldBatch(a).Held:
+			decision = "held"
+		}
+		e.history.finish(a.traceID, decision, e.now())
+	}
 	e.removeActive(a)
 	if e.cfg.Metrics != nil && a.outcome == "" {
 		e.cfg.Metrics.ObserveCost(e.metricLabels(), "retired", e.now().Sub(a.phaseSince))
@@ -1707,6 +1743,9 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 				if requeueState, ok := e.requeueStates[pr.Number]; ok {
 					prState = requeueState + "; testing in active batch"
 				}
+			}
+			if attempt := e.history.find(a.traceID); attempt != nil {
+				prState += fmt.Sprintf(" (MQ-%.10s, attempt %d)", attempt.Batch, attempt.Number)
 			}
 			states[pr.Number] = prState
 		}
