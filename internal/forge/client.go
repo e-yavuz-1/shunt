@@ -337,8 +337,8 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 }
 
 // RunStatus returns the aggregate gate workflow status for (sha, branch), or ""
-// if no run exists yet. Prefer Forgejo's run-level status because dependent task
-// rows are materialized lazily in multi-job workflows.
+// if no run exists yet or all checks were skipped. Prefer Forgejo's run-level
+// status because dependent task rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
 	runs, err := c.listActionRuns(ctx, owner, repo)
 	if err == nil {
@@ -366,7 +366,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		return "", nil
 	}
 
-	sawTerminal := false
+	result := ""
 	pendingStatus := ""
 	for _, task := range tasks {
 		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
@@ -378,8 +378,10 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		switch task.Status {
 		case "failure", "cancelled", "error":
 			return task.Status, nil
-		case "success", "skipped":
-			sawTerminal = true
+		case "success":
+			result = task.Status
+		case "skipped":
+			continue
 		default:
 			if pendingStatus == "" {
 				pendingStatus = task.Status
@@ -389,10 +391,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	if pendingStatus != "" {
 		return pendingStatus, nil
 	}
-	if sawTerminal {
-		return "success", nil
-	}
-	return "", nil
+	return result, nil
 }
 
 // RunTargetURL returns a browser/debug URL for the newest matching staging run
@@ -449,16 +448,17 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 			latest[key] = run
 		}
 	}
-	if len(latest) == 0 {
-		return ""
-	}
+	result := ""
 	pending := ""
 	missing := false
 	for _, run := range latest {
 		switch run.Status {
 		case "failure", "cancelled", "error":
 			return run.Status
-		case "success", "skipped":
+		case "success":
+			result = run.Status
+		case "skipped":
+			continue
 		case "":
 			missing = true
 		default:
@@ -473,7 +473,7 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 	if pending != "" {
 		return pending
 	}
-	return "success"
+	return result
 }
 
 func latestMatchingRun(runs []workflowRun, sha, branch string) *workflowRun {
