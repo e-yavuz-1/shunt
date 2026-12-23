@@ -1436,3 +1436,21 @@ func TestMeasuredRuntimeExcludesQueueDelay(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestStageBusyChecksAllPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("branch") != "stage" {
+			t.Error("missing branch filter")
+		}
+		if r.URL.Query().Get("page") == "1" {
+			fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"id":1,"prettyref":"stage","commit_sha":"tip","status":"success"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"id":2,"prettyref":"stage","commit_sha":"tip","status":"running"}]}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "test")
+	if busy, err := c.StageBusy(t.Context(), "org", "app", "stage", ""); err != nil || !busy {
+		t.Fatalf("missed running workflow: %v %v", busy, err)
+	}
+}

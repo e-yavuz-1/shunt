@@ -83,6 +83,9 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if _, err := first.Capacity(q, "", "", map[string]bool{}, time.Now()); err == nil {
 		t.Fatal("old leader released capacity")
 	}
+	if slots, err := second.Reservations(q); err != nil || len(slots) != 1 || slots["before"].IsZero() {
+		t.Fatalf("lost reservation during takeover: %v %v", slots, err)
+	}
 	if ok, err := second.Capacity(q, "after", "", map[string]bool{"before": true}, time.Now()); err != nil || ok {
 		t.Fatalf("duplicated capacity after takeover: %v %v", ok, err)
 	}

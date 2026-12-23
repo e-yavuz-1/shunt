@@ -23,9 +23,20 @@ type capacity struct {
 	Waiting []capacityEntry
 }
 
+// Reservations returns the current owner's slots before checkpoint recovery.
+func (s *Store) Reservations(q Queue) (map[string]time.Time, error) {
+	slots := make(map[string]time.Time)
+	_, err := s.capacity(q, "", "", nil, time.Time{}, slots)
+	return slots, err
+}
+
 // Share a short transaction across all queues using the same operator store.
 // The caller's queue lease is locked by access before touching the global row.
 func (s *Store) Capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time) (bool, error) {
+	return s.capacity(q, branch, fingerprint, live, now, nil)
+}
+
+func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time, slots map[string]time.Time) (bool, error) {
 	if s.MaxTests == 0 {
 		return true, nil
 	}
@@ -36,7 +47,7 @@ func (s *Store) Capacity(q Queue, branch, fingerprint string, live map[string]bo
 			return err
 		}
 		for _, p := range state.Pending {
-			if p.Run != 0 {
+			if slots == nil && p.Run != 0 {
 				live[p.Stage] = true
 			}
 		}
@@ -67,6 +78,14 @@ func (s *Store) Capacity(q Queue, branch, fingerprint string, live map[string]bo
 		}
 		if c.Limit != 0 && c.Limit != s.MaxTests && len(c.Active) > 0 {
 			return errors.New("inconsistent SHUNT_MAX_ACTIVE_TESTS")
+		}
+		if slots != nil {
+			for _, slot := range c.Active {
+				if slot.Queue == q {
+					slots[slot.Branch] = slot.At
+				}
+			}
+			return nil
 		}
 		c.Limit = s.MaxTests
 		c.Active = slices.DeleteFunc(c.Active, func(slot capacityEntry) bool {

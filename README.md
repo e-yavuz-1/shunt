@@ -505,6 +505,11 @@ Set `SHUNT_MAX_ACTIVE_TESTS` (Helm `config.maxActiveTests`) to a positive
 number to cap staging attempts across queues using the same operator store.
 Use durable checkpoints. Each branch counts once, even with multiple jobs.
 A missing gate can reuse its slot only after a successful check for active runs.
+After restart, reservations missing from the checkpoint block fresh staging
+for that queue until the initial ten-minute indexing grace has elapsed and
+a complete run listing shows no live work on the reserved branch. Unreadable
+listings keep the reservation. Checks reuse reconciliation at most once per
+30 seconds per unresolved branch. No extra worker or schema change is needed.
 An optional `SHUNT_RETRY_BUDGET` (`config.retryBudget`) limits additional
 reservations per identical ordered set of heads per hour. Both default to
 zero (off). Reservations include failed pushes. Queues waiting for slots

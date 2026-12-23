@@ -708,11 +708,14 @@ func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
 	if ok, err := s.Capacity(q, "orphan", "", map[string]bool{}, time.Now().Add(-time.Hour)); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
+	now := time.Now()
+	e.now = func() time.Time { return now }
 	m.runStatus = "running"
 	drive(e, 2)
 	if len(m.staged) != 0 {
 		t.Fatalf("reused a live reservation after restart: %v", m.staged)
 	}
+	now = now.Add(time.Minute)
 	m.runStatus = "success"
 	drive(e, 2)
 	if len(m.staged) != 1 {

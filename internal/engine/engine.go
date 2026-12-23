@@ -158,6 +158,7 @@ type Stager interface {
 
 type Engine struct {
 	capacityDirty bool
+	orphanChecks  map[string]time.Time
 	waitRecorded  map[int]bool
 
 	holds hold.State
@@ -331,6 +332,16 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if !e.checkpointLoaded {
 		e.capacityDirty = true
+		if s := e.cfg.Policy.Holds; s != nil && s.MaxTests > 0 {
+			slots, err := s.WithContext(ctx).Reservations(e.holdQueue())
+			if err != nil {
+				return err
+			}
+			e.orphanChecks = slots
+			for branch, at := range slots {
+				slots[branch] = at.Add(missingGateGrace(0))
+			}
+		}
 	}
 	if err := e.loadCheckpoint(ctx); err != nil {
 		if e.cfg.Metrics != nil {
@@ -338,6 +349,26 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		}
 		e.observeQueue()
 		return err
+	}
+	if len(e.orphanChecks) > 0 {
+		for _, a := range e.active {
+			delete(e.orphanChecks, a.stagingBranch)
+		}
+		for branch, after := range e.orphanChecks {
+			if e.now().Before(after) {
+				continue
+			}
+			busy, err := e.stageBusy(ctx, branch, "")
+			if err != nil || busy {
+				e.orphanChecks[branch] = e.now().Add(30 * time.Second)
+				if err != nil {
+					e.logger.Warn("cannot verify staging reservation", "branch", branch, "error", logging.Error(err))
+				}
+				continue
+			}
+			delete(e.orphanChecks, branch)
+			e.capacityDirty = true
+		}
 	}
 	if e.labels != nil {
 		defer e.syncLabels()
@@ -807,12 +838,18 @@ func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.Merg
 		e.capacityDirty = false
 		return true, nil
 	}
+	if branch != "" && len(e.orphanChecks) > 0 {
+		return false, nil
+	}
 	if replacing != nil {
 		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
 			return false, err
 		}
 	}
 	live := make(map[string]bool)
+	for name := range e.orphanChecks {
+		live[name] = true
+	}
 	for _, a := range e.active {
 		if a != replacing && a.outcome == "" {
 			live[a.stagingBranch] = true
