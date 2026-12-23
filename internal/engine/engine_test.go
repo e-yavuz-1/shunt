@@ -2258,8 +2258,8 @@ func TestUnavailableForgeSkipsReconcileError(t *testing.T) {
 func TestDurableLeaseBoundsReconcileContext(t *testing.T) {
 	m := newMock(-1, 1)
 	lease := &deadlineQueueLease{}
-	stager := &contextBlockingStager{}
 	store := &memoryCheckpointStore{}
+	stager := &contextBlockingStager{store: store}
 	const ttl = 40 * time.Millisecond
 	e := New(Config{
 		Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging",
@@ -2279,8 +2279,12 @@ func TestDurableLeaseBoundsReconcileContext(t *testing.T) {
 	if !lease.deadline.Equal(stager.deadline) {
 		t.Fatalf("lease deadline = %s, stager deadline = %s; want propagated deadline", lease.deadline, stager.deadline)
 	}
-	if store.saves != 0 {
-		t.Fatalf("checkpoint saves = %d, want none after deadline", store.saves)
+	if stager.saves != 1 || store.saves != stager.saves || len(store.saved.Active) != 1 {
+		t.Fatalf("checkpoint saves before staging = %d, total = %d, want only the push guard", stager.saves, store.saves)
+	}
+	a := store.saved.Active[0]
+	if a.RetryBranch == "" || a.RetryBranch != a.StagingBranch || a.StagingSHA != "" {
+		t.Fatalf("unexpected push guard: %+v", a)
 	}
 }
 
@@ -2610,11 +2614,14 @@ func (l *deadlineQueueLease) AcquireLease(ctx context.Context, _ checkpoint.Queu
 }
 
 type contextBlockingStager struct {
+	store       *memoryCheckpointStore
+	saves       int
 	deadline    time.Time
 	hasDeadline bool
 }
 
 func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (string, int, error) {
+	s.saves = s.store.saves
 	s.deadline, s.hasDeadline = ctx.Deadline()
 	<-ctx.Done()
 	return "", 0, ctx.Err()

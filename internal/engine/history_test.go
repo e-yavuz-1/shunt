@@ -411,13 +411,14 @@ func TestTraceRetrySave(t *testing.T) {
 	store := &retryCheckpoint{}
 	e.cfg.Checkpoint = store
 	drive(e, 1)
+	saves := store.saves
 	store.fail = true
 	if err := e.Reconcile(t.Context()); err == nil {
 		t.Fatal("expected failed write")
 	}
 	store.fail = false
 	drive(e, 1)
-	if store.saves != 2 || !strings.Contains(string(store.saved.Trace), "running") {
+	if store.saves != saves+1 || !strings.Contains(string(store.saved.Trace), "running") {
 		t.Fatal("failed checkpoint was not retried")
 	}
 }
