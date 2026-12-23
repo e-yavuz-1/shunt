@@ -625,7 +625,7 @@ func TestTickEngineReplacementCancelsReconcile(t *testing.T) {
 
 func TestDrainForgetsReports(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pulls") {
+		if strings.HasSuffix(r.URL.Path, "/pulls") || strings.HasSuffix(r.URL.Path, "/branch_protections") {
 			_, _ = w.Write([]byte("[]"))
 			return
 		}

@@ -88,7 +88,7 @@ func TestHistoryReports(t *testing.T) {
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/pulls") {
+		if strings.HasSuffix(r.URL.Path, "/pulls") || strings.HasSuffix(r.URL.Path, "/branch_protections") {
 			_, _ = io.WriteString(w, "[]")
 			return
 		}
@@ -163,7 +163,7 @@ func TestObserveExplainHTTP(t *testing.T) {
 				return
 			}
 			_, _ = io.WriteString(w, `[{"number":1,"state":"open","title":"private-title","head":{"sha":"tip"},"base":{"ref":"main"}}]`)
-		case strings.HasSuffix(r.URL.Path, "/timeline"):
+		case strings.HasSuffix(r.URL.Path, "/timeline"), strings.HasSuffix(r.URL.Path, "/branch_protections"):
 			_, _ = io.WriteString(w, "[]")
 		default:
 			http.NotFound(w, r)
