@@ -165,6 +165,35 @@ order, oldest first. Ties use the receipt key. Restart at the first page
 to pick up concurrent changes. Older cursors finish in key order. Each
 history request scans retained receipts. Set retention to bound this cost.
 
+## Helm
+
+For a single replica with persistent storage, set `holds.enabled=true`
+and `persistence.enabled=true`. The chart mounts the hold file at
+`/var/lib/shunt/holds.db`. Use a different path for local checkpoints.
+
+For shared state, reference an existing Secret with the PostgreSQL DSN.
+Leave `config.statePath` empty. For example:
+
+```yaml
+replicaCount: 2
+postgres:
+  existingSecret: queue-database
+  key: dsn
+holds:
+  enabled: true
+  quarantineFailures: 3
+  resetOnSuccess: true
+  retention: 720h
+  acl:
+    example/project:
+      roles: [write]
+```
+
+Enable comments with `holds.comments` and `webhookSecret.existingSecret`.
+For signed events set `holds.events.url`, `holds.events.existingSecret`
+and `holds.events.key`. Keep credential values out of chart values.
+Use `config.requeueCancelled` for standalone cancellation handling.
+
 ### Interrupted cancellation delivery
 
 After 30 seconds without a confirmed response the queue checks the selected
