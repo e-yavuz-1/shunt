@@ -64,7 +64,10 @@ func (e *Engine) publishBatches() {
 				}
 				for _, req := range state.Pending {
 					if req.Action == "run_now" {
-						batch, _ = windowSelection(ctx, store, queue, req, batch, heads, true)
+						// Like runNow, retain normal admission if the request no longer applies.
+						if selected, _ := windowSelection(ctx, store, queue, req, batch, heads, true); len(selected) > 0 {
+							batch = selected
+						}
 						break
 					}
 				}
