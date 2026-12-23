@@ -30,11 +30,16 @@ func (s *Store) Budget(q Queue, signal, branch, result string, now time.Time) (b
 				allowed = true
 				return nil
 			}
-			if now.Before(o.Until) || o.Signal != signal {
+			if now.Before(o.Until) || o.Signal != signal || o.Probe != "" {
 				return nil
 			}
 			allowed = true
 			o.Probe, o.Until = branch, now.Add(s.Cooldown)
+		case "retired":
+			if o == nil || o.Signal != signal || o.Probe != branch {
+				return nil
+			}
+			o.Probe = ""
 		case "infrastructure_error":
 			if signal == "" || s.InfraThreshold < 2 || s.Cooldown <= 0 {
 				return ErrInvalid
@@ -43,7 +48,7 @@ func (s *Store) Budget(q Queue, signal, branch, result string, now time.Time) (b
 				o = &Outage{ID: rand.Text(), Signal: signal, Attempts: map[string]bool{}}
 				state.Outage = o
 			}
-			if o.Attempts[branch] {
+			if o.Probe != "" && o.Probe != branch || o.Attempts[branch] {
 				return nil
 			}
 			if len(o.Attempts) < s.InfraThreshold {
