@@ -4,7 +4,7 @@ on:
     inputs:
       suite:
         type: choice
-        options: [all, interruptions, comparison, sustained, controls, capacity]
+        options: [all, endurance, interruptions, comparison, sustained, controls, capacity]
         default: all
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [interruptions, comparison, sustained, controls, capacity]
+        suite: ${{ fromJSON(inputs.suite == 'all' && '["interruptions","comparison","sustained","controls","capacity"]' || inputs.suite == 'endurance' && '["interruptions","sustained"]' || format('["{0}"]', inputs.suite)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     env:
@@ -22,16 +22,13 @@ jobs:
       SUITE: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: inputs.suite == 'all' || inputs.suite == matrix.suite
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        if: inputs.suite == 'all' || inputs.suite == matrix.suite
         with:
           go-version: "1.26.12"
           cache: false
       - name: Exercise the integrated queue
-        if: inputs.suite == 'all' || inputs.suite == matrix.suite
         run: |
           set -euo pipefail
           case "$SUITE" in

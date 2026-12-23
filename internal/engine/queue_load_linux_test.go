@@ -32,6 +32,7 @@ type loadForge struct {
 	unavailable, throttled int
 	routes map[string]int
 	offset int
+	previous []loadPR
 	prs                        []loadPR
 	eligible, count, writes    int
 	misses, failures, merged   int
@@ -114,6 +115,13 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		send(open[min(len(open), (page-1)*50):min(len(open), page*50)])
+	case parts[0] == "pulls" && n <= 0:
+		if n+len(f.previous) <= 0 {
+			f.misses++
+			http.NotFound(w, r)
+			return
+		}
+		send(f.previous[n+len(f.previous)-1])
 	case parts[0] == "pulls":
 		send(f.prs[n-1])
 	case strings.HasSuffix(path, "/timeline"):
@@ -457,6 +465,7 @@ func TestQueueLoad(t *testing.T) {
 		}
 		f.Lock()
 		calls += f.count
+		f.previous = append(f.previous[:0], f.prs...)
 		f.offset += len(f.prs)
 		clear(f.faults)
 		f.count, f.merged, f.tip, f.stage = 0, 0, "base", nil
