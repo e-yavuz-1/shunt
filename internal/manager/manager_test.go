@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
@@ -584,6 +585,65 @@ func TestTickEngineReplacementCancelsReconcile(t *testing.T) {
 	}
 	<-drainDone
 	<-tickDone
+}
+
+type retiredLease bool
+
+func (l retiredLease) AcquireLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	return bool(l), nil
+}
+
+func TestRetiredQueueCapacity(t *testing.T) {
+	s, err := hold.Open(t.TempDir()+"/holds.db", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.MaxTests = 1
+	q := hold.Queue{Owner: "org", Repo: "app", Base: "main"}
+	now := time.Now().Add(-time.Hour)
+	if ok, err := s.Capacity(q, "stage", "", nil, now); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	var response atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/search":
+			w.Write([]byte(`{"data":[]}`))
+		case "/api/v1/repos/org/app/actions/runs":
+			if r.URL.Query().Get("branch") != "stage" {
+				t.Error("wrong staging branch")
+			}
+			w.Write([]byte(response.Load().(string)))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cfg := Config{Holds: s, Metrics: metrics.New(), Lease: retiredLease(true)}
+	fc := forge.New(srv.URL, "bot")
+	m := New(fc, cfg)
+	ec := engine.Config{Owner: q.Owner, Repo: q.Repo, Base: q.Base, Holds: s}
+	m.engines[keyOf(q.Owner, q.Repo, q.Base)] = newManagedEngine(engine.New(ec, nil, nil), ec)
+	check := func(body string, want bool) {
+		t.Helper()
+		response.Store(body)
+		if err := m.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		other := hold.Queue{Owner: "org", Repo: "next", Base: "main"}
+		if ok, err := s.Capacity(other, "next", "", nil, time.Now()); err != nil || ok != want {
+			t.Fatalf("next queue admitted=%v, want %v: %v", ok, want, err)
+		}
+	}
+	check(`{"total_count":1,"workflow_runs":[{"id":1,"prettyref":"stage","commit_sha":"tip","status":"running"}]}`, false)
+	check(`{"total_count":0,"workflow_runs":[]}`, false)
+	const done = `{"total_count":1,"workflow_runs":[{"id":1,"prettyref":"stage","commit_sha":"tip","status":"success"}]}`
+	m = New(fc, cfg)
+	m.cfg.Lease = retiredLease(false)
+	check(done, false)
+	m.cfg.Lease = retiredLease(true)
+	check(done, true)
 }
 
 func TestContractRetireOperatorQueue(t *testing.T) {

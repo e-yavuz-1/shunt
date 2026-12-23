@@ -13,6 +13,31 @@ import (
 	"time"
 )
 
+func TestRetiredStageRequiresTerminalEvidence(t *testing.T) {
+	for _, body := range []string{
+		`{}`, `null`, `{"total_count":0}`, `{"workflow_runs":[]}`,
+		`{"total_count":null,"workflow_runs":[]}`, `{"total_count":0,"workflow_runs":null}`,
+		`{"total_count":0,"workflow_runs":[]}`,
+		`{"total_count":2,"workflow_runs":[{"id":1,"prettyref":"stage","commit_sha":"tip","status":"success"}]}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, body)
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "bot")
+			if busy, err := c.StageBusy(t.Context(), "o", "r", "stage", ""); !busy && err == nil {
+				t.Error("released a stage without evidence")
+			}
+			// A manual acknowledgement needs a complete absence check.
+			complete := body == `{"total_count":0,"workflow_runs":[]}`
+			if err := c.VerifyMissingRun(t.Context(), "o", "r", "tip", 1); (err == nil) != complete {
+				t.Errorf("missing run: %v", err)
+			}
+		})
+	}
+}
+
 func TestScheduleAutomergeSendsQueuedMergeRequest(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
