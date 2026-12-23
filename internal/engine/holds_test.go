@@ -3,8 +3,11 @@ package engine
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +25,44 @@ func holdEngine(t *testing.T, threshold int, m *mock) (*Engine, *hold.Store, hol
 	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
 	cfg := Config{Owner: q.Owner, Repo: q.Repo, Base: q.Base, StatusCtx: "queue", StagingBranch: "stage", Holds: s}
 	return New(cfg, m, m), s, q
+}
+
+func TestCleanupDeliveryResult(t *testing.T) {
+	for _, want := range []string{"sent", "unconfirmed"} {
+		t.Run(want, func(t *testing.T) {
+			e, s, q := holdEngine(t, 0, newMock(-1, 1))
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v1/repos/o/r/actions/runs":
+					fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage-1","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
+				case "GET /api/v1/repos/o/r/actions/runs/42/jobs":
+					fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
+				case "POST /api/v1/repos/o/r/actions/runs/42/cancel":
+					posts.Add(1)
+					if want == "unconfirmed" {
+						w.WriteHeader(http.StatusBadRequest)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			e.fc = forge.New(srv.URL, "bot")
+			e.cfg.BotUser, e.cfg.StaleWorkflows = "bot", "test"
+			a := &activeBatch{stagingBranch: "stage-1", stagingSHA: "tip"}
+			if err := e.cancelUnused(t.Context(), a); (err == nil) != (want == "sent") {
+				t.Fatalf("cleanup: %v", err)
+			}
+			if err := e.cancelUnused(t.Context(), a); err == nil || posts.Load() != 1 {
+				t.Fatalf("repeated cleanup: %v, posts %d", err, posts.Load())
+			}
+			state, err := s.Read(q)
+			if err != nil || len(state.Pending) != 1 || state.Pending[0].Result != want || state.Pending[0].Sequence != 1 {
+				t.Fatalf("pending: %+v %v", state.Pending, err)
+			}
+		})
+	}
 }
 
 func TestHoldActiveHead(t *testing.T) {
