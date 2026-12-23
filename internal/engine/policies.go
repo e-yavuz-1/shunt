@@ -27,6 +27,19 @@ func (e *Engine) gatePolicy() string {
 	return ""
 }
 
+// A failed setup has no workflow to inspect later. Clean up even if the
+// engine was stopped during setup. Store writes still require the lease.
+func (e *Engine) releaseUnused(ctx context.Context, branch string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var probeErr error
+	if o := e.holds.Outage; o != nil && o.Probe == branch {
+		_, probeErr = e.cfg.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "retired", e.now())
+	}
+	_, slotErr := e.capacity(ctx, "", nil, nil)
+	return errors.Join(probeErr, slotErr)
+}
+
 func (e *Engine) recoverSlots(ctx context.Context) error {
 	if e.orphanChecks == nil {
 		slots, err := e.cfg.Holds.WithContext(ctx).Reservations(e.holdQueue())

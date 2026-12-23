@@ -118,7 +118,7 @@ func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
 }
 
 func TestContractPreviewRespectsPendingCancellation(t *testing.T) {
-	m := newMock(-1, 1, 2)
+	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
 	sha := strings.Repeat("a", 40)
 	m.prs[1].Head.Sha = sha
@@ -136,6 +136,18 @@ func TestContractPreviewRespectsPendingCancellation(t *testing.T) {
 	}
 	drive(e, 1)
 	if out := value.(map[string]any)["batch"].([]int); len(out) != 0 || len(m.staged) != 0 {
+		t.Fatalf("preview %v, staged %v", out, m.staged)
+	}
+	m.addPR(2)
+	value, err = s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := value.(map[string]any)
+	rows := out["prs"].([]Explanation)
+	drive(e, 1)
+	if len(rows) != 2 || rows[0].Code != "cancelling" || rows[0].Eligible || !rows[1].Eligible || rows[1].Position != 1 ||
+		fmt.Sprint(out["batch"]) != "[2]" || fmt.Sprint(m.staged) != "[[2]]" {
 		t.Fatalf("preview %v, staged %v", out, m.staged)
 	}
 }

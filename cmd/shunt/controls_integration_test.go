@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
 	bolt "go.etcd.io/bbolt"
@@ -164,7 +165,16 @@ func TestHoldImportPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	standby.store.Publish(q, nil)
+	replica := engine.New(engine.Config{
+		Owner: q.Owner, Repo: q.Repo, Base: q.Base, Lease: pg, LeaseHolderID: "standby",
+		Checkpoint: pg, Holds: standby.store,
+	}, client, nil)
+	if err := replica.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if batches, managed := standby.store.Batches(q); !managed || batches != nil {
+		t.Fatal("standby lost its managed queue or published owner batches")
+	}
 	op := operation{Queue: q, Command: hold.Command{ID: "route", Action: "hold", Scope: "pr", PR: 7, Reason: "review"}}
 	w := httptest.NewRecorder()
 	owner, err := openControls(client, "", "", nil, cp, "new")

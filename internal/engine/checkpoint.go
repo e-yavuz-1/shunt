@@ -19,6 +19,9 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return nil
 	}
 	if e.cfg.Checkpoint == nil {
+		if err := e.restoreDrain(ctx); err != nil {
+			return err
+		}
 		e.checkpointLoaded = true
 		return nil
 	}
@@ -48,8 +51,11 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) saveCheckpoint(ctx context.Context) error {
-	if e.cfg.Checkpoint == nil || !e.checkpointLoaded {
+	if !e.checkpointLoaded {
 		return nil
+	}
+	if e.cfg.Checkpoint == nil {
+		return e.saveDrain(ctx)
 	}
 	empty := e.emptyCheckpoint()
 	if empty && len(e.history.raw) == 0 && !e.history.dirty {
@@ -154,6 +160,7 @@ func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
 		e.history.dirty = true
 	}
 	for _, active := range snapshot.Active {
+		e.rememberRetirement(retiredStage{branch: active.StagingBranch, sha: active.StagingSHA})
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
 			nums[i] = pr.Number

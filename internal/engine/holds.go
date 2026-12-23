@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"time"
 
@@ -23,6 +24,66 @@ func (a *activeBatch) members() map[int]string {
 	return heads
 }
 
+func (e *Engine) restoreDrain(ctx context.Context) error {
+	s := e.cfg.Holds
+	if s == nil || s.Shared() {
+		return nil
+	}
+	state, err := s.WithContext(ctx).ReadOwned(e.holdQueue())
+	if err != nil || state.Drain == nil {
+		return err
+	}
+	e.readyHeads = make(map[int]string)
+	for _, group := range state.Admitted {
+		var nums []int
+		for _, head := range group {
+			if head.PR <= 0 || head.SHA == "" {
+				return hold.ErrInvalid
+			}
+			nums = append(nums, head.PR)
+			e.readyHeads[head.PR] = head.SHA
+		}
+		e.enqueue(nums)
+	}
+	return nil
+}
+
+// Local controls can run without a checkpoint store. Keep only group
+// membership there, never a previous gate result or merge authorization.
+func (e *Engine) saveDrain(ctx context.Context) error {
+	s := e.cfg.Holds
+	if s == nil || s.Shared() {
+		return nil
+	}
+	var groups [][]hold.AdmittedHead
+	for _, nums := range e.pending {
+		var group []hold.AdmittedHead
+		for _, n := range nums {
+			if sha := e.readyHeads[n]; sha != "" {
+				group = append(group, hold.AdmittedHead{PR: n, SHA: sha})
+			}
+		}
+		if len(group) > 0 {
+			groups = append(groups, group)
+		}
+	}
+	for _, a := range e.active {
+		var group []hold.AdmittedHead
+		for _, pr := range a.prs {
+			group = append(group, hold.AdmittedHead{PR: pr.Number, SHA: pr.Head.Sha})
+		}
+		groups = append(groups, group)
+	}
+	if reflect.DeepEqual(e.holds.Admitted, groups) {
+		return nil
+	}
+	if err := s.WithContext(ctx).SaveAdmitted(e.holdQueue(), groups); err != nil {
+		return err
+	}
+	e.holds.Admitted = groups
+	return nil
+}
+
 func (e *Engine) publishBatches() {
 	batches := make(map[string]hold.Batch)
 	for _, a := range e.active {
@@ -38,6 +99,7 @@ func (e *Engine) publishBatches() {
 	e.cfg.Holds.Publish(e.holdQueue(), batches)
 	if reports := e.cfg.Reports; reports != nil {
 		key, store, queue := e.metricLabels(), e.cfg.Holds, e.holdQueue()
+		limit := e.cfg.MaxBatch
 		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, preview bool) (any, error) {
 			rows, err := reports.Explain(ctx, key)
 			if err != nil || !preview {
@@ -45,16 +107,20 @@ func (e *Engine) publishBatches() {
 			}
 			batch := []int{}
 			heads := make(map[int]string)
-			lingering := false
+			lingering, pending := false, false
 			for _, row := range rows {
-				if row.Code == "cancelling" || row.Code == "unknown" {
+				if !row.candidate {
+					continue
+				}
+				if row.Code == "unknown" {
 					batch = []int{}
 					break
 				}
-				if row.nextPending || row.Code == "ready" || row.Code == "linger" {
+				if row.Code == "pending" || row.Code == "ready" || row.Code == "linger" || row.Code == "waiting" {
 					batch = append(batch, row.PR)
 					heads[row.PR] = row.SHA
 					lingering = lingering || row.Code == "linger"
+					pending = pending || row.Code == "pending"
 				}
 			}
 			if lingering && len(batch) > 0 {
@@ -71,6 +137,9 @@ func (e *Engine) publishBatches() {
 						break
 					}
 				}
+			}
+			if !pending {
+				batch = limitBatch(batch, limit)
 			}
 			return map[string]any{"batch": batch, "prs": rows, "conflicts": "unknown until staging", "merge_authorized": false}, nil
 		})
@@ -248,11 +317,32 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	if !ok {
 		return forge.ErrIneligibleRun
 	}
+	// After an interrupted POST, confirmation owns the next check. A
+	// restart requeues the batch and keeps the durable per-head guard.
+	resolved := false
+	if a.cleanupID != "" {
+		last, err := s.WithContext(ctx).Lookup(e.holdQueue(), "system:cleanup", a.cleanupID)
+		if err != nil {
+			return err
+		}
+		if last.Stage == a.stagingBranch && last.StagingSHA == a.stagingSHA {
+			switch last.Result {
+			case "resolved":
+				resolved = true
+			case "cancelled", "completed":
+			default:
+				return forge.ErrIneligibleRun
+			}
+		}
+	}
 	members := a.members()
 	var intent hold.Event
 	record := func(id int64) error {
 		var err error
 		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
+		if err == nil {
+			a.cleanupID = intent.ID
+		}
 		return err
 	}
 	finish := func(err error) error {
@@ -262,7 +352,11 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 		}
 		return s.Finish(intent)
 	}
-	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
+	err := client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
+	if resolved && err == forge.ErrNoStagingRuns {
+		return nil
+	}
+	return err
 }
 
 func cancelling(state hold.State, n int, sha string) bool {

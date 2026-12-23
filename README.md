@@ -142,8 +142,12 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_FORGE_OUTAGE_INITIAL` | `15s` | Initial quiet period after an unavailable Forge API |
 | `SHUNT_FORGE_OUTAGE_MAX` | `5m` | Maximum Forge API outage quiet period |
 
-By default shunt waits for at least one successful staging check. Skipped
-checks alone cannot pass the gate. When the server reports a positive
+By default shunt checks the latest staging run of each workflow, including
+on task-only servers. It ignores events other than pushes when the server
+reports the event. At least one check must succeed. Skipped checks alone
+cannot pass the gate, and an empty task status keeps the gate waiting.
+
+When the server reports a positive
 `total_count`, shunt reads all pages of runs or tasks even if a page is short.
 A missing page or changing count stops that poll. Older servers without a
 count must honor the requested page size.
@@ -229,6 +233,19 @@ the admitted SHA. Custom stagers should check `MergedRef.HeadSHA` too.
 A missing or moved ref keeps the group queued. Only an actual merge conflict
 can split a group during staging. If a PR merges outside the current release,
 shunt tests the remainder against the updated base before releasing it.
+The built-in client rechecks the gate and live base before each release.
+After a native merge, the new tip must be the confirmed merge commit and
+its first parent must be the previous tested tip. Missing merge evidence
+or a multi-commit rebase causes a fresh test of the remaining PRs.
+Custom forge adapters without branch lookup retain their existing checks.
+
+The built-in client checks the staging branch name and SHA before cleanup.
+On restart, interrupted branches from the active checkpoint are retired.
+Existing queue ticks process at most one deferred cleanup each, with a
+two-second timeout and up to three retries after 30, 60 and 120 seconds.
+The backlog is in memory (256 entries). A crash after the active checkpoint
+has been replaced can leave a branch for manual review.
+
 To require a new commit after rejection,
 set `SHUNT_REJECT_BOUNCED_HEADS=true` (Helm `config.rejectBouncedHeads`).
 This uses the queue status context on the commit, shared by PRs with that SHA.
@@ -498,6 +515,14 @@ share limits only when they use the same PostgreSQL store.
   two more reservations per identical queue and ordered head set per hour.
   A reservation can count even if the push fails. A busy attempt retains
   its slot. Interrupted reservations are checked against the forge.
+  Topic discovery also checks reservations for queues it no longer manages,
+  including after restart. Only the lease owner can release a matching slot.
+  Pending cancellations still require confirmation on the original queue.
+  A failure before Git attempts the push frees the unused slot and probe.
+  After an uncertain push or crash, an empty or incomplete Actions list
+  cannot prove completion. The slot stays reserved until terminal runs are
+  visible. Restore forge access and re-enable a retired queue if necessary
+  to reconcile pending cancellations. Drain queues before removing them.
 - `SHUNT_INFRA_WORKFLOW=runner-check` selects a dedicated mandatory workflow
   from `SHUNT_REQUIRED_WORKFLOWS`. Only its `error` status signals an outage.
   Ordinary test failures retain normal isolation. After distinct affected
@@ -510,12 +535,14 @@ share limits only when they use the same PostgreSQL store.
 
 Use `shunt dry-run '{"owner":"org","repo":"app","base":"main"}'` with
 operator credentials to inspect the next candidate batch. After a split,
-only the first pending group is shown, including during drain. The read-only
+only the first pending group is shown, including during drain. Missing
+evidence for a later group does not hide this group. Heads awaiting
+cancellation confirmation stay out of the candidate batch. The read-only
 preview cannot reserve capacity, predict combined conflicts or authorize
 a merge. Check the live gate before acting. The `shunt_cost_seconds`
-histogram separates queue wait, observed workflow runtime, cancellation
-confirmation and elapsed time for retired attempts. Retired time is an
-estimate, not a runner billing measurement.
+histogram separates queue wait, observed workflow runtime (including
+infrastructure errors), cancellation confirmation and elapsed time for
+retired attempts. Use runner billing records for actual charges.
 
 Before rollback, stop admission and let outstanding tests and cancellations
 finish. Clear pauses and verify there are no active reservations before

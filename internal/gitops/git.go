@@ -4,6 +4,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,17 +44,33 @@ type MergedRef struct {
 	Ref     string // e.g. refs/pull/12/head
 }
 
+type baseKey struct{}
+
+// WithBaseSHA records the exact commit checked out before any PR merge.
+func WithBaseSHA(ctx context.Context, dst *string) context.Context {
+	return context.WithValue(ctx, baseKey{}, dst)
+}
+
 type gitAuth struct {
 	askpass   string
 	user      string
 	tokenFile string
 }
 
+// ErrBeforePush marks failures that cannot have started a remote workflow.
+var ErrBeforePush = errors.New("staging failed before push")
+
 // BuildStaging creates stagingBranch from base, merges each ref in order, pushes
 // it, and returns the resulting SHA. The caller must pass a fresh branch name for
 // each attempt. On a merge conflict it returns the offending PR number
 // (conflictPR > 0) with an error.
 func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, refs []MergedRef) (sha string, conflictPR int, err error) {
+	pushing := false
+	defer func() {
+		if err != nil && !pushing {
+			err = fmt.Errorf("%w: %w", ErrBeforePush, err)
+		}
+	}()
 	parent, err := os.MkdirTemp("", "shunt-stage-")
 	if err != nil {
 		return "", 0, err
@@ -98,14 +115,21 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 		return "", 0, fmt.Errorf("checkout base %q: %v: %s", base, err, out)
 	}
 	trace, _ := ctx.Value(traceKey{}).(*Trace)
+	dst, _ := ctx.Value(baseKey{}).(*string)
 	var subject string
-	if trace != nil {
-		trace.BaseSHA, trace.TreeSHA = "", ""
-		if id, err := run("rev-parse", "HEAD"); err == nil {
-			trace.BaseSHA = id
+	if dst != nil || trace != nil {
+		baseSHA, err := run("rev-parse", "HEAD")
+		if err != nil {
+			return "", 0, fmt.Errorf("read staging base: %w", err)
 		}
-		if trace.Compact {
-			subject = trace.subject(refs)
+		if dst != nil {
+			*dst = baseSHA
+		}
+		if trace != nil {
+			trace.BaseSHA, trace.TreeSHA = baseSHA, ""
+			if trace.Compact {
+				subject = trace.subject(refs)
+			}
 		}
 	}
 	for i, r := range refs {
@@ -138,6 +162,7 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 			trace.TreeSHA = id
 		}
 	}
+	pushing = true
 	if out, err := run("push", "--quiet", "origin", stagingBranch); err != nil {
 		return "", 0, fmt.Errorf("push staging: %v: %s", err, out)
 	}

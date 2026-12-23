@@ -154,16 +154,21 @@ func (e *Engine) syncLabels() {
 	if len(q.restored) > 0 && q.expiry.IsZero() {
 		q.expiry = now.Add(nativeMergeTimeout)
 	}
-	recheck := q.lastRead.IsZero() || now.Sub(q.lastRead) >= 30*time.Second
+	expired := !now.Before(q.expiry)
+	recheck := q.lastRead.IsZero() || now.Sub(q.lastRead) >= 30*time.Second || expired && q.lastRead.Before(q.expiry)
 	if recheck {
 		q.lastRead = now
 	}
 	for n, sha := range q.restored {
 		if target, open := next[n]; open {
-			if target.sha != sha || !now.Before(q.expiry) {
+			if target.sha != sha {
 				delete(q.restored, n)
+				continue
 			}
-			continue
+			if !expired {
+				continue
+			}
+			// Admission can be stale. Confirm the release before retiring it.
 		}
 		if recheck && q.active[n] == nil && q.current[n].state == "restore" {
 			delete(q.current, n)
@@ -300,6 +305,10 @@ func (q *labelQueue) apply(ctx context.Context, cfg Config, logger *slog.Logger,
 		} else if merged && (!awaiting || !q.lastRead.Before(q.expiry)) {
 			if target.state == "restore" {
 				delete(q.restored, n)
+				if write {
+					q.revision++
+					delete(q.waiting, n)
+				}
 			} else {
 				delete(q.landed, n)
 			}

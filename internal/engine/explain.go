@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 )
@@ -19,7 +20,7 @@ type Reports struct {
 }
 
 type Explanation struct {
-	nextPending bool
+	candidate bool
 
 	Mergeable *bool    `json:"mergeable,omitempty"`
 	Required  []string `json:"required,omitempty"`
@@ -145,11 +146,21 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		row := Explanation{PR: n, SHA: sha, Code: "unknown", Next: "Refresh forge evidence"}
 		row.Mergeable = p.Mergeable
 		row.Required = required
-		scheduled, err := schedule(ctx, v.fc, key.Owner, key.Repo, key.Base, n)
+		// Only the first pending split is resolved by the next staging pass.
+		row.candidate = len(v.order) == 0 || v.next != 0 && v.order[n] == v.next
+		var scheduled forge.AutomergeState
+		var scheduleErr error
+		held, cancellingHead := state.Match(n, sha).Held, cancelling(state, n, sha)
+		if !held && !cancellingHead && sha != "" {
+			scheduled, scheduleErr = schedule(ctx, v.fc, key.Owner, key.Repo, key.Base, n)
+		}
 		switch {
-		case err != nil || sha == "":
-		case state.Match(n, sha).Held:
+		case sha == "":
+		case held:
 			row.Code, row.Next = "held", "Wait for release"
+		case cancellingHead:
+			row.Code, row.Next = "cancelling", "Wait for cancellation confirmation"
+		case scheduleErr != nil:
 		case state.Drain != nil && v.order[n] == 0:
 			row.Code, row.Next = "draining", "Wait for resume"
 		case state.Outage != nil && time.Now().Before(state.Outage.Until) && v.active[n] == "":
@@ -190,8 +201,6 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			position++
 			row.Eligible, row.Position = true, position
 			switch {
-			case cancelling(state, n, sha) && (v.maxBatch == 0 || position <= v.maxBatch):
-				row.Code, row.Next = "cancelling", "Wait for cancellation confirmation"
 			case v.active[n] == sha:
 				row.Code, row.Next = "active", "Wait for the gate and merge checks"
 			case v.active[n] != "":
@@ -199,7 +208,6 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			case v.pending[n] != "" && v.pending[n] != sha:
 				row.Code, row.Next = "changed", "Wait for admission of the new head"
 			case v.order[n] != 0:
-				row.nextPending = v.order[n] == v.next
 				row.Code, row.Next = "pending", "Wait for staging"
 			case len(v.order) != 0 || v.maxBatch > 0 && position > v.maxBatch:
 				row.Code, row.Next = "waiting", "Wait for the next batch"
