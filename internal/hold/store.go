@@ -55,6 +55,7 @@ type Event struct {
 type Decision struct{ Held, Cancel bool }
 
 type State struct {
+	Drain   *Event   `json:"drain,omitempty"`
 	Holds   []Event  `json:"holds"`
 	Release *Release `json:"release,omitempty"`
 	Pending []Event  `json:"pending,omitempty"`
@@ -80,6 +81,12 @@ var (
 )
 
 func (c Command) Valid() bool {
+	if c.Action == "drain" || c.Action == "resume" {
+		if c.Scope != "queue" || c.Cancel || !c.Until.IsZero() || (c.Action == "resume") != (c.IfHold != "") {
+			return false
+		}
+		c.Action, c.IfHold = "hold", ""
+	}
 	if c.Action == "run_now" {
 		if c.Scope != "queue" || c.Window == "" || len(c.Window) > 128 || c.Cancel || !c.Until.IsZero() || c.IfHold != "" {
 			return false
@@ -466,7 +473,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		if e.Action == "run_now" {
 			window := s.Window(e.Queue)
-			if window.ID != e.Window || state.Match(0, "").Held {
+			if state.Drain != nil || window.ID != e.Window || state.Match(0, "").Held {
 				return ErrConflict
 			}
 			for _, p := range state.Pending {
@@ -488,7 +495,21 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			state.Pending = append(state.Pending, e)
 			changed = true
 		}
-		if e.Action == "cancel" || e.Action == "run_now" {
+		switch e.Action {
+		case "drain":
+			if state.Drain != nil {
+				return ErrConflict
+			}
+			state.Drain = &e
+			changed = true
+		case "resume":
+			if state.Drain == nil || !e.canRelease(*state.Drain) {
+				return ErrConflict
+			}
+			state.Drain = nil
+			changed = true
+		}
+		if e.Action == "cancel" || e.Action == "run_now" || e.Action == "drain" || e.Action == "resume" {
 			if err := put(b, "state", state); err != nil {
 				return err
 			}

@@ -483,6 +483,11 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Drain a queue
+
+Use [drain and resume](docs/holds.md#drain-and-resume) to finish pending and
+active work while keeping new arrivals out of the queue.
+
 ## Start a waiting batch
 
 With [operator controls](docs/holds.md#run-now) enabled, use `shunt holds` to read

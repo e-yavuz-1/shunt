@@ -66,6 +66,9 @@ func validRecord(q Queue, key string, data []byte) bool {
 		if json.Unmarshal(data, &state) != nil || state == nil {
 			return false
 		}
+		if d := state.Drain; d != nil && (d.Action != "drain" || !validEvent(q, *d)) {
+			return false
+		}
 		for _, e := range state.Holds {
 			if (e.Action != "hold" && e.Action != "cancel_hold") || !validEvent(q, e) {
 				return false
