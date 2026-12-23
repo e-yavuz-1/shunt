@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/metrics"
@@ -77,7 +78,7 @@ type journal struct {
 	Pending  map[int]origin
 	raw      json.RawMessage
 	dirty    bool
-	idle     bool
+	saved    *checkpoint.QueueSnapshot
 }
 
 func (e *Engine) traceLimit() int {

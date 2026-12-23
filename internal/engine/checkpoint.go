@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 )
@@ -51,9 +52,6 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 		return nil
 	}
 	empty := e.emptyCheckpoint()
-	if empty && e.history.idle && !e.history.dirty {
-		return nil
-	}
 	if empty && len(e.history.raw) == 0 && !e.history.dirty {
 		if !e.checkpointExists {
 			return nil
@@ -66,13 +64,20 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 		return nil
 	}
 	snapshot := e.snapshot()
+	// Snapshot owns its maps and slices. The immutable trace shares its
+	// backing array until a history change, so an unchanged poll is cheap.
+	if last := e.history.saved; last != nil && reflect.DeepEqual(*last, snapshot) {
+		return nil
+	}
 	if err := snapshot.Validate(); err != nil {
 		return err
 	}
 	if err := e.cfg.Checkpoint.SaveQueue(ctx, snapshot); err != nil {
 		return fmt.Errorf("save queue checkpoint: %w", err)
 	}
-	e.history.idle = empty && len(snapshot.Trace) > 0
+	if len(snapshot.Trace) > 0 {
+		e.history.saved = &snapshot
+	}
 	e.logger.Debug("checkpoint saved", "event", "checkpoint_saved")
 	e.checkpointExists = true
 	return nil

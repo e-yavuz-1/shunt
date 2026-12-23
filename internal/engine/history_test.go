@@ -1,13 +1,21 @@
 package engine
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/checkpoint/postgres"
 )
 
 func traceEngine(m *mock, limit int) *Engine {
@@ -259,5 +267,87 @@ func TestTraceUnchangedCheckpoint(t *testing.T) {
 	drive(e, 1)
 	if store.saves == saves || !strings.Contains(string(store.saved.Trace), "success") {
 		t.Fatal("lost gate transition")
+	}
+}
+
+type retryCheckpoint struct {
+	memoryCheckpointStore
+	fail bool
+}
+
+func (s *retryCheckpoint) SaveQueue(ctx context.Context, snapshot checkpoint.QueueSnapshot) error {
+	if s.fail {
+		return errors.New("offline")
+	}
+	return s.memoryCheckpointStore.SaveQueue(ctx, snapshot)
+}
+
+func TestTraceRetrySave(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e := traceEngine(m, 8)
+	store := &retryCheckpoint{}
+	e.cfg.Checkpoint = store
+	drive(e, 1)
+	store.fail = true
+	if err := e.Reconcile(t.Context()); err == nil {
+		t.Fatal("expected failed write")
+	}
+	store.fail = false
+	drive(e, 1)
+	if store.saves != 2 || !strings.Contains(string(store.saved.Trace), "running") {
+		t.Fatal("failed checkpoint was not retried")
+	}
+}
+
+func TestTracePostgresLeadership(t *testing.T) {
+	if os.Getenv("SHUNT_TEST_POSTGRES") != "1" {
+		t.Skip("requires a disposable PostgreSQL cluster")
+	}
+	m := newMock(-1)
+	m.runStatus = "running"
+	for n := 1; n <= 44; n++ {
+		m.addPR(n)
+	}
+	ctx := t.Context()
+	var db *sql.DB
+	var engines []*Engine
+	for _, holder := range []string{"first", "second"} {
+		conn, err := sql.Open("pgx", "sslmode=disable")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		db = conn
+		store := postgres.New(conn, "trace_load")
+		if err := store.ApplyMigrations(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cfg := traceEngine(m, 32).cfg
+		cfg.Checkpoint, cfg.Lease, cfg.LeaseHolderID = store, store, holder
+		engines = append(engines, New(cfg, m, m))
+	}
+	var previous string
+	for i := range 40 {
+		leader, follower := engines[i%2], engines[1-i%2]
+		drive(leader, 1)
+		done := make(chan error, 1)
+		go func() { done <- follower.Reconcile(ctx) }()
+		drive(leader, 2)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		page, err := leader.cfg.Reports.History(leader.metricLabels(), HistoryFilter{Limit: 50})
+		if err != nil || len(page.Attempts) != min(i+1, 32) || len(m.staged) != i+1 {
+			t.Fatalf("handoff %d: %v, attempts %d, builds %d", i, err, len(page.Attempts), len(m.staged))
+		}
+		a := page.Attempts[0]
+		if a.Previous != previous || len(a.Members) != 44 || a.Gate != "running" {
+			t.Fatalf("handoff %d lost lineage or membership", i)
+		}
+		previous = a.ID
+		if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_trace_load SET expires_at = now()"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
