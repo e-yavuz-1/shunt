@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
@@ -48,7 +49,7 @@ func TestObserveDecisions(t *testing.T) {
 	var logs bytes.Buffer
 	e := New(Config{
 		Owner: "org", Repo: "app", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
-		Logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Logger:     slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Checkpoint: &memoryCheckpointStore{},
 	}, m, m)
 	drive(e, 2)
@@ -105,5 +106,15 @@ func TestObserveExplain(t *testing.T) {
 	reports.Forget(key)
 	if _, err := reports.Explain(t.Context(), key); err != ErrNoReport {
 		t.Fatalf("retired report: %v", err)
+	}
+}
+
+func TestObserveLinger(t *testing.T) {
+	m := newMock(-1, 1)
+	var logs bytes.Buffer
+	e := New(Config{Base: "main", BatchLinger: time.Hour, Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	drive(e, 2)
+	if strings.Count(logs.String(), `"event":"pr_queued"`) != 1 || len(m.staged) != 0 {
+		t.Fatal("expected one entry event before staging")
 	}
 }

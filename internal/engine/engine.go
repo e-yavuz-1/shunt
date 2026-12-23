@@ -308,7 +308,7 @@ func (e *Engine) resetVolatileQueueState() {
 
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
-func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
+func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
 		return nil, err
@@ -383,6 +383,9 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	sort.Ints(nums)
 	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
 		nums = nums[:e.cfg.MaxBatch]
+	}
+	if track {
+		e.observeReady(nums, prs)
 	}
 	return nums, nil
 }
@@ -531,11 +534,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		if len(e.active) > 0 {
 			return false, nil
 		}
-		ready, err := e.readyNumbers(ctx)
+		ready, err := e.readyNumbers(ctx, true)
 		if err != nil {
 			return false, err
 		}
-		e.observeReady(ready)
 		if len(ready) == 0 {
 			e.lingerSince = time.Time{}
 			return false, nil
@@ -592,9 +594,6 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	e.active = append(e.active, a)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBatchesStarted(e.metricLabels())
-	}
-	for _, pr := range prs {
-		e.logger.Info("PR queued", "event", "pr_queued", "pr", pr.Number, "head_sha", pr.Head.Sha)
 	}
 	e.batchLogger(a).Info("testing batch", "event", "staged", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
 	return true, nil
@@ -878,10 +877,11 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 			state, err = e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
+				e.batchLogger(a).Error("merge recovery failed", "event", "merge_recovery_failed", "pr", staged.Number, "operation", "check_schedule")
 				return false, merged, err
 			}
 			if !state.Scheduled {
-				e.logger.Info("PR skipped during native merge recovery", "pr", staged.Number, "reason", "auto-merge is no longer scheduled")
+				e.batchLogger(a).Info("PR skipped during native merge recovery", "event", "pr_skipped", "head_sha", staged.Head.Sha, "pr", staged.Number, "reason", "auto-merge is no longer scheduled")
 				e.notifyPR(
 					ctx,
 					staged.Number,
@@ -1262,14 +1262,12 @@ func (e *Engine) enqueueWithState(state string, cands ...[]int) {
 		e.requeueStates = map[int]string{}
 	}
 	for _, cand := range cands {
+		e.logger.Info("batch requeued", "event", "batch_requeued", "prs", cand, "reason", state)
 		for _, num := range cand {
 			e.requeueStates[num] = state
 		}
 	}
 	e.enqueue(cands...)
-	for _, nums := range cands {
-		e.logger.Info("batch requeued", "event", "batch_requeued", "prs", nums, "reason", state)
-	}
 }
 
 func (e *Engine) readyToResolve(a *activeBatch) bool {
@@ -1306,19 +1304,16 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	a := e.active[idx]
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued; waiting for an earlier queue entry", numbersOf(a.prs))
-	e.logger.Info("speculative batch requeued for earlier candidate", "prs", numbersOf(a.prs), "earlier", e.pending[0])
 }
 
 func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after base branch advanced", numbersOf(a.prs))
-	e.logger.Info("stale speculative batch requeued after base advanced", "prs", numbersOf(a.prs))
 }
 
 func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after PR head changed", numbersOf(a.prs))
-	e.logger.Info("active batch requeued after PR head changed", "prs", numbersOf(a.prs))
 }
 
 func (e *Engine) requeueStaleActives(ctx context.Context) {
@@ -1473,7 +1468,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 	}
 	if len(states) == 0 {
-		ready, err := e.readyNumbers(ctx)
+		ready, err := e.readyNumbers(ctx, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1674,7 +1669,7 @@ func (e *Engine) markQueued(nums ...int) {
 	}
 }
 
-func (e *Engine) observeReady(nums []int) {
+func (e *Engine) observeReady(nums []int, prs []forge.PullRequest) {
 	ready := make(map[int]bool, len(nums))
 	for _, n := range nums {
 		ready[n] = true
@@ -1682,6 +1677,11 @@ func (e *Engine) observeReady(nums []int) {
 	for n := range e.queueFirstSeen {
 		if !ready[n] {
 			e.observeQueueExit(n, "dropped")
+		}
+	}
+	for _, pr := range prs {
+		if _, known := e.queueFirstSeen[pr.Number]; ready[pr.Number] && !known {
+			e.logger.Info("PR queued", "event", "pr_queued", "pr", pr.Number, "head_sha", pr.Head.Sha)
 		}
 	}
 	e.markQueued(nums...)

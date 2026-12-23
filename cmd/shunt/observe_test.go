@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/rbtr/shunt/internal/engine"
+	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -106,5 +107,48 @@ func TestObserveExplainAccess(t *testing.T) {
 		if w.Code != tc.want {
 			t.Errorf("%s returned %d, want %d", tc.method, w.Code, tc.want)
 		}
+	}
+}
+
+func TestObserveInvalidSettings(t *testing.T) {
+	const input = "private-setting"
+	t.Setenv("SHUNT_FORGE_RATE_PER_SECOND", input)
+	t.Setenv("SHUNT_QUEUE_LEASE_TTL", input)
+	_, rateErr := forgeConfigFromEnv()
+	_, ttlErr := queueLeaseTTLFromEnv()
+	_, styleErr := normalizeMergeStyle(input)
+	for _, err := range []error{rateErr, ttlErr, styleErr} {
+		if err == nil || strings.Contains(err.Error(), input) || !strings.Contains(err.Error(), "SHUNT_") {
+			t.Error("expected a setting name without its value")
+		}
+	}
+}
+
+func TestObserveExplainHTTP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			t.Errorf("unexpected write: %s", r.Method)
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/pulls"):
+			_, _ = io.WriteString(w, `[{"number":1,"state":"open","title":"private-title","head":{"sha":"tip"},"base":{"ref":"main"}}]`)
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			_, _ = io.WriteString(w, "[]")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	reports := &engine.Reports{}
+	e := engine.New(engine.Config{Owner: "org", Repo: "app", Base: "main", Reports: reports}, forge.New(srv.URL, "test"), nil)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/explain?owner=org&repo=app&base=main", nil)
+	req.Header.Set("Authorization", "Bearer read")
+	w := httptest.NewRecorder()
+	explainHandler(reports, "read")(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"code":"unscheduled"`) || strings.Contains(w.Body.String(), "private-title") {
+		t.Fatalf("explain returned %d: %s", w.Code, w.Body.String())
 	}
 }

@@ -61,31 +61,31 @@ func forgeConfigFromEnv() (forge.Config, error) {
 
 	cfg.RatePerSecond, err = strconv.ParseFloat(env("SHUNT_FORGE_RATE_PER_SECOND", strconv.FormatFloat(cfg.RatePerSecond, 'f', -1, 64)), 64)
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RATE_PER_SECOND: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RATE_PER_SECOND")
 	}
 	cfg.RateBurst, err = strconv.Atoi(env("SHUNT_FORGE_RATE_BURST", strconv.Itoa(cfg.RateBurst)))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RATE_BURST: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RATE_BURST")
 	}
 	cfg.RetryInitial, err = time.ParseDuration(env("SHUNT_FORGE_RETRY_INITIAL", cfg.RetryInitial.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RETRY_INITIAL: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RETRY_INITIAL")
 	}
 	cfg.RetryMax, err = time.ParseDuration(env("SHUNT_FORGE_RETRY_MAX", cfg.RetryMax.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RETRY_MAX: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RETRY_MAX")
 	}
 	cfg.RetryAttempts, err = strconv.Atoi(env("SHUNT_FORGE_RETRY_ATTEMPTS", strconv.Itoa(cfg.RetryAttempts)))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_RETRY_ATTEMPTS: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_RETRY_ATTEMPTS")
 	}
 	cfg.OutageInitial, err = time.ParseDuration(env("SHUNT_FORGE_OUTAGE_INITIAL", cfg.OutageInitial.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_OUTAGE_INITIAL: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_OUTAGE_INITIAL")
 	}
 	cfg.OutageMax, err = time.ParseDuration(env("SHUNT_FORGE_OUTAGE_MAX", cfg.OutageMax.String()))
 	if err != nil {
-		return cfg, fmt.Errorf("parse SHUNT_FORGE_OUTAGE_MAX: %w", err)
+		return cfg, errors.New("invalid SHUNT_FORGE_OUTAGE_MAX")
 	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
@@ -96,7 +96,7 @@ func forgeConfigFromEnv() (forge.Config, error) {
 func queueLeaseTTLFromEnv() (time.Duration, error) {
 	ttl, err := time.ParseDuration(env("SHUNT_QUEUE_LEASE_TTL", "45s"))
 	if err != nil {
-		return 0, fmt.Errorf("parse SHUNT_QUEUE_LEASE_TTL: %w", err)
+		return 0, errors.New("invalid SHUNT_QUEUE_LEASE_TTL")
 	}
 	if ttl < time.Microsecond {
 		return 0, errors.New("SHUNT_QUEUE_LEASE_TTL must be at least one microsecond")
@@ -347,7 +347,7 @@ func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointSt
 	if dsn != "" {
 		db, err := sql.Open("pgx", dsn)
 		if err != nil {
-			return nil, fmt.Errorf("open SHUNT_POSTGRES_DSN: %w", err)
+			return nil, errors.New("cannot open SHUNT_POSTGRES_DSN")
 		}
 		configurePostgresDB(db)
 		store := checkpointpostgres.New(db, "")
@@ -355,7 +355,7 @@ func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointSt
 		defer cancel()
 		if err := db.PingContext(startupCtx); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("ping SHUNT_POSTGRES_DSN: %w", err)
+			return nil, errors.New("cannot ping SHUNT_POSTGRES_DSN")
 		}
 		if err := store.ApplyMigrations(startupCtx); err != nil {
 			_ = db.Close()
@@ -366,7 +366,7 @@ func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointSt
 	}
 	store, err := checkpointbolt.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open SHUNT_STATE_PATH: %w", err)
+		return nil, errors.New("cannot open SHUNT_STATE_PATH")
 	}
 	logger.Info("using bbolt queue state", "event", "checkpoint_opened", "backend", "bolt")
 	return store, nil
@@ -580,6 +580,6 @@ func normalizeMergeStyle(style string) (string, error) {
 	case "rebase":
 		return "rebase", nil
 	default:
-		return "", fmt.Errorf("unsupported SHUNT_MERGE_STYLE %q: use merge, squash, or rebase", style)
+		return "", errors.New("unsupported SHUNT_MERGE_STYLE: use merge, squash, or rebase")
 	}
 }
