@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -133,7 +135,8 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
-	Mergeable *bool `json:"mergeable,omitempty"`
+	Mergeable      *bool  `json:"mergeable,omitempty"`
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
 
 	Body   string  `json:"body,omitempty"`
 	Labels []label `json:"labels,omitempty"`
@@ -793,6 +796,22 @@ type API interface {
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
 }
 
+// RunEvidence identifies the execution observed by one gate poll.
+// A missing attempt number means the forge did not supply one.
+type RunEvidence struct {
+	ID      int64  `json:"id"`
+	Attempt int    `json:"attempt,omitempty"`
+	Status  string `json:"status"`
+}
+
+type evidenceKey struct{}
+
+// WithRunEvidence captures the latest matched runs without another forge read.
+// Use a separate destination for each RunStatus call.
+func WithRunEvidence(ctx context.Context, runs *[]RunEvidence) context.Context {
+	return context.WithValue(ctx, evidenceKey{}, runs)
+}
+
 type timingKey struct{}
 
 // WithRunTime reports only observed workflow execution, excluding runner wait.
@@ -801,6 +820,23 @@ func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
 }
 
 func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	if dst, _ := ctx.Value(evidenceKey{}).(*[]RunEvidence); dst != nil {
+		observed := make([]RunEvidence, 0, len(runs))
+		for _, run := range runs {
+			if run.ID <= 0 {
+				continue
+			}
+			status := run.Status
+			switch status {
+			case "waiting", "queued", "running", "success", "failure", "error", "cancelled", "skipped":
+			default:
+				status = "unknown"
+			}
+			observed = append(observed, RunEvidence{run.ID, max(0, run.Attempt), status})
+		}
+		slices.SortFunc(observed, func(a, b RunEvidence) int { return cmp.Compare(a.ID, b.ID) })
+		*dst = observed
+	}
 	d, _ := ctx.Value(timingKey{}).(*time.Duration)
 	if d == nil {
 		return
