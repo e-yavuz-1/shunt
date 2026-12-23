@@ -160,7 +160,11 @@ of the raw request body prefixed with `sha256=`. The action is in
 and scope. Cancellation sends an intent followed by a delivery result.
 Correlate by queue, actor, id and result. Delivery is best effort with a bounded
 buffer. Network errors and 5xx responses without Retry-After get one
-immediate retry. Deduplicate by queue, actor, ID and result.
+immediate retry. Cancellation updates carry a per-decision `sequence`.
+Deduplicate by queue, actor, ID, decision time and sequence. Ignore older
+sequences on replay. The initial intent and events saved by older versions
+omit the sequence. For those events, use the result to distinguish updates
+and consult the receipt for the current status.
 
 For at-least-once delivery set `SHUNT_HOLD_EVENTS_DURABLE=true` with the
 URL and secret on all replicas. Decisions and pending deliveries commit
