@@ -72,14 +72,14 @@ func (f *releaseForge) SetCommitStatus(ctx context.Context, owner, repo, sha, na
 }
 
 func TestTreeReleaseCrash(t *testing.T) {
-	for _, mode := range []string{"accepted", "before status", "changed suffix", "held restart"} {
+	for _, mode := range []string{"accepted", "before status", "changed suffix", "held restart", "merge pending"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1, 2, 3)
 			store := &memoryCheckpointStore{}
 			f := &releaseForge{treeForge: treeForge{m}, store: store}
 			st := &treeStager{mock: m}
 			cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
-				Checkpoint: store, Policy: Policy{VerifyMergeTrees: true}}
+				Reports: &Reports{TraceAttempts: 8}, Checkpoint: store, Policy: Policy{VerifyMergeTrees: true}}
 			e := New(cfg, f, st)
 			drive(e, 2)
 			if f.at == nil || len(f.at.Active) != 1 || f.at.Active[0].ReleasedPR != 0 {
@@ -95,6 +95,16 @@ func TestTreeReleaseCrash(t *testing.T) {
 				}
 				return
 			}
+			if mode == "merge pending" {
+				m.prs[2].Head.Sha = "changed"
+				store.saved = f.at
+				st.mode = "different"
+				e = New(cfg, f, st)
+				drive(e, 1)
+				if e.checkpointLoaded || store.saved != f.at {
+					t.Fatal("discarded a pending release")
+				}
+			}
 			m.advanceNative()
 			if mode == "changed suffix" || mode == "held restart" {
 				st.mode = "different"
@@ -106,7 +116,7 @@ func TestTreeReleaseCrash(t *testing.T) {
 				}
 				m.prs[2].Head.Sha = "changed"
 			}
-			if mode != "held restart" {
+			if mode != "held restart" && mode != "merge pending" {
 				store.saved = f.at
 			}
 			e = New(cfg, f, st)
@@ -118,6 +128,9 @@ func TestTreeReleaseCrash(t *testing.T) {
 				t.Fatalf("retested after restart: %v", m.staged)
 			}
 			if mode == "accepted" {
+				if len(e.history.Attempts) != 1 || e.history.Attempts[0].Members[0].ReleasedAt.IsZero() {
+					t.Fatal("missing recovered release time")
+				}
 				if len(m.merged) != 3 || e.treeHold != "" {
 					t.Fatalf("merged=%v hold=%s", m.merged, e.treeHold)
 				}
@@ -520,5 +533,15 @@ func TestDeferredConflictRestart(t *testing.T) {
 	}
 	if tree := restarted.trees["root"]; tree == nil || tree.waitFor != 2 || len(restarted.unresolvedEarlier("root", 2)) == 0 {
 		t.Fatal("lost pending conflict dependency")
+	}
+}
+
+func TestVerifiedLeafKeepsStagingRef(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e := traceEngine(m, 8)
+	e.cfg.Policy.VerifyMergeTrees = true
+	drive(e, 4)
+	if len(m.stagingBranches) < 2 || strings.Contains(strings.Join(m.calls, ","), "delete:"+m.stagingBranches[1]) {
+		t.Fatalf("staging branch must remain fetchable until landing: %v", m.calls)
 	}
 }
