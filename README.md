@@ -115,6 +115,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BATCH_LINGER` | `0` | Optional duration to wait before forming the first batch, allowing more ready PRs to accumulate (0 = disabled) |
 | `SHUNT_BATCH_TARGET` | `0` | Start a lingering batch early once this many ready PRs are present (0 = wait the full linger window). |
 | `SHUNT_BISECT_FANOUT` | `1` | Maximum concurrent bisection staging runs per queue. `1` preserves serial bisection. |
+| `SHUNT_GATE_TIMEOUT` | `0` | Retry a nonterminal staging gate after this duration. Zero disables retries. |
 | `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Skip a rescheduled head while its latest queue status records a shunt rejection. A new commit is evaluated normally. |
 | `SHUNT_QUEUE_COMMENTS` | `false` | When true, maintain one sticky queue-status comment on each queued PR. Disabled by default to avoid extra write traffic. |
 | `SHUNT_MAX_CONCURRENT_RECONCILES` | `1` | Maximum number of managed repos reconciled concurrently within a single poll tick. `1` (the default) preserves serial per-repo behaviour exactly and is safe for all deployments. Values greater than `1` improve throughput when many repos are managed and their reconciles are I/O-bound, but increase peak forge API usage proportionally. |
@@ -193,6 +194,14 @@ A missing or moved ref keeps the group queued. Only an actual merge conflict
 can split a group during staging. To require a new commit after rejection,
 set `SHUNT_REJECT_BOUNCED_HEADS=true` (Helm `config.rejectBouncedHeads`).
 This uses the queue status context on the commit, shared by PRs with that SHA.
+
+If a gate can stall, set `SHUNT_GATE_TIMEOUT` (Helm `config.gateTimeout`)
+above the longest expected CI run, for example `2h`. The first eligible
+group gets up to three fresh staging attempts after the initial one. A
+timeout never counts as a failed test. Shunt keeps checking the final
+attempt for a late result. Retries do not cancel existing CI runs and may
+consume additional runner time. Restart starts a new staging attempt with
+a fresh gate retry budget.
 
 With checkpoints enabled, restart restores queue order and native merge
 timeout counts per head. Active work is tested again. Existing snapshots

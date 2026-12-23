@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
@@ -119,5 +120,31 @@ func TestRecoveryFetch(t *testing.T) {
 		if started, err := e.startNext(t.Context()); err == nil || started || !m.automerge[1] || len(e.pending) != 1 {
 			t.Errorf("%s ref: started=%v err=%v scheduled=%v pending=%v", ref, started, err, m.automerge[1], e.pending)
 		}
+	}
+}
+
+func TestRecoveryGateDeadline(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.runStatus = "running"
+	cfg := Config{Base: "main", StagingBranch: "stage", GateTimeout: time.Minute}
+	e := New(cfg, m, m)
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatal("retried before deadline")
+	}
+	for range 6 {
+		now = now.Add(time.Minute)
+		drive(e, 1)
+	}
+	if len(m.staged) != 4 || len(m.bounced) != 0 || len(m.merged) != 0 {
+		t.Fatalf("staged=%v bounced=%v merged=%v", m.staged, m.bounced, m.merged)
+	}
+	m.runStatus = "success"
+	m.beforeGetPR = func(int) { m.advanceNative() }
+	drive(e, 1)
+	if !strings.Contains(fmt.Sprint(m.statuses), "head-1:success") {
+		t.Fatal("ignored a late result on the last attempt")
 	}
 }

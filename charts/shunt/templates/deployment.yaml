@@ -61,6 +61,8 @@ spec:
               value: {{ .Values.config.batchTarget | quote }}
             - name: SHUNT_BISECT_FANOUT
               value: {{ .Values.config.bisectFanout | quote }}
+            - name: SHUNT_GATE_TIMEOUT
+              value: {{ .Values.config.gateTimeout | quote }}
             - name: SHUNT_REJECT_BOUNCED_HEADS
               value: {{ .Values.config.rejectBouncedHeads | quote }}
             - name: SHUNT_QUEUE_COMMENTS

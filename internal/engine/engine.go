@@ -22,6 +22,7 @@ import (
 
 type Config struct {
 	RejectBouncedHeads bool
+	GateTimeout        time.Duration
 
 	Owner         string
 	Repo          string
@@ -50,6 +51,7 @@ type Config struct {
 }
 
 type activeBatch struct {
+	gateRetries   int
 	prs           []forge.PullRequest
 	stagingBranch string
 	stagingSHA    string
@@ -534,12 +536,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	refs := make([]gitops.MergedRef, len(prs))
-	for i, p := range prs {
-		refs[i] = gitops.MergedRef{PR: p.Number, HeadSHA: p.Head.Sha, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
-	}
 	stagingBranch := e.stagingBranch()
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
+	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, stagingRefs(prs))
 	if err != nil {
 		if conflictPR > 0 {
 			e.pending = e.pending[1:]
@@ -588,6 +586,50 @@ func (e *Engine) linger(ready []int) bool {
 	return now.Sub(e.lingerSince) < e.cfg.BatchLinger
 }
 
+func stagingRefs(prs []forge.PullRequest) []gitops.MergedRef {
+	refs := make([]gitops.MergedRef, len(prs))
+	for i, p := range prs {
+		refs[i] = gitops.MergedRef{PR: p.Number, HeadSHA: p.Head.Sha, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+	}
+	return refs
+}
+
+// Keep the current attempt until its replacement exists. A missing result
+// cannot reject a PR or justify splitting a batch.
+func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
+	prs, err := e.resolve(ctx, numbersOf(a.prs))
+	if err != nil {
+		return err
+	}
+	if len(prs) != len(a.prs) {
+		e.requeueChangedActive(ctx, a)
+		return nil
+	}
+	for i, pr := range prs {
+		if pr.Head.Sha != a.prs[i].Head.Sha {
+			e.requeueChangedActive(ctx, a)
+			return nil
+		}
+	}
+	branch := e.stagingBranch()
+	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, stagingRefs(prs))
+	if err != nil {
+		if conflict > 0 {
+			e.cleanupBatch(ctx, a)
+			return e.handleStagingConflict(ctx, prs, conflict)
+		}
+		return err
+	}
+	old := a.stagingBranch
+	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
+	a.gateRetries++
+	e.logger.Warn("retrying stalled gate", "branch", branch, "retry", a.gateRetries)
+	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, old); err != nil {
+		e.logger.Warn("failed to delete staging branch", "branch", old, "error", err)
+	}
+	return nil
+}
+
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
 		if a.outcome == "" {
@@ -629,7 +671,10 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					a.phase = "waiting_merge"
 					a.phaseSince = e.now()
 				}
-			default: // "", running, waiting, blocked -> keep waiting
+			default:
+				if e.cfg.GateTimeout > 0 && a.gateRetries < 3 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout && e.readyToResolve(a) {
+					return true, e.retryGate(ctx, a)
+				}
 				continue
 			}
 		}

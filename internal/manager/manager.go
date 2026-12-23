@@ -27,7 +27,8 @@ type reconciler interface {
 }
 
 type Config struct {
-	RejectBouncedHeads bool // require a new commit after a queue rejection
+	RejectBouncedHeads bool
+	GateTimeout        time.Duration
 
 	Topic         string
 	StatusCtx     string
@@ -289,6 +290,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		Logger:        m.engineLogger,
 
 		RejectBouncedHeads: m.cfg.RejectBouncedHeads,
+		GateTimeout:        m.cfg.GateTimeout,
 	}
 }
 

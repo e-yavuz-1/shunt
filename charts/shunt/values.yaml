@@ -23,6 +23,7 @@ config:
   batchLinger: "0"
   batchTarget: "0"
   bisectFanout: "1"
+  gateTimeout: "0"
   rejectBouncedHeads: "false"
   queueComments: "false"
   statePath: ""

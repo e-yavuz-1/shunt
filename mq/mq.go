@@ -34,7 +34,8 @@ import (
 //	BisectFanout:  1
 //	Logger:        slog.Default()
 type Config struct {
-	RejectBouncedHeads bool // require a new commit after a queue rejection
+	RejectBouncedHeads bool
+	GateTimeout        time.Duration
 
 	Owner         string        // repository owner
 	Repo          string        // repository name
@@ -152,6 +153,7 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		Checkpoint:    cfg.Checkpoint,
 
 		RejectBouncedHeads: cfg.RejectBouncedHeads,
+		GateTimeout:        cfg.GateTimeout,
 	}
 
 	// Apply defaults
