@@ -304,12 +304,25 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
 	var latest timelineComment
+	seen := make(map[int64]bool)
 	for page := 1; ; page++ {
 		var comments []timelineComment
 		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
 			return AutomergeState{}, err
 		}
+		if comments == nil {
+			return AutomergeState{}, errors.New("missing timeline page")
+		}
+		// Forgejo filters entries after paging. Only an empty page ends the timeline.
+		if len(comments) == 0 {
+			break
+		}
+		// Detect servers that ignore the page parameter, including cycles.
+		if seen[comments[0].ID] {
+			return AutomergeState{}, errors.New("repeated timeline page")
+		}
+		seen[comments[0].ID] = true
 		for _, comment := range comments {
 			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
 				continue
@@ -317,9 +330,6 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			if later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
 				latest = comment
 			}
-		}
-		if len(comments) < issuePageLimit {
-			break
 		}
 	}
 	return AutomergeState{
@@ -405,6 +415,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 
 	result := ""
+	terminal := ""
 	pendingStatus := ""
 	missing := false
 	for _, task := range tasks {
@@ -413,7 +424,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		}
 		switch task.Status {
 		case "failure", "cancelled", "error":
-			return task.Status, nil
+			terminal = terminalOutcome(terminal, task.Status)
 		case "success":
 			result = task.Status
 		case "skipped":
@@ -425,6 +436,9 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 				pendingStatus = task.Status
 			}
 		}
+	}
+	if terminal != "" {
+		return terminal, nil
 	}
 	if missing {
 		return "", nil
@@ -513,14 +527,26 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 	return aggregateStatus(latest)
 }
 
+// Prefer error over cancellation over failure regardless of group order.
+func terminalOutcome(current, next string) string {
+	if current == "error" || next == "error" {
+		return "error"
+	}
+	if current == "cancelled" || next == "cancelled" {
+		return "cancelled"
+	}
+	return "failure"
+}
+
 func aggregateStatus(latest map[string]workflowRun) string {
 	result := ""
+	terminal := ""
 	pending := ""
 	missing := false
 	for _, run := range latest {
 		switch run.Status {
 		case "failure", "cancelled", "error":
-			return run.Status
+			terminal = terminalOutcome(terminal, run.Status)
 		case "success":
 			result = run.Status
 		case "skipped":
@@ -532,6 +558,9 @@ func aggregateStatus(latest map[string]workflowRun) string {
 				pending = run.Status
 			}
 		}
+	}
+	if terminal != "" {
+		return terminal
 	}
 	if missing {
 		return ""
