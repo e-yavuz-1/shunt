@@ -635,8 +635,10 @@ and both trees. A later lookup failure cannot undo an existing merge.
 
 This safety stop lasts for the engine's lifetime. Repair Git access or
 investigate the changed merge before restarting. With checkpoints enabled,
-Shunt rechecks the saved green batch and stops again if verification still
-fails. Without checkpoints a restart loses the in-memory batch.
+Shunt saves the tested prefix before setting success on each PR. A failed
+save blocks release. After a crash Shunt checks delivery and the native
+tree before discarding a stale remainder. It stops again if verification
+still fails. Without checkpoints a restart loses the in-memory batch.
 
 ## Upgrading with checkpoints
 
