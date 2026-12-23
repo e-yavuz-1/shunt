@@ -36,6 +36,40 @@ func TestConflictingGateEventBlocksOlderSuccess(t *testing.T) {
 	}
 }
 
+func TestRequiredGateConflictingEvents(t *testing.T) {
+	for _, pair := range [][2]string{{"workflow_dispatch", "push"}, {"push", "workflow_dispatch"}} {
+		runs := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+			{ID: 1, IndexInRepo: 1, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: "push", Status: "success"},
+			{ID: 2, IndexInRepo: 2, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: pair[0], TriggerEvent: pair[1], Status: "failure"},
+		}}
+		c := newRunStatusDualEndpointClient(t, runs, tasksResponse{})
+		c.cfg.Required, _ = ParseRequiredChecks("ci", "")
+		if got, _ := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); got != "" {
+			t.Errorf("event=%q trigger=%q: got %q, want pending", pair[0], pair[1], got)
+		}
+	}
+}
+
+func TestRunTargetURLUsesStagingPush(t *testing.T) {
+	runs := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{ID: 1, IndexInRepo: 1, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: "push", HTMLURL: "push"},
+		{ID: 2, IndexInRepo: 2, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: "workflow_dispatch", HTMLURL: "manual"},
+	}}
+	tasks := tasksResponse{TotalCount: 3, WorkflowRuns: []workflowTask{
+		{RunNumber: 2, HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", Event: "workflow_dispatch", HTMLURL: "manual"},
+		{RunNumber: 1, HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", TriggerEvent: "pull_request", HTMLURL: "pr"},
+		{RunNumber: 1, HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", Event: "push", TargetURL: "push"},
+	}}
+	for name, c := range map[string]*Client{
+		"runs":  newRunStatusDualEndpointClient(t, runs, tasks),
+		"tasks": newRunStatusTestClient(t, tasks),
+	} {
+		if got, err := c.RunTargetURL(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "push" {
+			t.Errorf("%s: got %q, %v", name, got, err)
+		}
+	}
+}
+
 func TestNullPageCannotConfirmSchedule(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("page") == "1" {
