@@ -332,7 +332,8 @@ func BenchmarkTraceWarm(b *testing.B) {
 					m.addPR(n)
 					m.prs[n].Head.Sha = fmt.Sprintf("%040x", n)
 				}
-				m.runStatus = "running"
+				// Only idle stages can be replaced during warm-up.
+				m.runStatus = "pending"
 				e := traceEngine(m, limit)
 				store := &measuredCheckpoint{}
 				e.cfg.Checkpoint = store
@@ -351,6 +352,7 @@ func BenchmarkTraceWarm(b *testing.B) {
 					b.Fatal(len(m.staged))
 				}
 				e.cfg.GateTimeout = 0
+				m.runStatus = "running"
 				if err := e.Reconcile(b.Context()); err != nil {
 					b.Fatal(err)
 				}
