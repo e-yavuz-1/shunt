@@ -4,7 +4,7 @@ on:
     inputs:
       suite:
         type: choice
-        options: [all, interruptions, comparison, sustained, controls]
+        options: [all, interruptions, comparison, sustained, controls, capacity]
         default: all
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [interruptions, comparison, sustained, controls]
+        suite: [interruptions, comparison, sustained, controls, capacity]
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     env:
@@ -40,6 +40,9 @@ jobs:
             ;;
           sustained)
             POLICIES=on LOAD_PROFILE=soak go test -timeout 12m -count=1 -v -run '^TestQueueLoad$' ./internal/engine
+            ;;
+          capacity)
+            go test -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold
             ;;
           controls)
             go test -race -count=100 -timeout 14m -run '^Test(RunNowWindow|DrainKeepsAdmittedWork|InfrastructureProbe|DependencyOrderAndCycle|PreviewRespectsPendingCancellation|DryRunLeavesQueueUntouched|InterruptedCancellation|RestartReconcilesUncheckpointedSlot|CapacityAcrossEngines|TimeoutKeepsBusySlot|MissingGateReusesSingleSlot|SharedCapacity|CancellationViews)$' ./internal/engine ./internal/hold ./cmd/shunt
