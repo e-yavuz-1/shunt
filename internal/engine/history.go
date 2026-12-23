@@ -218,7 +218,9 @@ func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, err
 				continue
 			}
 			if i < 0 && len(a.Runs) >= 256 {
-				a.Incomplete = true
+				if !a.Incomplete {
+					a.Incomplete, e.history.dirty = true, true
+				}
 				continue
 			}
 			if i < 0 {

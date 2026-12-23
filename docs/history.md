@@ -70,8 +70,8 @@ still need live verification.
    mark a failed staging push as a completed test.
 3. Publish immutable views through the Explain reader credential. Scope
    every lookup to one queue. Allow PR, SHA, batch and attempt queries.
-   Use authenticated pagination for large histories. No new forge calls
-   or metric dimensions for historical reads.
+   Use authenticated pagination for large histories. Ordinary reads need no forge calls. An
+   explicit final tree check can read one commit.
 4. Compare disabled and enabled queue behavior, Git parents and trees,
    checkpoint recovery, retention, parallel splits and retries. Exercise
    invalid credentials and unknown queues. Benchmark small, medium and
@@ -115,6 +115,7 @@ Use the same token and `SHUNT_EXPLAIN_URL` as Explain. The CLI prints JSON.
 shunt history org app main pr=42 limit=5
 shunt history org app main commit="$staging_sha"
 shunt history org app main attempt="$parent_id"
+shunt history org app main attempt="$id" verify=tree
 shunt history org app main batch="$batch_id" before="$next"
 shunt explain org app main
 ```
@@ -147,17 +148,29 @@ merge matches must belong to that PR.
   parent recursively for deeper splits. Old references can outlive
   their records. Re-admission can start an independent chain.
 * `members` records the original order. Each item carries `pr` and
-  `sha`. The optional `released_at` records a successful release to native
+  `sha`. When available, `queued_at` is the first local observation of the
+  PR in the queue, which can precede a head change. The optional `released_at` records a successful release to native
   auto-merge. Only a later observation of that head merged into the
   expected base adds `merged_at`. A partial landing may have both merged
   and unreleased members. Use `merged_sha` when available to find the
   resulting commit. It can differ from `staging_sha`.
 * `stage` is a temporary branch. Prefer the exact SHA after branch
   cleanup. A forge can garbage-collect unreachable objects. `tree_sha`
-  describes the local staging tree when available. Shunt does not
-  compare it with a resulting merge tree.
+  describes the local staging tree when available. For a single attempt,
+  `verify=tree` requests a fresh comparison. This can issue one commit
+  lookup for the last member of a fully landed, successful batch. Read
+  `tree_comparison` as `equal`, `different` or `unknown`. Missing receipts,
+  unexpected commit IDs and unavailable provider data yield `unknown`.
+  A difference can reflect intervening changes to the base. An equal tree
+  establishes content identity only. This read never grants merge authority.
 * `gate` gives the last observed gate result. `runs` retains up to 256
   observed run ID and attempt pairs, with latest status per pair.
+  `transitions` preserves up to 64 gate changes with observation times.
+  Job evidence comes from the current attempt when the configured gate
+  already reads jobs. A duplicate job name is ambiguous. Missing evidence
+  implies no result. Protect workflow and job names as repository data.
+  A run with over 64 jobs or a name over 256 bytes omits job details
+  and sets its own `incomplete` flag.
   `incomplete` signals overflow. An absent attempt means the provider
   supplied no positive attempt number. A run link appears only when
   its observed URL matches the configured HTTPS repository and run
@@ -178,7 +191,8 @@ individual job logs, every admission decision or an audit trail.
 ### Titles and cost
 
 The existing active PR comment includes a short batch hint and attempt
-number. Use the PR query to recover full IDs. With
+number. A validated HTTPS repository URL and full staging SHA turn that
+hint into a commit link. Use the PR query to recover full IDs. With
 `SHUNT_TRACE_TITLES=compact`, a new staging merge commit can read
 `MQ-ABCDEFGHIJ 5 PRs split 1/2 attempt 2 P7 P8 P9 +2`. A single PR
 can read `MQ-ABCDEFGHIJ 1 PR P7`. Short identifiers are hints only.
@@ -188,10 +202,10 @@ run title is changed by API. The default `legacy` keeps commit subjects.
 Retention is a count per queue, up to 256. Active siblings remain visible
 even above the count. Completed records are evicted oldest first by
 submission order. Reads decode the retained journal. Changed history
-is encoded into the normal checkpoint, which increases storage and
+is encoded into the normal checkpoint. Identical snapshots skip the write.
+A change increases storage and
 write cost with batch size and retention. Enabled staging may run two
-extra local Git queries. No dedicated polling loop or forge request
-is added. Compare `BenchmarkTrace` and `BenchmarkTraceStaging` with the
+extra local Git queries. History collection adds no polling loop or forge request. Compare `BenchmarkTrace` and `BenchmarkTraceStaging` with the
 same workload and check checkpoint bytes, allocations, writes, list
 calls and wall time before raising retention.
 
@@ -199,6 +213,10 @@ calls and wall time before raising retention.
 
 Opt-in staging history and compact subjects are experimental. Existing
 deployments retain legacy subjects and no history endpoint by default.
-Before general availability, validate actual provider rendering, run
-links, restart and failover under load, and large-history cost. The
+The opt-in PostgreSQL test rotates two engines through 40 lease acquisitions
+with 44 members and 32 retained attempts. Run `BenchmarkTraceWarm` for
+unchanged gate polling and `BenchmarkTrace` for new work. The rendering
+test accepts `SHUNT_TEST_RENDER=1` and `SHUNT_TEST_RENDER_TOKEN` only
+for a disposable forge on loopback port 3000. Verify provider rendering
+and run links before rollout. The
 checkpoint migration and rollback steps are in the state guide.

@@ -259,7 +259,14 @@ func currentJobs(ctx context.Context, run workflowRun, jobs []gateJob) map[strin
 			v := &(*dst.runs)[i]
 			if v.ID == run.ID {
 				v.Attempt = attempt
-				if len(statuses) <= 64 {
+				v.Incomplete = v.Incomplete || len(statuses) > 64
+				for name := range statuses {
+					if len(name) > 256 {
+						v.Incomplete = true
+						break
+					}
+				}
+				if !v.Incomplete {
 					v.Jobs = statuses
 				}
 				break

@@ -817,8 +817,9 @@ type API interface {
 // RunEvidence identifies the execution observed by one gate poll.
 // A missing attempt number means the forge did not supply one.
 type RunEvidence struct {
-	Workflow string            `json:"workflow,omitempty"`
-	Jobs     map[string]string `json:"jobs,omitempty"`
+	Incomplete bool              `json:"incomplete,omitempty"`
+	Workflow   string            `json:"workflow,omitempty"`
+	Jobs       map[string]string `json:"jobs,omitempty"`
 
 	ID      int64  `json:"id"`
 	Attempt int    `json:"attempt,omitempty"`
@@ -863,6 +864,8 @@ func measureRuns(ctx context.Context, runs map[string]workflowRun) {
 			v := RunEvidence{ID: run.ID, Attempt: max(0, run.Attempt), Status: status}
 			if len(run.WorkflowID) <= 256 {
 				v.Workflow = run.WorkflowID
+			} else {
+				v.Incomplete = true
 			}
 			if dst.root != "" && run.IndexInRepo > 0 && run.HTMLURL == fmt.Sprintf("%s/actions/runs/%d", dst.root, run.IndexInRepo) {
 				v.Index = run.IndexInRepo

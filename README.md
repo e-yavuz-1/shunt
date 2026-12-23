@@ -291,6 +291,8 @@ Webhook events use `webhook_event` for the incoming event type.
 With [history](docs/history.md) enabled, run `shunt history org app main pr=42`
 to find the tested head, its ordered batch, observed runs and merge outcome.
 Use `commit=<full-sha>` to trace a staging revision back to its PRs.
+For a completed batch, `shunt history org app main attempt="$id" verify=tree`
+compares the tested tree with the final observed merge on demand.
 
 ### Explain a queue
 

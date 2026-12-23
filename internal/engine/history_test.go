@@ -382,13 +382,27 @@ func TestTraceRendering(t *testing.T) {
 	}
 	body := e.queueCommentBody(rows[0])
 	link := "https://forge.example.org/example/project/commit/" + sha
-	if !strings.Contains(body, link) {
-		t.Error("missing staging link in active PR comment")
+	if !strings.Contains(body, "](<"+link+">)") {
+		t.Fatal("missing staging link in active PR comment")
+	}
+	e.cfg.PublicURL = "https://user@forge.example.org"
+	unsafeRows, err := e.queueCommentStatuses(t.Context())
+	if err != nil || len(unsafeRows) != 1 || strings.Contains(unsafeRows[0].state, "https://") {
+		t.Fatal("unexpected staging link")
 	}
 	if os.Getenv("SHUNT_TEST_RENDER") != "1" {
 		return
 	}
-	resp, err := http.Post("http://127.0.0.1:3000/api/v1/markdown/raw", "text/plain", strings.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:3000/api/v1/markdown/raw", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Authorization", "token "+os.Getenv("SHUNT_TEST_RENDER_TOKEN"))
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +410,7 @@ func TestTraceRendering(t *testing.T) {
 	html, err := io.ReadAll(resp.Body)
 	if err != nil || resp.StatusCode != 200 || !strings.Contains(string(html), "MQ-") ||
 		!strings.Contains(string(html), "href=\""+link+"\"") {
-		t.Fatalf("render failed: %s, %v, %.250s", resp.Status, err, html)
+		t.Fatalf("render failed: %s, %v", resp.Status, err)
 	}
 }
 
