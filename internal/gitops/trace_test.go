@@ -32,7 +32,7 @@ func TestTraceSubject(t *testing.T) {
 	}
 }
 
-func TestTraceStaging(t *testing.T) {
+func traceRepository(t testing.TB) (*Stager, func(...string) string) {
 	dir := t.TempDir()
 	git := func(args ...string) string {
 		cmd := exec.CommandContext(t.Context(), "git", args...)
@@ -47,16 +47,20 @@ func TestTraceStaging(t *testing.T) {
 	git("config", "user.name", "Tester")
 	git("config", "user.email", "test@example.invalid")
 	git("commit", "--allow-empty", "-m", "base")
+	return NewStager(dir, "", "", "Tester", "test@example.invalid"), git
+}
+
+func TestTraceStaging(t *testing.T) {
+	stager, git := traceRepository(t)
 	base := git("rev-parse", "HEAD")
 	git("switch", "-c", "feature")
-	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("change"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(stager.remoteURL, "file"), []byte("change"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	git("add", "file")
 	git("commit", "-m", "修正 [skip ci] @team")
 	head := git("rev-parse", "HEAD")
 	git("update-ref", "refs/pull/1/head", head)
-	stager := NewStager(dir, "", "", "Tester", "test@example.invalid")
 	ref := MergedRef{PR: 1, HeadSHA: head, Ref: "refs/pull/1/head"}
 	for i, want := range []string{"mq: merge PR #1", "MQ-abc 1 PR P1"} {
 		tr := Trace{Batch: "abc", Number: 1, Compact: i == 1}
@@ -90,5 +94,35 @@ func BenchmarkTraceSubject(b *testing.B) {
 				tr.subject(refs)
 			}
 		})
+	}
+}
+
+func BenchmarkTraceStaging(b *testing.B) {
+	for _, n := range []int{1, 3, 10} {
+		for _, enabled := range []bool{false, true} {
+			b.Run(fmt.Sprintf("members=%d/trace=%t", n, enabled), func(b *testing.B) {
+				stager, git := traceRepository(b)
+				git("switch", "-c", "feature")
+				refs := make([]MergedRef, n)
+				for i := range refs {
+					git("commit", "--allow-empty", "-m", "change")
+					pr := i + 1
+					refs[i] = MergedRef{PR: pr, HeadSHA: git("rev-parse", "HEAD"), Ref: fmt.Sprintf("refs/pull/%d/head", pr)}
+					git("update-ref", refs[i].Ref, refs[i].HeadSHA)
+				}
+				ctx := b.Context()
+				if enabled {
+					ctx = WithTrace(ctx, &Trace{Batch: "abc", Number: 1, Compact: true})
+				}
+				b.ReportAllocs()
+				i := 0
+				for b.Loop() {
+					i++
+					if _, _, err := stager.BuildStaging(ctx, "base", fmt.Sprintf("staging-%d", i), refs); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }
