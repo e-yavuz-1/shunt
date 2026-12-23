@@ -1,0 +1,19 @@
+name: Queue
+on:
+  push:
+    branches: ['mq/**']
+jobs:
+  check:
+    runs-on: queue
+    steps:
+      - shell: sh
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # The disposable host runner keeps this marker across attempts.
+          echo "$GITHUB_SHA" >> /tmp/shunt-gate-attempts
+          for i in 1 2 3; do
+            url="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/raw/change-$i?ref=$GITHUB_SHA"
+            test "$(wget -qO- --header="Authorization: token $READ_TOKEN" "$url")" = "change-$i"
+          done

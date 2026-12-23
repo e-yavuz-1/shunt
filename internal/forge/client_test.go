@@ -190,6 +190,27 @@ func TestCancellationDoesNotMaskFailure(t *testing.T) {
 	}
 }
 
+func TestCommitIDIsNotTreeEvidence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pulls/1") {
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"tip"}`)
+			return
+		}
+		fmt.Fprint(w, `{"sha":"tip","commit":{"tree":{"sha":"tip"}},"parents":[{"sha":"base"},{"sha":"head"}]}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	c.limiter = newTokenBucket(100, 100)
+	pr, err := c.GetPR(t.Context(), "o", "r", 1)
+	if err != nil || pr.MergeParentSHA != "base" || pr.MergeTreeSHA != "" {
+		t.Fatalf("merge parent=%q tree=%q err=%v", pr.MergeParentSHA, pr.MergeTreeSHA, err)
+	}
+	pr.Head.Sha = "head"
+	if _, err := c.StagingTrees(t.Context(), "o", "r", "tip", []PullRequest{pr}); err == nil {
+		t.Fatal("accepted commit ID as staging tree")
+	}
+}
+
 func TestStagingTreesFollowFirstParents(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/o/r/") {

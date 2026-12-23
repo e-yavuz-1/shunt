@@ -42,6 +42,7 @@ type EffectiveConfig struct {
 }
 
 type queueMetrics struct {
+	TreeHold              string
 	QueueDepth            int
 	ActiveBatch           bool
 	PendingBatches        [][]int
@@ -139,6 +140,13 @@ func (c *Collector) StatusPageHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
+}
+
+// ObserveTreeHold records the reason a green batch is paused.
+func (c *Collector) ObserveTreeHold(labels Labels, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureLocked(labels).TreeHold = reason
 }
 
 // ObserveQueue records the current in-memory queue state.
@@ -626,6 +634,7 @@ type EffectiveConfigJSON struct {
 }
 
 type QueueStatus struct {
+	TreeHold       string  `json:"tree_hold,omitempty"`
 	Owner          string  `json:"owner"`
 	Repo           string  `json:"repo"`
 	Base           string  `json:"base"`
@@ -663,7 +672,7 @@ code{white-space:pre-wrap}
 {{range .Queues}}
 <tr>
 <td><code>{{.Owner}}/{{.Repo}}@{{.Base}}</code></td>
-<td>{{.QueueDepth}}</td>
+<td>{{.QueueDepth}}{{if .TreeHold}}<br>Held: {{.TreeHold}}{{end}}</td>
 <td>{{.ActiveBatch}}</td>
 <td><code>{{batchList .ActiveBatches}}</code></td>
 <td><code>{{batchList .PendingBatches}}</code></td>
@@ -685,6 +694,7 @@ func (c *Collector) StatusSnapshot() StatusSnapshot {
 	out := StatusSnapshot{Queues: make([]QueueStatus, 0, len(queues))}
 	for _, q := range queues {
 		qs := QueueStatus{
+			TreeHold:       q.metrics.TreeHold,
 			Owner:          q.labels.Owner,
 			Repo:           q.labels.Repo,
 			Base:           q.labels.Base,

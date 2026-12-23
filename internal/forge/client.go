@@ -417,7 +417,7 @@ func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs 
 			return nil, err
 		}
 		pr := prs[i]
-		if sha == "" || commit.SHA != sha || commit.Commit.Tree.SHA == "" || len(commit.Parents) != 2 ||
+		if sha == "" || commit.SHA != sha || commit.Commit.Tree.SHA == "" || commit.Commit.Tree.SHA == sha || len(commit.Parents) != 2 ||
 			commit.Parents[0].SHA == "" || pr.Head.Sha == "" || commit.Parents[1].SHA != pr.Head.Sha {
 			return nil, fmt.Errorf("%w for PR #%d", ErrInvalidTree, pr.Number)
 		}
@@ -440,7 +440,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 	if err != nil {
 		return PullRequest{}, fmt.Errorf("read merge commit for PR #%d: %w", index, err)
 	}
-	if commit.SHA == pr.MergeCommitSHA {
+	if commit.SHA == pr.MergeCommitSHA && commit.Commit.Tree.SHA != commit.SHA {
 		pr.MergeTreeSHA = commit.Commit.Tree.SHA
 	}
 	if len(commit.Parents) > 0 {

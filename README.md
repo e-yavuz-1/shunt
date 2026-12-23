@@ -126,7 +126,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_REQUEUE_CANCELLED` | `false` | Requeue cancelled staging checks without splitting or rejecting PRs. Automatic with holds or stale workflow cancellation. Otherwise the default retains legacy gate handling. Does not request any workflow cancellations. |
 | `SHUNT_CANCEL_STALE_WORKFLOWS` | — | Comma-separated IDs of dedicated staging workflows. On retirement of unfinished attempts, try to cancel original bot push runs matching the exact branch and SHA. Background requests are limited to the queue fanout with up to 64 more pending per queue. Requires run/job read and cancellation permissions. Leave empty to disable. |
 | `SHUNT_STRICT_PAGINATION` | `false` | Read paginated collections through an empty page when servers cap page size. Reject missing or duplicate open PR numbers and review IDs. Requires servers that honor page numbers and can add one read per list. |
-| `SHUNT_VERIFY_MERGE_TREES` | `false` | Read the staging merge chain before release and compare each native merge tree with its tested prefix. Missing staging commits or invalid parent chains trigger a fresh test. A native tree mismatch logs merge_tree_mismatch and requeues the remaining PRs. This cannot undo an existing merge. |
+| `SHUNT_VERIFY_MERGE_TREES` | `false` | [Verify merge trees](#merge-tree-verification) with Git. Hold the queue on missing evidence or a real mismatch. |
 | `SHUNT_QUEUE_COMMENTS` | `false` | When true, maintain one sticky queue-status comment on each queued PR. Disabled by default to avoid extra write traffic. |
 | `SHUNT_QUEUED_LABELS` | — | Comma-separated label names for queued PRs. |
 | `SHUNT_TESTING_LABELS` | — | Comma-separated label names for PRs under test. |
@@ -612,6 +612,24 @@ holds, admission rules and batch limits still apply.
 By default a failed manual batch is held for review. To keep automatic
 splitting for these batches, set `SHUNT_RUN_NOW_FAILURE=bisect` (Helm
 `holds.runNowFailure`). Automatic batches retain their usual behavior.
+
+## Merge tree verification
+
+Set `SHUNT_VERIFY_MERGE_TREES=true` to compare each native merge with its
+tested prefix. Before release Shunt fetches the staging history and base
+commit by ID, checks the staged heads and reads tree IDs directly from Git.
+It fetches each native merge after it happens. This requires Git fetch
+access by object ID. The forge API can return a commit ID in the tree field.
+
+A failed lookup (`merge_tree_unavailable`) or a different native tree
+(`merge_tree_mismatch`) holds the queue without splitting or retesting.
+Inspect `tree_hold` in `/status` or `/status.html`. A mismatch includes the PR
+and both trees. A later lookup failure cannot undo an existing merge.
+
+This safety stop lasts for the engine's lifetime. Repair Git access or
+investigate the changed merge before restarting. With checkpoints enabled,
+Shunt rechecks the saved green batch and stops again if verification still
+fails. Without checkpoints a restart loses the in-memory batch.
 
 ## Upgrading with checkpoints
 

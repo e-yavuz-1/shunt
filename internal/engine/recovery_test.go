@@ -2,83 +2,113 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/metrics"
 )
 
+// Forgejo may report each commit's own ID as its tree.
 type treeForge struct{ *mock }
 
-func (m treeForge) StagingTrees(context.Context, string, string, string, []forge.PullRequest) (map[int]string, error) {
-	return map[int]string{1: "tested", 2: "next"}, nil
-}
-
-type stagingReader struct {
-	*mock
-	client *forge.Client
-}
-
-func (s stagingReader) StagingTrees(ctx context.Context, owner, repo, sha string, prs []forge.PullRequest) (map[int]string, error) {
-	return s.client.StagingTrees(ctx, owner, repo, sha, prs)
-}
-
-func TestUnverifiableStagingHistory(t *testing.T) {
-	for _, code := range []int{200, 404, 403} {
-		t.Run(http.StatusText(code), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(code)
-				fmt.Fprint(w, `{"sha":"wrong","parents":[]}`)
-			}))
-			defer srv.Close()
-			m := newMock(-1, 1, 2)
-			cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{VerifyMergeTrees: true}}
-			e := New(cfg, stagingReader{m, forge.New(srv.URL, "")}, m)
-			drive(e, 1)
-			err := e.Reconcile(t.Context())
-			if len(m.nativePending) != 0 || len(m.bounced) != 0 {
-				t.Fatal("unverified history decided a PR")
-			}
-			if code == 403 {
-				if err == nil || len(e.active) != 1 || len(e.pending) != 0 {
-					t.Fatal("permission error should preserve the attempt")
-				}
-				return
-			}
-			if len(e.active) != 0 || fmt.Sprint(e.pending) != "[[1 2]]" {
-				t.Fatalf("stuck on invalid history: pending=%v err=%v", e.pending, err)
-			}
-			e.fc = treeForge{m}
-			drive(e, 2)
-			if m.nativePending[1] == "" || len(m.staged) != 2 {
-				t.Fatal("no progress after staging a fresh batch")
-			}
-		})
+func (m treeForge) StagingTrees(_ context.Context, _, _, sha string, prs []forge.PullRequest) (map[int]string, error) {
+	trees := make(map[int]string)
+	for _, pr := range prs {
+		trees[pr.Number] = sha
 	}
+	return trees, nil
+}
+
+type treeStager struct {
+	*mock
+	mode  string
+	reads int
+}
+
+func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) ([]string, error) {
+	s.reads++
+	if s.mode == "unavailable" || s.mode == "base unavailable" && sha == "anchor-main" {
+		return nil, fmt.Errorf("unavailable")
+	}
+	if s.mode == "invalid" || s.mode == "native invalid" && sha == "merge-1" {
+		return []string{sha}, nil
+	}
+	if len(heads) > 0 {
+		trees := []string{"tree-head-anchor-main"}
+		if heads[0] == "head-2" {
+			trees[0] = "tree-head-1"
+		}
+		for _, head := range heads {
+			trees = append(trees, "tree-"+head)
+		}
+		return trees, nil
+	}
+	if s.mode == "wrong base" && sha == "anchor-main" {
+		return []string{"different-base-tree"}, nil
+	}
+	if s.mode == "different" && sha == "merge-1" {
+		return []string{"other-tree"}, nil
+	}
+	return []string{"tree-head-" + strings.TrimPrefix(sha, "merge-")}, nil
 }
 
 func TestVerifyMergeTrees(t *testing.T) {
-	for _, tree := range []string{"tested", "different", ""} {
-		t.Run("tree="+tree, func(t *testing.T) {
-			m := newMock(-1, 1, 2)
-			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{VerifyMergeTrees: true}}, treeForge{m}, m)
-			drive(e, 2)
-			m.advanceNative()
-			if !m.prs[1].Merged {
-				t.Fatal("first PR was not merged")
+	for _, mode := range []string{"matching", "different", "unavailable", "base unavailable", "invalid", "native invalid", "missing parent", "wrong base", "restart", "suffix", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2, 3)
+			st := &treeStager{mock: m, mode: mode}
+			cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Metrics: metrics.New(),
+				Checkpoint: &memoryCheckpointStore{}, Policy: Policy{VerifyMergeTrees: mode != "off"}}
+			e := New(cfg, treeForge{m}, st)
+			for i := 0; i < 10; i++ {
+				drive(e, 1)
+				m.advanceNative()
+				for _, n := range m.merged {
+					m.prs[n].MergeTreeSHA = m.prs[n].MergeCommitSHA
+					if mode == "missing parent" {
+						m.prs[n].MergeParentSHA = ""
+					}
+				}
+				if mode == "restart" && i == 1 || mode == "suffix" && i == 2 {
+					if len(m.merged) != i {
+						t.Fatal("unexpected merge count before restart")
+					}
+					e = New(cfg, treeForge{m}, st)
+				}
 			}
-			m.prs[1].MergeTreeSHA = tree
-			if err := e.Reconcile(t.Context()); err != nil {
-				t.Fatal(err)
+			if len(m.staged) != 1 {
+				t.Fatalf("unexpected retest: %v", m.staged)
 			}
-			if _, released := m.nativePending[2]; released != (tree == "tested") {
-				t.Fatalf("second PR released=%v with merge tree %q", released, tree)
+			want, reason := 3, ""
+			switch mode {
+			case "different":
+				want, reason = 1, "merge_tree_mismatch"
+			case "native invalid", "missing parent":
+				want, reason = 1, "merge_tree_unavailable"
+			case "unavailable", "base unavailable", "invalid", "wrong base":
+				want, reason = 0, "merge_tree_unavailable"
+			case "off":
+				if st.reads != 0 {
+					t.Fatal("tree lookup while disabled")
+				}
 			}
-			if tree != "tested" && len(e.pending) == 0 {
-				t.Fatal("did not requeue the unverified suffix")
+			status, _ := json.Marshal(cfg.Metrics.StatusSnapshot())
+			if len(m.merged) != want || !strings.Contains(string(status), reason) {
+				t.Fatalf("merged=%v status=%s", m.merged, status)
+			}
+			if reason != "" && (len(e.active) != 1 || e.active[0].outcome != "success" || len(m.bounced) != 0) {
+				t.Fatal("lost green result")
+			}
+			if mode == "different" {
+				for _, value := range []string{"#1", "tree-head-1", "other-tree"} {
+					if !strings.Contains(string(status), value) {
+						t.Fatalf("missing %q in %s", value, status)
+					}
+				}
 			}
 		})
 	}

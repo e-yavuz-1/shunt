@@ -80,6 +80,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Verify staging and native merge trees with Git when enabled. Hold the
+  queue on missing evidence or a mismatch instead of retesting the suffix.
 - Keep tracking accepted cancellation requests until the run stops.
 
 - Preserve pending cancellations, merge retry budgets and deferred conflicts
