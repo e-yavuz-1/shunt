@@ -65,6 +65,7 @@ type activeBatch struct {
 	testedBase    string
 	mergedTip     string
 	debugURL      string
+	cleanupID     string
 	baseGen       int
 	outcome       string
 	releasedPR    int

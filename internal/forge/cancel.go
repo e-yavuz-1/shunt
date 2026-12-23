@@ -14,6 +14,7 @@ func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, 
 }
 
 var ErrIneligibleRun = errors.New("not an active Shunt staging run")
+var ErrNoStagingRuns = fmt.Errorf("%w: no matching staging branch", ErrIneligibleRun)
 
 // CancelSelectedRun records the operator decision before sending the one allowed POST.
 func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
@@ -33,8 +34,11 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 	if err != nil {
 		return err
 	}
-	observed := false
+	observed, visible := false, false
 	for _, run := range runs {
+		if run.CommitSHA == sha && run.PrettyRef == branch {
+			visible = true
+		}
 		if run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
 			run.Event != "push" || run.TriggerEvent != "push" {
 			continue
@@ -86,6 +90,9 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			observed = true
 			break
 		}
+	}
+	if id == 0 && !visible {
+		return ErrNoStagingRuns
 	}
 	if id != 0 || !observed {
 		return ErrIneligibleRun
