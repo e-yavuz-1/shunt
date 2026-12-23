@@ -41,6 +41,15 @@ func TestUncertainInitialPush(t *testing.T) {
 			f.branch = m.stagingBranches[0]
 			e.st = m
 			if mode != "live" {
+				saved := cfg.Checkpoint.(*memoryCheckpointStore).saved
+				if saved == nil || len(saved.Active) != 1 || len(saved.Pending) != 0 {
+					t.Fatalf("expected exactly one guarded push: %+v", saved)
+				}
+				invalid := saved.Clone()
+				invalid.Active[0].Outcome = "success"
+				if invalid.Validate() == nil {
+					t.Fatal("accepted a successful gate without a staging SHA")
+				}
 				e = New(cfg, f, m)
 			}
 			if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {

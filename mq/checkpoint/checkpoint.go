@@ -114,7 +114,9 @@ func (s QueueSnapshot) Validate() error {
 		if active.StagingBranch == "" {
 			return fmt.Errorf("queue checkpoint active batch %d missing staging branch", i)
 		}
-		if active.StagingSHA == "" {
+		// Before a push is acknowledged the branch itself blocks retries.
+		// This record cannot carry a gate result or authorize a release.
+		if active.StagingSHA == "" && (active.RetryBranch != active.StagingBranch || active.Outcome != "") {
 			return fmt.Errorf("queue checkpoint active batch %d missing staging SHA", i)
 		}
 		if active.BaseGeneration < 0 {

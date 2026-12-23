@@ -131,10 +131,17 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 			}
 		}
 	}
+	pending := e.pending
+	// An uncertain first push owns the front group until its run stops.
+	// Restore it exactly once via applySnapshot's active-batch path.
+	if len(e.recovering) == 1 && len(pending) > 0 && e.recovering[0].StagingSHA == "" && e.recovering[0].RetryBranch != "" {
+		active = append(active, e.recovering[0])
+		pending = pending[1:]
+	}
 	var heads map[int]string
-	if e.readyHeads != nil && len(e.pending) > 0 {
+	if e.readyHeads != nil && len(pending) > 0 {
 		heads = make(map[int]string)
-		for _, group := range e.pending {
+		for _, group := range pending {
 			for _, n := range group {
 				if sha := e.readyHeads[n]; sha != "" {
 					heads[n] = sha
@@ -150,7 +157,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 
 		Key:             e.queueKey(),
 		MergeStrikes:    maps.Clone(e.mergeStrikes),
-		Pending:         clonePending(e.pending),
+		Pending:         clonePending(pending),
 		Active:          active,
 		LingerSince:     e.lingerSince,
 		BaseGeneration:  e.baseGen,

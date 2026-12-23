@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
 )
@@ -165,10 +166,23 @@ func (e *Engine) buildStage(ctx context.Context, branch string, refs []gitops.Me
 	slot := s != nil && s.MaxTests > 0
 	probe := s != nil && o != nil && !o.Until.IsZero()
 	checkpoint := replacing != nil && e.cfg.Checkpoint != nil
-	if slot || probe || checkpoint {
+	initial := replacing == nil && !slot && e.cfg.GateTimeout > 0
+	if slot || probe || checkpoint || initial {
 		mark := func() error {
 			if slot {
 				return s.WithContext(ctx).BeginPush(e.holdQueue(), branch)
+			}
+			if initial {
+				// The first candidate has no active batch to carry a retry guard.
+				e.guardInitialPush(branch, refs)
+				if e.cfg.Checkpoint != nil {
+					if err := e.saveCheckpoint(ctx); err != nil {
+						return err
+					}
+				}
+				if !probe {
+					return nil
+				}
 			}
 			// A lost lease can prevent the end-of-tick checkpoint after push.
 			if checkpoint {
@@ -193,8 +207,23 @@ func (e *Engine) buildStage(ctx context.Context, branch string, refs []gitops.Me
 		if _, ok := e.st.(*gitops.Stager); ok {
 			ctx = gitops.BeforePush(ctx, mark)
 		} else if err := mark(); err != nil {
+			if initial {
+				e.recovering = nil
+			}
 			return "", 0, fmt.Errorf("%w: %w", gitops.ErrBeforePush, err)
 		}
 	}
-	return e.st.BuildStaging(ctx, e.cfg.Base, branch, refs)
+	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, refs)
+	if initial && (err == nil || conflict > 0 || errors.Is(err, gitops.ErrBeforePush)) {
+		e.recovering = nil
+	}
+	return sha, conflict, err
+}
+
+func (e *Engine) guardInitialPush(branch string, refs []gitops.MergedRef) {
+	a := checkpoint.ActiveBatchSnapshot{StagingBranch: branch, RetryBranch: branch, BaseGeneration: e.baseGen}
+	for _, ref := range refs {
+		a.PRs = append(a.PRs, checkpoint.PullRequestSnapshot{Number: ref.PR, HeadSHA: ref.HeadSHA})
+	}
+	e.recovering = []checkpoint.ActiveBatchSnapshot{a}
 }
