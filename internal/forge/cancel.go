@@ -131,6 +131,9 @@ func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string)
 	if err != nil {
 		return false, err
 	}
+	if len(runs) == 0 {
+		return false, errors.New("no staging runs to confirm completion")
+	}
 	seen := make(map[int64]bool)
 	for _, run := range runs {
 		if run.ID <= 0 || seen[run.ID] || run.PrettyRef != branch || run.CommitSHA == "" || sha != "" && run.CommitSHA != sha {

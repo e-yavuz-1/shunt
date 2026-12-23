@@ -618,8 +618,15 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 			return nil, err
 		}
 		var result actionPage[T]
+		if requireCount {
+			// Missing and null counts must not look like an explicit zero.
+			result.TotalCount = -1
+		}
 		if err := json.Unmarshal(data, &result); err != nil {
 			return nil, err
+		}
+		if requireCount && (result.TotalCount < 0 || result.WorkflowRuns == nil) {
+			return nil, errors.New("incomplete Actions response")
 		}
 		if page == 1 {
 			total = result.TotalCount
