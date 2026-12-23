@@ -43,7 +43,8 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 		respond(w, 503, "queue_busy")
 		return
 	}
-	tick := time.NewTicker(250 * time.Millisecond)
+	delay := 250 * time.Millisecond
+	tick := time.NewTimer(delay)
 	defer tick.Stop()
 	for {
 		select {
@@ -63,6 +64,8 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 				respond(w, 503, "operation_incomplete")
 				return
 			}
+			delay = min(2*delay, 2*time.Second)
+			tick.Reset(delay)
 		}
 	}
 }
