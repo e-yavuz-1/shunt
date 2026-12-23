@@ -37,7 +37,9 @@ func (e *Engine) recoverSlots(ctx context.Context) error {
 		e.capacityDirty = true
 	}
 	for _, a := range e.active {
-		delete(e.orphanChecks, a.stagingBranch)
+		if a.outcome == "" {
+			delete(e.orphanChecks, a.stagingBranch)
+		}
 	}
 	for branch, at := range e.orphanChecks {
 		if e.now().Before(at.Add(30 * time.Second)) {

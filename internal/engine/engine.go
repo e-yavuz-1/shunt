@@ -800,6 +800,16 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			// A gate can resolve before all workflows stop. Reuse the recovery
+			// path for remaining runs even when the batch leaves the queue.
+			if e.orphanChecks != nil {
+				switch status {
+				case "success", "failure", "error", "cancelled", "infrastructure_error":
+					if busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA); busy || err != nil {
+						e.orphanChecks[a.stagingBranch] = e.now()
+					}
+				}
+			}
 			if s := e.cfg.Holds; s != nil && s.InfraThreshold > 0 && (status == "infrastructure_error" || status == "success" && e.holds.Outage != nil) {
 				if _, err := s.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), a.stagingBranch, status, e.now()); err != nil {
 					return false, err
