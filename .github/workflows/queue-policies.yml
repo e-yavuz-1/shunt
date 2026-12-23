@@ -21,4 +21,11 @@ jobs:
         run: helm template shunt charts/shunt --set holds.enabled=true,postgres.existingSecret=database,replicaCount=2 | grep SHUNT_POSTGRES_DSN
       - name: Regression tests
         if: ${{ !cancelled() }}
-        run: go test ./... -count=1 -run '^(TestRecoverInterruptedProbe|TestCommentRetarget|TestRouteBackoff|TestCancelWaitsForVisibleRun|TestExplainBouncedHead|TestExplainSplitOrder|TestPendingSelectionSurvivesRestart|TestDrainExcludesReplacementHead|TestLabelRecoveryDoesNotBlockCheckpoint|TestLabelRecoveryHonorsHold|TestLabelRecoveryRespectsLease|TestPreviewPendingSplit|TestExplainRequiredGate|TestQueueCostExcludesPreviousTest|TestLandingRequiresCurrentSuccess|TestLandingDetectsLaterExternalMerge|TestSlotSurvivesTerminalGate|TestSlotSurvivesLeaseGap|TestBouncePreservesReplacementSchedule|TestMergeStrikesSurviveInterruptedAdmission|TestInfrastructureSignalTakesPrecedence|TestSkippedWorkflowOutsideAlternative|TestLabelRecoveryRechecksAfterRemoval|TestImportRejectsIncompleteOutage|TestLongRunningProbe|TestExpiryAfterReceiptReuse|TestCancellationReplayOrder)$'
+        run: |
+          gofmt -d .
+          go test ./... -count=1
+          make lint build helm-lint GOTOOLCHAIN=go1.25.13
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./cmd/shunt -count=1 -run 'TestHold(Takeover|Import)Postgres' -v
+      - name: Race detection
+        if: ${{ !cancelled() }}
+        run: go test -race ./...
