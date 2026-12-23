@@ -33,12 +33,12 @@ jobs:
           cache: false
       - name: Reproduce on unmodified implementations
         if: inputs.phase == 'before'
-        run: git -C checks show HEAD:cmd/shunt/gate_test.go > source/cmd/shunt/gate_test.go
+        run: git -C checks show HEAD:internal/forge/gate_pages_test.go > source/internal/forge/gate_pages_test.go
       - name: Check staging requirements
         working-directory: source
         run: |
           git rev-parse HEAD
-          go test -count=1 -v ./cmd/shunt -run '^TestGate(Config|Checks)$'
+          go test -count=1 -v ./internal/forge -run '^Test(GateReadsShortPagesWithReportedTotal|TaskFallbackReadsReportedTotal|MissingLaterRunPageDoesNotFallBackToTasks)$'
       - name: Validate contribution
         if: inputs.phase == 'after'
         working-directory: source
