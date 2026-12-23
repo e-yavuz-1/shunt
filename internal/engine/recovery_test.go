@@ -171,3 +171,36 @@ func TestRecoveryExternalMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestLandingRequiresCurrentSuccess(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue"}, m, m)
+	drive(e, 1)
+	if err := e.Reconcile(t.Context()); err != nil || len(m.nativePending) != 1 {
+		t.Fatalf("first release: %v %v", m.nativePending, err)
+	}
+	m.advanceNative()
+	m.runStatus = "failure"
+	drive(e, 1)
+	if strings.Contains(fmt.Sprint(m.statuses), "head-2:success") {
+		t.Fatal("released second PR after a failed rerun")
+	}
+}
+
+func TestLandingDetectsLaterExternalMerge(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e := New(Config{Base: "main", StagingBranch: "stage", BisectFanout: 2}, m, m)
+		if parallel {
+			e.enqueue([]int{1}, []int{2})
+		}
+		drive(e, 1)
+		e.active[0].outcome = "success"
+		m.prs[2].Merged = true
+		m.prs[2].State = "closed"
+		drive(e, 1)
+		if strings.Contains(fmt.Sprint(m.statuses), "head-1:success") {
+			t.Errorf("parallel=%t: released on stale base", parallel)
+		}
+	}
+}

@@ -793,3 +793,34 @@ func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
 		t.Fatalf("missing page: status=%q err=%v", got, err)
 	}
 }
+
+func TestInfrastructureSignalTakesPrecedence(t *testing.T) {
+	c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{CommitSHA: "sha", PrettyRef: "stage", ID: 9, IndexInRepo: 9, WorkflowID: "gate", Status: "failure", Event: "push"},
+		{CommitSHA: "sha", PrettyRef: "stage", ID: 8, IndexInRepo: 8, WorkflowID: "runner", Status: "error", Event: "push"},
+	}}, tasksResponse{})
+	c.cfg.Gate = &Gate{Signal: "runner"}
+	for range 2 {
+		if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "infrastructure_error" {
+			t.Fatalf("mixed failure: %q, %v", got, err)
+		}
+	}
+}
+
+func TestSkippedWorkflowOutsideAlternative(t *testing.T) {
+	for _, required := range []string{"", "docs"} {
+		c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "quick", Status: "success", Event: "push"},
+			{ID: 2, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 2, WorkflowID: "docs", Status: "skipped", Event: "push"},
+		}}, tasksResponse{})
+		gate, err := ParseGate(required, "", "full|quick")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.cfg.Gate = gate
+		got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage")
+		if err != nil || (got == "success") != (required == "") {
+			t.Errorf("required %q: %q, %v", required, got, err)
+		}
+	}
+}

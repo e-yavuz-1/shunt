@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,7 @@ type Event struct {
 	StagingSHA string    `json:"staging_sha,omitempty"`
 	CheckAfter time.Time `json:"check_after,omitzero"`
 	Checks     int       `json:"checks,omitempty"`
+	Sequence   uint64    `json:"sequence,omitempty"`
 }
 
 type Decision struct{ Held, Cancel bool }
@@ -84,43 +86,31 @@ var (
 )
 
 func (c Command) Valid() bool {
-	if c.Action == "resolve_cancel" {
-		if c.Run <= 0 || c.IfHold == "" || c.Scope != "queue" {
-			return false
-		}
-		c.Action, c.Run, c.IfHold = "unhold", 0, ""
-	}
-	if c.Action == "drain" || c.Action == "resume" || c.Action == "reset_budget" {
-		if c.Scope != "queue" || c.Cancel || !c.Until.IsZero() || (c.Action != "drain") != (c.IfHold != "") {
-			return false
-		}
-		c.Action, c.IfHold = "hold", ""
-	}
-	if c.Action == "run_now" {
-		if c.Scope != "queue" || c.Window == "" || len(c.Window) > 128 || c.Cancel || !c.Until.IsZero() || c.IfHold != "" {
-			return false
-		}
-		c.Action = "hold"
-	} else if c.Window != "" {
-		return false
-	}
-	if c.IfHold != "" && c.Action != "unhold" {
-		return false
-	}
-	if c.Action == "cancel" || c.Action == "cancel_hold" {
-		if c.Scope != "sha" || c.Run <= 0 || c.Stage == "" || len(c.Stage) > 512 || c.Cancel ||
-			(c.Action == "cancel" && (c.OnPush || !c.Until.IsZero())) {
-			return false
-		}
-		c.Action = "hold"
-	} else if c.Run != 0 || c.Stage != "" {
-		return false
-	}
 	if c.ID == "" || len(c.ID) > 200 || strings.TrimSpace(c.Reason) == "" || len(c.Reason) > 1024 ||
-		(c.Action != "hold" && c.Action != "unhold") || len(c.Batch) > 512 {
+		len(c.Batch) > 512 || len(c.Stage) > 512 || len(c.Window) > 128 || (c.Action == "run_now") != (c.Window != "") {
 		return false
 	}
-	if c.Action == "unhold" && (c.Cancel || c.OnPush || !c.Until.IsZero()) {
+	plain := !c.Cancel && !c.OnPush && c.Until.IsZero()
+	queue := c.Scope == "queue" && c.PR == 0 && c.SHA == "" && c.Batch == "" && c.Stage == "" && plain
+	switch c.Action {
+	case "run_now", "drain":
+		return queue && c.Run == 0 && c.IfHold == ""
+	case "resume", "reset_budget":
+		return queue && c.Run == 0 && c.IfHold != ""
+	case "resolve_cancel":
+		return queue && c.Run > 0 && c.IfHold != ""
+	case "cancel", "cancel_hold":
+		return c.Scope == "sha" && c.PR > 0 && fullSHA.MatchString(c.SHA) && c.Batch == "" &&
+			c.Run > 0 && c.Stage != "" && c.IfHold == "" && !c.Cancel && (c.Action == "cancel_hold" || plain)
+	case "hold":
+		if c.Run != 0 || c.Stage != "" || c.IfHold != "" {
+			return false
+		}
+	case "unhold":
+		if c.Run != 0 || c.Stage != "" || !plain {
+			return false
+		}
+	default:
 		return false
 	}
 	switch c.Scope {
@@ -358,6 +348,25 @@ func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 	return e, err
 }
 
+// Keep the visible hold in sync with the decision that requested cancellation.
+func (state *State) recordResult(i int, e *Event, done bool) {
+	if state.Pending[i].Result != e.Result {
+		e.Sequence++
+	}
+	if done {
+		state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+	} else {
+		e.Checks++
+		e.CheckAfter = time.Now().UTC().Add(30 * time.Second << min(e.Checks-1, 4))
+		state.Pending[i] = *e
+	}
+	for j, h := range state.Holds {
+		if h.Actor == e.Actor && h.ID == e.ID {
+			state.Holds[j].Result = e.Result
+		}
+	}
+}
+
 // Finish records the result separately from the hold, which remains in
 // effect even if the forge response was lost.
 func (s *Store) Finish(e Event) error {
@@ -371,35 +380,20 @@ func (s *Store) Finish(e Event) error {
 			saved.Action == "run_now" && saved.Result != "" {
 			return ErrConflict
 		}
-		if e.Run != 0 || e.Action == "run_now" {
-			state, err := readState(b)
-			if err != nil {
-				return err
-			}
-			for i, pending := range state.Pending {
-				if pending.Actor == e.Actor && pending.ID == e.ID {
-					if e.Run == 0 || e.Result == "cancelled" || e.Result == "completed" {
-						state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
-					} else {
-						saved.Checks++
-						saved.CheckAfter = time.Now().UTC().Add(30 * time.Second << min(saved.Checks-1, 4))
-						saved.Result = e.Result
-						state.Pending[i] = saved
-					}
-					for j, h := range state.Holds {
-						if h.Actor == e.Actor && h.ID == e.ID {
-							state.Holds[j].Result = e.Result
-						}
-					}
-					if err := put(b, "state", state); err != nil {
-						return err
-					}
-					break
-				}
-			}
+		state, err := readState(b)
+		if err != nil {
+			return err
 		}
 		saved.Result = e.Result
-		return s.saveEvent(b, key, saved)
+		for i, p := range state.Pending {
+			if p.Actor != e.Actor || p.ID != e.ID {
+				continue
+			}
+			state.recordResult(i, &saved, e.Run == 0 || e.Result == "cancelled" || e.Result == "completed")
+			e = saved
+			return s.saveEvent(b, saved, &state)
+		}
+		return s.saveEvent(b, saved, nil)
 	})
 	if err == nil && s.Notify != nil {
 		s.Notify(e)
@@ -505,7 +499,8 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				return err
 			}
 		}
-		if e.Action == "hold" || e.Action == "cancel_hold" {
+		adding := e.Action == "hold" || e.Action == "cancel_hold"
+		if adding {
 			if !e.Until.IsZero() && !e.Until.After(e.At) {
 				return ErrInvalid
 			}
@@ -520,34 +515,27 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				return ErrConflict
 			}
 		}
-		if e.Action == "run_now" {
+		switch e.Action {
+		case "run_now":
 			window := s.Window(e.Queue)
 			if state.Drain != nil || window.ID != e.Window || state.Match(0, "").Held {
 				return ErrConflict
 			}
-			for _, p := range state.Pending {
-				if p.Action == "run_now" {
-					return ErrConflict
-				}
+			if slices.ContainsFunc(state.Pending, func(p Event) bool { return p.Action == "run_now" }) {
+				return ErrConflict
 			}
 			e.Members = window.Members
 			state.Pending = append(state.Pending, e)
 			changed = true
-		}
-		if e.Action == "resolve_cancel" {
+		case "resolve_cancel":
 			for i, p := range state.Pending {
 				if p.Run != e.Run || p.Actor+"/"+p.ID != e.IfHold || p.Result != "unknown" || previous == nil ||
 					p.Checks != previous.Checks || !p.At.Equal(previous.At) || p.StagingSHA != previous.StagingSHA || p.Stage != previous.Stage {
 					continue
 				}
 				p.Result, e.Result = "resolved", "resolved"
-				state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
-				for j, h := range state.Holds {
-					if h.Actor == p.Actor && h.ID == p.ID {
-						state.Holds[j].Result = p.Result
-					}
-				}
-				if err := s.saveEvent(b, receiptKey(p.Actor, p.ID), p); err != nil {
+				state.recordResult(i, &p, true)
+				if err := s.saveEvent(b, p, nil); err != nil {
 					return err
 				}
 				changed = true
@@ -556,11 +544,9 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			if !changed {
 				return ErrConflict
 			}
-		} else if e.Run != 0 {
-			for _, p := range state.Pending {
-				if p.Run == e.Run {
-					return ErrConflict
-				}
+		case "cancel", "cancel_hold":
+			if state.hasRun(e.Run) {
+				return ErrConflict
 			}
 			batches, _ := s.Batches(e.Queue)
 			b := batches[e.Stage]
@@ -571,8 +557,6 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			e.StagingSHA = stagingSHA
 			state.Pending = append(state.Pending, e)
 			changed = true
-		}
-		switch e.Action {
 		case "reset_budget":
 			if state.Outage == nil || e.IfHold != state.Outage.ID {
 				return ErrConflict
@@ -592,39 +576,33 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			state.Drain = nil
 			changed = true
 		}
-		if e.Action == "resolve_cancel" || e.Action == "cancel" || e.Action == "run_now" || e.Action == "drain" || e.Action == "resume" || e.Action == "reset_budget" {
-			if err := put(b, "state", state); err != nil {
-				return err
+		if adding || e.Action == "unhold" {
+			for i, h := range state.Holds {
+				if h.Scope != e.Scope || h.Batch != e.Batch || h.PR != e.PR || (e.Scope == "sha" && h.SHA != e.SHA) {
+					continue
+				}
+				if adding || !e.canRelease(h) {
+					return ErrConflict
+				}
+				if previous != nil && (previous.ID != h.ID || previous.Actor != h.Actor || !previous.At.Equal(h.At)) {
+					return nil
+				}
+				state.Holds = append(state.Holds[:i], state.Holds[i+1:]...)
+				changed = true
+				break
 			}
-			return s.saveEvent(b, key, e)
-		}
-		for i, h := range state.Holds {
-			if h.Scope != e.Scope || h.Batch != e.Batch || h.PR != e.PR || (e.Scope == "sha" && h.SHA != e.SHA) {
-				continue
+			if adding {
+				state.Holds = append(state.Holds, e)
+				changed = true
 			}
-			if e.Action != "unhold" || !e.canRelease(h) {
+			if !changed && e.IfHold != "" {
 				return ErrConflict
 			}
-			if previous != nil && (previous.ID != h.ID || previous.Actor != h.Actor) {
-				return nil
-			}
-			state.Holds = append(state.Holds[:i], state.Holds[i+1:]...)
-			changed = true
-			break
-		}
-		if e.Action == "hold" || e.Action == "cancel_hold" {
-			state.Holds = append(state.Holds, e)
-			changed = true
-		}
-		if !changed && e.IfHold != "" {
-			return ErrConflict
 		}
 		if changed {
-			if err := put(b, "state", state); err != nil {
-				return err
-			}
+			return s.saveEvent(b, e, &state)
 		}
-		return s.saveEvent(b, key, e)
+		return s.saveEvent(b, e, nil)
 	})
 	if err != nil {
 		return Event{}, err
@@ -664,7 +642,7 @@ func (s *Store) RefreshState(q Queue, state State, now time.Time, heads map[int]
 			reason = "head_changed"
 		}
 		if reason != "" {
-			c := Command{ID: fmt.Sprintf("resume:%d:%s:%s", len(h.Actor), h.Actor, h.ID), Action: "unhold", Scope: h.Scope, PR: h.PR, SHA: h.SHA, Batch: h.Batch, Reason: reason}
+			c := Command{ID: "resume:" + historyKey(h), Action: "unhold", Scope: h.Scope, PR: h.PR, SHA: h.SHA, Batch: h.Batch, Reason: reason}
 			if _, err := s.apply(Event{Queue: q, Command: c, Actor: "system:timer", At: now.UTC()}, &h, ""); err != nil {
 				return State{}, err
 			}
@@ -718,16 +696,26 @@ func (s *Store) Failure(q Queue, pr int, sha, id string) (bool, error) {
 }
 
 func deliveryKey(e Event) string {
-	return "delivery:" + historyKey(e) + ":" + e.Result
+	key := "delivery:" + historyKey(e) + ":"
+	if e.Sequence == 0 {
+		return key + e.Result // Initial events and pre-sequence outboxes.
+	}
+	return fmt.Sprintf("%s~%020d", key, e.Sequence)
 }
 
-func (s *Store) saveEvent(b bucket, key string, e Event) error {
+// Persist the decision, any state change and its delivery in one transaction.
+func (s *Store) saveEvent(b bucket, e Event, state *State) error {
+	if state != nil {
+		if err := put(b, "state", state); err != nil {
+			return err
+		}
+	}
 	if s.Replay != nil {
 		if err := put(b, deliveryKey(e), e); err != nil {
 			return err
 		}
 	}
-	return put(b, key, e)
+	return put(b, receiptKey(e.Actor, e.ID), e)
 }
 
 // Deliver reads one page, keeping network calls outside storage transactions.
@@ -758,6 +746,10 @@ func (s *Store) Deliver(q Queue, send func(Event) bool) error {
 	return nil
 }
 
+func (s State) hasRun(id int64) bool {
+	return slices.ContainsFunc(s.Pending, func(e Event) bool { return e.Run == id })
+}
+
 // TrackCleanup fences replacement staging before the asynchronous cancel POST.
 func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string) error {
 	e := Event{Queue: q, Actor: "system:cleanup", At: time.Now().UTC(), Members: members, StagingSHA: sha,
@@ -771,15 +763,10 @@ func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[
 		if err != nil {
 			return err
 		}
-		for _, p := range state.Pending {
-			if p.Run == id {
-				return ErrConflict
-			}
+		if state.hasRun(id) {
+			return ErrConflict
 		}
 		state.Pending = append(state.Pending, e)
-		if err := put(b, "state", state); err != nil {
-			return err
-		}
-		return s.saveEvent(b, key, e)
+		return s.saveEvent(b, e, &state)
 	})
 }

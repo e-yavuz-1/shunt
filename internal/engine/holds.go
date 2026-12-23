@@ -15,17 +15,21 @@ func (e *Engine) holdQueue() hold.Queue {
 	return hold.Queue{Owner: e.cfg.Owner, Repo: e.cfg.Repo, Base: e.cfg.Base}
 }
 
+func (a *activeBatch) members() map[int]string {
+	heads := make(map[int]string, len(a.prs))
+	for _, pr := range a.prs {
+		heads[pr.Number] = pr.Head.Sha
+	}
+	return heads
+}
+
 func (e *Engine) publishBatches() {
 	batches := make(map[string]hold.Batch)
 	for _, a := range e.active {
 		if a.releasedPR != 0 {
 			continue
 		}
-		members := make(map[int]string)
-		for _, pr := range a.prs {
-			members[pr.Number] = pr.Head.Sha
-		}
-		batch := hold.Batch{Members: members}
+		batch := hold.Batch{Members: a.members()}
 		if a.outcome == "" && strings.HasPrefix(a.stagingBranch, e.cfg.StagingBranch+"-") {
 			batch.SHA = a.stagingSHA
 		}
@@ -47,7 +51,7 @@ func (e *Engine) publishBatches() {
 					batch = []int{}
 					break
 				}
-				if row.Code == "ready" || row.Code == "linger" {
+				if row.nextPending || row.Code == "ready" || row.Code == "linger" {
 					batch = append(batch, row.PR)
 					heads[row.PR] = row.SHA
 					lingering = lingering || row.Code == "linger"
@@ -170,11 +174,14 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 }
 
 // Check the complete staging input, including any speculative prefix.
-func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, error) {
+func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef, admitting bool) (bool, error) {
 	if store := e.cfg.Holds; store != nil {
 		state, err := store.WithContext(ctx).ReadOwned(e.holdQueue())
 		if err != nil {
 			return false, err
+		}
+		if admitting && state.Drain != nil {
+			return true, nil
 		}
 		for _, ref := range refs {
 			if cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
@@ -223,24 +230,22 @@ func windowSelection(ctx context.Context, s *hold.Store, q hold.Queue, request h
 	}
 	return selected, result
 }
+
 func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	s, c := e.cfg.Holds, e.cfg
 	if s == nil || c.StaleWorkflows == "" || a.outcome != "" || !strings.HasPrefix(a.stagingBranch, c.StagingBranch+"-") {
-		return nil
+		return forge.ErrIneligibleRun
 	}
 	for _, other := range e.active {
 		if other != a && (other.stagingBranch == a.stagingBranch || other.stagingSHA == a.stagingSHA) {
-			return nil
+			return forge.ErrIneligibleRun
 		}
 	}
 	client, ok := e.fc.(*forge.Client)
 	if !ok {
-		return nil
+		return forge.ErrIneligibleRun
 	}
-	members := make(map[int]string)
-	for _, pr := range a.prs {
-		members[pr.Number] = pr.Head.Sha
-	}
+	members := a.members()
 	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, func(id int64) error {
 		return s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
 	})

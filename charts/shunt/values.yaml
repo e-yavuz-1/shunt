@@ -46,6 +46,10 @@ config:
   listen: ":8080"
   webhookUrl: ""
 
+postgres:
+  existingSecret: ""
+  key: dsn
+
 holds:
   enabled: false
   acl: {}

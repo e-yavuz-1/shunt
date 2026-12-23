@@ -26,11 +26,19 @@ func (h *controls) enableRouting(db *sql.DB) error {
 	return err
 }
 
-func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queue, actor string, c hold.Command) {
+type routedCommand struct {
+	hold.Event
+	SourcePR int `json:"source_pr,omitempty"`
+}
+
+func (h *controls) route(ctx context.Context, w http.ResponseWriter, actor string, op operation) {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	key, _ := json.Marshal(q)
-	data, _ := json.Marshal(hold.Event{Actor: actor, Command: c, At: time.Now().UTC()})
+	key, _ := json.Marshal(op.Queue)
+	data, _ := json.Marshal(routedCommand{
+		Event:    hold.Event{Actor: actor, Command: op.Command, At: time.Now().UTC()},
+		SourcePR: op.sourcePR,
+	})
 	result, err := h.db.ExecContext(ctx, `INSERT INTO shunt_control_requests (queue, request, expires)
 		VALUES ($1, $2, clock_timestamp()+interval '25 seconds')
 		ON CONFLICT (queue) DO UPDATE SET request=$2, expires=excluded.expires, code=NULL, response=NULL
@@ -43,7 +51,8 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 		respond(w, 503, "queue_busy")
 		return
 	}
-	tick := time.NewTicker(250 * time.Millisecond)
+	delay := 250 * time.Millisecond
+	tick := time.NewTimer(delay)
 	defer tick.Stop()
 	for {
 		select {
@@ -63,6 +72,8 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 				respond(w, 503, "operation_incomplete")
 				return
 			}
+			delay = min(2*delay, 2*time.Second)
+			tick.Reset(delay)
 		}
 	}
 }
@@ -79,7 +90,7 @@ func (h *controls) dispatch(ctx context.Context, q hold.Queue, publish func()) e
 	if err != nil {
 		return err
 	}
-	var e hold.Event
+	var e routedCommand
 	if err := json.Unmarshal(data, &e); err != nil {
 		return err
 	}
@@ -87,8 +98,12 @@ func (h *controls) dispatch(ctx context.Context, q hold.Queue, publish func()) e
 	defer cancel()
 	code, value := 403, any("forbidden")
 	if h.allowed(request, q, e.Actor) && request.Err() == nil {
-		publish()
-		code, value = h.apply(request, q, e.Actor, e.Command)
+		if e.SourcePR != 0 && !h.matchesTarget(request, q, e.SourcePR) {
+			code, value = 409, "target_changed"
+		} else {
+			publish()
+			code, value = h.apply(request, q, e.Actor, e.Command)
+		}
 	}
 	body, err := json.Marshal(response(value))
 	if err != nil {

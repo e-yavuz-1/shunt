@@ -17,6 +17,8 @@ type Reports struct {
 }
 
 type Explanation struct {
+	nextPending bool
+
 	Mergeable *bool    `json:"mergeable,omitempty"`
 	Required  []string `json:"required,omitempty"`
 
@@ -39,6 +41,7 @@ type view struct {
 	gate      admissionGate
 	active    map[int]string
 	order     map[int]int
+	next      map[int]string
 	maxBatch  int
 	lingering bool
 	expires   time.Time
@@ -63,13 +66,19 @@ func (e *Engine) publishReport() {
 	}
 	for _, a := range e.active {
 		for _, p := range a.prs {
-			v.order[p.Number] = len(v.order) + 1
+			v.order[p.Number] = firstPR(a.prs)
 			v.active[p.Number] = p.Head.Sha
 		}
 	}
 	for _, batch := range e.pending {
 		for _, n := range batch {
-			v.order[n] = len(v.order) + 1
+			v.order[n] = batch[0]
+		}
+	}
+	if len(e.pending) > 0 {
+		v.next = make(map[int]string, len(e.pending[0]))
+		for _, n := range e.pending[0] {
+			v.next[n] = e.readyHeads[n]
 		}
 	}
 	e.cfg.Reports.queues.Store(e.metricLabels(), v)
@@ -108,6 +117,17 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			return nil, err
 		}
 	}
+	var required []string
+	if v.gate.protection.EnableStatusCheck {
+		for _, check := range v.gate.protection.StatusCheckContexts {
+			if check != v.gate.statusCtx {
+				required = append(required, check)
+			}
+		}
+	}
+	if client, ok := v.fc.(interface{ GateRequirements() []string }); ok {
+		required = append(required, client.GateRequirements()...)
+	}
 	rows := make([]Explanation, 0, len(prs))
 	position := 0
 	for _, p := range prs {
@@ -117,13 +137,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		n, sha := p.Number, p.Head.Sha
 		row := Explanation{PR: n, SHA: sha, Code: "unknown", Next: "Refresh forge evidence"}
 		row.Mergeable = p.Mergeable
-		if v.gate.protection.EnableStatusCheck {
-			for _, check := range v.gate.protection.StatusCheckContexts {
-				if check != v.gate.statusCtx {
-					row.Required = append(row.Required, check)
-				}
-			}
-		}
+		row.Required = required
 		scheduled, err := schedule(ctx, v.fc, key.Owner, key.Repo, key.Base, n)
 		switch {
 		case err != nil || sha == "":
@@ -134,7 +148,15 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		case state.Outage != nil && time.Now().Before(state.Outage.Until) && v.active[n] == "":
 			row.Code, row.Next = "outage", "Wait for a probe"
 		case !scheduled.ForHead(sha):
-			row.Code, row.Next = "unscheduled", "Schedule auto-merge"
+			rejected, err := v.gate.rejected(ctx, v.fc, key.Owner, key.Repo, sha)
+			if err != nil {
+				break
+			}
+			if rejected {
+				row.Code, row.Reason, row.Next = "rejected", rejectedHead, "Push a new commit"
+			} else {
+				row.Code, row.Next = "unscheduled", "Schedule auto-merge"
+			}
 		default:
 			if v.dependencies {
 				why, err := dependencyBlocker(ctx, v.fc, key.Owner, key.Repo, p)
@@ -167,7 +189,10 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 				row.Code, row.Next = "active", "Wait for the gate and merge checks"
 			case v.active[n] != "":
 				row.Code, row.Next = "changed", "Wait for the new head to be staged"
+			case v.next[n] != "" && v.next[n] != sha:
+				row.Code, row.Next = "changed", "Wait for admission of the new head"
 			case v.order[n] != 0:
+				_, row.nextPending = v.next[n]
 				row.Code, row.Next = "pending", "Wait for staging"
 			case len(v.order) != 0 || v.maxBatch > 0 && position > v.maxBatch:
 				row.Code, row.Next = "waiting", "Wait for the next batch"

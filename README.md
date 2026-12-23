@@ -297,7 +297,9 @@ The CLI calls `GET /explain?owner=org&repo=app&base=main` with a bearer token
 and prints JSON. The default URL is `http://127.0.0.1:8080`. Each open PR
 targeting the branch has a SHA, eligibility, code and next action. Positions
 count eligible heads in the last published batch order, then by PR number.
-`changed` indicates a new head on an active PR. `unknown` means evidence was
+The `required` list includes branch checks and staging workflows. A colon
+names a job, commas combine checks and `|` separates alternative groups.
+`changed` indicates a new head on an active PR or a pending selection. `unknown` means evidence was
 unavailable. The report checks schedules, statuses and reviews on demand
 without scheduling, staging or granting merge permission. The forge can still
 refuse admission. Use the queue owner in multi-replica deployments. A missing
@@ -488,11 +490,14 @@ share limits only when they use the same PostgreSQL store.
   Ordinary test failures retain normal isolation. After distinct affected
   attempts reach `SHUNT_INFRA_THRESHOLD` (default 3), the queue pauses new
   attempts for `SHUNT_INFRA_COOLDOWN` (default 10m) and allows one probe.
+  A running probe keeps its reservation even after another cooldown. On
+  restart, Shunt checks the forge before replacing an interrupted probe.
   A successful probe clears the pause. An operator can use `reset-budget`
   with the current outage ID in `if_hold`, queue scope, decision ID and reason.
 
 Use `shunt dry-run '{"owner":"org","repo":"app","base":"main"}'` with
-operator credentials to inspect the next candidate batch. The read-only
+operator credentials to inspect the next candidate batch. After a split,
+only the first pending group is shown, including during drain. The read-only
 preview cannot reserve capacity, predict combined conflicts or authorize
 a merge. Check the live gate before acting. The `shunt_cost_seconds`
 histogram separates queue wait, observed workflow runtime, cancellation

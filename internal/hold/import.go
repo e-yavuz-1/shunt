@@ -40,31 +40,29 @@ func (s *Store) Import(ctx context.Context, path string) error {
 	}
 	err = src.View(func(source *bolt.Tx) error {
 		return source.ForEach(func(key []byte, b *bolt.Bucket) error {
-			if string(key) == "staging-capacity" {
+			var q Queue
+			shared := string(key) == "staging-capacity"
+			if shared {
 				var c capacity
 				if json.Unmarshal(b.Get([]byte("slots")), &c) != nil || len(c.Active) > 0 {
 					return errors.New("drain active tests before importing capacity")
 				}
-				return b.ForEach(func(k, v []byte) error {
-					if string(k) != "slots" {
-						var h retryHistory
-						if !strings.HasPrefix(string(k), "retry:") || json.Unmarshal(v, &h) != nil || h == nil {
-							return ErrInvalid
-						}
-					}
-					_, err := tx.ExecContext(ctx, "INSERT INTO shunt_holds (queue, name, value) VALUES ($1, $2, $3)", key, k, v)
-					return err
-				})
-			}
-			var q Queue
-			if json.Unmarshal(key, &q) != nil || q.Owner == "" || q.Repo == "" || q.Base == "" {
-				return ErrInvalid
-			}
-			return b.ForEach(func(k, v []byte) error {
-				if v == nil || !validRecord(q, string(k), v) {
+			} else {
+				if json.Unmarshal(key, &q) != nil || q.Owner == "" || q.Repo == "" || q.Base == "" {
 					return ErrInvalid
 				}
-				_, err := tx.ExecContext(ctx, "INSERT INTO shunt_holds (queue, name, value) VALUES ($1, $2, $3)", q.key(), k, v)
+				key = q.key()
+			}
+			return b.ForEach(func(k, v []byte) error {
+				if shared {
+					var h retryHistory
+					if string(k) != "slots" && (!strings.HasPrefix(string(k), "retry:") || json.Unmarshal(v, &h) != nil || h == nil) {
+						return ErrInvalid
+					}
+				} else if v == nil || !validRecord(q, string(k), v) {
+					return ErrInvalid
+				}
+				_, err := tx.ExecContext(ctx, "INSERT INTO shunt_holds (queue, name, value) VALUES ($1, $2, $3)", key, k, v)
 				return err
 			})
 		})
@@ -81,6 +79,16 @@ func validRecord(q Queue, key string, data []byte) bool {
 		var state *State
 		if json.Unmarshal(data, &state) != nil || state == nil {
 			return false
+		}
+		if o := state.Outage; o != nil {
+			if o.ID == "" || o.Signal == "" || len(o.Attempts) == 0 || o.Probe != "" && o.Until.IsZero() {
+				return false
+			}
+			for branch, failed := range o.Attempts {
+				if branch == "" || !failed {
+					return false
+				}
+			}
 		}
 		if d := state.Drain; d != nil && (d.Action != "drain" || !validEvent(q, *d)) {
 			return false
