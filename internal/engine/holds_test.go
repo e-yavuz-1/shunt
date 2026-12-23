@@ -655,3 +655,23 @@ func TestMissingGateReusesSingleSlot(t *testing.T) {
 		t.Fatalf("single-slot retry stalled: %v", m.staged)
 	}
 }
+
+func (m *mock) StageBusy(context.Context, string, string, string, string) (bool, error) {
+	return m.runStatus == "running", m.runStatusErr
+}
+
+func TestTimeoutKeepsBusySlot(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	e.cfg.GateTimeout = time.Second
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatalf("duplicated running test: %v", m.staged)
+	}
+}

@@ -376,7 +376,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			err = checkpointErr
 		}
 	} else if e.capacityDirty {
-		if _, capacityErr := e.capacity(ctx, "", nil); capacityErr != nil {
+		if _, capacityErr := e.capacity(ctx, "", nil, nil); capacityErr != nil {
 			err = errors.Join(err, capacityErr)
 		}
 	}
@@ -791,15 +791,30 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	return out, nil
 }
 
-func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef) (bool, error) {
+func (e *Engine) stageBusy(ctx context.Context, branch, sha string) (bool, error) {
+	f, ok := e.fc.(interface {
+		StageBusy(context.Context, string, string, string, string) (bool, error)
+	})
+	if !ok {
+		return false, errors.New("test capacity requires run lookup")
+	}
+	return f.StageBusy(ctx, e.cfg.Owner, e.cfg.Repo, branch, sha)
+}
+
+func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
 	s := e.cfg.Policy.Holds
 	if s == nil || s.MaxTests == 0 {
 		e.capacityDirty = false
 		return true, nil
 	}
+	if replacing != nil {
+		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
+			return false, err
+		}
+	}
 	live := make(map[string]bool)
 	for _, a := range e.active {
-		if a.outcome == "" {
+		if a != replacing && a.outcome == "" {
 			live[a.stagingBranch] = true
 		}
 	}
@@ -817,8 +832,8 @@ func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.Merg
 	return ok, err
 }
 
-func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.MergedRef) (bool, error) {
-	if ok, err := e.capacity(ctx, branch, refs); err != nil || !ok {
+func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
+	if ok, err := e.capacity(ctx, branch, refs, replacing); err != nil || !ok {
 		return false, err
 	}
 	if o := e.holds.Outage; o != nil && !o.Until.IsZero() {
@@ -955,7 +970,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 	}
 	stagingBranch := e.stagingBranchFor(runID, lineagePath)
-	if ok, err := e.reserveProbe(ctx, stagingBranch, refs); err != nil || !ok {
+	if ok, err := e.reserveProbe(ctx, stagingBranch, refs, nil); err != nil || !ok {
 		if e.trees[runID] == nil {
 			delete(e.rootAnchor, runID)
 		}
@@ -1229,7 +1244,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				// The old ref may be protected. Keep the attempt live until its
 				// replacement exists, and keep the same logical run and path.
 				branch := e.stagingBranchFor(a.runID, a.lineagePath)
-				if ok, err := e.reserveProbe(ctx, branch, refs); err != nil || !ok {
+				if ok, err := e.reserveProbe(ctx, branch, refs, a); err != nil || !ok {
 					return false, err
 				}
 				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)

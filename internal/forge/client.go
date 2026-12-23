@@ -1139,3 +1139,21 @@ func measureRuns(ctx context.Context, runs map[string]workflowRun) {
 		}
 	}
 }
+
+func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string) (bool, error) {
+	runs, err := c.listActionRuns(ctx, owner, repo, sha)
+	if err != nil {
+		return false, err
+	}
+	for _, run := range runs {
+		if run.PrettyRef != branch || sha != "" && run.CommitSHA != sha {
+			continue
+		}
+		switch run.Status {
+		case "success", "failure", "error", "skipped", "cancelled":
+		default:
+			return true, nil
+		}
+	}
+	return false, nil
+}

@@ -504,6 +504,7 @@ survive restarts and prevent replacement staging until termination is confirmed.
 Set `SHUNT_MAX_ACTIVE_TESTS` (Helm `config.maxActiveTests`) to a positive
 number to cap staging attempts across queues using the same operator store.
 Use durable checkpoints. Each branch counts once, even with multiple jobs.
+A missing gate can reuse its slot only after a successful check for active runs.
 An optional `SHUNT_RETRY_BUDGET` (`config.retryBudget`) limits additional
 reservations per identical ordered set of heads per hour. Both default to
 zero (off). Reservations include failed pushes. Queues waiting for slots
