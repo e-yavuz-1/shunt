@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 14157d259d59868fb573dc5a9ec0ff151c0da66b
+          ref: de64a2662ff8fe53d36c962dbb4d76b47f8cf2de
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -24,6 +24,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: go test ./internal/engine -run '^$' -bench '^BenchmarkTrace' -benchmem -benchtime=200ms -count=3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ !cancelled() }}
         with:
           persist-credentials: false
           path: fixtures
