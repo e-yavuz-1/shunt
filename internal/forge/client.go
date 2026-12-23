@@ -195,6 +195,7 @@ type timelineComment struct {
 }
 
 type workflowTask struct {
+	Name         string `json:"name"`
 	ID           int64  `json:"id"`
 	TriggerEvent string `json:"trigger_event"`
 
@@ -620,15 +621,22 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 			}
 		}
 		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok && (page > 1 || total > len(tasks) || len(tasks) == limit) {
-			if taskPages == nil {
-				taskPages = make(map[workflowTask]int)
+			if seen == nil {
+				seen = make(map[int64]bool)
 			}
 			for _, task := range tasks {
 				// Legacy tasks lack IDs. Identical jobs on one page are valid.
 				if task.ID > 0 {
-					task = workflowTask{ID: task.ID}
+					if seen[task.ID] {
+						return nil, errors.New("duplicate task ID")
+					}
+					seen[task.ID] = true
+					continue
 				}
-				if prev := taskPages[task]; prev != 0 && (prev != page || task.ID > 0) {
+				if taskPages == nil {
+					taskPages = make(map[workflowTask]int)
+				}
+				if prev := taskPages[task]; prev != 0 && prev != page {
 					return nil, errors.New("overlapping workflow task pages")
 				}
 				taskPages[task] = page
