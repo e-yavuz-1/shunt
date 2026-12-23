@@ -10,17 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: b6ebb7880949a0ec284a28f10fe98e5a30ff875d
+          ref: ea743ee0a9074ba2a18542da32641d90f0fbf293
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Confirm final queue recovery and workflow checks
+      - name: Verify the standalone policy base before queue history
         run: |
           gofmt -l .
           make lint test build GOTOOLCHAIN=go1.26.12
-      - name: Standby command routing
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
-      - name: Lease takeover and capacity
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres|InterruptedProbeBeforePush|InfrastructureRetryPreservesQueueOrder|TimeoutRestartWaitsForBusyStage|ResolvedCleanup)' -count=1 -v
