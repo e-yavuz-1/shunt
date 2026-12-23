@@ -20,6 +20,40 @@ func (s lostPushReply) BuildStaging(ctx context.Context, base, branch string, re
 	return "", 0, errors.New("lost push response")
 }
 
+func TestUncertainInitialPush(t *testing.T) {
+	for _, mode := range []string{"live", "restart", "interrupted"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			f := &busyBranchForge{infraForge: infraForge{m}}
+			cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Minute}
+			if mode != "live" {
+				cfg.Checkpoint = &memoryCheckpointStore{}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			e := New(cfg, f, lostPushReply{m})
+			if mode == "interrupted" {
+				e.st = interruptedPush{m, cancel}
+			}
+			if err := e.Reconcile(ctx); err == nil || len(m.staged) != 1 {
+				t.Fatalf("expected one uncertain push: %v, %v", m.staged, err)
+			}
+			f.branch = m.stagingBranches[0]
+			e.st = m
+			if mode != "live" {
+				e = New(cfg, f, m)
+			}
+			if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
+				t.Fatalf("duplicated a running attempt: %v, %v", m.staged, err)
+			}
+			f.branch = ""
+			if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 2 {
+				t.Fatalf("could not retry after stop: %v, %v", m.staged, err)
+			}
+		})
+	}
+}
+
 func TestPrePushFailureReleasesReservation(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
