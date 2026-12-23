@@ -33,6 +33,7 @@ type Config struct {
 	Reports            *engine.Reports
 	Holds              *hold.Store
 	StaleWorkflows     string
+	Dependencies       bool
 
 	QueueLabels *engine.QueueLabels
 
@@ -102,6 +103,9 @@ func (me *managedEngine) drain() {
 	me.mu.Lock() // block until any in-flight Reconcile has returned
 	if eng, ok := me.engine.(*engine.Engine); ok {
 		eng.StopLabels()
+	}
+	if s := me.cfg.Holds; s != nil {
+		s.Unpublish(hold.Queue{Owner: me.cfg.Owner, Repo: me.cfg.Repo, Base: me.cfg.Base})
 	}
 	me.mu.Unlock()
 }
@@ -305,6 +309,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		Reports:            m.cfg.Reports,
 		Holds:              m.cfg.Holds,
 		StaleWorkflows:     m.cfg.StaleWorkflows,
+		Dependencies:       m.cfg.Dependencies,
 		QueueLabels:        m.cfg.QueueLabels,
 	}
 }

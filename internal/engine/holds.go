@@ -37,9 +37,39 @@ func (e *Engine) publishBatches() {
 	}
 	e.cfg.Holds.Publish(e.holdQueue(), batches)
 	if reports := e.cfg.Reports; reports != nil {
-		key := e.metricLabels()
-		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, _ bool) (any, error) {
-			return reports.Explain(ctx, key)
+		key, store, queue := e.metricLabels(), e.cfg.Holds, e.holdQueue()
+		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, preview bool) (any, error) {
+			rows, err := reports.Explain(ctx, key)
+			if err != nil || !preview {
+				return rows, err
+			}
+			batch := []int{}
+			heads := make(map[int]string)
+			lingering := false
+			for _, row := range rows {
+				if row.Code == "cancelling" || row.Code == "unknown" {
+					batch = []int{}
+					break
+				}
+				if row.Code == "ready" || row.Code == "linger" {
+					batch = append(batch, row.PR)
+					heads[row.PR] = row.SHA
+					lingering = lingering || row.Code == "linger"
+				}
+			}
+			if lingering && len(batch) > 0 {
+				state, err := store.WithContext(ctx).Read(queue)
+				if err != nil {
+					return nil, err
+				}
+				for _, req := range state.Pending {
+					if req.Action == "run_now" {
+						batch, _ = windowSelection(ctx, store, queue, req, batch, heads, true)
+						break
+					}
+				}
+			}
+			return map[string]any{"batch": batch, "prs": rows, "conflicts": "unknown until staging", "merge_authorized": false}, nil
 		})
 	}
 }
@@ -67,6 +97,9 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 			pending.Result = result
 			if saveErr := s.Finish(pending); saveErr != nil {
 				return saveErr
+			}
+			if (result == "cancelled" || result == "completed") && e.cfg.Metrics != nil {
+				e.cfg.Metrics.ObserveCost(e.metricLabels(), "cancellation", e.now().Sub(pending.At))
 			}
 			if err != nil {
 				e.logger.Warn("cancellation reconciliation failed", "event", "cancel_check_failed", "error", logging.Error(err))
@@ -127,7 +160,7 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 			continue
 		}
 		s, q := e.cfg.Holds.WithContext(ctx), e.holdQueue()
-		selected, result := e.windowSelection(ctx, request, prs)
+		selected, result := windowSelection(ctx, s, q, request, prs, e.readyHeads, !e.lingerSince.IsZero())
 		request.Result = result
 		if err := s.Finish(request); err != nil {
 			return nil, false, err
@@ -148,12 +181,7 @@ func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, 
 			return false, err
 		}
 		for _, ref := range refs {
-			for _, p := range state.Pending {
-				if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[ref.PR] == ref.HeadSHA || p.PR == ref.PR && p.SHA == ref.HeadSHA) {
-					return true, nil
-				}
-			}
-			if state.Match(ref.PR, ref.HeadSHA).Held {
+			if cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
 				return true, nil
 			}
 		}
@@ -180,16 +208,15 @@ func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string)
 	return e.cfg.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
 }
 
-func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []int) ([]int, string) {
-	s, q := e.cfg.Holds, e.holdQueue()
+func windowSelection(ctx context.Context, s *hold.Store, q hold.Queue, request hold.Event, prs []int, heads map[int]string, lingering bool) ([]int, string) {
 	result := "expired"
 	var selected []int
-	if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
+	if request.Window == s.Window(q).ID && lingering && len(prs) > 0 {
 		result = "forbidden"
 		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
 			result = "expired"
 			for _, pr := range prs {
-				if sha := e.readyHeads[pr]; sha != "" && request.Members[pr] == sha {
+				if sha := heads[pr]; sha != "" && request.Members[pr] == sha {
 					selected = append(selected, pr)
 				}
 			}
@@ -219,4 +246,13 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, func(id int64) error {
 		return s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
 	})
+}
+
+func cancelling(state hold.State, n int, sha string) bool {
+	for _, p := range state.Pending {
+		if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[n] == sha || p.PR == n && p.SHA == sha) {
+			return true
+		}
+	}
+	return false
 }

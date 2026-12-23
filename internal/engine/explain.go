@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -16,6 +17,9 @@ type Reports struct {
 }
 
 type Explanation struct {
+	Mergeable *bool    `json:"mergeable,omitempty"`
+	Required  []string `json:"required,omitempty"`
+
 	PR       int    `json:"pr"`
 	SHA      string `json:"sha"`
 	Eligible bool   `json:"eligible"`
@@ -28,6 +32,9 @@ type Explanation struct {
 }
 
 type view struct {
+	dependencies bool
+	holds        *hold.Store
+
 	fc        ForgeAPI
 	gate      admissionGate
 	active    map[int]string
@@ -49,6 +56,7 @@ func (e *Engine) publishReport() {
 	}
 	v := view{fc: e.fc, maxBatch: e.cfg.MaxBatch, lingering: !e.lingerSince.IsZero(),
 		active: make(map[int]string), order: make(map[int]int)}
+	v.dependencies, v.holds = e.cfg.Dependencies, e.cfg.Holds
 	v.gate.statusCtx, v.gate.rejectBouncedHeads = e.cfg.StatusCtx, e.cfg.RejectBouncedHeads
 	if e.durableLease {
 		v.expires = e.now().Add(e.cfg.LeaseTTL / 2)
@@ -93,6 +101,13 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		}
 		return prs[i].Number < prs[j].Number
 	})
+	var state hold.State
+	if v.holds != nil {
+		state, err = v.holds.WithContext(ctx).Read(hold.Queue{Owner: key.Owner, Repo: key.Repo, Base: key.Base})
+		if err != nil {
+			return nil, err
+		}
+	}
 	rows := make([]Explanation, 0, len(prs))
 	position := 0
 	for _, p := range prs {
@@ -101,12 +116,36 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		}
 		n, sha := p.Number, p.Head.Sha
 		row := Explanation{PR: n, SHA: sha, Code: "unknown", Next: "Refresh forge evidence"}
-		state, err := v.fc.AutomergeState(ctx, key.Owner, key.Repo, n)
+		row.Mergeable = p.Mergeable
+		if v.gate.protection.EnableStatusCheck {
+			for _, check := range v.gate.protection.StatusCheckContexts {
+				if check != v.gate.statusCtx {
+					row.Required = append(row.Required, check)
+				}
+			}
+		}
+		scheduled, err := schedule(ctx, v.fc, key.Owner, key.Repo, key.Base, n)
 		switch {
 		case err != nil || sha == "":
-		case !state.Scheduled:
+		case state.Match(n, sha).Held:
+			row.Code, row.Next = "held", "Wait for release"
+		case state.Drain != nil && v.order[n] == 0:
+			row.Code, row.Next = "draining", "Wait for resume"
+		case state.Outage != nil && time.Now().Before(state.Outage.Until) && v.active[n] == "":
+			row.Code, row.Next = "outage", "Wait for a probe"
+		case !scheduled.ForHead(sha):
 			row.Code, row.Next = "unscheduled", "Schedule auto-merge"
 		default:
+			if v.dependencies {
+				why, err := dependencyBlocker(ctx, v.fc, key.Owner, key.Repo, p)
+				if err != nil {
+					break
+				}
+				if why != "" {
+					row.Code, row.Reason, row.Next = "dependency", why, "Resolve the prerequisite"
+					break
+				}
+			}
 			blocked, reason, err := v.gate.blocks(ctx, v.fc, key.Owner, key.Repo, n, sha)
 			if err != nil {
 				break
@@ -122,6 +161,8 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			position++
 			row.Eligible, row.Position = true, position
 			switch {
+			case cancelling(state, n, sha) && (v.maxBatch == 0 || position <= v.maxBatch):
+				row.Code, row.Next = "cancelling", "Wait for cancellation confirmation"
 			case v.active[n] == sha:
 				row.Code, row.Next = "active", "Wait for the gate and merge checks"
 			case v.active[n] != "":

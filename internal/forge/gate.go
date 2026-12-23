@@ -12,6 +12,7 @@ import (
 
 // Gate requires every mandatory check and, if configured, one complete alternative.
 type Gate struct {
+	Signal   string
 	required checks
 	any      []checks
 	optional map[string]bool
@@ -113,6 +114,7 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 	if err != nil {
 		return "", err
 	}
+	measureRuns(ctx, latest)
 	g := c.cfg.Gate
 	independent := make(map[string]workflowRun)
 	for id, run := range latest {
@@ -121,6 +123,9 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 		}
 	}
 	if status := aggregateStatus(independent); len(independent) != 0 && status != "success" {
+		if status == "error" && latest[g.Signal].Status == "error" {
+			return "infrastructure_error", nil
+		}
 		return status, nil
 	}
 
@@ -194,4 +199,21 @@ func currentJobs(run workflowRun, jobs []gateJob) map[string]bool {
 		}
 	}
 	return statuses
+}
+
+func (c *Client) GatePolicy() string {
+	if g := c.cfg.Gate; g != nil {
+		return g.Signal
+	}
+	return ""
+}
+
+func (g *Gate) SetSignal(name string) error {
+	if g != nil {
+		if _, ok := g.required[name]; ok && name != "" {
+			g.Signal = name
+			return nil
+		}
+	}
+	return errors.New("SHUNT_INFRA_WORKFLOW must name a mandatory workflow")
 }

@@ -1,0 +1,188 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+type infraForge struct{ *mock }
+
+func (infraForge) GatePolicy() string { return "signal" }
+
+func TestInfrastructureProbe(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.fc = infraForge{m}
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "infrastructure_error"
+	drive(e, 10)
+	state, err := s.Read(q)
+	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 2 ||
+		fmt.Sprint(m.staged) != "[[1 2] [1 2]]" || len(m.bounced) != 0 {
+		t.Fatalf("budget: %+v %v staged=%v bounced=%v", state, err, m.staged, m.bounced)
+	}
+	now = now.Add(time.Minute)
+	m.runStatus = "running"
+	drive(e, 3)
+	if len(m.staged) != 3 {
+		t.Fatalf("expected one probe: %v", m.staged)
+	}
+	m.runStatus = "success"
+	drive(e, 1)
+	if state, err := s.Read(q); err != nil || state.Outage != nil {
+		t.Fatalf("probe did not recover: %v %v", state, err)
+	}
+}
+
+func TestDeclaredDependency(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	// Exercise the public JSON shape, including a prerequisite with a higher PR number.
+	if err := json.Unmarshal([]byte(`{"body":"Depends-On: #2"}`), m.prs[1]); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if fmt.Sprint(m.staged) != "[[1 2]]" {
+		t.Fatal("disabled dependency policy changed admission")
+	}
+	if data, err := json.Marshal(m.prs[1]); err != nil || !strings.Contains(string(data), "Depends-On: #2") {
+		t.Fatal("lost the dependency declaration")
+	}
+}
+
+func TestDependencyOrderAndCycle(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.Dependencies = true
+	m.prs[1].Body, m.prs[2].Body = "Depends-On: #2", "Depends-On: #1"
+	drive(e, 1)
+	why, err := dependencyBlocker(t.Context(), m, "o", "r", *m.prs[1])
+	if err != nil || !strings.Contains(why, "cycle") || len(m.staged) != 0 {
+		t.Fatalf("cycle: %q %v staged=%v", why, err, m.staged)
+	}
+	m.prs[2].Body = ""
+	drive(e, 8)
+	if fmt.Sprint(m.merged) != "[2 1]" || fmt.Sprint(m.staged) != "[[2] [1]]" {
+		t.Fatalf("dependency order: %v %v", m.merged, m.staged)
+	}
+}
+
+func (m *mock) StageBusy(context.Context, string, string, string, string) (bool, error) {
+	return m.runStatus == "running", m.runStatusErr
+}
+
+func TestTimeoutKeepsBusySlot(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	e.cfg.GateTimeout = time.Second
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatalf("duplicated running test: %v", m.staged)
+	}
+}
+
+func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	if ok, err := s.Capacity(q, "orphan", "", map[string]bool{}, time.Now().Add(-time.Hour)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "running"
+	drive(e, 2)
+	if len(m.staged) != 0 {
+		t.Fatalf("reused a live reservation after restart: %v", m.staged)
+	}
+	now = now.Add(time.Minute)
+	m.runStatus = "success"
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatalf("did not release a completed reservation: %v", m.staged)
+	}
+}
+
+func TestContractPreviewRespectsPendingCancellation(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	sha := strings.Repeat("a", 40)
+	m.prs[1].Head.Sha = sha
+	e.cfg.Reports = &Reports{}
+	e.publishReport()
+	e.publishBatches()
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{ID: "stop", Action: "cancel", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
+	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	value, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if out := value.(map[string]any)["batch"].([]int); len(out) != 0 || len(m.staged) != 0 {
+		t.Fatalf("preview %v, staged %v", out, m.staged)
+	}
+}
+
+func TestUnavailableHoldStorageStopsAdmissionAndRelease(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e, s, _ := holdEngine(t, 0, m)
+		if staged {
+			drive(e, 1)
+		}
+		before := len(m.staged)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != before || len(m.statuses) != 0 {
+			t.Fatalf("advanced without holds: staged=%v statuses=%v err=%v", m.staged, m.statuses, err)
+		}
+	}
+}
+
+func TestContractPreviewRunNow(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.Reports = &Reports{}
+	e.cfg.BatchLinger = time.Hour
+	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+	drive(e, 1)
+	c := hold.Command{ID: "one", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
+	if _, err := s.Apply(q, "alice", c); err != nil {
+		t.Fatal(err)
+	}
+	m.prs[1].Head.Sha = "new"
+	m.prs[1].Mergeable = new(bool)
+	m.addPR(3)
+	v, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := v.(map[string]any)
+	rows := out["prs"].([]Explanation)
+	if fmt.Sprint(out["batch"]) != "[2]" || len(m.staged) != 0 || out["merge_authorized"] != false ||
+		len(rows) != 3 || rows[0].Mergeable == nil || *rows[0].Mergeable || rows[1].Mergeable != nil {
+		t.Fatalf("preview included a later head or staged work: %v", v)
+	}
+	drive(e, 1)
+	if fmt.Sprint(m.staged) != "[[2]]" {
+		t.Fatal("preview consumed the request")
+	}
+}

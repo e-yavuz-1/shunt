@@ -1,0 +1,109 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
+)
+
+func schedule(ctx context.Context, fc ForgeAPI, owner, repo, base string, n int) (forge.AutomergeState, error) {
+	if f, ok := fc.(interface {
+		ScheduleForBase(context.Context, string, string, string, int) (forge.AutomergeState, error)
+	}); ok {
+		return f.ScheduleForBase(ctx, owner, repo, base, n)
+	}
+	return fc.AutomergeState(ctx, owner, repo, n)
+}
+
+func (e *Engine) gatePolicy() string {
+	if fc, ok := e.fc.(interface{ GatePolicy() string }); ok {
+		return fc.GatePolicy()
+	}
+	return ""
+}
+
+func (e *Engine) recoverSlots(ctx context.Context) error {
+	if e.orphanChecks == nil {
+		slots, err := e.cfg.Holds.WithContext(ctx).Reservations(e.holdQueue())
+		if err != nil {
+			return err
+		}
+		e.orphanChecks = slots
+		e.capacityDirty = true
+	}
+	for _, a := range e.active {
+		delete(e.orphanChecks, a.stagingBranch)
+	}
+	for branch, at := range e.orphanChecks {
+		if e.now().Before(at.Add(30 * time.Second)) {
+			continue
+		}
+		if busy, err := e.stageBusy(ctx, branch, ""); busy || err != nil {
+			e.orphanChecks[branch] = e.now()
+			continue
+		}
+		delete(e.orphanChecks, branch)
+		e.capacityDirty = true
+	}
+	return nil
+}
+
+func (e *Engine) stageBusy(ctx context.Context, branch, sha string) (bool, error) {
+	f, ok := e.fc.(interface {
+		StageBusy(context.Context, string, string, string, string) (bool, error)
+	})
+	if !ok {
+		return false, errors.New("test capacity requires run lookup")
+	}
+	return f.StageBusy(ctx, e.cfg.Owner, e.cfg.Repo, branch, sha)
+}
+
+func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
+	s := e.cfg.Holds
+	if s == nil || s.MaxTests == 0 {
+		e.capacityDirty = false
+		return true, nil
+	}
+	if branch != "" && len(e.orphanChecks) > 0 {
+		return false, nil
+	}
+	if replacing != nil {
+		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
+			return false, err
+		}
+	}
+	live := make(map[string]bool)
+	for name := range e.orphanChecks {
+		live[name] = true
+	}
+	for _, a := range e.active {
+		if a != replacing && a.outcome == "" {
+			live[a.stagingBranch] = true
+		}
+	}
+	key := ""
+	if branch != "" && s.RetryBudget > 0 {
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(e.holdQueue(), refs))))
+	}
+	ok, err := s.WithContext(ctx).Capacity(e.holdQueue(), branch, key, live, e.now())
+	e.capacityDirty = err != nil || ok || len(live) > len(e.active)
+	return ok, err
+}
+
+func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
+	if o := e.holds.Outage; o != nil && e.now().Before(o.Until) {
+		return false, nil
+	}
+	if ok, err := e.capacity(ctx, branch, refs, replacing); err != nil || !ok {
+		return false, err
+	}
+	if o := e.holds.Outage; o != nil && !o.Until.IsZero() {
+		return e.cfg.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
+	}
+	return true, nil
+}

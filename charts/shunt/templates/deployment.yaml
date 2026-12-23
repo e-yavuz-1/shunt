@@ -96,6 +96,22 @@ spec:
             {{- end }}
             - name: SHUNT_CANCEL_STALE_WORKFLOWS
               value: {{ .Values.config.cancelStaleWorkflows | quote }}
+            {{- if .Values.config.infraWorkflow }}
+            - name: SHUNT_INFRA_WORKFLOW
+              value: {{ .Values.config.infraWorkflow | quote }}
+            - name: SHUNT_INFRA_THRESHOLD
+              value: {{ .Values.config.infraThreshold | quote }}
+            - name: SHUNT_INFRA_COOLDOWN
+              value: {{ .Values.config.infraCooldown | quote }}
+            {{- end }}
+            - name: SHUNT_MAX_ACTIVE_TESTS
+              value: {{ .Values.config.maxActiveTests | quote }}
+            - name: SHUNT_RETRY_BUDGET
+              value: {{ .Values.config.retryBudget | quote }}
+            - name: SHUNT_PR_DEPENDENCIES
+              value: {{ .Values.config.prDependencies | quote }}
+            - name: SHUNT_SCHEDULE_ACTORS
+              value: {{ .Values.config.scheduleActors | quote }}
             - name: SHUNT_INSTANCE
               value: {{ .Values.config.instance | quote }}
             {{- if .Values.config.topic }}

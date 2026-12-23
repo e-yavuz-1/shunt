@@ -457,3 +457,48 @@ See [queue holds](docs/holds.md) for authenticated Hold, Unhold, Run now,
 Drain, Resume and cancellation commands. These controls are off by default.
 Enable a dedicated local database or use the queue's PostgreSQL store.
 Review active decisions before disabling the feature or rolling back.
+
+## Optional queue policies
+
+All policies below are disabled by default. Helm uses the corresponding
+camelCase keys under `config`. Configure the same policies on all replicas.
+
+- `SHUNT_PR_DEPENDENCIES=true` accepts a line such as
+  `Depends-On: #12, #34` in a PR body. References are local to the same
+  repository and must have merged into the same base before staging.
+  Invalid, cyclic, missing and unavailable prerequisites block admission.
+  Shunt checks again before release.
+- `SHUNT_SCHEDULE_ACTORS='{"org/app@main":{"users":["alice"],"bots":["builder"],"teams":[7]}}'`
+  restricts scheduling for one repository and base. List the external
+  merger account if it schedules PRs. The latest schedule must follow a
+  push with the exact head SHA. A missing push record, ambiguous timeline,
+  later push or withdrawal leaves the PR out of the queue. Other bases
+  keep their existing behavior.
+
+The following limits require [operator storage](docs/holds.md). Replicas
+share limits only when they use the same PostgreSQL store.
+
+- `SHUNT_MAX_ACTIVE_TESTS=4` limits concurrent staging attempts across
+  queues. Queues wait in request order. Set `SHUNT_RETRY_BUDGET=2` to allow
+  two more reservations per identical queue and ordered head set per hour.
+  A reservation can count even if the push fails. A busy attempt retains
+  its slot. Interrupted reservations are checked against the forge.
+- `SHUNT_INFRA_WORKFLOW=runner-check` selects a dedicated mandatory workflow
+  from `SHUNT_REQUIRED_WORKFLOWS`. Only its `error` status signals an outage.
+  Ordinary test failures retain normal isolation. After distinct affected
+  attempts reach `SHUNT_INFRA_THRESHOLD` (default 3), the queue pauses new
+  attempts for `SHUNT_INFRA_COOLDOWN` (default 10m) and allows one probe.
+  A successful probe clears the pause. An operator can use `reset-budget`
+  with the current outage ID in `if_hold`, queue scope, decision ID and reason.
+
+Use `shunt dry-run '{"owner":"org","repo":"app","base":"main"}'` with
+operator credentials to inspect the next candidate batch. The read-only
+preview cannot reserve capacity, predict combined conflicts or authorize
+a merge. Check the live gate before acting. The `shunt_cost_seconds`
+histogram separates queue wait, observed workflow runtime, cancellation
+confirmation and elapsed time for retired attempts. Retired time is an
+estimate, not a runner billing measurement.
+
+Before rollback, stop admission and let outstanding tests and cancellations
+finish. Clear pauses and verify there are no active reservations before
+changing limits. Older versions ignore these policies.

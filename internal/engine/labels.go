@@ -173,11 +173,20 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, rev uint64) {
 	gate := admissionGate{protection: rule, statusCtx: cfg.StatusCtx, rejectBouncedHeads: cfg.RejectBouncedHeads}
 	heads := make(map[int]string)
 	for _, pr := range prs {
-		state, err := c.AutomergeState(q.ctx, cfg.Owner, cfg.Repo, pr.Number)
+		state, err := schedule(q.ctx, c, cfg.Owner, cfg.Repo, cfg.Base, pr.Number)
 		if err != nil {
 			return
 		}
-		if state.Scheduled {
+		if state.ForHead(pr.Head.Sha) {
+			if cfg.Dependencies {
+				why, err := dependencyBlocker(q.ctx, c, cfg.Owner, cfg.Repo, pr)
+				if err != nil {
+					return
+				}
+				if why != "" {
+					continue
+				}
+			}
 			blocked, _, err := gate.blocks(q.ctx, c, cfg.Owner, cfg.Repo, pr.Number, pr.Head.Sha)
 			if err != nil {
 				return

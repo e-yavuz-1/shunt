@@ -45,6 +45,8 @@ func (e *UnavailableError) Unwrap() []error {
 
 // Config controls process-wide request limiting and per-client resilience.
 type Config struct {
+	ScheduleActors *ScheduleRules
+
 	HoldComments bool
 
 	Gate          *Gate
@@ -131,6 +133,9 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
+	Mergeable *bool `json:"mergeable,omitempty"`
+
+	Body   string  `json:"body,omitempty"`
 	Labels []label `json:"labels,omitempty"`
 	Number int     `json:"number"`
 	Title  string  `json:"title"`
@@ -156,6 +161,7 @@ type IssueComment struct {
 }
 
 type AutomergeState struct {
+	HeadSHA   string
 	Scheduled bool
 	UpdatedAt time.Time
 }
@@ -187,6 +193,11 @@ type CommitStatus struct {
 }
 
 type timelineComment struct {
+	Body string `json:"body"`
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
+
 	ID        int64     `json:"id"`
 	Type      string    `json:"type"`
 	CreatedAt time.Time `json:"created_at"`
@@ -206,6 +217,9 @@ type workflowTask struct {
 type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
+	Started json.RawMessage `json:"started_at,omitempty"`
+	Stopped json.RawMessage `json:"stopped_at,omitempty"`
+
 	TriggerEvent string `json:"trigger_event"`
 	TriggerUser  struct {
 		Login string `json:"login"`
@@ -299,7 +313,21 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // AutomergeState returns the latest scheduled-auto-merge transition recorded in
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
-	var latest timelineComment
+	return c.ScheduleForBase(ctx, owner, repo, "", index)
+}
+
+func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, index int) (AutomergeState, error) {
+	var rule ScheduleRule
+	var strict bool
+	if rules := c.cfg.ScheduleActors; rules != nil {
+		if base == "" {
+			return AutomergeState{}, errors.New("schedule policy requires a target branch")
+		}
+		rule, strict = (*rules)[owner+"/"+repo+"@"+base]
+	}
+	var latest, push timelineComment
+	var lastID int64
+	var lastAt time.Time
 	for page := 1; ; page++ {
 		var comments []timelineComment
 		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
@@ -307,6 +335,15 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			return AutomergeState{}, err
 		}
 		for _, comment := range comments {
+			if strict && (comment.Type == "pull_push" || comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") {
+				if comment.ID <= lastID || comment.CreatedAt.IsZero() || comment.CreatedAt.Before(lastAt) {
+					return AutomergeState{}, nil
+				}
+				lastID, lastAt = comment.ID, comment.CreatedAt
+			}
+			if strict && comment.Type == "pull_push" && comment.ID > push.ID {
+				push = comment
+			}
 			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
 				continue
 			}
@@ -314,14 +351,29 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 				latest = comment
 			}
 		}
-		if len(comments) < issuePageLimit {
+		// Forgejo drops entries the caller may not see (and those it cannot load) from a
+		// timeline page after paging, so a short page is not the last one: only an empty
+		// page ends the timeline.
+		if len(comments) == 0 || !strict && len(comments) < issuePageLimit {
 			break
 		}
 	}
-	return AutomergeState{
-		Scheduled: latest.Type == "pull_scheduled_merge",
-		UpdatedAt: latest.CreatedAt,
-	}, nil
+	state := AutomergeState{Scheduled: latest.Type == "pull_scheduled_merge", UpdatedAt: latest.CreatedAt}
+	if state.Scheduled && strict {
+		// Forgejo records commits oldest first. A subsequent push requires a new schedule.
+		var body struct {
+			Commits []string `json:"commit_ids"`
+		}
+		if push.ID > 0 && push.ID < latest.ID && json.Unmarshal([]byte(push.Body), &body) == nil && len(body.Commits) > 0 {
+			state.HeadSHA = body.Commits[len(body.Commits)-1]
+		}
+		state.Scheduled = validHead(state.HeadSHA) && rule.allows(ctx, c, latest.User.Login)
+	}
+	return state, nil
+}
+
+func (s AutomergeState) ForHead(sha string) bool {
+	return s.Scheduled && (s.HeadSHA == "" || s.HeadSHA == sha)
 }
 
 func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, index int) (bool, error) {
@@ -370,7 +422,9 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 	runs, err := c.listActionRuns(ctx, owner, repo)
 	if err == nil {
-		return aggregateMatchingRuns(runs, sha, branch), nil
+		latest := latestRuns(runs, sha, branch)
+		measureRuns(ctx, latest)
+		return aggregateStatus(latest), nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
@@ -463,6 +517,10 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 }
 
 func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+	return aggregateStatus(latestRuns(runs, sha, branch))
+}
+
+func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
@@ -476,7 +534,7 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 			latest[key] = run
 		}
 	}
-	return aggregateStatus(latest)
+	return latest
 }
 
 func aggregateStatus(latest map[string]workflowRun) string {
@@ -733,4 +791,25 @@ type API interface {
 	Comment(ctx context.Context, owner, repo string, index int, body string) error
 	UpsertComment(ctx context.Context, owner, repo string, index int, marker, botUser, body string) error
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
+}
+
+type timingKey struct{}
+
+// WithRunTime reports only observed workflow execution, excluding runner wait.
+func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
+	return context.WithValue(ctx, timingKey{}, d)
+}
+
+func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	d, _ := ctx.Value(timingKey{}).(*time.Duration)
+	if d == nil {
+		return
+	}
+	for _, run := range runs {
+		var start, stop time.Time
+		if json.Unmarshal(run.Started, &start) == nil && json.Unmarshal(run.Stopped, &stop) == nil &&
+			!start.IsZero() && stop.After(start) {
+			*d += stop.Sub(start)
+		}
+	}
 }
