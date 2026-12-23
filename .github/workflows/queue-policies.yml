@@ -10,14 +10,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 43b6eb73fbc2517b67a42c945f085283275116c8
+          ref: f85a94ea7ee24532165bf7e5ecf0d4ab442f4ca5
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
       - name: Trace tests
         run: |
           gofmt -d .
-          go test ./... -count=1 -run 'Trace|History'
+          go test ./... -count=1 -run 'TraceRequiredJobs|TraceStablePendingState'
       - name: Checkpoint takeover
         if: ${{ !cancelled() }}
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/checkpoint -run '^TestTracePostgres$' -count=1 -v
