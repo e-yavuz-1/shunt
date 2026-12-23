@@ -490,6 +490,8 @@ share limits only when they use the same PostgreSQL store.
   Ordinary test failures retain normal isolation. After distinct affected
   attempts reach `SHUNT_INFRA_THRESHOLD` (default 3), the queue pauses new
   attempts for `SHUNT_INFRA_COOLDOWN` (default 10m) and allows one probe.
+  A running probe keeps its reservation even after another cooldown. On
+  restart, Shunt checks the forge before replacing an interrupted probe.
   A successful probe clears the pause. An operator can use `reset-budget`
   with the current outage ID in `if_hold`, queue scope, decision ID and reason.
 

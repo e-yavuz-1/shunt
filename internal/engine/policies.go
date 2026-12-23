@@ -98,14 +98,34 @@ func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.Merg
 }
 
 func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
-	if o := e.holds.Outage; o != nil && e.now().Before(o.Until) {
+	o := e.holds.Outage
+	if o != nil && e.now().Before(o.Until) {
 		return false, nil
+	}
+	if o != nil && o.Probe != "" {
+		for _, a := range e.active {
+			if a.stagingBranch == o.Probe && a != replacing {
+				return false, nil
+			}
+		}
+		// A restarted queue may no longer have the probe in memory.
+		if busy, err := e.stageBusy(ctx, o.Probe, ""); busy || err != nil {
+			return false, err
+		}
+		if _, err := e.cfg.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), o.Probe, "retired", e.now()); err != nil {
+			return false, err
+		}
+		o.Probe = ""
 	}
 	if ok, err := e.capacity(ctx, branch, refs, replacing); err != nil || !ok {
 		return false, err
 	}
-	if o := e.holds.Outage; o != nil && !o.Until.IsZero() {
-		return e.cfg.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
+	if o != nil && !o.Until.IsZero() {
+		ok, err := e.cfg.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
+		if ok && err == nil {
+			o.Probe = branch
+		}
+		return ok, err
 	}
 	return true, nil
 }
