@@ -329,6 +329,7 @@ func TestRunNowFailure(t *testing.T) {
 				t.Fatal("normal queue inherited manual failure policy")
 			}
 		})
+	}
 }
 
 func TestDrainCommentsDoNotSchedule(t *testing.T) {
