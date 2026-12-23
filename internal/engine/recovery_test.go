@@ -55,7 +55,7 @@ func TestVerifyMergeTrees(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1, 2, 3)
 			st := &treeStager{mock: m, mode: mode}
-			cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Metrics: metrics.New(),
+			cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Metrics: metrics.New(),
 				Checkpoint: &memoryCheckpointStore{}, Policy: Policy{VerifyMergeTrees: mode != "off"}}
 			e := New(cfg, treeForge{m}, st)
 			for i := 0; i < 10; i++ {

@@ -3,6 +3,7 @@ package gitops
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -55,5 +56,56 @@ func TestGitCommandAllowsAskpassWhenAmbientConfigDisablesPrompts(t *testing.T) {
 	}
 	if got := fields["password"]; got != token {
 		t.Fatal("git credential fill did not return the askpass password")
+	}
+}
+
+func TestCommitTrees(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := gitCommand(t.Context(), dir, gitAuth{}, args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("config", "user.name", "test")
+	git("config", "user.email", "test@example.org")
+	git("commit", "--allow-empty", "-qm", "base")
+	base := git("rev-parse", "HEAD")
+	var heads, trees []string
+	for _, name := range []string{"one", "two", "three"} {
+		git("checkout", "-qb", name, base)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", name)
+		git("commit", "-qm", name)
+		heads = append(heads, git("rev-parse", "HEAD"))
+	}
+	git("checkout", "-qb", "stage", base)
+	for _, head := range heads {
+		git("merge", "-q", "--no-ff", "-m", "stage", head)
+		trees = append(trees, git("rev-parse", "HEAD^{tree}"))
+	}
+	tip := git("rev-parse", "HEAD")
+	st := NewStager("file://"+dir, "", "", "", "")
+	got, err := st.CommitTrees(t.Context(), tip, heads)
+	if err != nil || !slices.Equal(got, trees) {
+		t.Fatalf("staged %v, want %v: %v", got, trees, err)
+	}
+	git("checkout", "-qb", "native", base)
+	git("merge", "-q", "--no-ff", "-m", "native", heads[0])
+	got, err = st.CommitTrees(t.Context(), git("rev-parse", "HEAD"), nil)
+	if err != nil || !slices.Equal(got, trees[:1]) {
+		t.Fatalf("native %v: %v", got, err)
+	}
+	if _, err := st.CommitTrees(t.Context(), tip, heads[:2]); err == nil {
+		t.Fatal("accepted a different staging parent")
+	}
+	if _, err := st.CommitTrees(t.Context(), "HEAD", nil); err == nil {
+		t.Fatal("accepted a symbolic ref")
 	}
 }
