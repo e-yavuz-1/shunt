@@ -231,6 +231,11 @@ the admitted SHA. Custom stagers should check `MergedRef.HeadSHA` too.
 A missing or moved ref keeps the group queued. Only an actual merge conflict
 can split a group during staging. If a PR merges outside the current release,
 shunt tests the remainder against the updated base before releasing it.
+The built-in client rechecks the gate and live base before each release.
+After a native merge, the new tip must be the confirmed merge commit and
+its first parent must be the previous tested tip. Missing merge evidence
+or a multi-commit rebase causes a fresh test of the remaining PRs.
+Custom forge adapters without branch lookup retain their existing checks.
 To require a new commit after rejection,
 set `SHUNT_REJECT_BOUNCED_HEADS=true` (Helm `config.rejectBouncedHeads`).
 This uses the queue status context on the commit, shared by PRs with that SHA.
