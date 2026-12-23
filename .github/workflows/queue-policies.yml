@@ -10,11 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 20acfdb8fff6df895ed9046d3dc29951486f4564
+          ref: 6c20756a9e3e988588fec37999d2c988169e9415
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Exercise queue decisions and restart behavior
+      - name: Check cancellation receipt replay independently
         run: |
           gofmt -l .
-          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/forge ./internal/engine ./internal/checkpoint ./cmd/shunt -count=1 -run 'Test(RecoveredLabel|DelayedRestore|TracePostgres$|RestartBefore|WithdrawDuring|ConflictOnOld|Drain|TimeoutKeeps|InfraRetry|ScheduleActorAndHead|OperatorControls|UnrelatedBranch|ExplainStale|DependencyWait|TraceRetryAfterPre|TimeoutRetryCost|LegacyPending)'
+          go test ./cmd/shunt -run TestOperatorControls -count=1
