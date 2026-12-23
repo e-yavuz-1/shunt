@@ -34,7 +34,7 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 	if err != nil {
 		return err
 	}
-	observed, visible := false, false
+	var observed, visible, finishedPush bool
 	for _, run := range runs {
 		if run.CommitSHA == sha && run.PrettyRef == branch {
 			visible = true
@@ -42,6 +42,10 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 		if run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
 			run.Event != "push" || run.TriggerEvent != "push" {
 			continue
+		}
+		switch run.Status {
+		case "success", "failure", "error", "skipped", "cancelled":
+			finishedPush = true
 		}
 		for name := range strings.SplitSeq(workflows, ",") {
 			if run.WorkflowID == "" || run.WorkflowID != strings.TrimSpace(name) {
@@ -93,6 +97,13 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 	}
 	if id == 0 && !visible {
 		return ErrNoStagingRuns
+	}
+	// A conditional workflow may not run. Confirm the whole stage is idle.
+	if id == 0 && !observed && finishedPush {
+		busy, err := c.StageBusy(ctx, owner, repo, branch, sha)
+		if err != nil || !busy {
+			return err
+		}
 	}
 	if id != 0 || !observed {
 		return ErrIneligibleRun
