@@ -174,11 +174,14 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 }
 
 // Check the complete staging input, including any speculative prefix.
-func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, error) {
+func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef, admitting bool) (bool, error) {
 	if store := e.cfg.Holds; store != nil {
 		state, err := store.WithContext(ctx).ReadOwned(e.holdQueue())
 		if err != nil {
 			return false, err
+		}
+		if admitting && state.Drain != nil {
+			return true, nil
 		}
 		for _, ref := range refs {
 			if cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
