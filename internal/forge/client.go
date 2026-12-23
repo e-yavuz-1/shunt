@@ -261,18 +261,43 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 	return data, nil
 }
 
+type releaseHead struct {
+	number int
+	sha    string
+}
+
+// WithReleaseHead allows early rejection, never early approval.
+func WithReleaseHead(ctx context.Context, pr PullRequest) context.Context {
+	return context.WithValue(ctx, releaseHead{}, releaseHead{pr.Number, pr.Head.Sha})
+}
+
+var ErrSharedHead = errors.New("forge: another open pull request shares the head")
+
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
-	const limit = 50
+	limit := 50
+	if base == "" {
+		limit = 100
+	}
+	target, _ := ctx.Value(releaseHead{}).(releaseHead)
 	var out []PullRequest
 	seen := make(map[int]bool)
 	for page := 1; ; page++ {
 		var prs []PullRequest
 		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), limit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &prs); err != nil {
+			var status *httpStatusError
+			if page == 1 && limit == 100 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+				limit = 50
+				page--
+				continue
+			}
 			return nil, err
 		}
 		for _, p := range prs {
+			if base == "" && target.sha != "" && p.Head.Sha == target.sha && p.Number != target.number {
+				return nil, ErrSharedHead
+			}
 			if seen[p.Number] {
 				return nil, fmt.Errorf("repeated PR #%d during pagination", p.Number)
 			}

@@ -1242,8 +1242,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		var finish func() error
 		if s := e.cfg.Holds; s != nil {
-			_, owners, err := openHeads(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
-			if err != nil {
+			scan := forge.WithReleaseHead(ctx, staged)
+			_, owners, err := openHeads(scan, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
+			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
 				return false, merged, err
 			}
 			if changed, refresh, err := e.checkSiblings(ctx, staged.Number, owners); err != nil {
@@ -1251,10 +1252,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			} else if changed {
 				e.requeueStaleActive(ctx, a)
 				return true, merged + 1, nil
-			} else if refresh {
+			} else if refresh && owners[staged.Head.Sha] == staged.Number {
 				// A fallback lookup may have waited on the API budget.
-				_, owners, err = openHeads(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
-				if err != nil {
+				_, owners, err = openHeads(scan, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
+				if err != nil && !errors.Is(err, forge.ErrSharedHead) {
 					return false, merged, err
 				}
 			}
