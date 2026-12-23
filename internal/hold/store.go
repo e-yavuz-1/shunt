@@ -459,6 +459,7 @@ func (c Command) canRelease(h Event) bool {
 }
 
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
+	var resolved *Event
 	changed := false
 	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
@@ -535,6 +536,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				}
 				p.Result, e.Result = "resolved", "resolved"
 				state.recordResult(i, &p, true)
+				resolved = &p
 				if err := s.saveEvent(b, p, nil); err != nil {
 					return err
 				}
@@ -608,6 +610,9 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		return Event{}, err
 	}
 	if changed && s.Notify != nil {
+		if resolved != nil {
+			s.Notify(*resolved)
+		}
 		s.Notify(e)
 	}
 	return e, err
@@ -751,10 +756,10 @@ func (s State) hasRun(id int64) bool {
 }
 
 // TrackCleanup fences replacement staging before the asynchronous cancel POST.
-func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string) error {
+func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string) (Event, error) {
 	e := Event{Queue: q, Actor: "system:cleanup", At: time.Now().UTC(), Members: members, StagingSHA: sha,
 		Command: Command{ID: fmt.Sprintf("cleanup-%d", id), Action: "cancel_auto", Stage: branch, Run: id, Reason: "retired staging attempt"}}
-	return s.access(q, true, func(b bucket) error {
+	err := s.access(q, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		if b.Get([]byte(key)) != nil {
 			return ErrConflict
@@ -769,4 +774,11 @@ func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[
 		state.Pending = append(state.Pending, e)
 		return s.saveEvent(b, e, &state)
 	})
+	if err != nil {
+		return Event{}, err
+	}
+	if s.Notify != nil {
+		s.Notify(e)
+	}
+	return e, nil
 }

@@ -334,10 +334,10 @@ func TestCleanupNotifications(t *testing.T) {
 	q := Queue{"org", "repo", "main"}
 	var events []Event
 	s.Notify = func(e Event) { events = append(events, e) }
-	if err := s.TrackCleanup(q, "stage", "sha", 1, nil); err != nil {
+	if _, err := s.TrackCleanup(q, "stage", "sha", 1, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.TrackCleanup(q, "stage", "sha", 1, nil); err != ErrConflict {
+	if _, err := s.TrackCleanup(q, "stage", "sha", 1, nil); err != ErrConflict {
 		t.Fatal("duplicate cleanup accepted")
 	}
 	if len(events) != 1 || events[0].Action != "cancel_auto" || events[0].Run != 1 || events[0].Result != "" {
@@ -377,7 +377,7 @@ func TestCancellationReplayOrder(t *testing.T) {
 	defer s.Close()
 	s.Replay = func(Queue) {}
 	q := Queue{"org", "repo", "main"}
-	if err := s.TrackCleanup(q, "stage", "sha", 1, map[int]string{1: "head"}); err != nil {
+	if _, err := s.TrackCleanup(q, "stage", "sha", 1, map[int]string{1: "head"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, result := range []string{"sent", "active", "active", "cancelled"} {
