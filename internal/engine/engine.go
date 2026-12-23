@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
-	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -25,10 +25,10 @@ type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
 	Reports            *Reports
-	Holds          *hold.Store
-	StaleWorkflows string
+	Holds              *hold.Store
+	StaleWorkflows     string
 
-	QueueLabels        *QueueLabels
+	QueueLabels *QueueLabels
 
 	Owner         string
 	Repo          string
@@ -304,9 +304,9 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
 		if e.cfg.Holds != nil {
-		e.cfg.Holds.Unpublish(e.holdQueue())
-	}
-	e.StopLabels()
+			e.cfg.Holds.Unpublish(e.holdQueue())
+		}
+		e.StopLabels()
 		e.cfg.Reports.Forget(e.metricLabels())
 		e.leaseHeld = false
 		return held, err
@@ -582,24 +582,13 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		var run bool
 		if s := e.cfg.Holds; s != nil {
-			var prs []forge.PullRequest
-			for _, n := range ready {
-				pr := forge.PullRequest{Number: n}
-				pr.Head.Sha = e.readyHeads[n]
-				prs = append(prs, pr)
-			}
-			selected, now, err := e.runNow(ctx, prs)
+			ready, run, err = e.runNow(ctx, ready)
 			if err != nil {
 				return false, err
 			}
-			if now {
-				ready = numbersOf(selected)
-				e.lingerSince = e.now().Add(-e.cfg.BatchLinger)
-			}
-			if len(ready) > 0 && e.linger(ready) {
-				s.SetWindow(e.holdQueue(), e.readyHeads)
-			} else {
+			if run || len(ready) == 0 {
 				s.SetWindow(e.holdQueue(), nil)
 			}
 		}
@@ -607,10 +596,15 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			e.lingerSince = time.Time{}
 			return false, nil
 		}
-		lingering := e.linger(ready)
-		if lingering {
+		if !run && e.linger(ready) {
+			if s := e.cfg.Holds; s != nil {
+				s.SetWindow(e.holdQueue(), e.readyHeads)
+			}
 			e.acknowledgeQueued(ctx, ready)
 			return false, nil
+		}
+		if e.cfg.Holds != nil {
+			e.cfg.Holds.SetWindow(e.holdQueue(), nil)
 		}
 		e.enqueue(ready)
 		if !e.lingerSince.IsZero() {

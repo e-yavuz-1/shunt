@@ -14,8 +14,8 @@ import (
 
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
-	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
 )
@@ -31,10 +31,10 @@ type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
 	Reports            *engine.Reports
-	Holds          *hold.Store
-	StaleWorkflows string
+	Holds              *hold.Store
+	StaleWorkflows     string
 
-	QueueLabels        *engine.QueueLabels
+	QueueLabels *engine.QueueLabels
 
 	Topic         string
 	StatusCtx     string

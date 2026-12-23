@@ -117,7 +117,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 
 // Consume the request before staging. A crash may lose the acceleration,
 // but a later batch can never inherit it.
-func (e *Engine) runNow(ctx context.Context, prs []forge.PullRequest) ([]forge.PullRequest, bool, error) {
+func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 	for _, request := range e.holds.Pending {
 		if request.Action != "run_now" {
 			continue
@@ -176,16 +176,16 @@ func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string)
 	return e.cfg.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
 }
 
-func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []forge.PullRequest) ([]forge.PullRequest, string) {
+func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []int) ([]int, string) {
 	s, q := e.cfg.Holds, e.holdQueue()
 	result := "expired"
-	var selected []forge.PullRequest
+	var selected []int
 	if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
 		result = "forbidden"
 		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
 			result = "expired"
 			for _, pr := range prs {
-				if pr.Head.Sha != "" && request.Members[pr.Number] == pr.Head.Sha {
+				if sha := e.readyHeads[pr]; sha != "" && request.Members[pr] == sha {
 					selected = append(selected, pr)
 				}
 			}
