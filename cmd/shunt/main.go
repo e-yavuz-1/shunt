@@ -28,6 +28,8 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/manager"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
@@ -164,11 +166,31 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if len(os.Args) > 1 && os.Args[1] == "explain" {
+	if len(os.Args) > 1 && os.Args[1] == "explain" && len(os.Args) != 3 {
 		if err := explain(ctx, os.Args[2:], os.Stdout); err != nil {
 			fatal(logger, err.Error())
 		}
 		return
+	}
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "import-holds":
+			if len(os.Args) != 3 || strings.TrimSpace(os.Getenv("SHUNT_POSTGRES_DSN")) == "" {
+				fmt.Fprintln(os.Stderr, "usage: set SHUNT_POSTGRES_DSN and run shunt import-holds <file>")
+				os.Exit(1)
+			}
+			if err := importHolds(context.Background(), os.Args[2]); err != nil {
+				fmt.Fprintln(os.Stderr, "hold import failed:", logging.Error(err))
+				os.Exit(1)
+			}
+			return
+		case "dry-run", "explain", "reset-budget", "drain", "resume", "run-now", "hold", "unhold", "holds", "cancel", "cancel-hold", "resolve-cancel":
+			if err := runControl(os.Args[1:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 	instance := os.Getenv("SHUNT_INSTANCE")
 	if instance == "" {
@@ -250,6 +272,20 @@ func main() {
 		Logger: baseLogger.With("component", "webhook"),
 	}
 
+	fc, err := forge.NewWithConfig(instance, token, forgeCfg)
+	if err != nil {
+		fatal(logger, "forge client config error", "error", err)
+	}
+	flows := strings.TrimSpace(os.Getenv("SHUNT_CANCEL_STALE_WORKFLOWS"))
+	webhook.Controls, err = openControls(fc, botUser, flows, webhook.Wake, checkpointStore, leaseHolderID)
+	if err != nil || webhook.Controls == nil && flows != "" {
+		fatal(logger, "invalid operator configuration")
+	}
+	var holds *hold.Store
+	if webhook.Controls != nil {
+		holds = webhook.Controls.store
+		defer holds.Close()
+	}
 	mux := newHTTPMux(metricsCollector, webhook)
 	var reports *engine.Reports
 	if token := strings.TrimSpace(os.Getenv("SHUNT_EXPLAIN_TOKEN")); token != "" {
@@ -257,9 +293,8 @@ func main() {
 		mux.HandleFunc("GET /explain", explainHandler(reports, token))
 	}
 
-	fc, err := forge.NewWithConfig(instance, token, forgeCfg)
-	if err != nil {
-		fatal(logger, "forge client config error", "error", err)
+	if holds != nil && reports == nil {
+		reports = &engine.Reports{}
 	}
 	maxConcurrentReconciles, err := strconv.Atoi(env("SHUNT_MAX_CONCURRENT_RECONCILES", "1"))
 	if err != nil || maxConcurrentReconciles < 1 {
@@ -268,7 +303,7 @@ func main() {
 
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
-			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, QueueLabels: &queueLabels,
+			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, QueueLabels: &queueLabels, Holds: holds, StaleWorkflows: flows,
 			WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
@@ -323,7 +358,7 @@ func main() {
 	cloneURL := strings.TrimRight(instance, "/") + "/" + owner + "/" + repo + ".git"
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
-		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, QueueLabels: &queueLabels, BotUser: botUser,
+		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, QueueLabels: &queueLabels, Holds: holds, StaleWorkflows: flows, BotUser: botUser,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger.With("component", "engine"),
@@ -337,6 +372,19 @@ func main() {
 	}); err != nil {
 		fatal(logger, "daemon failed", "error", err)
 	}
+}
+
+func importHolds(ctx context.Context, path string) error {
+	cp, err := openCheckpointStore(ctx, slog.Default())
+	if err != nil {
+		return err
+	}
+	defer cp.Close()
+	dst, err := hold.OpenPostgres(cp.(*postgresCheckpointStore).db, "offline-import", 0)
+	if err != nil {
+		return err
+	}
+	return dst.Import(ctx, path)
 }
 
 func fatal(logger *slog.Logger, msg string, args ...any) {
@@ -453,11 +501,16 @@ func newHTTPMux(metricsCollector *metrics.Collector, webhook webhookConfig) *htt
 	mux.Handle("/metrics", metricsCollector.Handler())
 	mux.Handle("/status", metricsCollector.StatusHandler())
 	mux.Handle("/status.html", metricsCollector.StatusPageHandler())
+	if webhook.Controls != nil {
+		mux.Handle("/api/v1/holds", webhook.Controls)
+	}
 	mux.HandleFunc("/webhook", webhook.handler)
 	return mux
 }
 
 type webhookConfig struct {
+	Controls *controls
+
 	Secret string
 	Wake   func()
 	Logger *slog.Logger

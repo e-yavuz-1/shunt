@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -335,4 +338,47 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 		}
 	}
 	return e, err
+}
+
+func runControl(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: shunt <dry-run|explain|reset-budget|drain|resume|run-now|hold|unhold|cancel|cancel-hold|resolve-cancel|holds> '<JSON>'")
+	}
+	op, err := decodeOperation(strings.NewReader(args[1]))
+	if err != nil {
+		return err
+	}
+	op.Action = strings.ReplaceAll(args[0], "-", "_")
+	if op.Action == "holds" {
+		op.Action = "status"
+	}
+	base, err := url.Parse(os.Getenv("SHUNT_API_URL"))
+	token := os.Getenv("SHUNT_OPERATOR_TOKEN")
+	if err != nil || base.Host == "" || base.User != nil || token == "" ||
+		(base.Scheme != "https" && !(base.Scheme == "http" && (base.Hostname() == "127.0.0.1" || base.Hostname() == "::1"))) {
+		return errors.New("set SHUNT_API_URL (HTTPS or loopback) and SHUNT_OPERATOR_TOKEN")
+	}
+	data, err := json.Marshal(op)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, base.JoinPath("api/v1/holds").String(), bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(req)
+	if err != nil {
+		return errors.New("control request failed")
+	}
+	defer res.Body.Close()
+	if _, err := io.Copy(os.Stdout, res.Body); err != nil {
+		return err
+	}
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("control request returned HTTP %d", res.StatusCode)
+	}
+	return nil
 }
