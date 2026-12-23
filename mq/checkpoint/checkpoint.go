@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 )
 
@@ -20,8 +21,17 @@ type QueueKey struct {
 	Base  string `json:"Base"`
 }
 
+// RetiredStage pins a pending cleanup to the branch tip Shunt staged.
+type RetiredStage struct {
+	Branch  string
+	SHA     string
+	Retries int
+	Next    time.Time
+}
+
 // QueueSnapshot is the durable shape of queue state.
 type QueueSnapshot struct {
+	Retired            []RetiredStage `json:"Retired,omitempty"`
 	PendingHeads       map[int]string `json:"PendingHeads,omitempty"`
 	PendingMergeLabels map[int]string `json:"PendingMergeLabels,omitempty"`
 
@@ -73,6 +83,11 @@ func (s QueueSnapshot) Validate() error {
 	}
 	if s.StagingSequence < 0 {
 		return fmt.Errorf("queue checkpoint has negative staging sequence")
+	}
+	for _, stage := range s.Retired {
+		if stage.Branch == "" || stage.SHA == "" || stage.Retries < 0 || stage.Retries > 3 {
+			return fmt.Errorf("invalid staging cleanup checkpoint")
+		}
 	}
 	for sha, count := range s.MergeStrikes {
 		if sha == "" || count < 1 {
@@ -134,6 +149,7 @@ func (k QueueKey) Validate() error {
 // Clone returns a deep copy of the snapshot.
 func (s QueueSnapshot) Clone() QueueSnapshot {
 	out := s
+	out.Retired = slices.Clone(s.Retired)
 	out.PendingHeads = maps.Clone(s.PendingHeads)
 	out.PendingMergeLabels = maps.Clone(s.PendingMergeLabels)
 	out.MergeStrikes = maps.Clone(s.MergeStrikes)

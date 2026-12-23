@@ -824,7 +824,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 		}
 		return err
 	}
-	old := retiredStage{branch: a.stagingBranch, sha: a.stagingSHA}
+	old := retiredStage{Branch: a.stagingBranch, SHA: a.stagingSHA}
 	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
 	a.testedBase, a.mergedTip = testedBase, ""
 	a.gateRetries++
@@ -1680,7 +1680,7 @@ func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 			}
 		}
 	}
-	e.retireStage(ctx, retiredStage{branch: a.stagingBranch, sha: a.stagingSHA})
+	e.retireStage(ctx, retiredStage{Branch: a.stagingBranch, SHA: a.stagingSHA})
 }
 
 func firstPR(prs []forge.PullRequest) int {

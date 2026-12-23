@@ -205,6 +205,8 @@ type timelineComment struct {
 }
 
 type workflowTask struct {
+	TriggerEvent string `json:"trigger_event"`
+
 	HeadSHA    string `json:"head_sha"`
 	HeadBranch string `json:"head_branch"`
 	RunNumber  int    `json:"run_number"`
@@ -436,11 +438,18 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 
 	matches := func(task workflowTask) bool {
-		return task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) && stagingEvent(task.Event)
+		return task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch)
 	}
 	latest := make(map[string]int)
 	for _, task := range tasks {
 		if matches(task) {
+			event := stagingEvent(task.Event, task.TriggerEvent)
+			if event == "" {
+				return "", nil
+			}
+			if event != "push" {
+				continue
+			}
 			if task.RunNumber <= 0 {
 				return "", nil
 			}
@@ -452,7 +461,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	pendingStatus := ""
 	missing := false
 	for _, task := range tasks {
-		if !matches(task) || task.RunNumber != latest[task.WorkflowID] {
+		if !matches(task) || stagingEvent(task.Event, task.TriggerEvent) != "push" || task.RunNumber != latest[task.WorkflowID] {
 			continue
 		}
 		switch task.Status {
@@ -479,9 +488,16 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	return result, nil
 }
 
-// Older servers omit the event on the default runs and tasks endpoints.
-func stagingEvent(event string) bool {
-	return event == "" || event == "push"
+// Some servers expose only trigger_event. Missing or conflicting
+// evidence must not allow an earlier success to release a batch.
+func stagingEvent(event, trigger string) string {
+	if event == "" {
+		return trigger
+	}
+	if trigger != "" && trigger != event {
+		return ""
+	}
+	return event
 }
 
 // RunTargetURL returns a browser/debug URL for the newest matching staging run
@@ -531,7 +547,14 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
-		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) || !stagingEvent(run.Event) {
+		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
+			continue
+		}
+		switch stagingEvent(run.Event, run.TriggerEvent) {
+		case "":
+			return nil
+		case "push":
+		default:
 			continue
 		}
 		key := run.WorkflowID
