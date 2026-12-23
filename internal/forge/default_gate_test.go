@@ -80,3 +80,11 @@ func TestDistinctLegacyTasksAcrossPages(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestDuplicateTaskOnSinglePage(t *testing.T) {
+	task := workflowTask{ID: 1, HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Event: "push", Status: "success"}
+	c := newRunStatusPagedTestClient(t, tasksResponse{TotalCount: 2, WorkflowRuns: []workflowTask{task, task}})
+	if got, _ := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); got != "" {
+		t.Fatalf("duplicate task produced %q", got)
+	}
+}

@@ -620,7 +620,7 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 				seen[key] = true
 			}
 		}
-		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok && (page > 1 || total > len(tasks) || len(tasks) == limit) {
+		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok {
 			if seen == nil {
 				seen = make(map[int64]bool)
 			}

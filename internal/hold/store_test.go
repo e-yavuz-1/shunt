@@ -325,6 +325,28 @@ func TestExpiryAfterReceiptReuse(t *testing.T) {
 	}
 }
 
+func TestCleanupRejectsWithdrawnHold(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	h, err := s.Apply(q, "op", Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Cancel: true, Reason: "review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply(q, "op", Command{ID: "resume", Action: "unhold", Scope: "pr", PR: 1, IfHold: "op/pause", Reason: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TrackCleanup(q, "stage", "sha", 1, map[int]string{1: "head"}, h); err != ErrConflict {
+		t.Fatalf("stale cleanup: %v", err)
+	}
+	if state, err := s.Read(q); err != nil || len(state.Pending) != 0 {
+		t.Fatal(state, err)
+	}
+}
+
 func TestCleanupNotifications(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
 	if err != nil {
