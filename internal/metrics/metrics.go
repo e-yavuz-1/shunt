@@ -484,7 +484,7 @@ func (c *Collector) WritePrometheus(w io.Writer) {
 
 		writeHistogram(w, q.labels, "shunt_linger_seconds", lingerBuckets, q.metrics.LingerDuration)
 
-		for _, phase := range []string{"queue", "test", "cancellation", "retired"} {
+		for _, phase := range []string{"queue", "test", "cancellation", "retired", "wasted"} {
 			if h, ok := q.metrics.CostDuration[phase]; ok {
 				writeHistogramWithExtra(w, q.labels, "shunt_cost_seconds", gateBuckets, h, "phase", phase)
 			}
