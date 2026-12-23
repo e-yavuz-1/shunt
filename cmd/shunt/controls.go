@@ -306,7 +306,7 @@ func (h *controls) resolveCancel(ctx context.Context, q hold.Queue, actor string
 				return hold.Event{}, err
 			}
 			if !h.allowed(ctx, q, actor) {
-				return hold.Event{}, hold.ErrConflict
+				return hold.Event{}, errOperatorForbidden
 			}
 			return s.ResolveCancel(q, actor, c, p)
 		}
