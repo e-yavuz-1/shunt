@@ -24,6 +24,7 @@ type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
 	Reports            *Reports
+	QueueLabels        *QueueLabels
 
 	Owner         string
 	Repo          string
@@ -111,6 +112,7 @@ type Stager interface {
 }
 
 type Engine struct {
+	labels *labelQueue
 	cfg     Config
 	fc      ForgeAPI
 	st      Stager
@@ -155,6 +157,7 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 	logger = logger.With("owner", cfg.Owner, "repo", cfg.Repo, "base", cfg.Base)
 	return &Engine{
 		cfg:                   cfg,
+		labels:                newLabelQueue(cfg.QueueLabels, fc),
 		fc:                    fc,
 		st:                    st,
 		logger:                logger,
@@ -211,6 +214,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
+	}
+	if e.labels != nil {
+		defer e.syncLabels()
 	}
 	resolved, err := e.checkActive(ctx)
 	if err == nil && !resolved {
@@ -279,6 +285,7 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
+		e.StopLabels()
 		e.cfg.Reports.Forget(e.metricLabels())
 		e.leaseHeld = false
 		return held, err
@@ -291,6 +298,8 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) resetVolatileQueueState() {
+	e.StopLabels()
+	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil
 	e.active = nil
 	e.lingerSince = time.Time{}
@@ -309,6 +318,11 @@ func (e *Engine) resetVolatileQueueState() {
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
 func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
+	var heads map[int]string
+	if track && e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0 {
+		heads = make(map[int]string)
+		ctx = forge.WithAdmission(ctx)
+	}
 	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
 		return nil, err
@@ -372,6 +386,9 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		}
 		if ok {
 			nums = append(nums, p.Number)
+			if heads != nil {
+				heads[p.Number] = p.Head.Sha
+			}
 			if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
 				remaining[p.Head.Sha] = strikes
 			}
@@ -383,6 +400,9 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	sort.Ints(nums)
 	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
 		nums = nums[:e.cfg.MaxBatch]
+	}
+	if heads != nil {
+		e.labels.admitted(heads, e.now())
 	}
 	if track {
 		e.observeReady(nums, prs)
@@ -1086,6 +1106,9 @@ func (e *Engine) clearMergeFailure(headSHA string) {
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
+	if e.labels != nil {
+		e.labels.confirm(staged.Number, staged.Head.Sha)
+	}
 	if !a.releasedAt.IsZero() {
 		if e.cfg.Metrics != nil {
 			e.cfg.Metrics.ObserveNativeMergeDuration(e.metricLabels(), e.now().Sub(a.releasedAt))
@@ -1215,6 +1238,11 @@ func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, s
 	pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num)
 	if err != nil || pr.Merged || pr.State != "open" || pr.Head.Sha != expectedHeadSHA || pr.Base.Ref != e.cfg.Base {
 		return false
+	}
+	if e.labels != nil {
+		e.labels.mu.Lock()
+		delete(e.labels.waiting, num)
+		e.labels.mu.Unlock()
 	}
 	e.clearMergeFailure(expectedHeadSHA)
 	e.notifyPR(ctx, num, pr.Head.Sha, "", "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)

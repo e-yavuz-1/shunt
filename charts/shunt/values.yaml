@@ -10,6 +10,9 @@ nameOverride: ""
 fullnameOverride: ""
 
 config:
+  queuedLabels: ""
+  testingLabels: ""
+  mergedLabels: ""
   logLevel: "info"
   instance: "https://forge.example.com"
   publicUrl: ""

@@ -30,6 +30,7 @@ type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
 	Reports            *engine.Reports
+	QueueLabels        *engine.QueueLabels
 
 	Topic         string
 	StatusCtx     string
@@ -95,7 +96,10 @@ func newManagedEngine(eng reconciler, cfg engine.Config) *managedEngine {
 func (me *managedEngine) drain() {
 	me.stop()      // signal Reconcile to exit at its next ctx.Err() check
 	me.mu.Lock()   // block until any in-flight Reconcile has returned
-	me.mu.Unlock() //nolint:staticcheck
+	if eng, ok := me.engine.(*engine.Engine); ok {
+		eng.StopLabels()
+	}
+	me.mu.Unlock()
 }
 
 func New(fc *forge.Client, cfg Config) *Manager {
@@ -295,6 +299,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		RejectBouncedHeads: m.cfg.RejectBouncedHeads,
 		GateTimeout:        m.cfg.GateTimeout,
 		Reports:            m.cfg.Reports,
+		QueueLabels:        m.cfg.QueueLabels,
 	}
 }
 

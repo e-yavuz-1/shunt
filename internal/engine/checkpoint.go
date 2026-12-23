@@ -35,6 +35,17 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if snapshot.Key != e.queueKey() {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
+	if e.labels != nil {
+		for n, sha := range snapshot.PendingMergeLabels {
+			pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
+			if err != nil {
+				return err
+			}
+			if pr.Merged && pr.Base.Ref == e.cfg.Base && pr.Head.Sha == sha {
+				e.labels.confirm(n, sha)
+			}
+		}
+	}
 	e.applySnapshot(snapshot)
 	e.logger.Info("checkpoint restored", "event", "checkpoint_restored", "active", len(snapshot.Active), "pending", len(snapshot.Pending))
 	e.checkpointLoaded = true
@@ -70,7 +81,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) emptyCheckpoint() bool {
-	return len(e.mergeStrikes) == 0 && len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
+	return len(e.labels.receipts()) == 0 && len(e.mergeStrikes) == 0 && len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
 }
 
 func (e *Engine) queueKey() checkpoint.QueueKey {
@@ -92,7 +103,17 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 			Outcome:        a.outcome,
 		}
 	}
+	receipts := e.labels.receipts()
+	if e.labels != nil {
+		for _, a := range e.active {
+			if len(a.prs) > 0 && a.releasedPR == a.prs[0].Number {
+				receipts[a.releasedPR] = a.prs[0].Head.Sha
+			}
+		}
+	}
 	return checkpoint.QueueSnapshot{
+		PendingMergeLabels: receipts,
+
 		Key:             e.queueKey(),
 		MergeStrikes:    maps.Clone(e.mergeStrikes),
 		Pending:         clonePending(e.pending),

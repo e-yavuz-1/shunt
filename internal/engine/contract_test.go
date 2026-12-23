@@ -1,0 +1,92 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+)
+
+type labelMock struct {
+	*mock
+	updates chan string
+}
+
+func (m *labelMock) SyncPRLabels(ctx context.Context, owner, repo, base string, num int, sha string, merged bool, managed, want []string) error {
+	select {
+	case m.updates <- fmt.Sprint(num, " ", sha, " ", want):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *labelMock) expect(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case got := <-m.updates:
+		if got != want {
+			t.Fatalf("label update = %q, want %q", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("missing label update %q", want)
+	}
+}
+
+func TestContractLabels(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
+	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", BatchLinger: time.Minute}
+	cfg.QueueLabels = &QueueLabels{Queued: []string{"waiting", "shared"}, Testing: []string{"testing", "shared"}, Merged: []string{"done", "release"}}
+	e := New(cfg, m, m)
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	m.expect(t, "1 head-1 [waiting shared]")
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	m.expect(t, "1 head-1 [testing shared]")
+	drive(e, 1)
+	if len(m.updates) != 0 {
+		t.Fatal("green gate alone changed labels")
+	}
+	m.advanceNative()
+	drive(e, 1)
+	m.expect(t, "1 head-1 [done release]")
+}
+
+func TestMergedLabelsAfterRestart(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 4)}
+	cfg := Config{
+		Owner: "example", Repo: "project", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		Checkpoint:  &memoryCheckpointStore{},
+		QueueLabels: &QueueLabels{Merged: []string{"done", "release"}},
+	}
+	drive(New(cfg, m, m), 2)
+	if len(m.updates) != 0 {
+		t.Fatal("green gate labeled the PR before merge confirmation")
+	}
+	m.advanceNative()
+	drive(New(cfg, m, m), 1)
+	m.expect(t, "1 head-1 [done release]")
+}
+
+func TestRestartRetriesUnacknowledgedMergedLabels(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string)}
+	cfg := Config{
+		Owner: "example", Repo: "project", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		Checkpoint:  &memoryCheckpointStore{},
+		QueueLabels: &QueueLabels{Merged: []string{"done"}},
+	}
+	e := New(cfg, m, m)
+	drive(e, 2)
+	m.advanceNative()
+	drive(e, 1)
+	// The unbuffered write cannot finish before shutdown. The active
+	// batch has already left the queue and cannot prove the merge again.
+	e.StopLabels()
+	restarted := &labelMock{m.mock, make(chan string, 1)}
+	resumed := New(cfg, restarted, restarted)
+	defer resumed.StopLabels()
+	drive(resumed, 1)
+	restarted.expect(t, "1 head-1 [done]")
+}

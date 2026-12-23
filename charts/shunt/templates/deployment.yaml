@@ -31,6 +31,12 @@ spec:
           image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
+            - name: SHUNT_QUEUED_LABELS
+              value: {{ .Values.config.queuedLabels | quote }}
+            - name: SHUNT_TESTING_LABELS
+              value: {{ .Values.config.testingLabels | quote }}
+            - name: SHUNT_MERGED_LABELS
+              value: {{ .Values.config.mergedLabels | quote }}
             - name: SHUNT_LOG_LEVEL
               value: {{ .Values.config.logLevel | quote }}
             {{- if .Values.explainSecret.existingSecret }}

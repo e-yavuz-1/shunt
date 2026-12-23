@@ -81,6 +81,7 @@ func TestPostgresLoadQueueDecodesSnapshot(t *testing.T) {
 			*dest[3].(*int) = 2
 			*dest[4].(*int) = 7
 			*dest[5].(*[]byte) = []byte(`{"abc123":1}`)
+			*dest[6].(*[]byte) = []byte(`{"4":"abc123"}`)
 			return nil
 		},
 	}}}
@@ -106,7 +107,7 @@ func TestPostgresLoadQueueDecodesSnapshot(t *testing.T) {
 	if !reflect.DeepEqual(snapshot.Active, wantActive) {
 		t.Fatalf("active = %#v, want %#v", snapshot.Active, wantActive)
 	}
-	if snapshot.MergeStrikes["abc123"] != 1 || !snapshot.LingerSince.Equal(linger) || snapshot.BaseGeneration != 2 || snapshot.StagingSequence != 7 {
+	if snapshot.PendingMergeLabels[4] != "abc123" || snapshot.MergeStrikes["abc123"] != 1 || !snapshot.LingerSince.Equal(linger) || snapshot.BaseGeneration != 2 || snapshot.StagingSequence != 7 {
 		t.Fatalf("snapshot metadata = %#v", snapshot)
 	}
 	if len(db.queries) != 1 || !strings.Contains(db.queries[0].query, "SELECT pending, active") {
@@ -137,8 +138,8 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if err := store.DeleteQueue(context.Background(), checkpoint.QueueKey{Owner: "octo", Repo: "app", Base: "main"}); err != nil {
 		t.Fatalf("DeleteQueue: %v", err)
 	}
-	if len(db.execs) != 4 {
-		t.Fatalf("execs = %d, want 4", len(db.execs))
+	if len(db.execs) != 5 {
+		t.Fatalf("execs = %d, want 5", len(db.execs))
 	}
 	if !strings.Contains(db.execs[0].query, "CREATE TABLE IF NOT EXISTS shunt_queue_state") {
 		t.Fatalf("first migration query = %q", db.execs[0].query)
@@ -149,10 +150,10 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if !strings.Contains(db.execs[2].query, "ADD COLUMN IF NOT EXISTS merge_strikes") {
 		t.Fatalf("third migration query = %q", db.execs[2].query)
 	}
-	if !strings.Contains(db.execs[3].query, "DELETE FROM shunt_queue_state") {
-		t.Fatalf("delete query = %q", db.execs[3].query)
+	if !strings.Contains(db.execs[4].query, "DELETE FROM shunt_queue_state") {
+		t.Fatalf("delete query = %q", db.execs[4].query)
 	}
-	if got := db.execs[3].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
+	if got := db.execs[4].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
 		t.Fatalf("delete args = %#v", got)
 	}
 }

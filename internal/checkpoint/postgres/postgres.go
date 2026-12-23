@@ -29,6 +29,9 @@ var PostgresMigrationV2 string
 //go:embed migrations/003_merge_strikes.sql
 var PostgresMigrationV3 string
 
+//go:embed migrations/004_merge_labels.sql
+var PostgresMigrationV4 string
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -105,7 +108,7 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 	if err := p.ready(); err != nil {
 		return err
 	}
-	for _, migration := range []string{PostgresMigrationV1, PostgresMigrationV2, PostgresMigrationV3} {
+	for _, migration := range []string{PostgresMigrationV1, PostgresMigrationV2, PostgresMigrationV3, PostgresMigrationV4} {
 		m := strings.ReplaceAll(migration, "shunt_queue_state", p.stateTbl)
 		m = strings.ReplaceAll(m, "shunt_queue_leases", p.leaseTbl)
 		if _, err := p.db.ExecContext(ctx, m); err != nil {
@@ -173,14 +176,18 @@ func (p *Store) SaveQueue(ctx context.Context, snapshot checkpoint.QueueSnapshot
 	if err != nil {
 		return err
 	}
+	labels, err := json.Marshal(snapshot.PendingMergeLabels)
+	if err != nil {
+		return err
+	}
 	var linger any
 	if !snapshot.LingerSince.IsZero() {
 		linger = snapshot.LingerSince.UTC()
 	}
 	_, err = p.db.ExecContext(ctx, fmt.Sprintf(`
 INSERT INTO %s (
-    owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, merge_strikes, updated_at
-) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9::jsonb, now())
+    owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, merge_strikes, merge_labels, updated_at
+) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9::jsonb, $10::jsonb, now())
 ON CONFLICT (owner, repo, base) DO UPDATE SET
     pending = EXCLUDED.pending,
     active = EXCLUDED.active,
@@ -188,8 +195,9 @@ ON CONFLICT (owner, repo, base) DO UPDATE SET
     base_generation = EXCLUDED.base_generation,
     staging_sequence = EXCLUDED.staging_sequence,
     merge_strikes = EXCLUDED.merge_strikes,
+    merge_labels = EXCLUDED.merge_labels,
     updated_at = now()
-`, p.stateTbl), snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence, string(strikes))
+`, p.stateTbl), snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence, string(strikes), string(labels))
 	if err != nil {
 		return fmt.Errorf("state: save queue %s/%s@%s: %w", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, err)
 	}
@@ -205,14 +213,14 @@ func (p *Store) LoadQueue(ctx context.Context, key checkpoint.QueueKey) (checkpo
 	if err := key.Validate(); err != nil {
 		return checkpoint.QueueSnapshot{}, false, err
 	}
-	var pendingRaw, activeRaw, strikesRaw []byte
+	var pendingRaw, activeRaw, strikesRaw, labelsRaw []byte
 	var linger sql.NullTime
 	var baseGeneration, stagingSequence int
 	err := p.db.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT pending, active, linger_since, base_generation, staging_sequence, merge_strikes
+SELECT pending, active, linger_since, base_generation, staging_sequence, merge_strikes, merge_labels
 FROM %s
 WHERE owner = $1 AND repo = $2 AND base = $3
-`, p.stateTbl), key.Owner, key.Repo, key.Base).Scan(&pendingRaw, &activeRaw, &linger, &baseGeneration, &stagingSequence, &strikesRaw)
+`, p.stateTbl), key.Owner, key.Repo, key.Base).Scan(&pendingRaw, &activeRaw, &linger, &baseGeneration, &stagingSequence, &strikesRaw, &labelsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return checkpoint.QueueSnapshot{}, false, nil
 	}
@@ -236,6 +244,9 @@ WHERE owner = $1 AND repo = $2 AND base = $3
 	}
 	if err := json.Unmarshal(strikesRaw, &snapshot.MergeStrikes); err != nil {
 		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode merge strikes: %w", err)
+	}
+	if err := json.Unmarshal(labelsRaw, &snapshot.PendingMergeLabels); err != nil {
+		return checkpoint.QueueSnapshot{}, false, err
 	}
 	if linger.Valid {
 		snapshot.LingerSince = linger.Time

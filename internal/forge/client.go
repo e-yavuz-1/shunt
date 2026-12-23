@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -87,6 +88,9 @@ func (c Config) Validate() error {
 }
 
 type Client struct {
+	background bool
+	catalog    atomic.Pointer[labelCatalog]
+
 	apiBase      string
 	instanceBase string
 	token        string

@@ -213,6 +213,30 @@ start with no timeouts. The PostgreSQL startup migration adds a
 `merge_strikes` column. Older versions ignore the column and do not maintain
 counts. Drain queues before rolling back to avoid stale counts.
 
+## Optional queue labels
+
+Use existing repository labels. Each list is optional. Spaces around names,
+duplicates and empty entries are ignored. Helm keys are `config.queuedLabels`,
+`config.testingLabels` and `config.mergedLabels`.
+
+```sh
+SHUNT_QUEUED_LABELS=queue/waiting
+SHUNT_TESTING_LABELS=queue/testing
+SHUNT_MERGED_LABELS=queue/merged,ready-for-release
+```
+
+Grant the bot permission to edit PR labels. Shunt only changes associations
+for configured names and leaves occupied exclusive scopes alone. Updates
+run in the background under the shared API limit. Short transitions can be
+superseded before delivery. Leave all three empty to disable label work.
+
+Merged labels require a confirmed merge of the released head. With durable
+checkpoints, even merged-only configurations recover recorded releases and
+unfinished writes after restart. A crash before the release is saved cannot
+be reconstructed from a green gate. There is no historical backfill.
+PostgreSQL adds a `merge_labels` column at startup. Drain pending updates
+before rollback. Disabling labels leaves existing associations in place.
+
 ## Observability
 
 Filter JSON logs by `owner`, `repo`, `base` and `event`. Follow a pull request

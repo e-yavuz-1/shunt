@@ -40,6 +40,27 @@ func env(k, def string) string {
 	return def
 }
 
+func queueLabelsFromEnv() engine.QueueLabels {
+	labels := func(key string) []string {
+		var names []string
+		seen := make(map[string]bool)
+		for name := range strings.SplitSeq(os.Getenv(key), ",") {
+			name = strings.TrimSpace(name)
+			if name != "" && !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		return names
+	}
+	return engine.QueueLabels{
+		Queued:  labels("SHUNT_QUEUED_LABELS"),
+		Testing: labels("SHUNT_TESTING_LABELS"),
+		Merged:  labels("SHUNT_MERGED_LABELS"),
+	}
+}
+
+
 func envBool(k string, def bool) (bool, error) {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
@@ -206,6 +227,7 @@ func main() {
 		fatal(logger, "queue lease setup error", "error", err)
 	}
 
+	queueLabels := queueLabelsFromEnv()
 	metricsCollector := metrics.New()
 	checkpointStore, err := openCheckpointStore(ctx, logger)
 	if err != nil {
@@ -243,7 +265,7 @@ func main() {
 
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
-			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports,
+			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, QueueLabels: &queueLabels,
 			WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
@@ -298,11 +320,12 @@ func main() {
 	cloneURL := strings.TrimRight(instance, "/") + "/" + owner + "/" + repo + ".git"
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
-		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, BotUser: botUser,
+		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, QueueLabels: &queueLabels, BotUser: botUser,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger.With("component", "engine"),
 	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
+	defer eng.StopLabels()
 	queueLogger.Info("single-repo mode", "interval", interval)
 	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
