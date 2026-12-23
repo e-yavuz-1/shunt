@@ -63,7 +63,7 @@ func TestBatchSplitAndRequeueLogs(t *testing.T) {
 	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", Logger: logger}, m, m)
 	drive(e, 2)
 	prs := []forge.PullRequest{*m.prs[1], *m.prs[2]}
-	if err := e.handleStagingConflict(t.Context(), "conflict", "r", prs, 2); err != nil {
+	if err := e.handleStagingConflict(t.Context(), "conflict", "r", prs, 2, ""); err != nil {
 		t.Fatal(err)
 	}
 	m.prs[1].Head.Sha = "new-head"

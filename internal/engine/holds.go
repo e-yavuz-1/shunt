@@ -223,7 +223,7 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			continue
 		}
 		if a.outcome == "" {
-			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			status, err := e.runStatus(ctx, a)
 			if ctx.Err() != nil {
 				return false, ctx.Err()
 			}

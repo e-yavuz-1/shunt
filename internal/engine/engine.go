@@ -57,6 +57,7 @@ type Config struct {
 	BatchTarget   int
 	BisectFanout  int // max concurrent bisection staging runs (0 = 1)
 	Policy        Policy
+	Reports       *Reports
 	QueueComments bool
 	QueueLabels   *QueueLabels // immutable, shared across queues
 	BotUser       string
@@ -87,6 +88,7 @@ type bisectionTree struct {
 }
 
 type activeBatch struct {
+	traceID            string
 	prs                []forge.PullRequest
 	stagingBranch      string
 	stagingSHA         string
@@ -163,6 +165,7 @@ type Engine struct {
 
 	holds    hold.State
 	treeHold string
+	history  journal
 
 	cfg     Config
 	fc      ForgeAPI
@@ -300,6 +303,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	held, err := e.acquireLease(ctx)
 	if !held || err != nil {
+		if e.cfg.Reports != nil {
+			e.cfg.Reports.Forget(e.metricLabels())
+		}
 		e.StopLabels()
 	}
 	if err != nil {
@@ -352,6 +358,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		return err
 	}
 	if e.treeHold != "" {
+		if e.cfg.Reports != nil {
+			e.publishReport()
+		}
 		e.observeQueue()
 		return nil
 	}
@@ -390,6 +399,8 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if e.cfg.Policy.Holds != nil {
 		defer e.publishBatches()
+	} else if e.cfg.Reports != nil {
+		defer e.publishReport()
 	}
 	resolved, err := e.checkHolds(ctx)
 	if e.treeHold != "" {
@@ -409,6 +420,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
+	e.trimHistory()
 	if checkpointErr := e.saveCheckpoint(ctx); checkpointErr != nil {
 		if err != nil {
 			err = fmt.Errorf("%v; checkpoint: %w", err, checkpointErr)
@@ -521,6 +533,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.mergeStrikes = map[int]mergeStrike{}
 	e.outbox = nil
 	e.treeHold = ""
+	e.history = journal{}
 	e.checkpointLoaded = false
 	e.checkpointExists = false
 }
@@ -671,6 +684,8 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 // cannot merge on its current head. The rule only blocks when it actually
 // requires something; a repo with no protection rule admits freely.
 type admissionGate struct {
+	row *Explanation
+
 	// A release also needs the status to detect an outstanding native merge.
 	release *forge.CommitStatus
 
@@ -710,6 +725,9 @@ func (g admissionGate) requiredContexts() []string {
 func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, pr forge.PullRequest) (bool, string, error) {
 	num, headSHA := pr.Number, pr.Head.Sha
 	blocked := func(reason, check, status string) (bool, string, error) {
+		if g.row != nil {
+			g.row.Check, g.row.Status = check, status
+		}
 		logger := g.logger
 		if check != "" {
 			logger = logger.With("check", check, "status", status)
@@ -1063,7 +1081,11 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	// Build each root child on the root's fixed base anchor.
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, anchor, stagingBranch, refs)
+	sha, conflictPR, err, id := e.buildAttempt(ctx, anchor, stagingBranch, refs, e.history.Pending[cand[0]])
+	delete(e.history.Pending, cand[0])
+	if err != nil && conflictPR == 0 {
+		e.history.plan(id, "staging_retry", 0, cand)
+	}
 	if err != nil {
 		if e.trees[runID] == nil {
 			delete(e.rootAnchor, runID)
@@ -1087,7 +1109,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
-			return false, e.handleStagingConflict(ctx, runID, lineagePath, prs, conflictPR)
+			return false, e.handleStagingConflict(ctx, runID, lineagePath, prs, conflictPR, id)
 		}
 		return false, err
 	}
@@ -1098,6 +1120,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		delete(e.bisectOrigins, cand[0])
 	}
 	a := &activeBatch{
+		traceID:       id,
 		prs:           prs,
 		stagingBranch: stagingBranch,
 		stagingSHA:    sha,
@@ -1247,7 +1270,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				gateCtx = forge.WithRunTime(ctx, &runtime)
 			}
-			status, err := e.fc.RunStatus(gateCtx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			status, err := e.runStatus(gateCtx, a)
 			timedOut := e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
 			if err != nil {
 				// Successful polls check heads below. On errors, still let a
@@ -1345,7 +1368,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if ok, err := e.reserveProbe(ctx, branch, refs, a); err != nil || !ok {
 					return false, err
 				}
-				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)
+				sha, conflictPR, err, id := e.buildAttempt(ctx, e.rootAnchor[a.runID], branch, refs, origin{From: a.traceID, Reason: "gate_timeout"})
 				if err != nil && conflictPR == 0 {
 					return false, err
 				}
@@ -1358,11 +1381,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						return true, nil
 					}
 					e.cleanupBatch(ctx, a)
-					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR)
+					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR, id)
 				}
 				e.withdrawAttempt(a)
 				e.cancelStaleRuns(ctx, a)
 				e.deleteStagingBranch(ctx, a.stagingBranch)
+				a.traceID = id
 				a.stagingBranch, a.stagingSHA = branch, sha
 				a.phase, a.phaseSince = "waiting_gate", e.now()
 				a.exactKey, a.speculative = key, speculative
@@ -1475,6 +1499,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				e.markBatchSuperseded(a, "staging run cancelled")
 				e.cleanupBatch(ctx, a)
+				e.history.plan(a.traceID, "cancelled", 0, nums)
 				e.requeue(e.batchLogger(a), "staging run cancelled", nums)
 				return true, nil
 			}
@@ -1704,7 +1729,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		var result string
 		var runErr error
 		if rerun {
-			result, runErr = e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			result, runErr = e.runStatus(ctx, a)
 		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1868,7 +1893,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 					"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL)
 				return true, merged, nil
 			}
-			e.requeue(e.batchLogger(a), "retrying after forge merge recovery", numbersOf(a.prs))
+			nums := numbersOf(a.prs)
+			e.history.plan(a.traceID, "landing_recovery", 0, nums)
+			e.requeue(e.batchLogger(a), "retrying after forge merge recovery", nums)
 			e.markBatchSuperseded(a, "native auto-merge timed out")
 			e.cleanupBatch(ctx, a)
 			if e.cfg.Policy.ExternalMerger {
@@ -1968,6 +1995,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		a.releasedPR = staged.Number
 		a.releasedAt = e.now()
+		e.history.mark(a.traceID, staged, false, a.releasedAt)
 		e.batchLogger(a).Info("PR released to native auto-merge", "event", "merge_released", "pr", staged.Number, "head_sha", staged.Head.Sha)
 
 		// Wait for the forge to complete the scheduled merge so the
@@ -2049,6 +2077,13 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 		return false, nil
 	}
 	e.recordLanded(ctx, a, staged)
+	if a.traceID != "" {
+		now := e.now()
+		e.history.mark(a.traceID, current, true, now)
+		if len(a.prs) == 1 {
+			e.history.finish(a.traceID, "merged", now)
+		}
+	}
 	e.rootAnchor[rootID] = current.MergeCommitSHA
 	a.prs = a.prs[1:]
 	a.releasedPR = 0
@@ -2150,7 +2185,7 @@ func (e *Engine) requeue(logger *slog.Logger, state string, nums []int) {
 	}
 }
 
-func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, prs []forge.PullRequest, conflictPR int) error {
+func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, prs []forge.PullRequest, conflictPR int, id string) error {
 	nums := numbersOf(prs)
 	idx := indexOfNum(nums, conflictPR)
 	if idx < 0 {
@@ -2163,6 +2198,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 		e.bounce(ctx, runID, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
+			e.history.plan(id, "conflict", 2, rest)
 			e.requeue(e.logger.With("run_id", runID, "lineage_path", path), "retrying after staging conflict; testing a smaller batch", rest)
 		}
 		e.logger.Info("batch conflict on first PR", "event", "staging_conflict", "run_id", runID, "lineage_path", path,
@@ -2175,6 +2211,8 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 	if e.trees[runID] != nil {
 		e.markLineage(runID, path, prefix, suffix)
 	}
+	e.history.plan(id, "conflict", 1, prefix)
+	e.history.plan(id, "conflict", 2, suffix)
 	e.enqueueWithState("retrying after staging conflict; testing a smaller batch", prefix, suffix)
 	e.logger.Info("batch conflict split", "event", "staging_conflict", "run_id", runID, "lineage_path", path, "prs", nums, "conflict_pr", conflictPR, "conflictPR", conflictPR, "prefix", prefix, "suffix", suffix)
 	return nil
@@ -2361,6 +2399,9 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 		}
 	}
 	e.cleanupBatch(ctx, a)
+	e.history.finish(a.traceID, "split", e.now())
+	e.history.plan(a.traceID, "split", 1, first)
+	e.history.plan(a.traceID, "split", 2, second)
 	e.markBisectOrigins(first[0], second[0])
 	e.markLineage(a.runID, a.lineagePath, first, second)
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
@@ -3270,6 +3311,13 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 				if requeueState, ok := e.requeueStates[pr.Number]; ok {
 					prState = requeueState + "; testing in active batch"
 				}
+			}
+			if attempt := e.history.find(a.traceID); attempt != nil {
+				hint := fmt.Sprintf("MQ-%.10s, attempt %d", attempt.Batch, attempt.Number)
+				if root := repositoryURL(e.cfg.PublicURL, e.metricLabels()); root != "" && validRevision(attempt.StagingSHA) {
+					hint = fmt.Sprintf("[%s](<%s/commit/%s>)", hint, root, attempt.StagingSHA)
+				}
+				prState += " (" + hint + ")"
 			}
 			states[pr.Number] = prState
 		}

@@ -2,12 +2,17 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"sort"
+	"sync"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
+	"github.com/rbtr/shunt/internal/metrics"
 )
 
 type preview struct {
@@ -19,7 +24,13 @@ type preview struct {
 	Combined  string        `json:"combined_mergeability"`
 }
 
-type explanation struct {
+type explanation = Explanation
+
+type Explanation struct {
+	Required []string `json:"required,omitempty"`
+	Check    string   `json:"check,omitempty"`
+	Status   string   `json:"status,omitempty"`
+
 	Mergeable *bool `json:"forge_mergeable"`
 
 	PR       int    `json:"pr"`
@@ -31,11 +42,51 @@ type explanation struct {
 	Next     string `json:"next"`
 }
 
+// Reports shares immutable views between the engine and read-only clients.
+type Reports struct {
+	TraceAttempts int
+	CompactTitles bool
+	queues        sync.Map
+}
+
+type view struct {
+	fc       ForgeAPI
+	st       Stager
+	trace    []byte
+	linkBase string
+	expires  time.Time
+	report   func(context.Context, bool) (any, error)
+}
+
+var ErrNoReport = errors.New("queue report unavailable")
+
+func (r *Reports) Forget(key metrics.Labels) {
+	if r != nil {
+		r.queues.Delete(key)
+	}
+}
+
+func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanation, error) {
+	raw, ok := r.queues.Load(key)
+	if !ok {
+		return nil, ErrNoReport
+	}
+	v := raw.(view)
+	if !v.expires.IsZero() && !time.Now().Before(v.expires) {
+		return nil, ErrNoReport
+	}
+	rows, err := v.report(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	return rows.([]Explanation), nil
+}
+
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
-	view := &Engine{cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
+	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
 	e.staleMu.Lock()
-	view.staleRuns = maps.Clone(e.staleRuns)
+	snapshot.staleRuns = maps.Clone(e.staleRuns)
 	e.staleMu.Unlock()
 	order := make(map[int]int)
 	active := make(map[int]string)
@@ -52,16 +103,33 @@ func (e *Engine) publishReport() {
 			first[n] = i == 0
 		}
 	}
-	e.cfg.Policy.Holds.SetReport(e.holdQueue(), func(ctx context.Context, dry bool) (any, error) {
-		return view.explain(ctx, order, active, first, dry)
-	})
+	report := func(ctx context.Context, dry bool) (any, error) {
+		return snapshot.explain(ctx, order, active, first, dry)
+	}
+	if store := e.cfg.Policy.Holds; store != nil {
+		store.SetReport(e.holdQueue(), report)
+	}
+	if r := e.cfg.Reports; r != nil {
+		v := view{fc: e.fc, st: e.st, linkBase: e.cfg.PublicURL, report: report}
+		if e.traceLimit() > 0 {
+			v.trace = e.history.encode()
+		}
+		if e.durableLease {
+			v.expires = time.Now().Add(e.cfg.LeaseTTL / 2)
+		}
+		r.queues.Store(e.metricLabels(), v)
+	}
 }
 
 func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string, first map[int]bool, dry bool) (any, error) {
 	q := e.holdQueue()
-	state, err := e.cfg.Policy.Holds.WithContext(ctx).ReadOwned(q)
-	if err != nil {
-		return nil, err
+	var state hold.State
+	if store := e.cfg.Policy.Holds; store != nil {
+		var err error
+		state, err = store.WithContext(ctx).ReadOwned(q)
+		if err != nil {
+			return nil, err
+		}
 	}
 	prs, err := e.fc.ListOpenPRs(forge.WithHeadCheck(ctx, 0, ""), q.Owner, q.Repo, "")
 	if err != nil {
@@ -92,6 +160,8 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 		row := explanation{Mergeable: p.Mergeable, PR: n, SHA: sha, Code: "unknown", Next: "Retry after refreshing forge evidence"}
 		switch {
 		case sha == "":
+		case e.treeHold != "":
+			row.Code, row.Reason, row.Next = "held", e.treeHold, "Resolve merge tree verification"
 		case state.Match(n, sha).Held:
 			row.Code, row.Next = "held", "Wait for release of the hold"
 		case owners[sha] != n:
@@ -105,6 +175,8 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Next = "unscheduled", "Schedule the current head with an authorized account"
 				break
 			}
+			row.Required = gate.requiredContexts()
+			gate.row = &row
 			blocked, reason, err := gate.blocks(ctx, e.fc, q.Owner, q.Repo, p)
 			if err != nil {
 				break
