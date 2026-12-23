@@ -56,6 +56,7 @@ type GateTransition struct {
 type TraceMember struct {
 	PR         int       `json:"pr"`
 	SHA        string    `json:"sha"`
+	QueuedAt   time.Time `json:"queued_at,omitzero"`
 	ReleasedAt time.Time `json:"released_at,omitzero"`
 	MergedAt   time.Time `json:"merged_at,omitzero"`
 	MergedSHA  string    `json:"merged_sha,omitempty"`
@@ -156,7 +157,7 @@ func (e *Engine) buildAttempt(ctx context.Context, stage string, refs []gitops.M
 	j := &e.history
 	a := Attempt{ID: rand.Text(), Batch: rand.Text(), Number: 1, Started: e.now(), Stage: stage, Reason: "admitted", Decision: "testing"}
 	for _, ref := range refs {
-		a.Members = append(a.Members, TraceMember{PR: ref.PR, SHA: ref.HeadSHA})
+		a.Members = append(a.Members, TraceMember{PR: ref.PR, SHA: ref.HeadSHA, QueuedAt: e.queueFirstSeen[ref.PR]})
 	}
 	if from.From != "" {
 		a.Reason = from.Reason
@@ -213,9 +214,6 @@ func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, err
 			i := slices.IndexFunc(a.Runs, func(v forge.RunEvidence) bool {
 				return v.ID == run.ID && v.Attempt == run.Attempt
 			})
-			if i >= 0 && run.Jobs == nil {
-				run.Jobs = a.Runs[i].Jobs
-			}
 			if i >= 0 && reflect.DeepEqual(run, a.Runs[i]) {
 				continue
 			}

@@ -453,7 +453,7 @@ func TestTraceLandingRecovery(t *testing.T) {
 	e := traceEngine(m, 4)
 	drive(e, 1)
 	a := e.active[0]
-	e.requeueActiveRemainder("retrying after forge merge recovery", a.prs)
+	e.requeueActiveRemainder(a, "retrying after forge merge recovery", a.prs)
 	e.cleanupBatch(t.Context(), a)
 	drive(e, 1)
 	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})

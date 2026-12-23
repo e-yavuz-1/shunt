@@ -555,7 +555,7 @@ func aggregateStatus(latest map[string]workflowRun) string {
 		case "":
 			missing = true
 		default:
-			if pending == "" {
+			if pending == "" || run.Status == "running" || pending != "running" && run.Status < pending {
 				pending = run.Status
 			}
 		}

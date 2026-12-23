@@ -190,23 +190,10 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
 					return "", err
 				}
-				cache[run.ID] = currentJobs(run, jobs)
+				cache[run.ID] = currentJobs(ctx, run, jobs)
 			}
 			for _, name := range names {
-				status := cache[run.ID][name]
-				if dst, ok := ctx.Value(evidenceKey{}).(evidenceTarget); ok && dst.runs != nil {
-					for i := range *dst.runs {
-						v := &(*dst.runs)[i]
-						if v.ID != run.ID || len(name) > 256 || len(v.Jobs) >= 64 {
-							continue
-						}
-						if v.Jobs == nil {
-							v.Jobs = make(map[string]string)
-						}
-						v.Jobs[name] = status
-					}
-				}
-				if status != "success" {
+				if cache[run.ID][name] != "success" {
 					return "", nil
 				}
 			}
@@ -243,7 +230,7 @@ func terminalOutcome(current, next string) string {
 	return "failure"
 }
 
-func currentJobs(run workflowRun, jobs []gateJob) map[string]string {
+func currentJobs(ctx context.Context, run workflowRun, jobs []gateJob) map[string]string {
 	// Some servers expose the attempt only on the complete jobs array.
 	attempt := run.Attempt
 	for _, job := range jobs {
@@ -265,6 +252,18 @@ func currentJobs(run workflowRun, jobs []gateJob) map[string]string {
 				status = "ambiguous"
 			}
 			statuses[job.Name] = status
+		}
+	}
+	if dst, ok := ctx.Value(evidenceKey{}).(evidenceTarget); ok && dst.runs != nil {
+		for i := range *dst.runs {
+			v := &(*dst.runs)[i]
+			if v.ID == run.ID {
+				v.Attempt = attempt
+				if len(statuses) <= 64 {
+					v.Jobs = statuses
+				}
+				break
+			}
 		}
 	}
 	return statuses

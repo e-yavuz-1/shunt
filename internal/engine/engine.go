@@ -990,7 +990,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 		}
 		if current.State != "open" {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
-			e.requeueActiveRemainder("requeued after an earlier PR left the batch", a.prs[1:])
+			e.requeueActiveRemainder(a, "requeued after an earlier PR left the batch", a.prs[1:])
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -1007,7 +1007,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 				a.debugURL,
 				true,
 			)
-			e.requeueActiveRemainder("requeued after PR head changed", a.prs)
+			e.requeueActiveRemainder(a, "requeued after PR head changed", a.prs)
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -1018,7 +1018,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 		}
 		if !queued {
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -1048,7 +1048,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 			}
 			if !state.ForHead(staged.Head.Sha) {
 				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-				e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+				e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
 			}
@@ -1083,7 +1083,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 					true,
 					false,
 				)
-				e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+				e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
 				e.cleanupBatch(ctx, a)
 				return true, merged, nil
 			}
@@ -1095,13 +1095,13 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 			// re-queueing it forever.
 			if e.strikeMergeFailure(staged) {
 				e.batchLogger(a).Warn("PR bounced: native merge repeatedly did not complete", "event", "merge_recovery_exhausted", "head_sha", staged.Head.Sha, "pr", staged.Number, "head", short(staged.Head.Sha))
-				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+				e.requeueActiveRemainder(a, "requeued after an earlier PR failed to merge", a.prs[1:])
 				e.cleanupBatch(ctx, a)
 				e.bounce(ctx, staged.Number, staged.Head.Sha,
 					"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL)
 				return true, merged, nil
 			}
-			e.requeueActiveRemainder("retrying after forge merge recovery", a.prs)
+			e.requeueActiveRemainder(a, "retrying after forge merge recovery", a.prs)
 			e.cleanupBatch(ctx, a)
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
 				e.batchLogger(a).Error("merge recovery failed", "event", "merge_recovery_failed", "pr", staged.Number, "operation", "schedule")
@@ -1162,7 +1162,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 		}
 		if !state.ForHead(staged.Head.Sha) {
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
@@ -1366,9 +1366,10 @@ func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.
 	logger.Info("PR merged", "event", "landed", "pr", staged.Number, "head_sha", staged.Head.Sha)
 }
 
-func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {
+func (e *Engine) requeueActiveRemainder(a *activeBatch, state string, prs []forge.PullRequest) {
 	nums := numbersOf(prs)
 	if len(nums) > 0 {
+		e.history.plan(a.traceID, "landing_recovery", 0, nums)
 		e.enqueueWithState(state, nums)
 	}
 }
