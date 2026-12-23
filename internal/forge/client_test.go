@@ -803,8 +803,8 @@ func TestStagingEventEvidence(t *testing.T) {
 		{"", "push", "success"},
 		{"push", "", "success"},
 	} {
-		run := workflowRun{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: tc.event, TriggerEvent: tc.trigger, Status: "success"}
-		task := workflowTask{HeadSHA: "sha", HeadBranch: "stage", Status: "success", RunNumber: 1, Event: tc.event, TriggerEvent: tc.trigger}
+		run := workflowRun{IndexInRepo: 1, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: tc.event, TriggerEvent: tc.trigger, Status: "success"}
+		task := workflowTask{WorkflowID: "ci", HeadSHA: "sha", HeadBranch: "stage", Status: "success", RunNumber: 1, Event: tc.event, TriggerEvent: tc.trigger}
 		for name, c := range map[string]*Client{
 			"runs":  newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: []workflowRun{run}}, tasksResponse{}),
 			"tasks": newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{task}}),
