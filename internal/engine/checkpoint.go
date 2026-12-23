@@ -332,7 +332,7 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 // Check a possibly completed release before discarding a stale suffix. The
 // tested tree records intent. Only a successful status proves delivery after
 // a crash between the forge write and the end-of-tick checkpoint.
-func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBatchSnapshot, anchor string) error {
+func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBatchSnapshot, anchor string, pending *int) error {
 	if len(b.PRs) == 0 || b.ReleaseTree == "" && b.ReleasedPR == 0 {
 		return nil
 	}
@@ -348,8 +348,14 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 		return nil
 	}
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
-	if err != nil || !pr.Merged || pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
+	if err != nil || pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
 		return err
+	}
+	if !pr.Merged {
+		if pr.State == "open" {
+			*pending = first.Number
+		}
+		return nil
 	}
 	want := b.ReleaseTree
 	if want == "" {
@@ -371,16 +377,17 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
+	var pendingRelease int
 	if e.cfg.Policy.VerifyMergeTrees {
 		for i := range snapshot.Active {
 			b := &snapshot.Active[i]
-			if err := e.recoverTreeRelease(ctx, b, b.BaseAnchor); err != nil {
+			if err := e.recoverTreeRelease(ctx, b, b.BaseAnchor, &pendingRelease); err != nil {
 				return err
 			}
 		}
 		for _, tree := range snapshot.Trees {
 			for i := tree.Cursor; i < len(tree.Held); i++ {
-				if err := e.recoverTreeRelease(ctx, &tree.Held[i].Batch, tree.Anchor); err != nil {
+				if err := e.recoverTreeRelease(ctx, &tree.Held[i].Batch, tree.Anchor, &pendingRelease); err != nil {
 					return err
 				}
 			}
@@ -395,6 +402,19 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		current, err = e.checkpointPRs(ctx, snapshot)
 		if err != nil {
 			return err
+		}
+	}
+	if current == nil && pendingRelease != 0 {
+		state, err := e.schedule(ctx, pendingRelease)
+		if err != nil {
+			return err
+		}
+		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pendingRelease)
+		if err != nil {
+			return err
+		}
+		if state.Scheduled || pr.Merged {
+			return fmt.Errorf("waiting for native merge of PR #%d before discarding stale work", pendingRelease)
 		}
 	}
 	if e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads {
@@ -524,6 +544,9 @@ func (e *Engine) restoreHistory(raw json.RawMessage) {
 		}
 		if batch := live[a.Stage]; batch != nil && batch.stagingSHA == a.StagingSHA {
 			batch.traceID = a.ID
+			if len(batch.prs) > 0 && batch.releasedPR == batch.prs[0].Number && !batch.releasedAt.IsZero() {
+				e.history.mark(a.ID, batch.prs[0], false, batch.releasedAt)
+			}
 		} else {
 			a.Decision, a.Ended = "interrupted", e.now()
 		}

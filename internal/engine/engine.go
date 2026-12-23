@@ -2270,7 +2270,12 @@ func (e *Engine) holdTreeLeaf(ctx context.Context, a *activeBatch, outcome strin
 	if !ok {
 		return false
 	}
-	e.cleanupBatch(ctx, a)
+	if outcome == "success" && e.cfg.Policy.VerifyMergeTrees {
+		// Keep the tested commit reachable until land has read its trees.
+		e.removeActive(a)
+	} else {
+		e.cleanupBatch(ctx, a)
+	}
 	if outcome == "success" {
 		tree.accepted = append(tree.accepted, a.prs...)
 	}
