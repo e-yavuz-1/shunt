@@ -49,6 +49,60 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 	}
 }
 
+func TestReleasePageCount(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		calls               int
+		release             bool
+	}{
+		{"single page", "1", "", 1, true},
+		{"capped", "2", "2", 2, true},
+		{"last page conflict", "2", "2", 2, false},
+		{"changing count", "3", "2", 2, false},
+		{"truncated", "3", "3", 3, false},
+		{"missing count", "", "", 3, true},
+		{"malformed count", "bad", "2", 3, true},
+		{"next link", "1", "1", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e, _, _ := holdEngine(t, 0, m)
+			drive(e, 1)
+			m.addPR(2)
+			m.prs[2].Base.Ref = "other"
+			if tc.name == "last page conflict" || tc.name == "next link" {
+				m.prs[2].Head.Sha = m.prs[1].Head.Sha
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				count := tc.second
+				if page == 1 {
+					count = tc.first
+					if tc.name == "next link" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					}
+				}
+				if count != "" {
+					w.Header().Set("X-Total-Count", count)
+				}
+				items := []forge.PullRequest{}
+				if page == 1 || page == 2 && tc.name != "single page" {
+					items = append(items, *m.prs[page])
+				}
+				_ = json.NewEncoder(w).Encode(items)
+			}))
+			defer srv.Close()
+			e.fc = releasePages{m, forge.New(srv.URL, "")}
+			err := e.Reconcile(t.Context())
+			if tc.release && err != nil || (m.nativePending[1] != "") != tc.release || int(calls.Load()) != tc.calls {
+				t.Fatalf("release=%v pages=%d err=%v", m.nativePending, calls.Load(), err)
+			}
+		})
+	}
+}
+
 func TestReleaseScan(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
