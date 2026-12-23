@@ -140,8 +140,8 @@ func (s *Stager) auth(parent string) (gitAuth, error) {
 	}, nil
 }
 
-// CommitTrees reads a native commit or a sequence of staging merges, in PR
-// order. %T reads the tree ID directly from the Git commit object.
+// CommitTrees reads a native commit or a staging chain, oldest first.
+// The first tree precedes the supplied heads. %T reads the tree ID directly from the Git commit object.
 func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
 	if _, err := hex.DecodeString(sha); err != nil || len(sha) != 40 && len(sha) != 64 {
 		return nil, fmt.Errorf("invalid commit ID")
@@ -169,7 +169,7 @@ func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([
 	if _, err := run("fetch", "--quiet", "--no-tags", "--filter=tree:0", fmt.Sprintf("--depth=%d", len(heads)+1), s.remoteURL, sha); err != nil {
 		return nil, err
 	}
-	n := max(1, len(heads))
+	n := len(heads) + 1
 	out, err := run("log", "--first-parent", "--format=%H %T %P", fmt.Sprintf("-%d", n), sha)
 	if err != nil {
 		return nil, err
@@ -184,8 +184,8 @@ func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([
 		if len(fields) < 2 || fields[0] != sha || fields[1] == sha {
 			return nil, fmt.Errorf("missing commit tree")
 		}
-		if len(heads) > 0 {
-			if len(fields) != 4 || fields[3] != heads[n-1-i] {
+		if i < len(heads) {
+			if len(fields) != 4 || fields[3] != heads[len(heads)-1-i] {
 				return nil, fmt.Errorf("unexpected staging parents")
 			}
 			sha = fields[2]

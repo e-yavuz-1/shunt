@@ -38,7 +38,10 @@ func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) 
 		return []string{sha}, nil
 	}
 	if len(heads) > 0 {
-		var trees []string
+		trees := []string{"tree-head-anchor-main"}
+		if heads[0] == "head-2" {
+			trees[0] = "tree-head-1"
+		}
 		for _, head := range heads {
 			trees = append(trees, "tree-"+head)
 		}
@@ -54,7 +57,7 @@ func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) 
 }
 
 func TestVerifyMergeTrees(t *testing.T) {
-	for _, mode := range []string{"matching", "different", "unavailable", "base unavailable", "invalid", "native invalid", "missing parent", "wrong base", "restart", "off"} {
+	for _, mode := range []string{"matching", "different", "unavailable", "base unavailable", "invalid", "native invalid", "missing parent", "wrong base", "restart", "suffix", "off"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1, 2, 3)
 			st := &treeStager{mock: m, mode: mode}
@@ -70,9 +73,9 @@ func TestVerifyMergeTrees(t *testing.T) {
 						m.prs[n].MergeParentSHA = ""
 					}
 				}
-				if mode == "restart" && i == 1 {
-					if len(m.merged) != 1 {
-						t.Fatal("expected one merge before restart")
+				if mode == "restart" && i == 1 || mode == "suffix" && i == 2 {
+					if len(m.merged) != i {
+						t.Fatal("unexpected merge count before restart")
 					}
 					e = New(cfg, treeForge{m}, st)
 				}

@@ -1563,7 +1563,7 @@ func (e *Engine) readTrees(ctx context.Context, sha string, heads []string) []st
 		return nil
 	}
 	trees, err := reader.CommitTrees(ctx, sha, heads)
-	if err != nil || len(trees) != max(1, len(heads)) {
+	if err != nil || len(trees) != len(heads)+1 {
 		return nil
 	}
 	for _, tree := range trees {
@@ -1574,9 +1574,9 @@ func (e *Engine) readTrees(ctx context.Context, sha string, heads []string) []st
 	return trees
 }
 
-func (e *Engine) holdTrees(a *activeBatch, event, reason string) error {
+func (e *Engine) holdTrees(a *activeBatch, event, reason string, fields ...any) error {
 	e.treeHold = fmt.Sprintf("%s: PR #%d: %s", event, a.prs[0].Number, reason)
-	e.batchLogger(a).Error("queue held", "event", event, "pr", a.prs[0].Number, "reason", reason)
+	e.batchLogger(a).With("event", event, "pr", a.prs[0].Number, "reason", reason).Error("queue held", fields...)
 	return errors.New(e.treeHold)
 }
 
@@ -1595,12 +1595,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			heads[i] = pr.Head.Sha
 		}
 		trees := e.readTrees(ctx, a.stagingSHA, heads)
-		if trees == nil || e.readTrees(ctx, e.rootAnchor[rootID], nil) == nil {
+		base := e.readTrees(ctx, e.rootAnchor[rootID], nil)
+		if trees == nil || base == nil || trees[0] != base[0] {
 			return false, 0, e.holdTrees(a, "merge_tree_unavailable", "cannot verify staging history or base commit with Git")
 		}
 		a.testedTrees = make(map[int]string, len(heads))
 		for i, pr := range a.prs {
-			a.testedTrees[pr.Number] = trees[i]
+			a.testedTrees[pr.Number] = trees[i+1]
 		}
 	}
 	var gate admissionGate
@@ -1940,6 +1941,9 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
 	verified := released && sameHead
 	expected := e.rootAnchor[rootID]
+	if verified && e.cfg.Policy.VerifyMergeTrees && current.MergeParentSHA == "" {
+		return false, e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")
+	}
 	if verified && expected != "" && current.MergeParentSHA == expected && e.cfg.Policy.VerifyMergeTrees {
 		want := a.testedTrees[staged.Number]
 		got := e.readTrees(ctx, current.MergeCommitSHA, nil)
@@ -1947,7 +1951,8 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 			return false, e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge tree with Git")
 		}
 		if got[0] != want {
-			return false, e.holdTrees(a, "merge_tree_mismatch", fmt.Sprintf("tested_tree=%s merged_tree=%s", want, got[0]))
+			return false, e.holdTrees(a, "merge_tree_mismatch", fmt.Sprintf("tested_tree=%s merged_tree=%s", want, got[0]),
+				"tested_tree", want, "merged_tree", got[0])
 		}
 	}
 	if !verified || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {

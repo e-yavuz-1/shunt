@@ -75,7 +75,8 @@ func TestCommitTrees(t *testing.T) {
 	git("config", "user.email", "test@example.org")
 	git("commit", "--allow-empty", "-qm", "base")
 	base := git("rev-parse", "HEAD")
-	var heads, trees []string
+	var heads []string
+	trees := []string{git("rev-parse", "HEAD^{tree}")}
 	for _, name := range []string{"one", "two", "three"} {
 		git("checkout", "-qb", name, base)
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0600); err != nil {
@@ -96,10 +97,14 @@ func TestCommitTrees(t *testing.T) {
 	if err != nil || !slices.Equal(got, trees) {
 		t.Fatalf("staged %v, want %v: %v", got, trees, err)
 	}
+	got, err = st.CommitTrees(t.Context(), tip, heads[1:])
+	if err != nil || !slices.Equal(got, trees[1:]) {
+		t.Fatalf("restored suffix %v: %v", got, err)
+	}
 	git("checkout", "-qb", "native", base)
 	git("merge", "-q", "--no-ff", "-m", "native", heads[0])
 	got, err = st.CommitTrees(t.Context(), git("rev-parse", "HEAD"), nil)
-	if err != nil || !slices.Equal(got, trees[:1]) {
+	if err != nil || !slices.Equal(got, trees[1:2]) {
 		t.Fatalf("native %v: %v", got, err)
 	}
 	if _, err := st.CommitTrees(t.Context(), tip, heads[:2]); err == nil {
