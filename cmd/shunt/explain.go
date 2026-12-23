@@ -60,6 +60,11 @@ func historyFilter(q url.Values) (engine.HistoryFilter, bool) {
 			} else {
 				f.Limit = int(n)
 			}
+		case "verify":
+			if values[0] != "tree" || !q.Has("attempt") {
+				return f, false
+			}
+			f.Verify = true
 		case "commit":
 			f.Commit = values[0]
 		case "attempt":
@@ -112,7 +117,9 @@ func explainHandler(reports *engine.Reports, token string) http.HandlerFunc {
 				fail(http.StatusBadRequest, "invalid_filter")
 				return
 			}
-			page, err := reports.History(key, filter)
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+			page, err := reports.History(ctx, key, filter)
 			switch {
 			case errors.Is(err, engine.ErrHistoryCursor):
 				fail(http.StatusGone, "cursor_expired")

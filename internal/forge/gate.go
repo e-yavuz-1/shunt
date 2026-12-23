@@ -163,7 +163,7 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 	}
 
 	// Alternatives can share a workflow. Read its jobs at most once per poll.
-	cache := make(map[int64]map[string]bool)
+	cache := make(map[int64]map[string]string)
 	evaluate := func(group checks) (string, error) {
 		status := "success"
 		for id := range group {
@@ -193,7 +193,20 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 				cache[run.ID] = currentJobs(run, jobs)
 			}
 			for _, name := range names {
-				if !cache[run.ID][name] {
+				status := cache[run.ID][name]
+				if dst, ok := ctx.Value(evidenceKey{}).(evidenceTarget); ok && dst.runs != nil {
+					for i := range *dst.runs {
+						v := &(*dst.runs)[i]
+						if v.ID != run.ID || len(name) > 256 || len(v.Jobs) >= 64 {
+							continue
+						}
+						if v.Jobs == nil {
+							v.Jobs = make(map[string]string)
+						}
+						v.Jobs[name] = status
+					}
+				}
+				if status != "success" {
 					return "", nil
 				}
 			}
@@ -230,7 +243,7 @@ func terminalOutcome(current, next string) string {
 	return "failure"
 }
 
-func currentJobs(run workflowRun, jobs []gateJob) map[string]bool {
+func currentJobs(run workflowRun, jobs []gateJob) map[string]string {
 	// Some servers expose the attempt only on the complete jobs array.
 	attempt := run.Attempt
 	for _, job := range jobs {
@@ -239,11 +252,19 @@ func currentJobs(run workflowRun, jobs []gateJob) map[string]bool {
 		}
 		attempt = max(attempt, job.Attempt)
 	}
-	statuses := make(map[string]bool)
+	statuses := make(map[string]string)
 	for _, job := range jobs {
 		if job.Attempt == attempt {
-			_, duplicate := statuses[job.Name]
-			statuses[job.Name] = !duplicate && job.Status == "success"
+			status := job.Status
+			switch status {
+			case "success", "failure", "cancelled", "skipped", "error", "running", "waiting", "queued":
+			default:
+				status = "unknown"
+			}
+			if _, duplicate := statuses[job.Name]; duplicate {
+				status = "ambiguous"
+			}
+			statuses[job.Name] = status
 		}
 	}
 	return statuses

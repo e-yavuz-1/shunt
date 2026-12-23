@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/checkpoint/postgres"
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 func traceEngine(m *mock, limit int) *Engine {
@@ -30,7 +32,7 @@ func TestTraceSplitAndHistory(t *testing.T) {
 	e := traceEngine(m, 12)
 	drive(e, 2)
 	key, reports := e.metricLabels(), e.cfg.Reports
-	page, err := reports.History(key, HistoryFilter{})
+	page, err := reports.History(t.Context(), key, HistoryFilter{})
 	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].Gate != "failure" {
 		t.Fatalf("failed parent: %+v %v", page, err)
 	}
@@ -38,14 +40,14 @@ func TestTraceSplitAndHistory(t *testing.T) {
 	if parent.ID == "" || parent.Batch == "" || len(parent.Members) != 2 {
 		t.Fatal(parent)
 	}
-	if p, err := reports.History(key, HistoryFilter{PR: 1, Commit: "head-2"}); err != nil || len(p.Attempts) != 0 {
+	if p, err := reports.History(t.Context(), key, HistoryFilter{PR: 1, Commit: "head-2"}); err != nil || len(p.Attempts) != 0 {
 		t.Fatal("attributed sibling head to wrong PR")
 	}
 	// The children have not been staged yet. Recover from the pending split.
 	e = New(e.cfg, m, m)
 	drive(e, 14)
 	m.prs[1].Head.Sha = "later"
-	page, err = reports.History(key, HistoryFilter{PR: 1, Limit: 1})
+	page, err = reports.History(t.Context(), key, HistoryFilter{PR: 1, Limit: 1})
 	if err != nil || len(page.Attempts) != 1 || page.Next == "" {
 		t.Fatalf("missing child or cursor: %+v %v", page, err)
 	}
@@ -54,16 +56,16 @@ func TestTraceSplitAndHistory(t *testing.T) {
 		len(child.Members) != 1 || child.Members[0].SHA != "head-1" || child.Members[0].MergedAt.IsZero() {
 		t.Fatal(child)
 	}
-	page, err = reports.History(key, HistoryFilter{PR: 1, Before: page.Next})
+	page, err = reports.History(t.Context(), key, HistoryFilter{PR: 1, Before: page.Next})
 	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].ID != parent.ID {
 		t.Fatalf("wrong previous page: %+v %v", page, err)
 	}
-	page, err = reports.History(key, HistoryFilter{Commit: "head-2", Attempt: child.ID})
+	page, err = reports.History(t.Context(), key, HistoryFilter{Commit: "head-2", Attempt: child.ID})
 	if err != nil || len(page.Attempts) != 0 {
 		t.Fatal("filters did not intersect")
 	}
 	key.Base = "other"
-	if _, err := reports.History(key, HistoryFilter{}); !errors.Is(err, ErrNoReport) {
+	if _, err := reports.History(t.Context(), key, HistoryFilter{}); !errors.Is(err, ErrNoReport) {
 		t.Fatal("cross-queue history")
 	}
 }
@@ -74,7 +76,7 @@ func TestTraceRetry(t *testing.T) {
 	e.cfg.GateTimeout = time.Second
 	m.runStatus = "running"
 	drive(e, 1)
-	first, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	first, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
 	if err != nil || len(first.Attempts) != 1 {
 		t.Fatal(first, err)
 	}
@@ -82,7 +84,7 @@ func TestTraceRetry(t *testing.T) {
 		e.active[0].phaseSince = time.Now().Add(-time.Minute)
 		drive(e, 1)
 	}
-	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
 	if err != nil || len(page.Attempts) != 2 {
 		t.Fatal(page, err)
 	}
@@ -90,7 +92,7 @@ func TestTraceRetry(t *testing.T) {
 	if a.Previous != b.ID || a.Number != 3 || a.Batch != first.Attempts[0].Batch || b.ID == first.Attempts[0].ID {
 		t.Fatal(page)
 	}
-	if _, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{Before: first.Attempts[0].ID}); !errors.Is(err, ErrHistoryCursor) {
+	if _, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{Before: first.Attempts[0].ID}); !errors.Is(err, ErrHistoryCursor) {
 		t.Fatal("evicted cursor accepted")
 	}
 }
@@ -132,7 +134,7 @@ func TestTraceParallelRetention(t *testing.T) {
 	m.runStatus = "running"
 	drive(e, 2)
 	key := e.metricLabels()
-	page, err := e.cfg.Reports.History(key, HistoryFilter{})
+	page, err := e.cfg.Reports.History(t.Context(), key, HistoryFilter{})
 	if err != nil || len(page.Attempts) != 2 || page.Attempts[0].ID == page.Attempts[1].ID {
 		t.Fatal(page, err)
 	}
@@ -140,7 +142,7 @@ func TestTraceParallelRetention(t *testing.T) {
 	expired := v.(view)
 	expired.expires = time.Now().Add(-time.Second)
 	e.cfg.Reports.queues.Store(key, expired)
-	if _, err := e.cfg.Reports.History(key, HistoryFilter{}); !errors.Is(err, ErrNoReport) {
+	if _, err := e.cfg.Reports.History(t.Context(), key, HistoryFilter{}); !errors.Is(err, ErrNoReport) {
 		t.Fatal("served expired view")
 	}
 }
@@ -155,7 +157,7 @@ func TestTracePartialLanding(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := e.metricLabels()
-	page, err := e.cfg.Reports.History(key, HistoryFilter{Commit: m.prs[1].MergeCommitSHA})
+	page, err := e.cfg.Reports.History(t.Context(), key, HistoryFilter{Commit: m.prs[1].MergeCommitSHA})
 	if err != nil || len(page.Attempts) != 1 || len(page.Attempts[0].Members) != 2 {
 		t.Fatal(page, err)
 	}
@@ -168,7 +170,7 @@ func TestTracePartialLanding(t *testing.T) {
 	}
 	e = New(e.cfg, m, m)
 	drive(e, 1)
-	page, err = e.cfg.Reports.History(key, HistoryFilter{Attempt: a.ID})
+	page, err = e.cfg.Reports.History(t.Context(), key, HistoryFilter{Attempt: a.ID})
 	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].Decision != "interrupted" ||
 		!page.Attempts[0].Members[1].MergedAt.IsZero() || page.Attempts[0].Members[0] != first {
 		t.Fatal(page, err)
@@ -181,7 +183,7 @@ func TestTraceCancellation(t *testing.T) {
 	e.cfg.Reports = &Reports{TraceAttempts: 3}
 	m.runStatus = "cancelled"
 	drive(e, 2)
-	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
 	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].Decision != "cancelled" ||
 		page.Attempts[0].Gate != "cancelled" || len(m.bounced) != 0 {
 		t.Fatal(page, err)
@@ -193,7 +195,7 @@ func TestTraceConflict(t *testing.T) {
 	e := traceEngine(m, 8)
 	m.conflictPR = 2
 	drive(e, 2)
-	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
 	if err != nil || len(page.Attempts) != 2 {
 		t.Fatal(page, err)
 	}
@@ -339,7 +341,7 @@ func TestTracePostgresLeadership(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		page, err := leader.cfg.Reports.History(leader.metricLabels(), HistoryFilter{Limit: 50})
+		page, err := leader.cfg.Reports.History(t.Context(), leader.metricLabels(), HistoryFilter{Limit: 50})
 		if err != nil || len(page.Attempts) != min(i+1, 32) || len(m.staged) != i+1 {
 			t.Fatalf("handoff %d: %v, attempts %d, builds %d", i, err, len(page.Attempts), len(m.staged))
 		}
@@ -392,9 +394,43 @@ func TestTraceGateTransitions(t *testing.T) {
 	drive(e, 4)
 	m.runStatus = "success"
 	drive(e, 1)
-	page, err := e.cfg.Reports.History(e.metricLabels(), HistoryFilter{})
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
 	raw, _ := json.Marshal(page)
 	if err != nil || strings.Count(string(raw), `"status":"running"`) != 1 || !strings.Contains(string(raw), `"status":"success"`) {
 		t.Fatalf("missing or repeated transitions: %s, %v", raw, err)
 	}
+}
+
+func TestTraceTreeComparison(t *testing.T) {
+	sha, tree := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	response := sha
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/example/project/git/commits/"+sha {
+			t.Error(r.URL.Path)
+		}
+		requests++
+		_, _ = fmt.Fprintf(w, `{"sha":"%s","commit":{"tree":{"sha":"%s"}}}`, response, tree)
+	}))
+	defer srv.Close()
+	e := traceEngine(newMock(-1), 1)
+	e.fc = forge.New(srv.URL, "test")
+	a := Attempt{ID: "id", StagingSHA: sha, TreeSHA: tree, Decision: "merged", Gate: "success",
+		Members: []TraceMember{{PR: 1, SHA: sha, MergedSHA: sha, ReleasedAt: time.Now(), MergedAt: time.Now()}}}
+	check := func(want string, count int) {
+		t.Helper()
+		e.history = journal{Attempts: []Attempt{a}, dirty: true}
+		e.publishReport()
+		page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{Attempt: "id", Verify: true})
+		if err != nil || len(page.Attempts) != 1 || page.Attempts[0].TreeComparison != want || requests != count {
+			t.Fatalf("comparison %s: %v, requests %d, %v", want, page, requests, err)
+		}
+	}
+	check("equal", 1)
+	a.TreeSHA = strings.Repeat("c", 40)
+	check("different", 2)
+	response = tree
+	check("unknown", 3)
+	a.Members[0].MergedAt = time.Time{}
+	check("unknown", 3)
 }

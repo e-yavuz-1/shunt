@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -25,8 +25,8 @@ func TestTraceRunEvidence(t *testing.T) {
 		var got []RunEvidence
 		ctx := WithRunEvidence(t.Context(), &got, "https://forge.example.org/o/r")
 		status, err := c.RunStatus(ctx, "o", "r", "sha", "stage")
-		want := []RunEvidence{{ID: 2, Status: "skipped"}, {ID: 5, Attempt: 2, Index: 9, Status: "success"}}
-		if err != nil || status != "success" || !slices.Equal(got, want) {
+		want := []RunEvidence{{ID: 2, Workflow: "docs", Status: "skipped"}, {ID: 5, Workflow: "build", Attempt: 2, Index: 9, Status: "success"}}
+		if err != nil || status != "success" || !reflect.DeepEqual(got, want) {
 			t.Fatalf("status %q, evidence %v, error %v", status, got, err)
 		}
 	}
@@ -38,7 +38,7 @@ func TestTraceEvidenceLimits(t *testing.T) {
 		"a": {ID: 7, IndexInRepo: 9, HTMLURL: "https://other.example.org/o/r/actions/runs/9", Status: "@someone"},
 		"b": {Status: "success"},
 	})
-	if !slices.Equal(got, []RunEvidence{{ID: 7, Status: "unknown"}}) {
+	if !reflect.DeepEqual(got, []RunEvidence{{ID: 7, Status: "unknown"}}) {
 		t.Fatalf("unexpected evidence %v", got)
 	}
 	var pr PullRequest

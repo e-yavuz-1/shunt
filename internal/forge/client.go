@@ -817,6 +817,9 @@ type API interface {
 // RunEvidence identifies the execution observed by one gate poll.
 // A missing attempt number means the forge did not supply one.
 type RunEvidence struct {
+	Workflow string            `json:"workflow,omitempty"`
+	Jobs     map[string]string `json:"jobs,omitempty"`
+
 	ID      int64  `json:"id"`
 	Attempt int    `json:"attempt,omitempty"`
 	Index   int    `json:"index,omitempty"`
@@ -858,6 +861,9 @@ func measureRuns(ctx context.Context, runs map[string]workflowRun) {
 				status = "unknown"
 			}
 			v := RunEvidence{ID: run.ID, Attempt: max(0, run.Attempt), Status: status}
+			if len(run.WorkflowID) <= 256 {
+				v.Workflow = run.WorkflowID
+			}
 			if dst.root != "" && run.IndexInRepo > 0 && run.HTMLURL == fmt.Sprintf("%s/actions/runs/%d", dst.root, run.IndexInRepo) {
 				v.Index = run.IndexInRepo
 			}
@@ -877,4 +883,20 @@ func measureRuns(ctx context.Context, runs map[string]workflowRun) {
 			*d += stop.Sub(start)
 		}
 	}
+}
+
+// CommitTree resolves a specific observed merge, never a moving branch.
+func (c *Client) CommitTree(ctx context.Context, owner, repo, sha string) (string, error) {
+	var result struct {
+		SHA    string
+		Commit struct{ Tree struct{ SHA string } }
+	}
+	path := fmt.Sprintf("/repos/%s/git/commits/%s", repoPath(owner, repo), url.PathEscape(sha))
+	if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+		return "", err
+	}
+	if result.SHA != sha {
+		return "", errors.New("unexpected commit revision")
+	}
+	return result.Commit.Tree.SHA, nil
 }

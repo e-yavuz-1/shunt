@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +21,10 @@ import (
 // Attempt records what was actually submitted, even after landing removes
 // individual members from the active batch. IDs never grant merge authority.
 type Attempt struct {
+	TreeComparison string           `json:"tree_comparison,omitempty"`
+	MergedTree     string           `json:"merged_tree,omitempty"`
+	Transitions    []GateTransition `json:"transitions,omitempty"`
+
 	ID         string              `json:"id"`
 	Batch      string              `json:"batch"`
 	Number     int                 `json:"number"`
@@ -43,6 +48,11 @@ type Attempt struct {
 	StagingURL string              `json:"staging_url,omitempty"`
 }
 
+type GateTransition struct {
+	Status string    `json:"status"`
+	At     time.Time `json:"at"`
+}
+
 type TraceMember struct {
 	PR         int       `json:"pr"`
 	SHA        string    `json:"sha"`
@@ -55,6 +65,9 @@ type TraceMember struct {
 }
 
 type HistoryFilter struct {
+	Verify bool
+
+
 	PR, Limit                      int
 	Commit, Batch, Attempt, Before string
 }
@@ -190,13 +203,18 @@ func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, err
 		}
 		if a.Gate != gate {
 			a.Gate = gate
+			if len(a.Transitions) < 64 {
+				a.Transitions = append(a.Transitions, GateTransition{gate, e.now()})
+			} else {
+				a.Incomplete = true
+			}
 			e.history.dirty = true
 		}
 		for _, run := range runs {
 			i := slices.IndexFunc(a.Runs, func(v forge.RunEvidence) bool {
 				return v.ID == run.ID && v.Attempt == run.Attempt
 			})
-			if i >= 0 && run == a.Runs[i] {
+			if i >= 0 && reflect.DeepEqual(run, a.Runs[i]) {
 				continue
 			}
 			if i < 0 && len(a.Runs) >= 256 {
@@ -247,8 +265,8 @@ func (j *journal) encode() json.RawMessage {
 }
 
 // Views share immutable JSON. Historical reads cannot mutate the engine or
-// cause additional requests to a forge.
-func (r *Reports) History(key metrics.Labels, f HistoryFilter) (HistoryPage, error) {
+// request forge data unless explicitly verifying a single attempt.
+func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilter) (HistoryPage, error) {
 	page := HistoryPage{Version: 1, Attempts: []Attempt{}}
 	raw, ok := r.queues.Load(key)
 	if !ok || r.TraceAttempts <= 0 {
@@ -293,6 +311,9 @@ func (r *Reports) History(key metrics.Labels, f HistoryFilter) (HistoryPage, err
 			page.Next = page.Attempts[len(page.Attempts)-1].ID
 			break
 		}
+		if f.Verify && f.Attempt != "" {
+			a.verifyTree(ctx, v.fc, key)
+		}
 		a.links(v.linkBase, key)
 		page.Attempts = append(page.Attempts, a)
 	}
@@ -300,6 +321,36 @@ func (r *Reports) History(key metrics.Labels, f HistoryFilter) (HistoryPage, err
 		return page, ErrHistoryCursor
 	}
 	return page, nil
+}
+
+// Only the final merge includes the whole ordered batch. A matching tree
+// is evidence about content, never permission to merge.
+func (a *Attempt) verifyTree(ctx context.Context, fc ForgeAPI, key metrics.Labels) {
+	a.TreeComparison, a.MergedTree = "unknown", ""
+	reader, ok := fc.(interface {
+		CommitTree(context.Context, string, string, string) (string, error)
+	})
+	if !ok || a.Decision != "merged" || a.Gate != "success" || len(a.Members) == 0 ||
+		!validRevision(a.TreeSHA) || !validRevision(a.StagingSHA) {
+		return
+	}
+	for _, m := range a.Members {
+		if m.MergedAt.IsZero() || m.ReleasedAt.IsZero() || !validRevision(m.SHA) {
+			return
+		}
+	}
+	sha := a.Members[len(a.Members)-1].MergedSHA
+	if !validRevision(sha) {
+		return
+	}
+	tree, err := reader.CommitTree(ctx, key.Owner, key.Repo, sha)
+	if err != nil || !validRevision(tree) || len(tree) != len(a.TreeSHA) {
+		return
+	}
+	a.MergedTree, a.TreeComparison = tree, "different"
+	if tree == a.TreeSHA {
+		a.TreeComparison = "equal"
+	}
 }
 
 func repositoryURL(base string, key metrics.Labels) string {
