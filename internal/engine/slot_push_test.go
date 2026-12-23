@@ -20,6 +20,40 @@ func (s lostPushReply) BuildStaging(ctx context.Context, base, branch string, re
 	return "", 0, errors.New("lost push response")
 }
 
+func TestUncertainInitialPush(t *testing.T) {
+	for _, mode := range []string{"live", "restart", "interrupted"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			f := &busyBranchForge{infraForge: infraForge{m}}
+			cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Minute}
+			if mode != "live" {
+				cfg.Checkpoint = &memoryCheckpointStore{}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			e := New(cfg, f, lostPushReply{m})
+			if mode == "interrupted" {
+				e.st = interruptedPush{m, cancel}
+			}
+			if err := e.Reconcile(ctx); err == nil || len(m.staged) != 1 {
+				t.Fatalf("expected one uncertain push: %v, %v", m.staged, err)
+			}
+			f.branch = m.stagingBranches[0]
+			e.st = m
+			if mode != "live" {
+				e = New(cfg, f, m)
+			}
+			if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
+				t.Fatalf("duplicated a running attempt: %v, %v", m.staged, err)
+			}
+			f.branch = ""
+			if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 2 {
+				t.Fatalf("could not retry after stop: %v, %v", m.staged, err)
+			}
+		})
+	}
+}
+
 func TestPrePushFailureReleasesReservation(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
@@ -158,5 +192,73 @@ func TestResolveMissingProbeDuringCooldown(t *testing.T) {
 	now = now.Add(s.Cooldown)
 	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
 		t.Fatal("missing probe blocked retry", err, m.staged)
+	}
+}
+
+func TestResolveInterruptedCheckpointWithKnownSHA(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.Checkpoint = &memoryCheckpointStore{}
+	e.cfg.GateTimeout = time.Minute
+	m.runStatus = "pending"
+	drive(e, 1)
+	branch := m.stagingBranches[0]
+	c := hold.Command{ID: "ack", Action: "resolve_stage", Scope: "queue", Stage: branch, Reason: "ref and runs removed"}
+	if _, err := s.ApplySelected(q, "operator", c, branch); !errors.Is(err, hold.ErrConflict) {
+		t.Fatal("accepted live batch", err)
+	}
+	f := &busyBranchForge{infraForge: infraForge{m}, branch: branch, err: forge.ErrNoStagingRuns}
+	restarted := New(e.cfg, f, m)
+	if err := restarted.Reconcile(t.Context()); !errors.Is(err, forge.ErrNoStagingRuns) || len(m.staged) != 1 {
+		t.Fatal("missing run must require confirmation", err, m.staged)
+	}
+	if _, err := s.ApplySelected(q, "operator", c, branch); err != nil {
+		t.Fatal("could not confirm interrupted stage", err)
+	}
+	f.err = nil
+	drive(restarted, 1)
+	if len(m.staged) != 1 {
+		t.Fatal("confirmation overrode a running workflow", m.staged)
+	}
+	f.err = forge.ErrNoStagingRuns
+	if err := New(e.cfg, f, m).Reconcile(t.Context()); err != nil || len(m.staged) != 2 {
+		t.Fatal("confirmation lost after takeover", err, m.staged)
+	}
+}
+
+func TestRetiredQueueReleasesPreparingProbe(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests, s.InfraThreshold, s.Cooldown = 1, 2, time.Minute
+	e.fc = infraForge{m}
+	now := time.Now()
+	for _, name := range []string{"first", "second"} {
+		if _, err := s.Budget(q, "signal", name, "infrastructure_error", now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.reserveProbe(t.Context(), "never-pushed", nil, nil); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	slots, err := s.ActiveReservations()
+	if err != nil || len(slots) != 1 || !slots[0].Preparing {
+		t.Fatal(slots, err)
+	}
+	if err := s.ReleaseRetired(slots[0]); err != nil {
+		t.Fatal(err)
+	}
+	f := &busyBranchForge{infraForge: infraForge{m}, branch: "never-pushed", err: forge.ErrNoStagingRuns}
+	restarted := New(e.cfg, f, m)
+	restarted.now = func() time.Time { return now.Add(time.Second) }
+	drive(restarted, 1)
+	if len(m.staged) != 0 {
+		t.Fatal("retirement skipped cooldown")
+	}
+	restarted.now = func() time.Time { return now.Add(time.Hour) }
+	if err := restarted.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
+		t.Fatal("retired preparation blocked rediscovery", err, m.staged)
 	}
 }
