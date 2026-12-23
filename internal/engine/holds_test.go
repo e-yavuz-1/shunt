@@ -675,3 +675,22 @@ func TestTimeoutKeepsBusySlot(t *testing.T) {
 		t.Fatalf("duplicated running test: %v", m.staged)
 	}
 }
+
+func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	if ok, err := s.Capacity(q, "orphan", "", map[string]bool{}, time.Now().Add(-time.Hour)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	m.runStatus = "running"
+	drive(e, 2)
+	if len(m.staged) != 0 {
+		t.Fatalf("reused a live reservation after restart: %v", m.staged)
+	}
+	m.runStatus = "success"
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatalf("did not release a completed reservation: %v", m.staged)
+	}
+}
