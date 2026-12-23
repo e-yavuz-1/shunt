@@ -728,6 +728,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if err != nil {
 		if conflictPR > 0 || errors.Is(err, gitops.ErrBeforePush) {
 			if releaseErr := e.releaseUnused(ctx, stagingBranch); releaseErr != nil || conflictPR == 0 {
+				e.history.plan(id, "staging_retry", 0, cand)
 				return false, errors.Join(err, releaseErr)
 			}
 			e.pending = e.pending[1:]
