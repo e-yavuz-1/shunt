@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -42,6 +43,47 @@ func TestSharedHeadAcrossShortPages(t *testing.T) {
 		srv.Close()
 		if last == "[]" && (err != nil || len(prs) != 2) || last != "[]" && err == nil {
 			t.Errorf("last page %q: %v, %v", last, prs, err)
+		}
+	}
+}
+
+func TestOpenPageFallback(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("limit") == "100" {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	for range 2 {
+		if _, err := c.ListOpenPRs(t.Context(), "o", "r", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("rejected page size tried %d times", attempts.Load())
+	}
+}
+
+func TestIncompleteReleasePage(t *testing.T) {
+	for _, missing := range []string{`{"number":2}`, `{"head":{"sha":"other"}}`, "null"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = w.Write([]byte(`[{"number":1,"head":{"sha":"target"}},` + missing + "]"))
+				return
+			}
+			_, _ = w.Write([]byte("[]"))
+		}))
+		pr := PullRequest{Number: 1}
+		pr.Head.Sha = "target"
+		_, err := New(srv.URL, "").ListOpenPRs(WithReleaseHead(t.Context(), pr), "o", "r", "")
+		srv.Close()
+		if err == nil {
+			t.Errorf("accepted incomplete row %s", missing)
 		}
 	}
 }

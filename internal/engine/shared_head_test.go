@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/hold"
 )
@@ -61,6 +63,38 @@ func TestRefreshHeadAfterSiblingLookup(t *testing.T) {
 	drive(e, 1)
 	if m.prs[3] == nil || m.prs[1].Merged || m.nativePending[1] != "" {
 		t.Fatalf("shared head during lookup: %v", m.statuses)
+	}
+}
+
+func TestQueueCommentScans(t *testing.T) {
+	m := newMock(-1)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.QueueComments = true
+	e.cfg.BatchLinger, e.cfg.BatchTarget = time.Minute, 3
+	check := func(want int) {
+		t.Helper()
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if m.listCalls != want {
+			t.Errorf("list calls = %d, want %d", m.listCalls, want)
+		}
+	}
+	check(1)
+	m.addPR(1)
+	check(2)
+	if !strings.Contains(e.queueComments[1], "linger") {
+		t.Fatal(m.queueComments)
+	}
+	m.addPR(2)
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	check(3)
+	if !strings.Contains(strings.Join(m.queueComments[1], ""), "not currently queued") {
+		t.Fatal(m.queueComments)
+	}
+	m.listErr = errors.New("offline")
+	if err := e.Reconcile(t.Context()); err == nil || m.listCalls != 4 {
+		t.Fatalf("failed admission: err=%v calls=%d", err, m.listCalls)
 	}
 }
 
