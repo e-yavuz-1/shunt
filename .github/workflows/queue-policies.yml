@@ -14,4 +14,4 @@ jobs:
         with:
           go-version: '1.26.12'
       - name: Queue regression tests
-        run: go test ./... -count=1 -run '^(TestCleanup|TestCancellationViews)'
+        run: go test ./... -count=1 -run '^(TestNativeMergeCompletesAfterLabelRecovery|TestCleanupDeliveryResult|TestPreviewExpiredRunNowFallsBackToNormalAdmission|TestExplainChangedHeadInLaterSplit|TestLandingExternalMergeDuringClaim|TestSlotSurvivesLostPushReply|TestAlternativeTerminalStatus|TestRenamedCachedLabelIsNotAttached|TestDefaultGateRejectsRepeatedRunPage|TestLongCapacityWaitKeepsOrder|TestCleanupNotifications|TestLandingRequiresCurrentSuccess|TestCancel|TestHold|TestControl)'
