@@ -45,6 +45,14 @@ helm-package: ## Package the chart for IMAGE_NAME and VERSION
 	sed -i 's|^  repository: .*|  repository: $(IMAGE_NAME)|' "$$chart/values.yaml" && \
 	helm package "$$chart" --version "$(VERSION)" --app-version "$(VERSION)" --destination dist
 	helm template shunt "dist/shunt-$(VERSION).tgz" | grep -F 'image: "$(IMAGE_NAME):$(VERSION)"'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set holds.enabled=true,persistence.enabled=true,config.maxActiveTests=4,config.retryBudget=2 | grep -A1 'name: SHUNT_RUN_NOW_FAILURE' | grep -F 'value: "hold"'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set holds.enabled=true,postgres.existingSecret=db,replicaCount=2,holds.runNowFailure=bisect | grep -A1 'name: SHUNT_RUN_NOW_FAILURE' | grep -F 'value: "bisect"'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set holds.runNowFailure=bisect 2>&1 | grep -F 'operator settings require holds.enabled=true'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set holds.enabled=true,persistence.enabled=true,holds.runNowFailure=invalid 2>&1 | grep -F 'holds.runNowFailure must be hold or bisect'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.maxActiveTests=4 2>&1 | grep -F 'config.maxActiveTests requires holds.enabled=true'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.retryBudget=2 2>&1 | grep -F 'config.retryBudget requires a positive config.maxActiveTests'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.maxActiveTests=-1 2>&1 | grep -F 'config.maxActiveTests and config.retryBudget must be nonnegative integers'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.retryBudget=invalid 2>&1 | grep -F 'config.maxActiveTests and config.retryBudget must be nonnegative integers'
 
 kustomize: ## Render the Kustomize base
 	kubectl kustomize deploy/kustomize/base >/dev/null
