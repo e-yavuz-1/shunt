@@ -105,6 +105,8 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
 | `SHUNT_LOG_LEVEL` | `info` | Minimum JSON log level (`debug`, `info`, `warn`, `error`). Invalid values stop startup. |
 | `SHUNT_EXPLAIN_TOKEN` | — | Enable read-only reports for all managed queues with a dedicated bearer token. |
+| `SHUNT_TRACE_ATTEMPTS` | `0` | Retain [queue history](docs/history.md) per queue (1–256). Requires the Explain token. |
+| `SHUNT_TRACE_TITLES` | `legacy` | Use `compact` with history enabled for short staging subjects. |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
@@ -283,6 +285,12 @@ Gate and native merge durations are in milliseconds. Look for
 `bisected`, `batch_requeued`, `merge_timeout` and `checkpoint_restored`.
 Debug logging adds passing checks, unscheduled PRs and checkpoint writes.
 Webhook events use `webhook_event` for the incoming event type.
+
+### Find a previous staging attempt
+
+With [history](docs/history.md) enabled, run `shunt history org app main pr=42`
+to find the tested head, its ordered batch, observed runs and merge outcome.
+Use `commit=<full-sha>` to trace a staging revision back to its PRs.
 
 ### Explain a queue
 

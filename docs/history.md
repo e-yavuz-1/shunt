@@ -77,3 +77,128 @@ still need live verification.
    invalid credentials and unknown queues. Benchmark small, medium and
    large batches, report unverified capabilities and defer GA until
    integration evidence and cost budgets are available.
+
+## Operator guide
+
+Enable history on a private Explain listener. Set a dedicated
+`SHUNT_EXPLAIN_TOKEN` through a secret store. Its holder can read
+**all managed queues**, including private PR numbers and revisions.
+For separate trust domains use separate deployments and credentials.
+Keep the listener behind TLS or loopback. Keep credentials out of URLs,
+command arguments and access logs. Protect query logs as repository data.
+
+Start with `SHUNT_TRACE_ATTEMPTS=8` for a small queue. Raise the count
+for parallel bisection or frequent retries. Zero disables collection
+and the history route. Set `SHUNT_PUBLIC_URL` to the HTTPS forge root
+visible to users. For Helm, reference an existing secret with key `token`.
+
+```yaml
+config:
+  traceAttempts: 32
+  traceTitles: legacy
+explainSecret:
+  existingSecret: queue-reader
+```
+
+For HA, configure all replicas identically and use the existing
+[PostgreSQL checkpoint](state.md#optional-queue-history). Query the
+current leader after a successful reconciliation. A new leader can mark
+active attempts from the previous snapshot as `interrupted` and restage.
+No history is backfilled from the forge. Refer to the state guide before
+downgrading or changing the retention setting.
+
+### Find the evidence
+
+Use the same token and `SHUNT_EXPLAIN_URL` as Explain. The CLI prints JSON.
+
+```sh
+shunt history org app main pr=42 limit=5
+shunt history org app main commit="$staging_sha"
+shunt history org app main attempt="$parent_id"
+shunt history org app main batch="$batch_id" before="$next"
+shunt explain org app main
+```
+
+HTTP clients send `GET /history?owner=org&repo=app&base=main&pr=42`
+with the bearer token in the Authorization header. URL-encode each value.
+Responses have `version: 1`, an `attempts` array ordered by submission
+(newest first) and optional `next`. Use that value as the exclusive
+`before` cursor with the same filters. The default page size is 10,
+maximum 50. An empty array indicates no retained match. Filters are
+exact and intersect. A commit can match the base, staging revision,
+member head or observed merge revision. With a PR filter, head and
+merge matches must belong to that PR.
+
+| HTTP | Code | Recovery |
+| --- | --- | --- |
+| 400 | invalid_filter | Check missing, duplicate or unknown parameters |
+| 401 | unauthorized | Check the reader secret |
+| 404 | history_unavailable | Check the queue key, leader and report freshness |
+| 410 | cursor_expired | Restart from the most recent page |
+| 429 | report_busy | Wait for the current history read to complete |
+| 503 | history_unavailable | Check the snapshot and server logs |
+
+### Read an attempt
+
+* `id` identifies one staging call. `batch` and `number` group repeated
+  attempts with unchanged ordered membership when the predecessor is
+  retained. Follow `previous` for retries and `parent` for splits. A
+  child has its own batch and a one-based split position. Follow the
+  parent recursively for deeper splits. Old references can outlive
+  their records. Re-admission can start an independent chain.
+* `members` records the original order. Each item carries `pr` and
+  `sha`. The optional `released_at` records a successful release to native
+  auto-merge. Only a later observation of that head merged into the
+  expected base adds `merged_at`. A partial landing may have both merged
+  and unreleased members. Use `merged_sha` when available to find the
+  resulting commit. It can differ from `staging_sha`.
+* `stage` is a temporary branch. Prefer the exact SHA after branch
+  cleanup. A forge can garbage-collect unreachable objects. `tree_sha`
+  describes the local staging tree when available. Shunt does not
+  compare it with a resulting merge tree.
+* `gate` gives the last observed gate result. `runs` retains up to 256
+  observed run ID and attempt pairs, with latest status per pair.
+  `incomplete` signals overflow. An absent attempt means the provider
+  supplied no positive attempt number. A run link appears only when
+  its observed URL matches the configured HTTPS repository and run
+  index. A matched run may be optional. The gate result remains
+  authoritative. Polling can miss intermediate reruns and status changes.
+* `reason` explains how an attempt began. `decision` records the queue
+  outcome. A staging conflict identifies the PR that failed to apply.
+  Neither conflict nor a parent gate failure proves individual fault.
+  `staging_unknown` means staging did not return a confirmed revision.
+  `retired` covers other exits such as revalidation. `started` and
+  `ended` are Shunt observations, distinct from runner time. A missing
+  end means the last snapshot still showed an active attempt.
+
+Use Explain for current eligibility and hold history for operator
+actions. This journal does not reconstruct unobserved provider events,
+individual job logs, every admission decision or an audit trail.
+
+### Titles and cost
+
+The existing active PR comment includes a short batch hint and attempt
+number. Use the PR query to recover full IDs. With
+`SHUNT_TRACE_TITLES=compact`, a new staging merge commit can read
+`MQ-ABCDEFGHIJ 5 PRs split 1/2 attempt 2 P7 P8 P9 +2`. A single PR
+can read `MQ-ABCDEFGHIJ 1 PR P7`. Short identifiers are hints only.
+Subjects avoid mentions and issue references. No workflow name or
+run title is changed by API. The default `legacy` keeps commit subjects.
+
+Retention is a count per queue, up to 256. Active siblings remain visible
+even above the count. Completed records are evicted oldest first by
+submission order. Reads decode the retained journal. Changed history
+is encoded into the normal checkpoint, which increases storage and
+write cost with batch size and retention. Enabled staging may run two
+extra local Git queries. No dedicated polling loop or forge request
+is added. Compare `BenchmarkTrace` and `BenchmarkTraceStaging` with the
+same workload and check checkpoint bytes, allocations, writes, list
+calls and wall time before raising retention.
+
+### Release note
+
+Opt-in staging history and compact subjects are experimental. Existing
+deployments retain legacy subjects and no history endpoint by default.
+Before general availability, validate actual provider rendering, run
+links, restart and failover under load, and large-history cost. The
+checkpoint migration and rollback steps are in the state guide.
