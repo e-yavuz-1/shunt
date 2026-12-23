@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
@@ -204,7 +205,41 @@ func (m *Manager) Refresh(ctx context.Context) error {
 			m.logger.Info("repo no longer managed", "event", "queue_removed", "queue", k)
 		}
 	}
-	return nil
+	return m.recoverRetired(ctx, seen)
+}
+
+// Discovery also covers queues removed before this process started.
+func (m *Manager) recoverRetired(ctx context.Context, seen map[string]bool) error {
+	if m.cfg.Holds == nil || m.cfg.Holds.MaxTests == 0 {
+		return nil
+	}
+	s := m.cfg.Holds.WithContext(ctx)
+	slots, err := s.ActiveReservations()
+	if err != nil {
+		return err
+	}
+	for _, slot := range slots {
+		if seen[keyOf(slot.Owner, slot.Repo, slot.Base)] {
+			continue
+		}
+		if m.cfg.Lease != nil {
+			key := checkpoint.QueueKey{Owner: slot.Owner, Repo: slot.Repo, Base: slot.Base}
+			ok, err := m.cfg.Lease.AcquireLease(ctx, key, m.cfg.LeaseHolderID, m.cfg.LeaseTTL)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+		}
+		if busy, err := m.fc.StageBusy(ctx, slot.Owner, slot.Repo, slot.Branch, ""); busy || err != nil {
+			continue
+		}
+		if err := s.ReleaseRetired(slot); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // Tick reconciles every managed queue, bounded to m.maxConcurrent concurrent
