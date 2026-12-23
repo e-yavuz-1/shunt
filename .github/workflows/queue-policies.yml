@@ -10,11 +10,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 04945f5716a60fbf2dc1450ecf43cb2064a81b3b
+          ref: 3962ddee28c436a1d5d0ce110237f5078991e815
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Verify manual failures and recovery
+      - name: Check manual staging policy and queue history
         run: |
           gofmt -l .
-          go test ./internal/engine ./cmd/shunt -count=1 -run 'TestRunNow|TestHoldSettingsRequireStorage'
+          make test GOTOOLCHAIN=go1.26.12
+      - name: Standby command routing
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
+      - name: Lease takeover and capacity
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres)' -count=1 -v
+      - name: Build and lint
+        if: ${{ !cancelled() }}
+        run: make lint build GOTOOLCHAIN=go1.26.12
+      - name: Manual failure policy chart
+        run: |
+          helm lint charts/shunt
+          helm template shunt charts/shunt --set holds.enabled=true --set holds.runNowFailure=bisect --set persistence.enabled=true > /dev/null
+          if helm template shunt charts/shunt --set holds.enabled=true --set persistence.enabled=true --set holds.runNowFailure=invalid > /dev/null; then exit 1; fi
