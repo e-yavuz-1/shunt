@@ -213,11 +213,32 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	if !ok {
 		return forge.ErrIneligibleRun
 	}
+	// After an interrupted POST, confirmation owns the next check. A
+	// restart requeues the batch and keeps the durable per-head guard.
+	resolved := false
+	if a.cleanupID != "" {
+		last, err := s.WithContext(ctx).Lookup(e.holdQueue(), "system:cleanup", a.cleanupID)
+		if err != nil {
+			return err
+		}
+		if last.Stage == a.stagingBranch && last.StagingSHA == a.stagingSHA {
+			switch last.Result {
+			case "resolved":
+				resolved = true
+			case "cancelled", "completed":
+			default:
+				return forge.ErrIneligibleRun
+			}
+		}
+	}
 	members := a.members()
 	var intent hold.Event
 	record := func(id int64) error {
 		var err error
 		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
+		if err == nil {
+			a.cleanupID = intent.ID
+		}
 		return err
 	}
 	finish := func(err error) error {
@@ -227,7 +248,11 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 		}
 		return s.Finish(intent)
 	}
-	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
+	err := client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
+	if resolved && err == forge.ErrNoStagingRuns {
+		return nil
+	}
+	return err
 }
 
 func cancelling(state hold.State, n int, sha string) bool {

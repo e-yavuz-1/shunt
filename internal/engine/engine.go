@@ -63,6 +63,7 @@ type activeBatch struct {
 	stagingBranch string
 	stagingSHA    string
 	debugURL      string
+	cleanupID     string
 	baseGen       int
 	outcome       string
 	releasedPR    int
