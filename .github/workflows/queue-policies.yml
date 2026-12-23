@@ -39,12 +39,14 @@ jobs:
         working-directory: source
         run: |
           git rev-parse HEAD
-          go test -count=1 -v ./cmd/shunt -run '^TestContract'
+          gofmt -d .
+          go test -count=1 -v ./... -run '^TestContract'
       - name: Validate contribution
         if: inputs.phase == 'after'
         working-directory: source
         run: |
-          gofmt -d .
           make lint test build GOTOOLCHAIN=go1.25.13
           go test -race ./...
           make helm-lint
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run ^TestHoldTakeoverPostgres$ -v
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run ^TestHoldImportPostgres$ -v
