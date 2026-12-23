@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 595106bc9555ea78517afd9281438c8e8a7267fd
+          ref: 33d9346f07278dd56e4690af937b2456df46a653
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -30,7 +30,19 @@ jobs:
           path: fixtures
           sparse-checkout: |
             queue_pages_test.go
+            tree_cost_test.go
+            queue_soak_test.go
           sparse-checkout-cone-mode: false
+      - name: Exercise restart, history and tree reads
+        if: always() && !cancelled() && matrix.total == 'true'
+        run: |
+          git rev-parse HEAD
+          cp fixtures/tree_cost_test.go internal/gitops/
+          cp fixtures/queue_soak_test.go internal/engine/
+          /usr/bin/time -v go test ./internal/gitops -run '^TestLargeTreeCost$' -count=1 -v
+          go test ./internal/gitops -run '^$' -bench '^BenchmarkTrace' -benchtime=3x -count=1 -benchmem
+          /usr/bin/time -v go test ./internal/engine -run '^TestJournalSoak$' -count=1 -v -timeout=5m
+          go test -race ./internal/engine -count=3 -run '^Test(Trace|TreeReleaseCrash|VerifyMergeTrees|BurnIn|CheckpointRestartResumes|Explain|DiscardedCheckpoint)' -timeout=5m
       - name: Measure paginated admission and release
         if: ${{ !cancelled() }}
         run: |
@@ -53,7 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 595106bc9555ea78517afd9281438c8e8a7267fd
+          ref: 33d9346f07278dd56e4690af937b2456df46a653
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Verify cross-built image
         run: |
