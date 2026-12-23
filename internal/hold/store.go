@@ -57,11 +57,12 @@ type Event struct {
 type Decision struct{ Held, Cancel bool }
 
 type State struct {
-	Outage  *Outage  `json:"outage,omitempty"`
-	Drain   *Event   `json:"drain,omitempty"`
-	Holds   []Event  `json:"holds"`
-	Release *Release `json:"release,omitempty"`
-	Pending []Event  `json:"pending,omitempty"`
+	Outage  *Outage        `json:"outage,omitempty"`
+	Drain   *Event         `json:"drain,omitempty"`
+	Holds   []Event        `json:"holds"`
+	Release *Release       `json:"release,omitempty"`
+	Pending []Event        `json:"pending,omitempty"`
+	Manual  map[int]string `json:"manual,omitempty"`
 }
 
 func (s State) Match(pr int, sha string) Decision {
@@ -170,6 +171,7 @@ type backend struct {
 	Replay   func(Queue)
 	Dispatch func(context.Context, Queue, func()) error
 
+	RunNowFailure  string
 	MaxTests       int
 	RetryBudget    int
 	InfraThreshold int
@@ -379,6 +381,9 @@ func (s *Store) Finish(e Event) error {
 			}
 			for i, pending := range state.Pending {
 				if pending.Actor == e.Actor && pending.ID == e.ID {
+					if e.Action == "run_now" && e.Result == "linger_ended" && s.RunNowFailure != "bisect" {
+						state.Manual = e.Members
+					}
 					if e.Run == 0 || e.Result == "cancelled" || e.Result == "completed" {
 						state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
 					} else {
@@ -464,6 +469,25 @@ func (c Command) canRelease(h Event) bool {
 	return ok && err == nil && oldErr == nil && a > b
 }
 
+// HoldRunNow records the exact failed heads even before a branch was pushed.
+func (s *Store) HoldRunNow(q Queue, batch string, members map[int]string, reason string) (Event, error) {
+	return s.apply(Event{
+		Queue: q, Actor: "system:run-now", At: time.Now().UTC(), Members: members,
+		Command: Command{ID: batch, Action: "hold", Scope: "batch", Batch: batch, Reason: reason},
+	}, nil, "")
+}
+
+func (s *Store) CompleteRunNow(q Queue) error {
+	return s.access(q, true, func(b bucket) error {
+		state, err := readState(b)
+		if err != nil {
+			return err
+		}
+		state.Manual = nil
+		return put(b, "state", state)
+	})
+}
+
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
 	changed := false
 	err := s.access(e.Queue, true, func(b bucket) error {
@@ -509,7 +533,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			if !e.Until.IsZero() && !e.Until.After(e.At) {
 				return ErrInvalid
 			}
-			if e.Scope == "batch" {
+			if e.Scope == "batch" && e.Members == nil {
 				batches, _ := s.Batches(e.Queue)
 				e.Members = batches[e.Batch].Members
 				if len(e.Members) == 0 {

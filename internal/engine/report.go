@@ -33,7 +33,7 @@ type explanation struct {
 
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
-	view := &Engine{cfg: e.cfg, fc: e.fc, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
+	view := &Engine{cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
 	e.staleMu.Lock()
 	view.staleRuns = maps.Clone(e.staleRuns)
 	e.staleMu.Unlock()

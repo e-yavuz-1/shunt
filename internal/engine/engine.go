@@ -406,9 +406,14 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		} else {
 			err = checkpointErr
 		}
-	} else if e.capacityDirty {
-		if _, capacityErr := e.capacity(ctx, "", nil, nil); capacityErr != nil {
-			err = errors.Join(err, capacityErr)
+	} else {
+		if len(e.holds.Manual) > 0 && len(e.active) == 0 && len(e.pending) == 0 {
+			err = errors.Join(err, e.cfg.Policy.Holds.WithContext(ctx).CompleteRunNow(e.holdQueue()))
+		}
+		if e.capacityDirty {
+			if _, capacityErr := e.capacity(ctx, "", nil, nil); capacityErr != nil {
+				err = errors.Join(err, capacityErr)
+			}
 		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -821,6 +826,9 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
+		if sha := e.holds.Manual[n]; sha != "" && sha != pr.Head.Sha {
+			continue
+		}
 		if owners != nil && owners[pr.Head.Sha] != n || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || e.holds.Match(n, pr.Head.Sha).Held {
 			e.observeQueueExit(n, "dropped")
 			continue
@@ -1058,6 +1066,12 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			}
 			if indexOfNum(numbersOf(prs), conflictPR) < 0 {
 				return false, err
+			}
+			if held, err := e.holdManualFailure(ctx, stagingBranch, prs, "Manual staging conflict"); err != nil {
+				return false, err
+			} else if held {
+				e.dequeueCandidate()
+				return false, nil
 			}
 			e.dequeueCandidate()
 			if e.cfg.Metrics != nil {
@@ -1321,6 +1335,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				e.markBatchSuperseded(a, "staging gate produced no result")
 				if err != nil {
+					if held, holdErr := e.holdManualFailure(ctx, branch, prs, "Manual staging conflict"); holdErr != nil {
+						return false, holdErr
+					} else if held {
+						e.cleanupBatch(ctx, a)
+						return true, nil
+					}
 					e.cleanupBatch(ctx, a)
 					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR)
 				}
@@ -1440,6 +1460,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				e.markBatchSuperseded(a, "staging run cancelled")
 				e.cleanupBatch(ctx, a)
 				e.requeue(e.batchLogger(a), "staging run cancelled", nums)
+				return true, nil
+			}
+			if held, err := e.holdManualFailure(ctx, a.stagingBranch, a.prs, "Manual staging check failed"); err != nil {
+				return false, err
+			} else if held {
+				e.cleanupBatch(ctx, a)
 				return true, nil
 			}
 			resolved, err := e.bisectOrBounce(ctx, a, a.outcome)

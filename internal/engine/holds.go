@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -127,11 +129,18 @@ func (e *Engine) runNow(ctx context.Context, prs []forge.PullRequest) ([]forge.P
 		s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
 		selected, result := e.windowSelection(ctx, request, prs)
 		request.Result = result
+		request.Members = make(map[int]string, len(selected))
+		for _, pr := range selected {
+			request.Members[pr.Number] = pr.Head.Sha
+		}
 		if err := s.Finish(request); err != nil {
 			return nil, false, err
 		}
 		s.SetWindow(q, nil)
 		if len(selected) > 0 {
+			if s.RunNowFailure != "bisect" {
+				e.holds.Manual = request.Members
+			}
 			return selected, true, nil
 		}
 	}
@@ -291,6 +300,10 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		if err := e.refreshHolds(ctx); err != nil {
 			return false, err
 		}
+		// Recover a consumed window if the process stopped before its checkpoint.
+		if len(e.holds.Manual) > 0 && len(e.pending) == 0 && len(e.active) == 0 {
+			e.enqueue(slices.Sorted(maps.Keys(e.holds.Manual)))
+		}
 		if len(e.holds.Holds) > 0 {
 			if paused, err := e.reconcileHolds(ctx); paused || err != nil {
 				if err == nil && e.holds.Match(0, "").Held {
@@ -301,6 +314,25 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		}
 	}
 	return e.checkActive(ctx)
+}
+
+func (e *Engine) holdManualFailure(ctx context.Context, branch string, prs []forge.PullRequest, reason string) (bool, error) {
+	if len(e.holds.Manual) == 0 {
+		return false, nil
+	}
+	members := make(map[int]string, len(prs))
+	for _, pr := range prs {
+		if e.holds.Manual[pr.Number] != pr.Head.Sha {
+			return false, nil
+		}
+		members[pr.Number] = pr.Head.Sha
+	}
+	h, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), branch, members, reason)
+	if err != nil {
+		return false, err
+	}
+	e.holds.Holds = append(e.holds.Holds, h)
+	return true, nil
 }
 
 func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string) (bool, error) {
@@ -315,7 +347,8 @@ func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []
 	s, q := e.cfg.Policy.Holds, e.holdQueue()
 	result := "expired"
 	var selected []forge.PullRequest
-	if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
+	lingering := !e.lingerSince.IsZero() && e.now().Before(e.lingerSince.Add(e.cfg.BatchLinger))
+	if request.Window == s.Window(q).ID && lingering && len(prs) > 0 {
 		result = "forbidden"
 		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
 			result = "expired"

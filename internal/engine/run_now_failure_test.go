@@ -35,7 +35,7 @@ func TestRunNowDeadlineKeepsNormalOrderAndFailurePolicy(t *testing.T) {
 }
 
 func TestRunNowFailure(t *testing.T) {
-	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error", "first-conflict", "later-conflict"} {
+	for _, mode := range []string{"batch", "single", "restart", "checkpoint", "error", "first-conflict", "later-conflict", "bisect"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(1, 1)
 			if mode != "single" {
@@ -48,6 +48,9 @@ func TestRunNowFailure(t *testing.T) {
 			}
 			e, s, q := holdEngine(t, 0, m)
 			e.cfg.BatchLinger = time.Hour
+			if mode == "bisect" {
+				s.RunNowFailure = "bisect"
+			}
 			if mode == "checkpoint" {
 				e.cfg.Checkpoint = &memoryCheckpointStore{}
 			}
@@ -72,6 +75,12 @@ func TestRunNowFailure(t *testing.T) {
 			e.cfg.BatchLinger = 0
 			drive(e, 5)
 			state, err := s.Read(q)
+			if mode == "bisect" {
+				if err != nil || len(state.Holds) != 0 || len(m.staged) <= builds {
+					t.Fatalf("normal isolation lost: %v %v %v", m.staged, state.Holds, err)
+				}
+				return
+			}
 			if err != nil || len(state.Holds) != 1 || len(m.staged) != builds || len(m.bounced) != 0 || len(e.pending)+len(e.active) != 0 {
 				t.Fatalf("manual failure continued: staged=%v holds=%v err=%v", m.staged, state.Holds, err)
 			}
@@ -84,6 +93,14 @@ func TestRunNowFailure(t *testing.T) {
 			drive(e, 5)
 			if !m.prs[3].Merged {
 				t.Fatal("unrelated work blocked")
+			}
+			if _, err := s.Apply(q, "alice", hold.Command{ID: "retry", Action: "unhold", Scope: "batch", Batch: h.Batch, IfHold: h.Actor + "/" + h.ID, Reason: "retry"}); err != nil {
+				t.Fatal(err)
+			}
+			m.conflictPR = 0
+			drive(e, 12)
+			if !m.bounced[1] {
+				t.Fatal("normal queue inherited manual failure policy")
 			}
 		})
 	}
