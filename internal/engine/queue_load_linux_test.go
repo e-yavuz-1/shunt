@@ -472,9 +472,10 @@ func TestQueueLoad(t *testing.T) {
 	var u syscall.Rusage
 	var mem runtime.MemStats
 	next := 0
+	fixed := os.Getenv("FIXED_CYCLES") == "1"
 	duration := 360
 	if recovery { duration = 1200 }
-	for next <= duration {
+	for !fixed && next <= duration || fixed && cycles < 1000 {
 		run()
 		cycles++
 		if cycles%50 == 0 {
@@ -495,7 +496,7 @@ func TestQueueLoad(t *testing.T) {
 			p.MergeCommitSHA, p.MergeParentSHA = "", ""
 		}
 		f.Unlock()
-		if time.Since(start) >= time.Duration(next)*time.Second {
+		if !fixed && time.Since(start) >= time.Duration(next)*time.Second || fixed && cycles%250 == 0 {
 			next += 120
 			runtime.GC()
 			runtime.ReadMemStats(&mem)

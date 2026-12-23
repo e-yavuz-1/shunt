@@ -4,7 +4,7 @@ on:
     inputs:
       suite:
         type: choice
-        options: [all, endurance, interruptions, comparison, sustained, controls, capacity, contention, spacing]
+        options: [all, endurance, interruptions, comparison, sustained, controls, capacity, contention, spacing, matched]
         default: all
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: matrix.suite == 'capacity'
+        if: matrix.suite == 'capacity' || matrix.suite == 'matched'
         with:
           ref: 2cfa240c0948e9d3e2167e4acaf95afc44074396
           path: before
@@ -48,6 +48,16 @@ jobs:
             echo "{\"Replace\":{\"internal/hold/reservation_load_test.go\":\"$PWD/internal/hold/reservation_load_test.go\"}}" > "$RUNNER_TEMP/before.json"
             (cd before && go test -overlay="$RUNNER_TEMP/before.json" -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold)
             go test -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold
+            ;;
+          matched)
+            echo "{\"Replace\":{\"internal/engine/queue_load_linux_test.go\":\"$PWD/internal/engine/queue_load_linux_test.go\"}}" > "$RUNNER_TEMP/before.json"
+            (cd before && go test -overlay="$RUNNER_TEMP/before.json" -c -o "$RUNNER_TEMP/before.test" ./internal/engine)
+            go test -c -o "$RUNNER_TEMP/after.test" ./internal/engine
+            export FIXED_CYCLES=1 LOAD_PROFILE=soak
+            for version in before after after before; do
+              echo "VERSION $version"
+              POLICIES=on "$RUNNER_TEMP/$version.test" -test.run '^TestQueueLoad$' -test.timeout 6m
+            done
             ;;
           spacing)
             for interval in 2 3 4; do
