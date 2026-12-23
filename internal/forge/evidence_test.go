@@ -69,7 +69,16 @@ func TestTraceRequiredJobs(t *testing.T) {
 	status, err := c.RunStatus(WithRunEvidence(t.Context(), &got, ""), "o", "r", "sha", "stage")
 	raw, _ := json.Marshal(got)
 	if err != nil || status != "success" || !strings.Contains(string(raw), `"workflow":"build"`) ||
-		!strings.Contains(string(raw), `"unit":"success"`) || strings.Contains(string(raw), "old") {
+		len(got) != 1 || got[0].Attempt != 2 || !strings.Contains(string(raw), `"unit":"success"`) || strings.Contains(string(raw), "old") {
 		t.Fatalf("wrong attempt evidence: %s, %s, %v", status, raw, err)
+	}
+}
+
+func TestTraceStablePendingState(t *testing.T) {
+	runs := map[string]workflowRun{"a": {Status: "queued"}, "b": {Status: "running"}}
+	for range 100 {
+		if got := aggregateStatus(runs); got != "running" {
+			t.Fatalf("active run hidden by %q", got)
+		}
 	}
 }

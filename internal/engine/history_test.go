@@ -409,7 +409,7 @@ func TestTraceGateTransitions(t *testing.T) {
 	drive(e, 1)
 	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
 	raw, _ := json.Marshal(page)
-	if err != nil || strings.Count(string(raw), `"status":"running"`) != 1 || !strings.Contains(string(raw), `"status":"success"`) {
+	if err != nil || !strings.Contains(string(raw), `"queued_at"`) || strings.Count(string(raw), `"status":"running"`) != 1 || !strings.Contains(string(raw), `"status":"success"`) {
 		t.Fatalf("missing or repeated transitions: %s, %v", raw, err)
 	}
 }
@@ -446,4 +446,18 @@ func TestTraceTreeComparison(t *testing.T) {
 	check("unknown", 3)
 	a.Members[0].MergedAt = time.Time{}
 	check("unknown", 3)
+}
+
+func TestTraceLandingRecovery(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := traceEngine(m, 4)
+	drive(e, 1)
+	a := e.active[0]
+	e.requeueActiveRemainder("retrying after forge merge recovery", a.prs)
+	e.cleanupBatch(t.Context(), a)
+	drive(e, 1)
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{})
+	if err != nil || len(page.Attempts) != 2 || page.Attempts[0].Previous != a.traceID {
+		t.Fatalf("missing recovery link: %v, %v", page, err)
+	}
 }
