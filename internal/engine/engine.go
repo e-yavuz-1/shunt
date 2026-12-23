@@ -670,7 +670,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	}
 	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
-		if conflictPR > 0 {
+		if conflictPR > 0 || errors.Is(err, gitops.ErrBeforePush) {
+			if releaseErr := e.releaseUnused(ctx, stagingBranch); releaseErr != nil || conflictPR == 0 {
+				return false, errors.Join(err, releaseErr)
+			}
 			e.pending = e.pending[1:]
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
@@ -765,7 +768,10 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	}
 	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, stagingRefs(prs))
 	if err != nil {
-		if conflict > 0 {
+		if conflict > 0 || errors.Is(err, gitops.ErrBeforePush) {
+			if releaseErr := e.releaseUnused(ctx, branch); releaseErr != nil || conflict == 0 {
+				return errors.Join(err, releaseErr)
+			}
 			e.cleanupBatch(ctx, a)
 			return e.handleStagingConflict(ctx, prs, conflict)
 		}

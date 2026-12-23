@@ -488,6 +488,14 @@ share limits only when they use the same PostgreSQL store.
   two more reservations per identical queue and ordered head set per hour.
   A reservation can count even if the push fails. A busy attempt retains
   its slot. Interrupted reservations are checked against the forge.
+  Topic discovery also checks reservations for queues it no longer manages,
+  including after restart. Only the lease owner can release a matching slot.
+  Pending cancellations still require confirmation on the original queue.
+  A failure before Git attempts the push frees the unused slot and probe.
+  After an uncertain push or crash, an empty or incomplete Actions list
+  cannot prove completion. The slot stays reserved until terminal runs are
+  visible. Restore forge access and re-enable a retired queue if necessary
+  to reconcile pending cancellations. Drain queues before removing them.
 - `SHUNT_INFRA_WORKFLOW=runner-check` selects a dedicated mandatory workflow
   from `SHUNT_REQUIRED_WORKFLOWS`. Only its `error` status signals an outage.
   Ordinary test failures retain normal isolation. After distinct affected
