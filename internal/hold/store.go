@@ -756,7 +756,8 @@ func (s State) hasRun(id int64) bool {
 }
 
 // TrackCleanup fences replacement staging before the asynchronous cancel POST.
-func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string) (Event, error) {
+// Compare the hold snapshot used for selection inside the intent transaction.
+func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[int]string, expected ...Event) (Event, error) {
 	e := Event{Queue: q, Actor: "system:cleanup", At: time.Now().UTC(), Members: members, StagingSHA: sha,
 		Command: Command{ID: fmt.Sprintf("cleanup-%d", id), Action: "cancel_auto", Stage: branch, Run: id, Reason: "retired staging attempt"}}
 	err := s.access(q, true, func(b bucket) error {
@@ -769,6 +770,11 @@ func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[
 			return err
 		}
 		if state.hasRun(id) {
+			return ErrConflict
+		}
+		if len(expected) > 0 && !slices.EqualFunc(expected, state.Holds, func(a, b Event) bool {
+			return a.Actor == b.Actor && a.ID == b.ID && a.At.Equal(b.At)
+		}) {
 			return ErrConflict
 		}
 		state.Pending = append(state.Pending, e)
