@@ -204,6 +204,11 @@ type workflowTask struct {
 type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
+	TriggerEvent string `json:"trigger_event"`
+	TriggerUser  struct {
+		Login string `json:"login"`
+	} `json:"trigger_user"`
+
 	ID          int64  `json:"id"`
 	Attempt     int    `json:"run_attempt"`
 	Event       string `json:"event"`

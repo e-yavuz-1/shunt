@@ -1,0 +1,106 @@
+package forge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func(int64) error) error {
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, check)
+}
+
+var ErrIneligibleRun = errors.New("not an active Shunt staging run")
+
+// CancelSelectedRun records the operator decision before sending the one allowed POST.
+func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
+	if id <= 0 || record == nil || bot == "" || sha == "" || branch == "" {
+		return ErrIneligibleRun
+	}
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, func(int64) error { return record() })
+}
+
+func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error) error {
+	runs, err := c.listActionRuns(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	for _, run := range runs {
+		if run.Attempt > 1 || run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
+			run.Event != "push" || run.TriggerEvent != "push" || (run.Status != "waiting" && run.Status != "running" && run.Status != "queued") {
+			continue
+		}
+		for name := range strings.SplitSeq(workflows, ",") {
+			if run.WorkflowID == "" || run.WorkflowID != strings.TrimSpace(name) {
+				continue
+			}
+			path := fmt.Sprintf("/repos/%s/actions/runs/%d", repoPath(owner, repo), run.ID)
+			var jobs []struct {
+				RunID   int64 `json:"run_id"`
+				Attempt int   `json:"attempt"`
+			}
+			if err := c.do(ctx, http.MethodGet, path+"/jobs", nil, &jobs); err != nil {
+				return err
+			}
+			original := len(jobs) > 0
+			for _, job := range jobs {
+				original = original && job.RunID == run.ID && job.Attempt == 1
+			}
+			if original {
+				if record != nil {
+					if err := record(run.ID); err != nil {
+						return err
+					}
+				}
+				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
+					return err
+				}
+			}
+			break
+		}
+	}
+	if id != 0 {
+		return ErrIneligibleRun
+	}
+	return nil
+}
+
+func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, id int64) error {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?head_sha=" + url.QueryEscape(sha) + "&"
+	runs, err := listActions[workflowRun](ctx, c, path, runPageLimit, true)
+	if err != nil {
+		return err
+	}
+	seen := make(map[int64]bool)
+	for _, run := range runs {
+		if run.CommitSHA != sha || run.ID == id || run.ID <= 0 || seen[run.ID] {
+			return ErrIneligibleRun
+		}
+		seen[run.ID] = true
+	}
+	return nil
+}
+
+// CancellationResult inspects the selected attempt without repeating a POST.
+func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
+	runs, err := c.listActionRuns(ctx, owner, repo)
+	if err != nil {
+		return "", err
+	}
+	for _, run := range runs {
+		if run.ID == id && run.CommitSHA == sha && run.PrettyRef == branch {
+			switch run.Status {
+			case "cancelled":
+				return "cancelled", nil
+			case "success", "failure", "error", "skipped":
+				return "completed", nil
+			default:
+				return "active", nil
+			}
+		}
+	}
+	return "unknown", nil
+}
