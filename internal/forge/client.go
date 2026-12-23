@@ -342,6 +342,9 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
 			return AutomergeState{}, err
 		}
+		if strict && comments == nil {
+			return AutomergeState{}, errors.New("missing timeline page")
+		}
 		for _, comment := range comments {
 			if strict && (comment.Type == "pull_push" || comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") {
 				if comment.ID <= lastID || comment.CreatedAt.IsZero() || comment.CreatedAt.Before(lastAt) {
@@ -698,7 +701,7 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 				seen[key] = true
 			}
 		}
-		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok && (page > 1 || total > len(tasks) || len(tasks) == limit) {
+		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok {
 			if seen == nil {
 				seen = make(map[int64]bool)
 			}
