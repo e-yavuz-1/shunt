@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -31,6 +32,12 @@ var PostgresMigrationV3 string
 
 //go:embed migrations/004_merge_labels.sql
 var PostgresMigrationV4 string
+
+//go:embed migrations/005_pending_heads.sql
+var PostgresMigrationV5 string
+
+//go:embed migrations/007_retired_stages.sql
+var PostgresMigrationV7 string
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -69,6 +76,7 @@ func (s stdDB) QueryRowContext(ctx context.Context, query string, args ...any) r
 // Store stores queue snapshots in a Postgres database. Call ApplyMigrations
 // before the first LoadQueue or SaveQueue.
 type Store struct {
+	leases   sync.Map // QueueKey -> lease returned by AcquireLease
 	db       sqlExecutor
 	stateTbl string
 	leaseTbl string
@@ -108,7 +116,7 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 	if err := p.ready(); err != nil {
 		return err
 	}
-	for _, migration := range []string{PostgresMigrationV1, PostgresMigrationV2, PostgresMigrationV3, PostgresMigrationV4} {
+	for _, migration := range []string{PostgresMigrationV1, PostgresMigrationV2, PostgresMigrationV3, PostgresMigrationV4, PostgresMigrationV5, PostgresMigrationV7} {
 		m := strings.ReplaceAll(migration, "shunt_queue_state", p.stateTbl)
 		m = strings.ReplaceAll(m, "shunt_queue_leases", p.leaseTbl)
 		if _, err := p.db.ExecContext(ctx, m); err != nil {
@@ -152,7 +160,57 @@ RETURNING expires_at
 	if err != nil {
 		return false, fmt.Errorf("state: acquire queue lease %s/%s@%s: %w", key.Owner, key.Repo, key.Base, err)
 	}
+	p.leases.Store(key, lease{holderID, expiresAt})
 	return true, nil
+}
+
+type leaseKey struct{ checkpoint.QueueKey }
+
+// LeaseContext pins the current term for a single reconciliation.
+func (p *Store) LeaseContext(ctx context.Context, key checkpoint.QueueKey) context.Context {
+	v, _ := p.leases.Load(key)
+	l, _ := v.(lease)
+	return context.WithValue(ctx, leaseKey{key}, l)
+}
+
+type lease struct {
+	holder  string
+	expires time.Time
+}
+
+// Lock the lease before the checkpoint row. A delayed write must not
+// overwrite a successor, even if the same holder has acquired a new term.
+func (p *Store) write(ctx context.Context, key checkpoint.QueueKey, query string, args ...any) error {
+	db, ok := p.db.(stdDB)
+	if !ok {
+		_, err := p.db.ExecContext(ctx, query, args...)
+		return err
+	}
+	l, pinned := ctx.Value(leaseKey{key}).(lease)
+	if !pinned {
+		v, _ := p.leases.Load(key)
+		l, _ = v.(lease)
+	}
+	tx, err := db.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var live bool
+	err = tx.QueryRowContext(ctx, fmt.Sprintf(`
+SELECT holder_id=$4 AND expires_at=$5 AND expires_at > clock_timestamp()
+FROM %s WHERE owner=$1 AND repo=$2 AND base=$3 FOR UPDATE`, p.leaseTbl), key.Owner, key.Repo, key.Base, l.holder, l.expires).Scan(&live)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// Standalone stores without a lease row remain supported.
+	if !live && (err == nil || pinned || l.holder != "") {
+		return errors.New("state: checkpoint lease lost")
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SaveQueue upserts a complete queue snapshot.
@@ -180,14 +238,22 @@ func (p *Store) SaveQueue(ctx context.Context, snapshot checkpoint.QueueSnapshot
 	if err != nil {
 		return err
 	}
+	heads, err := json.Marshal(snapshot.PendingHeads)
+	if err != nil {
+		return err
+	}
+	retired, err := json.Marshal(snapshot.Retired)
+	if err != nil {
+		return err
+	}
 	var linger any
 	if !snapshot.LingerSince.IsZero() {
 		linger = snapshot.LingerSince.UTC()
 	}
-	_, err = p.db.ExecContext(ctx, fmt.Sprintf(`
+	err = p.write(ctx, snapshot.Key, fmt.Sprintf(`
 INSERT INTO %s (
-    owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, merge_strikes, merge_labels, updated_at
-) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9::jsonb, $10::jsonb, now())
+    owner, repo, base, pending, active, linger_since, base_generation, staging_sequence, merge_strikes, merge_labels, pending_heads, retired_stages, updated_at
+) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9::jsonb, $10::jsonb, $11::jsonb, $12::jsonb, now())
 ON CONFLICT (owner, repo, base) DO UPDATE SET
     pending = EXCLUDED.pending,
     active = EXCLUDED.active,
@@ -196,8 +262,10 @@ ON CONFLICT (owner, repo, base) DO UPDATE SET
     staging_sequence = EXCLUDED.staging_sequence,
     merge_strikes = EXCLUDED.merge_strikes,
     merge_labels = EXCLUDED.merge_labels,
+    retired_stages = EXCLUDED.retired_stages,
+    pending_heads = EXCLUDED.pending_heads,
     updated_at = now()
-`, p.stateTbl), snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence, string(strikes), string(labels))
+`, p.stateTbl), snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, string(pending), string(active), linger, snapshot.BaseGeneration, snapshot.StagingSequence, string(strikes), string(labels), string(heads), string(retired))
 	if err != nil {
 		return fmt.Errorf("state: save queue %s/%s@%s: %w", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base, err)
 	}
@@ -213,14 +281,14 @@ func (p *Store) LoadQueue(ctx context.Context, key checkpoint.QueueKey) (checkpo
 	if err := key.Validate(); err != nil {
 		return checkpoint.QueueSnapshot{}, false, err
 	}
-	var pendingRaw, activeRaw, strikesRaw, labelsRaw []byte
+	var pendingRaw, activeRaw, strikesRaw, labelsRaw, headsRaw, retiredRaw []byte
 	var linger sql.NullTime
 	var baseGeneration, stagingSequence int
 	err := p.db.QueryRowContext(ctx, fmt.Sprintf(`
-SELECT pending, active, linger_since, base_generation, staging_sequence, merge_strikes, merge_labels
+SELECT pending, active, linger_since, base_generation, staging_sequence, merge_strikes, merge_labels, pending_heads, retired_stages
 FROM %s
 WHERE owner = $1 AND repo = $2 AND base = $3
-`, p.stateTbl), key.Owner, key.Repo, key.Base).Scan(&pendingRaw, &activeRaw, &linger, &baseGeneration, &stagingSequence, &strikesRaw, &labelsRaw)
+`, p.stateTbl), key.Owner, key.Repo, key.Base).Scan(&pendingRaw, &activeRaw, &linger, &baseGeneration, &stagingSequence, &strikesRaw, &labelsRaw, &headsRaw, &retiredRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return checkpoint.QueueSnapshot{}, false, nil
 	}
@@ -245,6 +313,12 @@ WHERE owner = $1 AND repo = $2 AND base = $3
 	if err := json.Unmarshal(strikesRaw, &snapshot.MergeStrikes); err != nil {
 		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode merge strikes: %w", err)
 	}
+	if err := json.Unmarshal(retiredRaw, &snapshot.Retired); err != nil {
+		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode retired stages: %w", err)
+	}
+	if err := json.Unmarshal(headsRaw, &snapshot.PendingHeads); err != nil {
+		return checkpoint.QueueSnapshot{}, false, fmt.Errorf("state: decode pending heads: %w", err)
+	}
 	if err := json.Unmarshal(labelsRaw, &snapshot.PendingMergeLabels); err != nil {
 		return checkpoint.QueueSnapshot{}, false, err
 	}
@@ -265,7 +339,7 @@ func (p *Store) DeleteQueue(ctx context.Context, key checkpoint.QueueKey) error 
 	if err := key.Validate(); err != nil {
 		return err
 	}
-	_, err := p.db.ExecContext(ctx, fmt.Sprintf(`
+	err := p.write(ctx, key, fmt.Sprintf(`
 DELETE FROM %s
 WHERE owner = $1 AND repo = $2 AND base = $3
 `, p.stateTbl), key.Owner, key.Repo, key.Base)

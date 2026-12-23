@@ -81,6 +81,8 @@ func TestPostgresLoadQueueDecodesSnapshot(t *testing.T) {
 			*dest[3].(*int) = 2
 			*dest[4].(*int) = 7
 			*dest[5].(*[]byte) = []byte(`{"abc123":1}`)
+			*dest[8].(*[]byte) = []byte(`[{"Branch":"stage-100-1","SHA":"abc","Retries":2}]`)
+			*dest[7].(*[]byte) = []byte(`{"1":"first"}`)
 			*dest[6].(*[]byte) = []byte(`{"4":"abc123"}`)
 			return nil
 		},
@@ -107,7 +109,10 @@ func TestPostgresLoadQueueDecodesSnapshot(t *testing.T) {
 	if !reflect.DeepEqual(snapshot.Active, wantActive) {
 		t.Fatalf("active = %#v, want %#v", snapshot.Active, wantActive)
 	}
-	if snapshot.PendingMergeLabels[4] != "abc123" || snapshot.MergeStrikes["abc123"] != 1 || !snapshot.LingerSince.Equal(linger) || snapshot.BaseGeneration != 2 || snapshot.StagingSequence != 7 {
+	if len(snapshot.Retired) != 1 || snapshot.Retired[0].Retries != 2 {
+		t.Fatalf("retired stages = %#v", snapshot.Retired)
+	}
+	if snapshot.PendingHeads[1] != "first" || snapshot.PendingMergeLabels[4] != "abc123" || snapshot.MergeStrikes["abc123"] != 1 || !snapshot.LingerSince.Equal(linger) || snapshot.BaseGeneration != 2 || snapshot.StagingSequence != 7 {
 		t.Fatalf("snapshot metadata = %#v", snapshot)
 	}
 	if len(db.queries) != 1 || !strings.Contains(db.queries[0].query, "SELECT pending, active") {
@@ -138,8 +143,8 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if err := store.DeleteQueue(context.Background(), checkpoint.QueueKey{Owner: "octo", Repo: "app", Base: "main"}); err != nil {
 		t.Fatalf("DeleteQueue: %v", err)
 	}
-	if len(db.execs) != 5 {
-		t.Fatalf("execs = %d, want 5", len(db.execs))
+	if len(db.execs) != 7 {
+		t.Fatalf("execs = %d, want 7", len(db.execs))
 	}
 	if !strings.Contains(db.execs[0].query, "CREATE TABLE IF NOT EXISTS shunt_queue_state") {
 		t.Fatalf("first migration query = %q", db.execs[0].query)
@@ -150,10 +155,10 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if !strings.Contains(db.execs[2].query, "ADD COLUMN IF NOT EXISTS merge_strikes") {
 		t.Fatalf("third migration query = %q", db.execs[2].query)
 	}
-	if !strings.Contains(db.execs[4].query, "DELETE FROM shunt_queue_state") {
-		t.Fatalf("delete query = %q", db.execs[4].query)
+	if !strings.Contains(db.execs[6].query, "DELETE FROM shunt_queue_state") {
+		t.Fatalf("delete query = %q", db.execs[6].query)
 	}
-	if got := db.execs[4].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
+	if got := db.execs[6].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
 		t.Fatalf("delete args = %#v", got)
 	}
 }

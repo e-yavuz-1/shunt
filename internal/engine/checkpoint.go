@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 )
@@ -36,15 +37,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
 	if e.labels != nil {
-		for n, sha := range snapshot.PendingMergeLabels {
-			pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
-			if err != nil {
-				return err
-			}
-			if pr.Merged && pr.Base.Ref == e.cfg.Base && pr.Head.Sha == sha {
-				e.labels.confirm(n, sha)
-			}
-		}
+		e.labels.restored = maps.Clone(snapshot.PendingMergeLabels)
 	}
 	e.applySnapshot(snapshot)
 	e.logger.Info("checkpoint restored", "event", "checkpoint_restored", "active", len(snapshot.Active), "pending", len(snapshot.Pending))
@@ -81,7 +74,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) emptyCheckpoint() bool {
-	return len(e.labels.receipts()) == 0 && len(e.mergeStrikes) == 0 && len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
+	return len(e.retired) == 0 && len(e.labels.receipts()) == 0 && len(e.mergeStrikes) == 0 && len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
 }
 
 func (e *Engine) queueKey() checkpoint.QueueKey {
@@ -111,7 +104,20 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 			}
 		}
 	}
+	var heads map[int]string
+	if e.readyHeads != nil && len(e.pending) > 0 {
+		heads = make(map[int]string)
+		for _, group := range e.pending {
+			for _, n := range group {
+				if sha := e.readyHeads[n]; sha != "" {
+					heads[n] = sha
+				}
+			}
+		}
+	}
 	return checkpoint.QueueSnapshot{
+		Retired:            slices.Clone(e.retired),
+		PendingHeads:       heads,
 		PendingMergeLabels: receipts,
 
 		Key:             e.queueKey(),
@@ -128,10 +134,21 @@ func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
 	e.mergeStrikes = make(map[string]int)
 	maps.Copy(e.mergeStrikes, snapshot.MergeStrikes)
 	e.pending = clonePending(snapshot.Pending)
+	e.readyHeads = maps.Clone(snapshot.PendingHeads)
+	for _, stage := range snapshot.Retired {
+		e.rememberRetirement(stage)
+	}
 	for _, active := range snapshot.Active {
+		e.rememberRetirement(retiredStage{Branch: active.StagingBranch, SHA: active.StagingSHA})
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
 			nums[i] = pr.Number
+			if e.cfg.Holds != nil {
+				if e.readyHeads == nil {
+					e.readyHeads = make(map[int]string)
+				}
+				e.readyHeads[pr.Number] = pr.HeadSHA
+			}
 		}
 		e.enqueue(nums)
 	}

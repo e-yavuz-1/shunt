@@ -171,3 +171,85 @@ func TestRecoveryExternalMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestLandingRequiresCurrentSuccess(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue"}, m, m)
+	drive(e, 1)
+	if err := e.Reconcile(t.Context()); err != nil || len(m.nativePending) != 1 {
+		t.Fatalf("first release: %v %v", m.nativePending, err)
+	}
+	m.advanceNative()
+	m.beforeRunStatus = func(sha string) {
+		m.runStatus = "success"
+		if len(m.batchOf[sha]) == 2 {
+			m.runStatus = "failure"
+		}
+	}
+	drive(e, 1)
+	if strings.Contains(fmt.Sprint(m.statuses), "head-2:success") {
+		t.Fatal("released second PR after a failed rerun")
+	}
+	drive(e, 3)
+	if m.bounced[2] || !m.prs[2].Merged || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
+		t.Fatalf("expected a fresh singleton test after failed group rerun: staged=%v bounced=%v merged=%v", m.staged, m.bounced, m.merged)
+	}
+}
+
+func TestLandingExternalMergeDuringClaim(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue"}, m, m)
+	drive(e, 1)
+	m.beforeGetPR = func(n int) {
+		if n == 1 && m.latestStatus[1].Description == landingClaimDescription {
+			m.prs[2].Merged = true
+			m.prs[2].State = "closed"
+		}
+	}
+	drive(e, 1)
+	if !m.prs[2].Merged || strings.Contains(fmt.Sprint(m.statuses), "head-1:success") {
+		t.Fatalf("expected a new test after external merge during claim: statuses=%v", m.statuses)
+	}
+	drive(e, 3)
+	if !m.prs[1].Merged || fmt.Sprint(m.staged) != "[[1 2] [1]]" {
+		t.Fatalf("expected first PR to land after retest: staged=%v merged=%v", m.staged, m.merged)
+	}
+}
+
+func TestLandingDetectsLaterExternalMerge(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e := New(Config{Base: "main", StagingBranch: "stage", BisectFanout: 2}, m, m)
+		if parallel {
+			e.enqueue([]int{1}, []int{2})
+		}
+		drive(e, 1)
+		e.active[0].outcome = "success"
+		m.prs[2].Merged = true
+		m.prs[2].State = "closed"
+		drive(e, 1)
+		if strings.Contains(fmt.Sprint(m.statuses), "head-1:success") {
+			t.Errorf("parallel=%t: released on stale base", parallel)
+		}
+	}
+}
+
+func TestRetargetAfterRelease(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage"}, m, m)
+	for range 2 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.prs[1].Merged || m.nativePending[1] != "head-1" {
+		t.Fatal("expected a pending native merge")
+	}
+	m.prs[1].Base.Ref = "other"
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
+		t.Fatalf("retargeted PR kept its release: %s", got)
+	}
+}

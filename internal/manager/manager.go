@@ -15,6 +15,7 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
 )
@@ -30,7 +31,10 @@ type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
 	Reports            *engine.Reports
-	QueueLabels        *engine.QueueLabels
+	Holds              *hold.Store
+	StaleWorkflows     string
+
+	QueueLabels *engine.QueueLabels
 
 	Topic         string
 	StatusCtx     string
@@ -299,6 +303,8 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		RejectBouncedHeads: m.cfg.RejectBouncedHeads,
 		GateTimeout:        m.cfg.GateTimeout,
 		Reports:            m.cfg.Reports,
+		Holds:              m.cfg.Holds,
+		StaleWorkflows:     m.cfg.StaleWorkflows,
 		QueueLabels:        m.cfg.QueueLabels,
 	}
 }

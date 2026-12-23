@@ -15,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -24,7 +26,10 @@ type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
 	Reports            *Reports
-	QueueLabels        *QueueLabels
+	Holds              *hold.Store
+	StaleWorkflows     string
+
+	QueueLabels *QueueLabels
 
 	Owner         string
 	Repo          string
@@ -54,10 +59,14 @@ type Config struct {
 
 type activeBatch struct {
 	gateRetries   int
+	partial       bool // the staging gate includes PRs that have already landed
 	prs           []forge.PullRequest
 	stagingBranch string
 	stagingSHA    string
+	testedBase    string
+	mergedTip     string
 	debugURL      string
+	cleanupID     string
 	baseGen       int
 	outcome       string
 	releasedPR    int
@@ -112,6 +121,9 @@ type Stager interface {
 }
 
 type Engine struct {
+	holds      hold.State
+	readyHeads map[int]string
+
 	labels  *labelQueue
 	cfg     Config
 	fc      ForgeAPI
@@ -119,6 +131,7 @@ type Engine struct {
 	logger  *slog.Logger
 	pending [][]int // work queue of candidate batches (PR numbers, in order)
 	active  []*activeBatch
+	retired []retiredStage
 	now     func() time.Time
 
 	lingerSince    time.Time
@@ -130,6 +143,7 @@ type Engine struct {
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
 	bisectOrigins map[int]bool
 
+	commentScan           *commentScan
 	queueComments         map[int]string
 	terminalQueueComments map[int]string
 	requeueStates         map[int]string
@@ -138,7 +152,7 @@ type Engine struct {
 	mergeStrikes     map[string]int
 	checkpointLoaded bool
 	checkpointExists bool
-	leaseHeld        bool
+	leaseUntil       time.Time
 	durableLease     bool
 }
 
@@ -193,6 +207,11 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if !held {
 		return nil
 	}
+	if store, ok := e.cfg.Lease.(interface {
+		LeaseContext(context.Context, checkpoint.QueueKey) context.Context
+	}); ok {
+		ctx = store.LeaseContext(ctx, e.queueKey())
+	}
 	// Record reconcile duration only for the instance that holds the lease,
 	// to avoid standby instances skewing the histogram in HA deployments.
 	start := e.now()
@@ -215,9 +234,24 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
+	if s := e.cfg.Holds; s != nil {
+		if s.Dispatch != nil {
+			if err := s.Dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
+				return err
+			}
+		}
+		if err := e.refreshHolds(ctx); err != nil {
+			return err
+		}
+		defer e.publishBatches()
+	}
 	if e.labels != nil {
 		defer e.syncLabels()
 	}
+	if e.cfg.QueueComments {
+		defer func() { e.commentScan = nil }()
+	}
+	e.retireOne(ctx)
 	resolved, err := e.checkActive(ctx)
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
@@ -283,17 +317,22 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 }
 
 func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
+	start := e.now()
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
+		if e.cfg.Holds != nil {
+			e.cfg.Holds.Unpublish(e.holdQueue())
+		}
 		e.StopLabels()
 		e.cfg.Reports.Forget(e.metricLabels())
-		e.leaseHeld = false
+		e.leaseUntil = time.Time{}
 		return held, err
 	}
-	if !e.leaseHeld && e.durableLease {
+	// A different owner may have run between two successful acquisitions.
+	if e.durableLease && !e.now().Before(e.leaseUntil) {
 		e.resetVolatileQueueState()
 	}
-	e.leaseHeld = true
+	e.leaseUntil = start.Add(e.cfg.LeaseTTL)
 	return true, nil
 }
 
@@ -302,6 +341,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil
 	e.active = nil
+	e.retired = nil
 	e.lingerSince = time.Time{}
 	e.queueFirstSeen = map[int]time.Time{}
 	e.bisectOrigins = map[int]bool{}
@@ -315,15 +355,41 @@ func (e *Engine) resetVolatileQueueState() {
 	e.checkpointExists = false
 }
 
+// Forge statuses belong to a commit, not a PR. When holds are enabled,
+// only release a head owned by one open PR across all target branches.
+func openHeads(ctx context.Context, fc ForgeAPI, owner, repo, base string, guard bool) ([]forge.PullRequest, map[string]int, error) {
+	if !guard {
+		prs, err := fc.ListOpenPRs(ctx, owner, repo, base)
+		return prs, nil, err
+	}
+	prs, err := fc.ListOpenPRs(ctx, owner, repo, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	heads := make(map[string]int, len(prs))
+	local := prs[:0]
+	for _, p := range prs {
+		if _, found := heads[p.Head.Sha]; found || p.Base.Ref != base || p.Merged || p.State != "open" {
+			heads[p.Head.Sha] = 0
+		} else {
+			heads[p.Head.Sha] = p.Number
+		}
+		if p.Base.Ref == base {
+			local = append(local, p)
+		}
+	}
+	return local, heads, nil
+}
+
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
 func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	var heads map[int]string
-	if track && e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0 {
+	if track && (e.cfg.Holds != nil || e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0) {
 		heads = make(map[int]string)
 		ctx = forge.WithAdmission(ctx)
 	}
-	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	prs, owners, err := openHeads(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, e.cfg.Holds != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +406,13 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	var nums []int
 	remaining := make(map[string]int)
 	for _, p := range prs {
-		if p.Head.Sha == "" || p.Base.Ref != e.cfg.Base {
+		if p.Head.Sha == "" || p.Base.Ref != e.cfg.Base || owners != nil && owners[p.Head.Sha] != p.Number {
+			continue
+		}
+		if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
+			remaining[p.Head.Sha] = strikes
+		}
+		if e.holds.Match(p.Number, p.Head.Sha).Held || cancelling(e.holds, p.Number, p.Head.Sha) {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -389,9 +461,6 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 			if heads != nil {
 				heads[p.Number] = p.Head.Sha
 			}
-			if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
-				remaining[p.Head.Sha] = strikes
-			}
 		}
 	}
 	if len(e.active) == 0 && len(e.pending) == 0 {
@@ -401,7 +470,10 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
 		nums = nums[:e.cfg.MaxBatch]
 	}
-	if heads != nil {
+	if track && e.cfg.Holds != nil {
+		e.readyHeads = heads
+	}
+	if heads != nil && e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0 {
 		e.labels.admitted(heads, prs, e.now())
 	}
 	if track {
@@ -425,6 +497,14 @@ type admissionGate struct {
 	statusCtx  string
 }
 
+func (g *admissionGate) rejected(ctx context.Context, fc ForgeAPI, owner, repo, sha string) (bool, error) {
+	if !g.rejectBouncedHeads {
+		return false, nil
+	}
+	status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, sha, g.statusCtx)
+	return ok && (status.Status == "failure" || status.Status == "error") && status.Description == statusDescription("Bounced from merge queue"), err
+}
+
 // blocks reports whether the PR is barred from the queue by base-branch
 // protection. Required statuses other than shunt's own must be successful.
 // Review semantics mirror HasEnoughApprovals, MergeBlockedByRejectedReview,
@@ -434,14 +514,10 @@ func (g *admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo str
 	if sha == "" {
 		return true, "missing head SHA", nil
 	}
-	if g.rejectBouncedHeads {
-		status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, sha, g.statusCtx)
-		if err != nil {
-			return false, "", err
-		}
-		if ok && (status.Status == "failure" || status.Status == "error") && status.Description == statusDescription("Bounced from merge queue") {
-			return true, rejectedHead, nil
-		}
+	if rejected, err := g.rejected(ctx, fc, owner, repo, sha); err != nil {
+		return false, "", err
+	} else if rejected {
+		return true, rejectedHead, nil
 	}
 	p := g.protection
 	if p.EnableStatusCheck {
@@ -514,7 +590,13 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+		if cancelling(e.holds, n, pr.Head.Sha) {
+			continue
+		}
+		if sha := e.readyHeads[n]; sha != pr.Head.Sha && (sha != "" || e.holds.Drain != nil) {
+			continue
+		}
+		if e.holds.Match(n, pr.Head.Sha).Held || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -550,23 +632,39 @@ func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bo
 }
 
 func (e *Engine) startNext(ctx context.Context) (bool, error) {
-	if len(e.pending) == 0 {
-		if len(e.active) > 0 {
+	admitting := len(e.pending) == 0
+	if admitting {
+		if len(e.active) > 0 || e.holds.Drain != nil {
 			return false, nil
 		}
 		ready, err := e.readyNumbers(ctx, true)
+		var run bool
+		if err == nil {
+			ready, run, err = e.runNow(ctx, ready)
+		}
+		if e.cfg.QueueComments {
+			e.commentScan = &commentScan{ready, err}
+		}
 		if err != nil {
 			return false, err
+		}
+		linger := len(ready) > 0 && !run && e.linger(ready)
+		if s := e.cfg.Holds; s != nil {
+			var window map[int]string
+			if linger {
+				window = e.readyHeads
+			}
+			s.SetWindow(e.holdQueue(), window)
 		}
 		if len(ready) == 0 {
 			e.lingerSince = time.Time{}
 			return false, nil
 		}
-		lingering := e.linger(ready)
-		if lingering {
+		if linger {
 			e.acknowledgeQueued(ctx, ready)
 			return false, nil
 		}
+		e.commentScan = nil
 		e.enqueue(ready)
 		if !e.lingerSince.IsZero() {
 			if e.cfg.Metrics != nil {
@@ -576,6 +674,14 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
+	// Drain cannot readmit heads discarded while a cancellation is pending.
+	if e.holds.Drain != nil {
+		for _, n := range cand {
+			if sha := e.readyHeads[n]; sha != "" && cancelling(e.holds, n, sha) {
+				return false, nil
+			}
+		}
+	}
 	prs, err := e.resolve(ctx, cand)
 	if err != nil {
 		return false, err
@@ -585,15 +691,27 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
+	refs := stagingRefs(prs)
+	if blocked, err := e.heldInput(ctx, refs, admitting); blocked || err != nil {
+		if admitting && blocked {
+			e.pending = nil
+		}
+		return false, err
+	}
+	var testedBase string
+	ctx, err = e.stageContext(ctx, &testedBase)
+	if err != nil {
+		return false, err
+	}
 	stagingBranch := e.stagingBranch()
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, stagingRefs(prs))
+	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 {
 			e.pending = e.pending[1:]
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
-			return false, e.handleStagingConflict(ctx, prs, conflictPR)
+			return false, e.handleStagingConflict(ctx, prs, conflictPR, testedBase)
 		}
 		return false, err
 	}
@@ -607,6 +725,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		prs:           prs,
 		stagingBranch: stagingBranch,
 		stagingSHA:    sha,
+		testedBase:    testedBase,
 		baseGen:       e.baseGen,
 		phase:         phase,
 		phaseSince:    e.now(),
@@ -664,27 +783,47 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 			return nil
 		}
 	}
+	if blocked, err := e.heldInput(ctx, stagingRefs(prs), false); blocked || err != nil {
+		return err
+	}
+	var testedBase string
+	ctx, err = e.stageContext(ctx, &testedBase)
+	if err != nil {
+		return err
+	}
 	branch := e.stagingBranch()
 	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, stagingRefs(prs))
 	if err != nil {
 		if conflict > 0 {
 			e.cleanupBatch(ctx, a)
-			return e.handleStagingConflict(ctx, prs, conflict)
+			return e.handleStagingConflict(ctx, prs, conflict, testedBase)
 		}
 		return err
 	}
-	old := a.stagingBranch
+	old := retiredStage{Branch: a.stagingBranch, SHA: a.stagingSHA}
 	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
+	a.testedBase, a.mergedTip = testedBase, ""
 	a.gateRetries++
+	a.partial = false
 	e.batchLogger(a).Warn("retrying stalled gate", "event", "gate_retry", "branch", branch, "retry", a.gateRetries)
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, old); err != nil {
-		e.logger.Warn("failed to delete staging branch", "branch", old, "error", err)
-	}
+	e.retireStage(ctx, old)
 	return nil
 }
 
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
+		decision := e.heldBatch(a)
+		if decision.Cancel && e.cfg.StaleWorkflows != "" && a.releasedPR == 0 && a.outcome == "" {
+			if err := e.cancelUnused(ctx, a); errors.Is(err, forge.ErrIneligibleRun) {
+				// An empty Actions page does not prove the staging run stopped.
+				continue
+			} else if err != nil {
+				return false, err
+			}
+			e.requeueChangedActive(ctx, a)
+			return true, nil
+		}
+		cached := a.outcome != ""
 		if a.outcome == "" {
 			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
 			if err != nil {
@@ -726,11 +865,15 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					a.phaseSince = e.now()
 				}
 			default:
-				if e.cfg.GateTimeout > 0 && a.gateRetries < 3 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout && e.readyToResolve(a) {
+				if !decision.Held && e.cfg.GateTimeout > 0 && a.gateRetries < 3 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout && e.readyToResolve(a) {
 					return true, e.retryGate(ctx, a)
 				}
 				continue
 			}
+		}
+		if a.releasedPR == 0 && (decision.Held || e.cfg.Holds != nil && a.outcome == "cancelled") {
+			e.requeueChangedActive(ctx, a)
+			return true, nil
 		}
 		if !e.readyToResolve(a) {
 			continue
@@ -756,6 +899,42 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return merged > 0, nil
 			}
 		case "failure", "cancelled", "error":
+			if a.partial {
+				// A rerun of the original group cannot isolate the remaining PRs.
+				e.requeueStaleActive(ctx, a)
+				return true, nil
+			}
+			// A speculative failure can be superseded while earlier PRs run.
+			// Resolve changes through the normal gate path on the next tick.
+			if cached {
+				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
+				if err != nil || changed {
+					return changed, err
+				}
+				status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+				if err != nil {
+					return false, err
+				}
+				if status != a.outcome {
+					a.outcome = ""
+					return true, nil
+				}
+			}
+			match, err := e.baseMatches(ctx, a)
+			if err != nil {
+				return false, err
+			}
+			if !match {
+				e.baseGen++
+				e.requeueStaleActives(ctx)
+				return true, nil
+			}
+			if held, err := e.quarantine(ctx, a, a.outcome); err != nil {
+				return false, err
+			} else if held {
+				e.cleanupBatch(ctx, a)
+				return true, nil
+			}
 			resolved, err := e.bisectOrBounce(ctx, a, a.outcome)
 			if err != nil {
 				return false, err
@@ -789,6 +968,24 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 	return false, nil
 }
 
+// A release can span ticks. Check for outside merges in every active group.
+// A fresh unique head in the open list already proves that sibling is open.
+func (e *Engine) checkSiblings(ctx context.Context, number int, owners map[string]int) (merged, refresh bool, err error) {
+	for _, batch := range e.active {
+		for _, pr := range batch.prs {
+			if pr.Number == number || owners[pr.Head.Sha] == pr.Number {
+				continue
+			}
+			refresh = true
+			other, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+			if err != nil || other.Merged {
+				return other.Merged, refresh, err
+			}
+		}
+	}
+	return false, refresh, nil
+}
+
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
 // The next PR is not released until the previous one is observed merged.
 // After each release it waits within a bounded grace window for the forge to
@@ -803,6 +1000,11 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if current.Base.Ref != e.cfg.Base && !current.Merged {
+			if a.releasedPR == staged.Number {
+				if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx, "error", "merge queue: target branch changed before merge", a.debugURL); err != nil {
+					return false, merged, err
+				}
+			}
 			e.requeueChangedActive(ctx, a)
 			return true, merged, nil
 		}
@@ -811,7 +1013,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				e.requeueStaleActive(ctx, a)
 				return true, merged + 1, nil
 			}
-			e.recordLanded(ctx, a, staged)
+			e.recordLanded(ctx, a, current)
 			a.prs = a.prs[1:]
 			a.releasedPR = 0
 			a.releasedAt = time.Time{}
@@ -986,6 +1188,40 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.State != "open" || current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
 			continue
 		}
+		if e.cfg.Holds == nil {
+			if changed, _, err := e.checkSiblings(ctx, staged.Number, nil); err != nil {
+				return false, merged, err
+			} else if changed {
+				e.requeueStaleActive(ctx, a)
+				return true, merged + 1, nil
+			}
+		}
+		result, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+		if err != nil {
+			return false, merged, err
+		}
+		if result != "success" {
+			a.outcome = ""
+			return false, merged, nil
+		}
+		match, err := e.baseMatches(ctx, a)
+		if err != nil {
+			return false, merged, err
+		}
+		if !match {
+			e.requeueStaleActive(ctx, a)
+			return true, merged + 1, nil
+		}
+		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if current.Merged {
+			continue
+		}
+		if current.State != "open" || current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
+			continue
+		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, merged, err
@@ -995,6 +1231,40 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
+		}
+		var finish func() error
+		if s := e.cfg.Holds; s != nil {
+			scan := forge.WithReleaseHead(ctx, staged)
+			_, owners, err := openHeads(scan, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
+			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
+				return false, merged, err
+			}
+			if changed, refresh, err := e.checkSiblings(ctx, staged.Number, owners); err != nil {
+				return false, merged, err
+			} else if changed {
+				e.requeueStaleActive(ctx, a)
+				return true, merged + 1, nil
+			} else if refresh && owners[staged.Head.Sha] == staged.Number {
+				// A fallback lookup may have waited on the API budget.
+				_, owners, err = openHeads(scan, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
+				if err != nil && !errors.Is(err, forge.ErrSharedHead) {
+					return false, merged, err
+				}
+			}
+			if owners[staged.Head.Sha] != staged.Number {
+				e.cleanupBatch(ctx, a)
+				e.enqueueWithState("requeued after shared head", numbersOf(a.prs[1:]))
+				return true, merged, nil
+			}
+			if len(a.prs) == 1 {
+				if err := s.WithContext(ctx).Success(e.holdQueue(), staged.Number, staged.Head.Sha); err != nil {
+					return false, merged, err
+				}
+			}
+			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
+			if err != nil || finish == nil {
+				return false, merged, err
+			}
 		}
 		if err := e.fc.SetCommitStatus(
 			ctx,
@@ -1011,6 +1281,11 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		a.releasedPR = staged.Number
 		a.releasedAt = e.now()
+		if finish != nil {
+			if err := finish(); err != nil {
+				return false, merged, err
+			}
+		}
 		e.batchLogger(a).Info("PR released to native auto-merge", "event", "merge_released", "head_sha", staged.Head.Sha, "pr", staged.Number)
 
 		// Wait for the forge to complete the scheduled merge so the
@@ -1033,7 +1308,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 					e.requeueChangedActive(ctx, a)
 					return true, merged + 1, nil
 				}
-				e.recordLanded(ctx, a, staged)
+				e.recordLanded(ctx, a, current)
 				a.prs = a.prs[1:]
 				a.releasedPR = 0
 				a.releasedAt = time.Time{}
@@ -1106,6 +1381,11 @@ func (e *Engine) clearMergeFailure(headSHA string) {
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
+	if a.partial {
+		a.testedBase = a.mergedTip
+	}
+	a.mergedTip = staged.MergeCommitSHA
+	a.partial = true
 	if e.labels != nil {
 		e.labels.confirm(staged.Number, staged.Head.Sha)
 	}
@@ -1144,13 +1424,17 @@ func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {
 	}
 }
 
-func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int) error {
+func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int, testedBase string) error {
 	nums := numbersOf(prs)
 	idx := indexOfNum(nums, conflictPR)
 	if idx < 0 {
 		return fmt.Errorf("stager reported conflict on PR #%d outside candidate %v", conflictPR, nums)
 	}
 	if idx == 0 {
+		if match, err := e.baseMatches(ctx, &activeBatch{testedBase: testedBase}); err != nil || !match {
+			e.enqueue(nums)
+			return err
+		}
 		e.bounce(ctx, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
@@ -1239,6 +1523,12 @@ func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, s
 	if err != nil || pr.Merged || pr.State != "open" || pr.Head.Sha != expectedHeadSHA || pr.Base.Ref != e.cfg.Base {
 		return false
 	}
+	// Cancellation targets a PR number. Keep it next to the head check.
+	if _, err := e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num); err != nil {
+		if !errors.Is(err, forge.ErrUnavailable) {
+			e.logger.Warn("cancel auto-merge failed", "pr", num, "error", err)
+		}
+	}
 	if e.labels != nil {
 		e.labels.mu.Lock()
 		delete(e.labels.waiting, num)
@@ -1250,11 +1540,6 @@ func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, s
 		e.cfg.Metrics.IncBounce(e.metricLabels())
 	}
 	e.observeQueueExit(num, "bounced")
-	if _, err := e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num); err != nil {
-		if !errors.Is(err, forge.ErrUnavailable) {
-			e.logger.Warn("cancel auto-merge failed", "pr", num, "error", err)
-		}
-	}
 	e.logger.Info("PR bounced", "event", "bounced", "head_sha", expectedHeadSHA, "pr", num, "reason", reason)
 	return true
 }
@@ -1365,10 +1650,10 @@ func (e *Engine) removeActive(a *activeBatch) {
 // branch. Called on every path that finishes with a batch (land, skip, bounce).
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.removeActive(a)
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
-		e.logger.Warn("failed to delete staging branch",
-			"branch", a.stagingBranch, "error", err)
+	if s := e.cfg.Holds; s != nil {
+		s.Retire(e.holdQueue(), a.stagingBranch)
 	}
+	e.retireStage(ctx, retiredStage{Branch: a.stagingBranch, SHA: a.stagingSHA})
 }
 
 func firstPR(prs []forge.PullRequest) int {
@@ -1416,6 +1701,12 @@ type queueCommentStatus struct {
 	total         int
 	state         string
 	activeSummary string
+}
+
+// Only idle and lingering admissions can supply the same tick's comments.
+type commentScan struct {
+	ready []int
+	err   error
 }
 
 func (e *Engine) syncQueueComments(ctx context.Context) error {
@@ -1495,8 +1786,14 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 			states[pr.Number] = prState
 		}
 	}
-	if len(states) == 0 {
-		ready, err := e.readyNumbers(ctx, false)
+	if len(states) == 0 && e.holds.Drain == nil {
+		var ready []int
+		var err error
+		if scan := e.commentScan; scan != nil {
+			ready, err = scan.ready, scan.err
+		} else {
+			ready, err = e.readyNumbers(ctx, false)
+		}
 		if err != nil {
 			return nil, err
 		}

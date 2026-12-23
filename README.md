@@ -140,8 +140,26 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_FORGE_OUTAGE_INITIAL` | `15s` | Initial quiet period after an unavailable Forge API |
 | `SHUNT_FORGE_OUTAGE_MAX` | `5m` | Maximum Forge API outage quiet period |
 
-By default shunt waits for at least one successful staging check. Skipped
-checks alone cannot pass the gate. When the server reports a positive
+By default shunt checks the latest staging run of each workflow, including
+on task-only servers. A staging push requires `event` or `trigger_event`
+to report `push`. If both are present they must agree. Other events are
+ignored. Missing or conflicting evidence on the staging SHA and branch
+blocks release, even with an earlier successful push. Check the server's
+Actions API before upgrading. Servers omitting both fields need an upgrade.
+Each matching workflow needs an identifier and a positive run number.
+Conflicting staging indices or overlapping task pages prevent release.
+On task-only servers, identical rows without IDs on separate pages cannot
+be distinguished from repeated results. Shunt waits for clear evidence.
+At least one check must succeed. Skipped checks alone
+cannot pass the gate, and an empty task status keeps the gate waiting.
+When independent workflows report multiple terminal problems, shunt
+selects `error` before `cancelled` before `failure`, regardless of order.
+
+Shunt checks for schedule withdrawals through the first empty timeline
+page. A short page can still precede a withdrawal. A missing or repeated
+page stops that schedule lookup.
+
+When the server reports a positive
 `total_count`, shunt reads all pages of runs or tasks even if a page is short.
 A missing page or changing count stops that poll. Older servers without a
 count must honor the requested page size.
@@ -227,6 +245,26 @@ the admitted SHA. Custom stagers should check `MergedRef.HeadSHA` too.
 A missing or moved ref keeps the group queued. Only an actual merge conflict
 can split a group during staging. If a PR merges outside the current release,
 shunt tests the remainder against the updated base before releasing it.
+The built-in client rechecks the gate and live base before each release.
+After a native merge, the new tip must be the confirmed merge commit and
+its first parent must be the previous tested tip. Missing merge evidence
+or a multi-commit rebase causes a fresh test of the remaining PRs.
+Custom forge adapters without branch lookup retain their existing checks.
+
+With PostgreSQL leases, Shunt locks and verifies the acquired lease term
+before updating or removing a checkpoint. A standby cannot replace the
+current owner's state. Keep holder IDs distinct across processes.
+
+The built-in client checks the staging branch name and SHA before cleanup.
+On restart, interrupted branches from the active checkpoint are retired.
+Existing queue ticks process at most one deferred cleanup each, with a
+two-second timeout and up to three retries after 30, 60 and 120 seconds.
+With checkpoints enabled, up to 256 pending cleanups, their retry counts
+and deadlines survive restart. PostgreSQL migration 007 adds the
+`retired_stages` column. Let pending retries finish before rolling back.
+Without checkpoints retries remain in memory. Review branches manually
+if the backlog fills or retries are exhausted.
+
 To require a new commit after rejection,
 set `SHUNT_REJECT_BOUNCED_HEADS=true` (Helm `config.rejectBouncedHeads`).
 This uses the queue status context on the commit, shared by PRs with that SHA.
@@ -264,7 +302,10 @@ superseded before delivery. Leave all three empty to disable label work.
 
 Merged labels require a confirmed merge of the released head. With durable
 checkpoints, even merged-only configurations recover recorded releases and
-unfinished writes after restart. A crash before the release is saved cannot
+unfinished writes after restart. If the same head is still open, recovery
+keeps its receipt for up to five minutes from restart. Existing reconcile
+ticks recheck outstanding open releases at 30-second intervals when no
+admission result is available. A crash before the release is saved cannot
 be reconstructed from a green gate. There is no historical backfill.
 PostgreSQL adds a `merge_labels` column at startup. Drain pending updates
 before rollback. Disabling labels leaves existing associations in place.

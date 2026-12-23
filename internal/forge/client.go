@@ -91,6 +91,7 @@ func (c Config) Validate() error {
 type Client struct {
 	background bool
 	catalog    atomic.Pointer[labelCatalog]
+	smallPages atomic.Bool
 
 	apiBase      string
 	instanceBase string
@@ -129,6 +130,8 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
+
 	Labels []label `json:"labels,omitempty"`
 	Number int     `json:"number"`
 	Title  string  `json:"title"`
@@ -191,6 +194,10 @@ type timelineComment struct {
 }
 
 type workflowTask struct {
+	Name         string `json:"name"`
+	ID           int64  `json:"id"`
+	TriggerEvent string `json:"trigger_event"`
+
 	HeadSHA    string `json:"head_sha"`
 	HeadBranch string `json:"head_branch"`
 	RunNumber  int    `json:"run_number"`
@@ -204,6 +211,11 @@ type workflowTask struct {
 type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
+	TriggerEvent string `json:"trigger_event"`
+	TriggerUser  struct {
+		Login string `json:"login"`
+	} `json:"trigger_user"`
+
 	ID          int64  `json:"id"`
 	Attempt     int    `json:"run_attempt"`
 	Event       string `json:"event"`
@@ -248,18 +260,48 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 	return data, nil
 }
 
+type releaseHead struct {
+	number int
+	sha    string
+}
+
+// WithReleaseHead allows early rejection, never early approval.
+func WithReleaseHead(ctx context.Context, pr PullRequest) context.Context {
+	return context.WithValue(ctx, releaseHead{}, releaseHead{pr.Number, pr.Head.Sha})
+}
+
+var ErrSharedHead = errors.New("forge: another open pull request shares the head")
+
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
-	const limit = 50
+	limit := 50
+	if base == "" && !c.smallPages.Load() {
+		limit = 100
+	}
+	target, _ := ctx.Value(releaseHead{}).(releaseHead)
 	var out []PullRequest
 	seen := make(map[int]bool)
 	for page := 1; ; page++ {
 		var prs []PullRequest
 		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), limit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &prs); err != nil {
+			var status *httpStatusError
+			if page == 1 && limit == 100 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+				limit = 50
+				page--
+				continue
+			}
 			return nil, err
 		}
 		for _, p := range prs {
+			if base == "" && target.sha != "" {
+				if p.Number <= 0 || p.Head.Sha == "" {
+					return nil, errors.New("incomplete pull request in release scan")
+				}
+				if p.Head.Sha == target.sha && p.Number != target.number {
+					return nil, ErrSharedHead
+				}
+			}
 			if seen[p.Number] {
 				return nil, fmt.Errorf("repeated PR #%d during pagination", p.Number)
 			}
@@ -268,7 +310,15 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 				out = append(out, p)
 			}
 		}
-		if len(prs) < limit {
+		// An unfiltered scan establishes unique ownership of commit statuses.
+		// A server may cap each page below the requested limit.
+		if base == "" && prs == nil {
+			return nil, errors.New("missing pull request page")
+		}
+		if base == "" && page == 1 && limit == 50 {
+			c.smallPages.Store(true)
+		}
+		if len(prs) == 0 || base != "" && len(prs) < limit {
 			return out, nil
 		}
 	}
@@ -293,12 +343,25 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
 	var latest timelineComment
+	seen := make(map[int64]bool)
 	for page := 1; ; page++ {
 		var comments []timelineComment
 		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
 			return AutomergeState{}, err
 		}
+		if comments == nil {
+			return AutomergeState{}, errors.New("missing timeline page")
+		}
+		// Forgejo filters entries after paging. Only an empty page ends the timeline.
+		if len(comments) == 0 {
+			break
+		}
+		// Detect servers that ignore the page parameter, including cycles.
+		if seen[comments[0].ID] {
+			return AutomergeState{}, errors.New("repeated timeline page")
+		}
+		seen[comments[0].ID] = true
 		for _, comment := range comments {
 			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
 				continue
@@ -306,9 +369,6 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 			if later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
 				latest = comment
 			}
-		}
-		if len(comments) < issuePageLimit {
-			break
 		}
 	}
 	return AutomergeState{
@@ -373,46 +433,71 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		return "", err
 	}
 
-	var runNumber int
-	var workflowID string
-	for _, task := range tasks {
-		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
-			if task.RunNumber > runNumber {
-				runNumber = task.RunNumber
-				workflowID = task.WorkflowID
-			}
-		}
+	matches := func(task workflowTask) bool {
+		return task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch)
 	}
-	if runNumber == 0 {
-		return "", nil
+	latest := make(map[string]int)
+	for _, task := range tasks {
+		if matches(task) {
+			event := stagingEvent(task.Event, task.TriggerEvent)
+			if event == "" {
+				return "", nil
+			}
+			if event != "push" {
+				continue
+			}
+			if task.RunNumber <= 0 || task.WorkflowID == "" {
+				return "", nil
+			}
+			latest[task.WorkflowID] = max(latest[task.WorkflowID], task.RunNumber)
+		}
 	}
 
 	result := ""
+	terminal := ""
 	pendingStatus := ""
+	missing := false
 	for _, task := range tasks {
-		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
-			continue
-		}
-		if task.RunNumber != runNumber || task.WorkflowID != workflowID {
+		if !matches(task) || stagingEvent(task.Event, task.TriggerEvent) != "push" || task.RunNumber != latest[task.WorkflowID] {
 			continue
 		}
 		switch task.Status {
 		case "failure", "cancelled", "error":
-			return task.Status, nil
+			terminal = terminalOutcome(terminal, task.Status)
 		case "success":
 			result = task.Status
 		case "skipped":
 			continue
+		case "":
+			missing = true
 		default:
 			if pendingStatus == "" {
 				pendingStatus = task.Status
 			}
 		}
 	}
+	if terminal != "" {
+		return terminal, nil
+	}
+	if missing {
+		return "", nil
+	}
 	if pendingStatus != "" {
 		return pendingStatus, nil
 	}
 	return result, nil
+}
+
+// Some servers expose only trigger_event. Missing or conflicting
+// evidence must not allow an earlier success to release a batch.
+func stagingEvent(event, trigger string) string {
+	if event == "" {
+		return trigger
+	}
+	if trigger != "" && trigger != event {
+		return ""
+	}
+	return event
 }
 
 // RunTargetURL returns a browser/debug URL for the newest matching staging run
@@ -457,14 +542,23 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 
 func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 	latest := make(map[string]workflowRun)
+	indices := make(map[int]bool)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
 			continue
 		}
-		key := run.WorkflowID
-		if key == "" {
-			key = fmt.Sprintf("run-%d", run.IndexInRepo)
+		switch stagingEvent(run.Event, run.TriggerEvent) {
+		case "":
+			return ""
+		case "push":
+		default:
+			continue
 		}
+		if run.IndexInRepo <= 0 || indices[run.IndexInRepo] || run.WorkflowID == "" {
+			return ""
+		}
+		indices[run.IndexInRepo] = true
+		key := run.WorkflowID
 		if previous, ok := latest[key]; !ok || later(int64(run.IndexInRepo), time.Time{}, int64(previous.IndexInRepo), time.Time{}) {
 			latest[key] = run
 		}
@@ -472,14 +566,26 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 	return aggregateStatus(latest)
 }
 
+// Prefer error over cancellation over failure regardless of group order.
+func terminalOutcome(current, next string) string {
+	if current == "error" || next == "error" {
+		return "error"
+	}
+	if current == "cancelled" || next == "cancelled" {
+		return "cancelled"
+	}
+	return "failure"
+}
+
 func aggregateStatus(latest map[string]workflowRun) string {
 	result := ""
+	terminal := ""
 	pending := ""
 	missing := false
 	for _, run := range latest {
 		switch run.Status {
 		case "failure", "cancelled", "error":
-			return run.Status
+			terminal = terminalOutcome(terminal, run.Status)
 		case "success":
 			result = run.Status
 		case "skipped":
@@ -491,6 +597,9 @@ func aggregateStatus(latest map[string]workflowRun) string {
 				pending = run.Status
 			}
 		}
+	}
+	if terminal != "" {
+		return terminal
 	}
 	if missing {
 		return ""
@@ -541,6 +650,8 @@ func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]wor
 // count and only use short pages as a stop signal on older servers.
 func listActions[T any](ctx context.Context, c *Client, prefix string, limit int, requireCount bool) ([]T, error) {
 	var out []T
+	var seen map[int64]bool
+	var taskPages map[workflowTask]int
 	var total int
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("%slimit=%d&page=%d", prefix, limit, page)
@@ -557,6 +668,45 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 		}
 		if page == 1 {
 			total = result.TotalCount
+		}
+		// Count distinct runs as pages arrive. Older responses may only
+		// provide the repository index, so keep it in a separate key range.
+		if runs, ok := any(result.WorkflowRuns).([]workflowRun); ok {
+			if seen == nil {
+				seen = make(map[int64]bool, len(runs))
+			}
+			for _, run := range runs {
+				key := run.ID
+				if key == 0 {
+					key = -int64(run.IndexInRepo)
+				}
+				if seen[key] || key == 0 && (page > 1 || total > len(runs)) {
+					return nil, errors.New("ambiguous workflow run page")
+				}
+				seen[key] = true
+			}
+		}
+		if tasks, ok := any(result.WorkflowRuns).([]workflowTask); ok {
+			if seen == nil {
+				seen = make(map[int64]bool)
+			}
+			for _, task := range tasks {
+				// Legacy tasks lack IDs. Identical jobs on one page are valid.
+				if task.ID > 0 {
+					if seen[task.ID] {
+						return nil, errors.New("duplicate task ID")
+					}
+					seen[task.ID] = true
+					continue
+				}
+				if taskPages == nil {
+					taskPages = make(map[workflowTask]int)
+				}
+				if prev := taskPages[task]; prev != 0 && prev != page {
+					return nil, errors.New("overlapping workflow task pages")
+				}
+				taskPages[task] = page
+			}
 		}
 		out = append(out, result.WorkflowRuns...)
 		if total != result.TotalCount || total < 0 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -27,32 +28,86 @@ type labelCatalog struct {
 	repo    string
 	expires time.Time
 	labels  map[string]label
+	next    int
 }
 
-func (c *Client) repoLabels(ctx context.Context, repo string) (map[string]label, error) {
+func (c *Client) repoLabels(ctx context.Context, repo string, want []string) (map[string]label, error) {
 	if cached := c.catalog.Load(); cached != nil && cached.repo == repo && time.Now().Before(cached.expires) {
-		return cached.labels, nil
+		// A rename preserves the ID. Verify a cached positive before reading
+		// the PR, and use one catalog refresh for multiple positive hits.
+		var hit label
+		for _, name := range want {
+			if l, ok := cached.labels[name]; ok {
+				if hit.ID != 0 {
+					return c.loadLabels(ctx, repo, want, nil)
+				}
+				hit = l
+			}
+		}
+		if hit.ID != 0 {
+			var current label
+			path := fmt.Sprintf("%s/labels/%d", repo, hit.ID)
+			if err := c.do(ctx, http.MethodGet, path, nil, &current); err != nil {
+				c.catalog.CompareAndSwap(cached, nil)
+				return nil, err
+			}
+			if current != hit {
+				c.catalog.CompareAndSwap(cached, nil)
+				return nil, errors.New("cached label changed")
+			}
+		}
+		if cached.next == 0 || hasLabels(cached.labels, want) {
+			return cached.labels, nil
+		}
+		return c.loadLabels(ctx, repo, want, cached)
 	}
-	labels := make(map[string]label)
-	for page := 1; ; page++ {
+	return c.loadLabels(ctx, repo, want, nil)
+}
+
+func hasLabels(labels map[string]label, want []string) bool {
+	for _, name := range want {
+		if _, ok := labels[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) loadLabels(ctx context.Context, repo string, want []string, cached *labelCatalog) (map[string]label, error) {
+	catalog := labelCatalog{repo: repo, labels: make(map[string]label), next: 1}
+	if cached != nil {
+		catalog = *cached
+		catalog.labels = maps.Clone(cached.labels)
+	}
+	labels := catalog.labels
+	for page := catalog.next; ; page++ {
 		var batch []label
 		path := fmt.Sprintf("%s/labels?limit=%d&page=%d", repo, issuePageLimit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
 			return nil, err
 		}
+		if len(batch) == 0 {
+			catalog.next = 0
+			break
+		}
 		before := len(labels)
 		for _, l := range batch {
 			labels[l.Name] = l
 		}
-		if len(batch) < issuePageLimit {
-			break
-		}
 		if len(labels) == before {
 			return nil, errors.New("repeated label page")
 		}
+		// Servers can cap page size. Resume only if another name is needed.
+		if hasLabels(labels, want) {
+			catalog.next = page + 1
+			break
+		}
 	}
 	if c.background {
-		c.catalog.Store(&labelCatalog{repo, time.Now().Add(30 * time.Second), labels})
+		if cached == nil {
+			catalog.expires = time.Now().Add(30 * time.Second)
+		}
+		c.catalog.Store(&catalog)
 	}
 	return labels, nil
 }
@@ -77,23 +132,27 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 	var available map[string]label
 	if len(want) > 0 {
 		var err error
-		available, err = c.repoLabels(ctx, root)
+		available, err = c.repoLabels(ctx, root, want)
 		if err != nil {
 			return err
 		}
 	}
-	var pr PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", root, num), nil, &pr); err != nil {
+	read := func() (PullRequest, bool, error) {
+		pr, err := c.GetPR(ctx, owner, repo, num)
+		if err != nil || pr.Base.Ref != base {
+			return pr, false, err
+		}
+		if merged && (!pr.Merged || sha == "" || pr.Head.Sha != sha) {
+			return pr, false, errors.New("merge not confirmed for label update")
+		}
+		if !merged && ((sha != "" && pr.Head.Sha != sha) || (len(want) > 0 && (pr.Merged || pr.State != "open"))) {
+			return pr, false, nil
+		}
+		return pr, true, nil
+	}
+	pr, ok, err := read()
+	if !ok {
 		return err
-	}
-	if pr.Base.Ref != base {
-		return nil
-	}
-	if merged && (!pr.Merged || sha == "" || pr.Head.Sha != sha) {
-		return errors.New("merge not confirmed for label update")
-	}
-	if !merged && ((sha != "" && pr.Head.Sha != sha) || (len(want) > 0 && (pr.Merged || pr.State != "open"))) {
-		return nil
 	}
 	path := fmt.Sprintf("%s/issues/%d/labels", root, num)
 	var keep []label
@@ -108,9 +167,20 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 		}
 		keep = append(keep, l)
 	}
+	missing := func(name string) bool {
+		return !slices.ContainsFunc(keep, func(l label) bool { return l.Name == name })
+	}
+	// A removal can race with a new head or an exclusive label change.
+	if len(keep) != len(pr.Labels) && slices.ContainsFunc(want, missing) {
+		pr, ok, err = read()
+		if !ok {
+			return err
+		}
+		keep = pr.Labels
+	}
 	var add []int64
 	for _, name := range want {
-		if slices.ContainsFunc(keep, func(l label) bool { return l.Name == name }) {
+		if !missing(name) {
 			continue
 		}
 		l, ok := available[name]
