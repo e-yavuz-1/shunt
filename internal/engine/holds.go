@@ -141,11 +141,14 @@ func (e *Engine) runNow(ctx context.Context, prs []int) ([]int, bool, error) {
 }
 
 // Check the complete staging input, including any speculative prefix.
-func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef) (bool, error) {
+func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef, admitting bool) (bool, error) {
 	if store := e.cfg.Holds; store != nil {
 		state, err := store.WithContext(ctx).ReadOwned(e.holdQueue())
 		if err != nil {
 			return false, err
+		}
+		if admitting && state.Drain != nil {
+			return true, nil
 		}
 		for _, ref := range refs {
 			for _, p := range state.Pending {
@@ -204,16 +207,16 @@ func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []
 func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	s, c := e.cfg.Holds, e.cfg
 	if s == nil || c.StaleWorkflows == "" || a.outcome != "" || !strings.HasPrefix(a.stagingBranch, c.StagingBranch+"-") {
-		return nil
+		return forge.ErrIneligibleRun
 	}
 	for _, other := range e.active {
 		if other != a && (other.stagingBranch == a.stagingBranch || other.stagingSHA == a.stagingSHA) {
-			return nil
+			return forge.ErrIneligibleRun
 		}
 	}
 	client, ok := e.fc.(*forge.Client)
 	if !ok {
-		return nil
+		return forge.ErrIneligibleRun
 	}
 	members := a.members()
 	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, func(id int64) error {

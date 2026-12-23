@@ -270,3 +270,88 @@ func TestSharedCapacity(t *testing.T) {
 	now = now.Add(time.Hour)
 	check(a, "fourth", true)
 }
+
+func TestLongRunningProbe(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	q := Queue{"org", "repo", "main"}
+	now := time.Now()
+	for _, branch := range []string{"a", "b"} {
+		if _, err := s.Budget(q, "signal", branch, "infrastructure_error", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := s.Budget(q, "signal", "first", "", now.Add(time.Minute)); !ok || err != nil {
+		t.Fatalf("first probe: %v %v", ok, err)
+	}
+	if ok, err := s.Budget(q, "signal", "second", "", now.Add(3*time.Minute)); ok || err != nil {
+		t.Fatalf("overlapping probe: %v %v", ok, err)
+	}
+	if _, err := s.Budget(q, "signal", "first", "success", now.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := s.Read(q); err != nil || state.Outage != nil {
+		t.Fatalf("probe did not clear outage: %+v %v", state.Outage, err)
+	}
+}
+
+func TestExpiryAfterReceiptReuse(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	s.Retention = time.Hour
+	c := Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review", Until: time.Now().UTC().Add(2 * time.Hour)}
+	for range 2 {
+		if _, err := s.Apply(q, "operator", c); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Refresh(q, c.Until, nil); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := s.Read(q); err != nil || len(state.Holds) != 0 {
+			t.Fatalf("expired hold: %+v %v", state.Holds, err)
+		}
+		if err := s.Refresh(q, c.Until, nil); err != nil {
+			t.Fatal(err)
+		}
+		c.Until = c.Until.Add(time.Minute)
+	}
+}
+
+func TestCancellationReplayOrder(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.Replay = func(Queue) {}
+	q := Queue{"org", "repo", "main"}
+	if err := s.TrackCleanup(q, "stage", "sha", 1, map[int]string{1: "head"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []string{"sent", "active", "active", "cancelled"} {
+		state, err := s.Read(q)
+		if err != nil || len(state.Pending) != 1 {
+			t.Fatalf("pending: %+v %v", state.Pending, err)
+		}
+		e := state.Pending[0]
+		e.Result = result
+		if err := s.Finish(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	if err := s.Deliver(q, func(e Event) bool {
+		got = append(got, e.Result)
+		return true
+	}); err != nil || strings.Join(got, ",") != ",sent,active,cancelled" {
+		t.Fatalf("replay: %v %v", got, err)
+	}
+}

@@ -82,18 +82,22 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 			return err
 		}
 	}
-	var pr PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", root, num), nil, &pr); err != nil {
+	read := func() (PullRequest, bool, error) {
+		pr, err := c.GetPR(ctx, owner, repo, num)
+		if err != nil || pr.Base.Ref != base {
+			return pr, false, err
+		}
+		if merged && (!pr.Merged || sha == "" || pr.Head.Sha != sha) {
+			return pr, false, errors.New("merge not confirmed for label update")
+		}
+		if !merged && ((sha != "" && pr.Head.Sha != sha) || (len(want) > 0 && (pr.Merged || pr.State != "open"))) {
+			return pr, false, nil
+		}
+		return pr, true, nil
+	}
+	pr, ok, err := read()
+	if !ok {
 		return err
-	}
-	if pr.Base.Ref != base {
-		return nil
-	}
-	if merged && (!pr.Merged || sha == "" || pr.Head.Sha != sha) {
-		return errors.New("merge not confirmed for label update")
-	}
-	if !merged && ((sha != "" && pr.Head.Sha != sha) || (len(want) > 0 && (pr.Merged || pr.State != "open"))) {
-		return nil
 	}
 	path := fmt.Sprintf("%s/issues/%d/labels", root, num)
 	var keep []label
@@ -108,9 +112,20 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 		}
 		keep = append(keep, l)
 	}
+	missing := func(name string) bool {
+		return !slices.ContainsFunc(keep, func(l label) bool { return l.Name == name })
+	}
+	// A removal can race with a new head or an exclusive label change.
+	if len(keep) != len(pr.Labels) && slices.ContainsFunc(want, missing) {
+		pr, ok, err = read()
+		if !ok {
+			return err
+		}
+		keep = pr.Labels
+	}
 	var add []int64
 	for _, name := range want {
-		if slices.ContainsFunc(keep, func(l label) bool { return l.Name == name }) {
+		if !missing(name) {
 			continue
 		}
 		l, ok := available[name]
