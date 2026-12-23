@@ -156,6 +156,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		}
 		switch {
 		case sha == "":
+			row.candidate = false
 		case held:
 			row.Code, row.Next = "held", "Wait for release"
 		case cancellingHead:

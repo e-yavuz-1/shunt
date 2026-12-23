@@ -477,6 +477,9 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, bool, err
 		e.mergeStrikes = remaining
 	}
 	sort.Ints(nums)
+	if track {
+		e.observeReady(nums, prs)
+	}
 	var run bool
 	if track && e.cfg.Holds != nil {
 		e.readyHeads = heads
@@ -489,9 +492,6 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, bool, err
 	nums = limitBatch(nums, e.cfg.MaxBatch)
 	if heads != nil && e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0 {
 		e.labels.admitted(heads, prs, e.now())
-	}
-	if track {
-		e.observeReady(nums, prs)
 	}
 	return nums, run, nil
 }
@@ -1716,9 +1716,15 @@ func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
 }
 
 func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
+	state := "requeued for revalidation"
+	if e.heldBatch(a).Held {
+		state = "requeued after hold"
+	} else if a.outcome == "cancelled" {
+		state = "requeued after test cancellation"
+	}
 	e.history.plan(a.traceID, "revalidation", 0, numbersOf(a.prs))
 	e.cleanupBatch(ctx, a)
-	e.enqueueWithState("requeued after PR head changed", numbersOf(a.prs))
+	e.enqueueWithState(state, numbersOf(a.prs))
 }
 
 func (e *Engine) requeueStaleActives(ctx context.Context) {
