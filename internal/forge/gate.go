@@ -74,45 +74,30 @@ func (c *Client) stagingRuns(ctx context.Context, path, sha, branch string) (map
 	if sha == "" || branch == "" {
 		return nil, errors.New("gate needs a staging commit and branch")
 	}
+	runs, err := listActions[workflowRun](ctx, c, path+"?head_sha="+url.QueryEscape(sha)+"&", runPageLimit, true)
+	if err != nil {
+		return nil, err
+	}
 	latest := make(map[string]workflowRun)
 	seen := make(map[int64]bool)
 	indices := make(map[int]bool)
-	total := -1
-	for page := 1; ; page++ {
-		var rr runsResponse
-		query := fmt.Sprintf("%s?head_sha=%s&limit=%d&page=%d", path, url.QueryEscape(sha), runPageLimit, page)
-		if err := c.do(ctx, http.MethodGet, query, nil, &rr); err != nil {
-			return nil, err
+	for _, run := range runs {
+		if run.ID <= 0 || seen[run.ID] || run.CommitSHA == "" || run.PrettyRef == "" || run.Event == "" {
+			return nil, errors.New("incomplete or duplicate workflow run")
 		}
-		if page == 1 {
-			total = rr.TotalCount
+		seen[run.ID] = true
+		if run.CommitSHA != sha || run.PrettyRef != branch || run.Event != "push" {
+			continue
 		}
-		if rr.TotalCount != total || len(seen)+len(rr.WorkflowRuns) > total {
-			return nil, errors.New("inconsistent workflow run count")
+		if run.Attempt < 0 || run.WorkflowID == "" || run.IndexInRepo <= 0 || indices[run.IndexInRepo] {
+			return nil, errors.New("ambiguous staging run")
 		}
-		for _, run := range rr.WorkflowRuns {
-			if run.ID <= 0 || seen[run.ID] || run.CommitSHA == "" || run.PrettyRef == "" || run.Event == "" {
-				return nil, errors.New("incomplete or duplicate workflow run")
-			}
-			seen[run.ID] = true
-			if run.CommitSHA != sha || run.PrettyRef != branch || run.Event != "push" {
-				continue
-			}
-			if run.Attempt < 0 || run.WorkflowID == "" || run.IndexInRepo <= 0 || indices[run.IndexInRepo] {
-				return nil, errors.New("ambiguous staging run")
-			}
-			indices[run.IndexInRepo] = true
-			if run.IndexInRepo > latest[run.WorkflowID].IndexInRepo {
-				latest[run.WorkflowID] = run
-			}
-		}
-		if len(seen) == total {
-			return latest, nil
-		}
-		if len(rr.WorkflowRuns) == 0 {
-			return nil, errors.New("incomplete workflow run list")
+		indices[run.IndexInRepo] = true
+		if run.IndexInRepo > latest[run.WorkflowID].IndexInRepo {
+			latest[run.WorkflowID] = run
 		}
 	}
+	return latest, nil
 }
 
 type gateJob struct {

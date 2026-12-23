@@ -196,9 +196,7 @@ type workflowTask struct {
 	TargetURL  string `json:"target_url"`
 }
 
-type tasksResponse struct {
-	WorkflowRuns []workflowTask `json:"workflow_runs"`
-}
+type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
 	ID          int64  `json:"id"`
@@ -212,9 +210,11 @@ type workflowRun struct {
 	HTMLURL     string `json:"html_url"`
 }
 
-type runsResponse struct {
-	TotalCount   int           `json:"total_count"`
-	WorkflowRuns []workflowRun `json:"workflow_runs"`
+type runsResponse = actionPage[workflowRun]
+
+type actionPage[T any] struct {
+	TotalCount   int `json:"total_count"`
+	WorkflowRuns []T `json:"workflow_runs"`
 }
 
 const taskPageLimit = 100
@@ -351,7 +351,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	runs, err := c.listActionRuns(ctx, owner, repo)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
-	} else if !strings.Contains(err.Error(), "http 404") {
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
@@ -413,7 +413,7 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 				return run.HTMLURL, nil
 			}
 		}
-	} else if !strings.Contains(err.Error(), "http 404") {
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
@@ -517,29 +517,49 @@ func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
 }
 
 func (c *Client) listActionRuns(ctx context.Context, owner, repo string) ([]workflowRun, error) {
-	var out []workflowRun
-	for page := 1; ; page++ {
-		var rr runsResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs?limit=%d&page=%d", repoPath(owner, repo), runPageLimit, page), nil, &rr); err != nil {
-			return nil, err
-		}
-		out = append(out, rr.WorkflowRuns...)
-		if len(rr.WorkflowRuns) < runPageLimit {
-			return out, nil
-		}
-	}
+	return listActions[workflowRun](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/runs?", runPageLimit, false)
 }
 
 func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
-	var out []workflowTask
+	return listActions[workflowTask](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks?", taskPageLimit, false)
+}
+
+// A forge can cap page size below the requested limit. Prefer its reported
+// count and only use short pages as a stop signal on older servers.
+func listActions[T any](ctx context.Context, c *Client, prefix string, limit int, requireCount bool) ([]T, error) {
+	var out []T
+	var total int
 	for page := 1; ; page++ {
-		var tr tasksResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/tasks?limit=%d&page=%d", repoPath(owner, repo), taskPageLimit, page), nil, &tr); err != nil {
+		path := fmt.Sprintf("%slimit=%d&page=%d", prefix, limit, page)
+		data, err := c.doRaw(ctx, http.MethodGet, path, nil)
+		if page > 1 && errors.Is(err, ErrNotFound) {
+			return nil, errors.New("missing Actions page")
+		}
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, tr.WorkflowRuns...)
-		if len(tr.WorkflowRuns) < taskPageLimit {
+		var result actionPage[T]
+		if err := json.Unmarshal(data, &result); err != nil {
+			return nil, err
+		}
+		if page == 1 {
+			total = result.TotalCount
+		}
+		out = append(out, result.WorkflowRuns...)
+		if total != result.TotalCount || total < 0 {
+			return nil, errors.New("inconsistent Actions count")
+		}
+		if total == 0 && !requireCount {
+			if len(result.WorkflowRuns) < limit {
+				return out, nil
+			}
+			continue
+		}
+		if len(out) == total {
 			return out, nil
+		}
+		if len(out) > total || len(result.WorkflowRuns) == 0 {
+			return nil, errors.New("incomplete Actions list")
 		}
 	}
 }

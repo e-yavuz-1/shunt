@@ -137,7 +137,12 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_FORGE_OUTAGE_MAX` | `5m` | Maximum Forge API outage quiet period |
 
 By default shunt waits for at least one successful staging check. Skipped
-checks alone cannot pass the gate. To require specific checks on **every**
+checks alone cannot pass the gate. When the server reports a positive
+`total_count`, shunt reads all pages of runs or tasks even if a page is short.
+A missing page or changing count stops that poll. Older servers without a
+count must honor the requested page size.
+
+To require specific checks on **every**
 managed queue, use the exact workflow IDs and job display names from the forge.
 For example, require lint and the build job, plus either the full suite or
 both quick jobs:
