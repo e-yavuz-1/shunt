@@ -350,7 +350,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		// Only a consistent total can replace the final empty page.
 		count, parseErr := strconv.Atoi(header.Get("X-Total-Count"))
 		valid := parseErr == nil && count >= 0 && len(header.Values("X-Total-Count")) == 1
-		if len(seen) == 0 && !c.cfg.StrictPagination && valid {
+		if len(seen) == 0 && valid {
 			total = count
 		}
 		read := len(seen) + len(batch)
@@ -379,7 +379,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		if target.sha == "" {
 			prs = append(prs, batch...)
 		}
-		if len(seen) == total && !strings.Contains(strings.ToLower(strings.Join(header.Values("Link"), ",")), "next") {
+		if !c.cfg.StrictPagination && len(seen) == total && !strings.Contains(strings.ToLower(strings.Join(header.Values("Link"), ",")), "next") {
 			return prs, nil
 		}
 	}
