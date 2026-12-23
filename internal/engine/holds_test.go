@@ -209,3 +209,35 @@ func TestDrainExcludesReplacementHead(t *testing.T) {
 		t.Fatalf("replacement admitted during drain: %v", m.staged)
 	}
 }
+
+func TestDrainCommentsDoNotSchedule(t *testing.T) {
+	m := newMock(-1)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.QueueComments = true
+	if _, err := s.Apply(q, "alice", hold.Command{ID: "stop", Action: "drain", Scope: "queue", Reason: "maintenance"}); err != nil {
+		t.Fatal(err)
+	}
+	m.addPR(1)
+	drive(e, 2)
+	rows, err := e.queueCommentStatuses(t.Context())
+	if err != nil || len(rows) != 0 || strings.Contains(fmt.Sprint(m.calls), "schedule:1") {
+		t.Fatal(m.calls, rows, err)
+	}
+}
+
+func TestLegacyPendingDuringDrain(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	snap := e.snapshot()
+	snap.Pending = [][]int{{1, 2}}
+	snap.PendingHeads = map[int]string{2: "head-2"}
+	e.cfg.Checkpoint = &memoryCheckpointStore{saved: &snap}
+	m.prs[1].Head.Sha = "replacement"
+	if _, err := s.Apply(q, "alice", hold.Command{ID: "pause", Action: "drain", Scope: "queue", Reason: "maintenance"}); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if fmt.Sprint(m.staged) != "[[2]]" {
+		t.Fatal(m.staged)
+	}
+}
