@@ -806,3 +806,21 @@ func TestInfrastructureSignalTakesPrecedence(t *testing.T) {
 		}
 	}
 }
+
+func TestSkippedWorkflowOutsideAlternative(t *testing.T) {
+	for _, required := range []string{"", "docs"} {
+		c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "quick", Status: "success", Event: "push"},
+			{ID: 2, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 2, WorkflowID: "docs", Status: "skipped", Event: "push"},
+		}}, tasksResponse{})
+		gate, err := ParseGate(required, "", "full|quick")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.cfg.Gate = gate
+		got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage")
+		if err != nil || (got == "success") != (required == "") {
+			t.Errorf("required %q: %q, %v", required, got, err)
+		}
+	}
+}
