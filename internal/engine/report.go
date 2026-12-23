@@ -5,9 +5,23 @@ import (
 	"log/slog"
 	"maps"
 	"sort"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 )
 
+type preview struct {
+	Rows      []explanation `json:"pull_requests"`
+	Batch     []int         `json:"candidate_batch"`
+	Checks    []string      `json:"required_contexts"`
+	Approvals int64         `json:"required_approvals"`
+	Gate      string        `json:"staging_policy"`
+	Combined  string        `json:"combined_mergeability"`
+}
+
 type explanation struct {
+	Mergeable *bool `json:"forge_mergeable"`
+
 	PR       int    `json:"pr"`
 	SHA      string `json:"sha"`
 	Eligible bool   `json:"eligible"`
@@ -20,6 +34,9 @@ type explanation struct {
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
 	view := &Engine{cfg: e.cfg, fc: e.fc, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
+	e.staleMu.Lock()
+	view.staleRuns = maps.Clone(e.staleRuns)
+	e.staleMu.Unlock()
 	order := make(map[int]int)
 	active := make(map[int]string)
 	for _, a := range e.active {
@@ -28,17 +45,19 @@ func (e *Engine) publishReport() {
 			active[p.Number] = p.Head.Sha
 		}
 	}
-	for _, batch := range e.pending {
+	first := make(map[int]bool)
+	for i, batch := range e.pending {
 		for _, n := range batch {
 			order[n] = len(order) + 1
+			first[n] = i == 0
 		}
 	}
-	e.cfg.Policy.Holds.SetReport(e.holdQueue(), func(ctx context.Context) (any, error) {
-		return view.explain(ctx, order, active)
+	e.cfg.Policy.Holds.SetReport(e.holdQueue(), func(ctx context.Context, dry bool) (any, error) {
+		return view.explain(ctx, order, active, first, dry)
 	})
 }
 
-func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string) ([]explanation, error) {
+func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string, first map[int]bool, dry bool) (any, error) {
 	q := e.holdQueue()
 	state, err := e.cfg.Policy.Holds.WithContext(ctx).ReadOwned(q)
 	if err != nil {
@@ -61,13 +80,15 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 		return prs[i].Number < prs[j].Number
 	})
 	rows := make([]explanation, 0, len(prs))
+	var candidates []forge.PullRequest
+	uncertain := false
 	position := 0
 	for _, p := range prs {
 		if p.Base.Ref != q.Base || p.Merged || p.State != "open" {
 			continue
 		}
 		n, sha := p.Number, p.Head.Sha
-		row := explanation{PR: n, SHA: sha, Code: "unknown", Next: "Retry after refreshing forge evidence"}
+		row := explanation{Mergeable: p.Mergeable, PR: n, SHA: sha, Code: "unknown", Next: "Retry after refreshing forge evidence"}
 		switch {
 		case sha == "":
 		case state.Match(n, sha).Held:
@@ -111,7 +132,43 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Next = "ready", "Wait for admission"
 			}
 		}
+		if row.Code == "unknown" && (first[n] || len(order) == 0 && (e.cfg.MaxBatch <= 0 || position < e.cfg.MaxBatch)) {
+			uncertain = true
+		}
+		if dry && (row.Code == "ready" || row.Code == "linger" || row.Code == "pending" && first[n]) {
+			candidates = append(candidates, p)
+		}
 		rows = append(rows, row)
 	}
-	return rows, ctx.Err()
+	if !dry {
+		return rows, ctx.Err()
+	}
+	out := preview{Rows: rows, Batch: []int{}, Checks: gate.requiredContexts(), Approvals: protection.RequiredApprovals,
+		Gate: e.gatePolicy(), Combined: "unknown"}
+	if uncertain {
+		out.Batch = nil
+		return out, ctx.Err()
+	}
+	if len(order) == 0 {
+		for _, p := range state.Pending {
+			if p.Action == "run_now" {
+				if selected, _ := e.windowSelection(ctx, p, candidates); len(selected) > 0 {
+					candidates = selected
+				}
+			}
+		}
+	}
+	var refs []gitops.MergedRef
+	for _, p := range candidates {
+		refs = append(refs, gitops.MergedRef{PR: p.Number, ExpectedSHA: p.Head.Sha})
+		out.Batch = append(out.Batch, p.Number)
+	}
+	if len(refs) > 0 {
+		if held, err := e.heldInput(ctx, refs); err != nil {
+			return nil, err
+		} else if held {
+			out.Batch = []int{}
+		}
+	}
+	return out, ctx.Err()
 }

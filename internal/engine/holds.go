@@ -119,22 +119,8 @@ func (e *Engine) runNow(ctx context.Context, prs []forge.PullRequest) ([]forge.P
 			continue
 		}
 		s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
-		request.Result = "expired"
-		var selected []forge.PullRequest
-		if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
-			request.Result = "forbidden"
-			if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
-				request.Result = "expired"
-				for _, pr := range prs {
-					if pr.Head.Sha != "" && request.Members[pr.Number] == pr.Head.Sha {
-						selected = append(selected, pr)
-					}
-				}
-				if len(selected) > 0 {
-					request.Result = "linger_ended"
-				}
-			}
-		}
+		selected, result := e.windowSelection(ctx, request, prs)
+		request.Result = result
 		if err := s.Finish(request); err != nil {
 			return nil, false, err
 		}
@@ -317,4 +303,25 @@ func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string)
 	}
 	pr := a.prs[0]
 	return e.cfg.Policy.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
+}
+
+func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []forge.PullRequest) ([]forge.PullRequest, string) {
+	s, q := e.cfg.Policy.Holds, e.holdQueue()
+	result := "expired"
+	var selected []forge.PullRequest
+	if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
+		result = "forbidden"
+		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
+			result = "expired"
+			for _, pr := range prs {
+				if pr.Head.Sha != "" && request.Members[pr.Number] == pr.Head.Sha {
+					selected = append(selected, pr)
+				}
+			}
+			if len(selected) > 0 {
+				result = "linger_ended"
+			}
+		}
+	}
+	return selected, result
 }

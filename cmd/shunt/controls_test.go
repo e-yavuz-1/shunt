@@ -80,9 +80,11 @@ func TestOperatorControls(t *testing.T) {
 	}
 	send("", 401)
 	send("writer", 403)
-	c.Action = "explain"
-	send("writer", 403)
-	send("admin", 503)
+	for _, action := range []string{"explain", "dry_run"} {
+		c.Action = action
+		send("writer", 403)
+		send("admin", 503)
+	}
 	c.Action = "hold"
 	send("o", 200)
 	c.PR = 2
