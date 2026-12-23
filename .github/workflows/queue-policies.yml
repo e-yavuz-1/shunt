@@ -24,6 +24,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: matrix.suite == 'capacity'
+        with:
+          ref: 2cfa240c0948e9d3e2167e4acaf95afc44074396
+          path: before
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
@@ -39,12 +45,15 @@ jobs:
             POLICIES=on LOAD_PROFILE=soak go test -timeout 12m -count=1 -v -run '^TestQueueLoad$' ./internal/engine
             ;;
           capacity)
+            echo "{\"Replace\":{\"internal/hold/reservation_load_test.go\":\"$PWD/internal/hold/reservation_load_test.go\"}}" > "$RUNNER_TEMP/before.json"
+            (cd before && go test -overlay="$RUNNER_TEMP/before.json" -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold)
             go test -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold
             ;;
           controls)
             go test -race -count=100 -timeout 14m -run '^Test(RunNowWindow|DrainKeepsAdmittedWork|InfrastructureProbe|DependencyOrderAndCycle|PreviewRespectsPendingCancellation|DryRunLeavesQueueUntouched|InterruptedCancellation|RestartReconcilesUncheckpointedSlot|CapacityAcrossEngines|TimeoutKeepsBusySlot|MissingGateReusesSingleSlot|SharedCapacity|CancellationViews)$' ./internal/engine ./internal/hold ./cmd/shunt
             for i in {1..5}; do
-              pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race -count=1 -run '^Test(Hold|HeldBatch|Lease)TakeoverPostgres$' ./internal/engine ./internal/hold ./internal/checkpoint/postgres
+              pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race -count=1 -run '^Test(Hold|Lease)TakeoverPostgres$' ./internal/hold ./internal/checkpoint/postgres
+              pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race -count=1 -run '^TestHeldBatchTakeoverPostgres$' ./internal/engine
             done
             ;;
           comparison)
