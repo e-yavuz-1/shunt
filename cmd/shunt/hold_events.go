@@ -27,7 +27,11 @@ func (h *controls) comment(ctx context.Context, w http.ResponseWriter, body []by
 		Repository struct {
 			FullName string `json:"full_name"`
 		}
-		Issue   struct{ Number int }
+		Issue struct {
+			Number int
+			PR     forge.PullRequest `json:"pull_request"`
+		}
+		PR      forge.PullRequest `json:"pull_request"`
 		Comment forge.IssueComment
 	}
 	if json.Unmarshal(body, &payload) != nil {
@@ -46,7 +50,7 @@ func (h *controls) comment(ctx context.Context, w http.ResponseWriter, body []by
 	}
 	action, args, _ := strings.Cut(command, " ")
 	op, err := decodeOperation(strings.NewReader(args))
-	if err != nil || op.Queue != (hold.Queue{}) || op.ID != "" || op.Action != "" || op.PR != 0 {
+	if err != nil || op.Owner != "" || op.Repo != "" || op.ID != "" || op.Action != "" || op.PR != 0 {
 		respond(w, 400, "invalid_command")
 		return
 	}
@@ -55,18 +59,33 @@ func (h *controls) comment(ctx context.Context, w http.ResponseWriter, body []by
 		respond(w, 400, "invalid_repository")
 		return
 	}
-	pr, err := h.client.GetPR(ctx, owner, repo, payload.Issue.Number)
-	if err != nil || pr.Number != payload.Issue.Number || pr.Base.Ref == "" {
-		respond(w, 409, "unknown_pr")
+	// Only signed data can select a queue. A fresh read can veto the
+	// original target, but must never redirect a delayed delivery.
+	op.Owner, op.Repo, op.sourcePR = owner, repo, payload.Issue.Number
+	for _, pr := range []forge.PullRequest{payload.PR, payload.Issue.PR} {
+		if pr.Number != 0 && pr.Number != op.sourcePR || pr.Base.Ref != "" && op.Base != "" && pr.Base.Ref != op.Base {
+			respond(w, 409, "target_changed")
+			return
+		}
+		if pr.Base.Ref != "" {
+			op.Base = pr.Base.Ref
+		}
+	}
+	if op.Base == "" || !h.matchesTarget(ctx, op.Queue, op.sourcePR) {
+		respond(w, 409, "target_changed")
 		return
 	}
-	op.Queue = hold.Queue{Owner: owner, Repo: repo, Base: pr.Base.Ref}
 	op.ID = fmt.Sprintf("comment:%d", comment.ID)
 	op.Action = strings.ReplaceAll(action, "-", "_")
 	if op.Scope == "pr" || op.Scope == "sha" {
-		op.PR = pr.Number
+		op.PR = op.sourcePR
 	}
 	h.execute(ctx, w, comment.User.Login, op)
+}
+
+func (h *controls) matchesTarget(ctx context.Context, q hold.Queue, number int) bool {
+	pr, err := h.client.GetPR(ctx, q.Owner, q.Repo, number)
+	return err == nil && pr.Number == number && pr.Base.Ref == q.Base
 }
 
 func configureHoldEvents(ctx context.Context, s *hold.Store) error {

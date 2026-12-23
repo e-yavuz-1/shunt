@@ -42,6 +42,7 @@ type controls struct {
 type operation struct {
 	hold.Queue
 	hold.Command
+	sourcePR  int
 	ReceiptID string `json:"receipt_id,omitempty"`
 	History   bool   `json:"history,omitempty"`
 	After     string `json:"after,omitempty"`
@@ -251,7 +252,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 		return
 	}
 	if batches == nil && h.store.Shared() {
-		h.route(ctx, w, q, actor, c)
+		h.route(ctx, w, actor, op)
 		return
 	}
 	code, value := h.apply(ctx, q, actor, c)

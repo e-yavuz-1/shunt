@@ -37,7 +37,7 @@ func TestSignedHoldComments(t *testing.T) {
 	hook := webhookConfig{Secret: "test", Controls: h, Comments: true}
 	send := func(actor, command string, id int, signed bool, want int) {
 		t.Helper()
-		body := fmt.Sprintf(`{"action":"created","repository":{"full_name":"o/r"},"issue":{"number":7,"pull_request":{}},"comment":{"id":%d,"body":%q,"user":{"login":%q}},"sender":{"login":%q}}`, id, command, actor, actor)
+		body := fmt.Sprintf(`{"action":"created","repository":{"full_name":"o/r"},"issue":{"number":7,"pull_request":{"base":{"ref":"main"}}},"comment":{"id":%d,"body":%q,"user":{"login":%q}},"sender":{"login":%q}}`, id, command, actor, actor)
 		r := httptest.NewRequest("POST", "/webhook", strings.NewReader(body))
 		r.Header.Set("X-Forgejo-Event", "issue_comment")
 		if signed {
@@ -52,6 +52,7 @@ func TestSignedHoldComments(t *testing.T) {
 	cmd := `/shunt hold {"scope":"pr","reason":"review"}`
 	send("operator", cmd, 10, false, 401)
 	send("reader", cmd, 11, true, 403)
+	send("operator", `/shunt hold {"base":"other","scope":"pr","reason":"review"}`, 12, true, 409)
 	send("operator", cmd, 12, true, 200)
 	send("operator", cmd, 12, true, 200)
 	send("operator", `/shunt unhold {"scope":"pr","reason":"late"}`, 9, true, 409)

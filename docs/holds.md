@@ -139,16 +139,22 @@ never sends a second cancellation. Check Forgejo for the final run state.
 Set `SHUNT_HOLD_COMMENTS=true` and a strong `SHUNT_WEBHOOK_SECRET`. Use
 the managed webhook or subscribe to `issue_comment` on the configured
 Forgejo instance. Only newly created, signed PR comments with matching
-author and sender are processed. The daemon resolves the PR and base.
+author and sender are processed. Specify the target branch with `base`
+unless the signed webhook includes `pull_request.base.ref` or
+`issue.pull_request.base.ref`. All supplied targets must agree with the
+current PR. Missing or conflicting targets return HTTP 409 (`target_changed`).
+When upgrading, add `base` to comment commands if your webhook omits it.
+Upgrade all replicas before resuming comments so forwarded commands also
+receive the queue owner's target check.
 The same repository access policy applies. Do not put secrets in reasons.
 
 ```text
-/shunt hold {"scope":"pr","reason":"Investigating a regression"}
-/shunt unhold {"scope":"pr","reason":"Ready for another test"}
+/shunt hold {"base":"main","scope":"pr","reason":"Investigating a regression"}
+/shunt unhold {"base":"main","scope":"pr","reason":"Ready for another test"}
 ```
 
 Use the same JSON fields as HTTP for other scopes, including
-`/shunt cancel` and `/shunt cancel-hold`. Omit owner, repo, base, pr,
+`/shunt cancel` and `/shunt cancel-hold`. Omit owner, repo, pr,
 action and id. The comment ID identifies the request. Editing or deleting
 a comment does not undo an operation.
 
