@@ -186,6 +186,27 @@ spec:
             - name: SHUNT_STATE_PATH
               value: {{ .Values.config.statePath | quote }}
             {{- end }}
+            {{- $trace := toString .Values.config.traceAttempts }}
+            {{- if or (not (regexMatch "^[0-9]+$" $trace)) (gt (len $trace) 3) (gt (int $trace) 256) }}
+            {{- fail "config.traceAttempts must be between 0 and 256" }}
+            {{- end }}
+            {{- if and (ne .Values.config.traceTitles "legacy") (or (ne .Values.config.traceTitles "compact") (eq (int $trace) 0)) }}
+            {{- fail "compact titles require history" }}
+            {{- end }}
+            {{- if and (not .Values.explainSecret.existingSecret) (ne (int .Values.config.traceAttempts) 0) }}
+            {{- fail "config.traceAttempts requires explainSecret.existingSecret" }}
+            {{- end }}
+            - name: SHUNT_TRACE_ATTEMPTS
+              value: {{ .Values.config.traceAttempts | quote }}
+            - name: SHUNT_TRACE_TITLES
+              value: {{ .Values.config.traceTitles | quote }}
+            {{- if .Values.explainSecret.existingSecret }}
+            - name: SHUNT_EXPLAIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.explainSecret.existingSecret | quote }}
+                  key: {{ .Values.explainSecret.key | quote }}
+            {{- end }}
             - name: SHUNT_LOG_LEVEL
               value: {{ .Values.config.logLevel | quote }}
             - name: SHUNT_POLL_INTERVAL
