@@ -444,6 +444,35 @@ func TestRunStatusSucceedsWhenNewestMatchingTasksAreTerminalGreen(t *testing.T) 
 	}
 }
 
+func TestRunStatusRequiresSuccess(t *testing.T) {
+	for _, tc := range []struct{ other, want string }{
+		{"skipped", ""},
+		{"success", "success"},
+		{"running", "running"},
+		{"failure", "failure"},
+	} {
+		runs := runsResponse{WorkflowRuns: []workflowRun{
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 1, Status: "success"},
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 2, Status: "skipped"},
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "lint", IndexInRepo: 3, Status: tc.other},
+		}}
+		tasks := tasksResponse{WorkflowRuns: []workflowTask{
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success"},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: "skipped"},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: tc.other},
+		}}
+		for name, c := range map[string]*Client{
+			"runs":  newRunStatusDualEndpointClient(t, runs, tasksResponse{}),
+			"tasks": newRunStatusTestClient(t, tasks),
+		} {
+			got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != tc.want {
+				t.Errorf("%s: skipped + %s = %q, %v, want %q", name, tc.other, got, err, tc.want)
+			}
+		}
+	}
+}
+
 func TestRunStatusFailsWhenAnyLatestMatchingWorkflowFails(t *testing.T) {
 	c := newRunStatusDualEndpointClient(t,
 		runsResponse{WorkflowRuns: []workflowRun{
