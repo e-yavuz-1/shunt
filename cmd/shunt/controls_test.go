@@ -290,3 +290,26 @@ func TestRunNowFailureConfig(t *testing.T) {
 		t.Fatal("accepted unknown manual failure policy")
 	}
 }
+
+func TestRunNowPolicyStatus(t *testing.T) {
+	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
+	t.Setenv("SHUNT_HOLD_ACL", `{"o/r":{"users":["operator"]}}`)
+	for value, want := range map[string]string{"": "hold", "bisect": "bisect"} {
+		t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
+		t.Setenv("SHUNT_RUN_NOW_FAILURE", value)
+		h, err := openControls(forge.New("https://example.org", ""), "", "", nil, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.store.Publish(q, map[string]hold.Batch{})
+		w := httptest.NewRecorder()
+		h.execute(t.Context(), w, "operator", operation{Queue: q, Command: hold.Command{Action: "status"}})
+		h.store.Close()
+		var status struct {
+			Policy string `json:"run_now_failure"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &status) != nil || status.Policy != want {
+			t.Fatalf("policy %q: %d %s", value, w.Code, w.Body)
+		}
+	}
+}
