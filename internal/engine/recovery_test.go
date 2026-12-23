@@ -56,6 +56,96 @@ func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) 
 	return []string{"tree-head-" + strings.TrimPrefix(sha, "merge-")}, nil
 }
 
+// Capture the last durable state at the point the forge accepts success.
+type releaseForge struct {
+	treeForge
+	store *memoryCheckpointStore
+	at    *checkpoint.QueueSnapshot
+}
+
+func (f *releaseForge) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
+	if state == "success" && f.at == nil && f.store.saved != nil {
+		snap := f.store.saved.Clone()
+		f.at = &snap
+	}
+	return f.mock.SetCommitStatus(ctx, owner, repo, sha, name, state, desc, target)
+}
+
+func TestTreeReleaseCrash(t *testing.T) {
+	for _, mode := range []string{"accepted", "before status", "changed suffix", "held restart"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2, 3)
+			store := &memoryCheckpointStore{}
+			f := &releaseForge{treeForge: treeForge{m}, store: store}
+			st := &treeStager{mock: m}
+			cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+				Checkpoint: store, Policy: Policy{VerifyMergeTrees: true}}
+			e := New(cfg, f, st)
+			drive(e, 2)
+			if f.at == nil || len(f.at.Active) != 1 || f.at.Active[0].ReleasedPR != 0 {
+				t.Fatal("expected durable intent without claiming release")
+			}
+			if mode == "before status" {
+				delete(m.latestStatus, 1)
+				delete(m.nativePending, 1)
+				store.saved = f.at
+				e = New(cfg, f, st)
+				if err := e.loadCheckpoint(t.Context()); err != nil || len(e.active) != 1 || e.active[0].releasedPR != 0 {
+					t.Fatalf("intent alone must not prove a release: %v", err)
+				}
+				return
+			}
+			m.advanceNative()
+			if mode == "changed suffix" || mode == "held restart" {
+				st.mode = "different"
+				if mode == "held restart" {
+					drive(e, 1)
+					if e.treeHold == "" {
+						t.Fatal("expected a mismatch before restart")
+					}
+				}
+				m.prs[2].Head.Sha = "changed"
+			}
+			if mode != "held restart" {
+				store.saved = f.at
+			}
+			e = New(cfg, f, st)
+			for range 6 {
+				drive(e, 1)
+				m.advanceNative()
+			}
+			if len(m.staged) != 1 {
+				t.Fatalf("retested after restart: %v", m.staged)
+			}
+			if mode == "accepted" {
+				if len(m.merged) != 3 || e.treeHold != "" {
+					t.Fatalf("merged=%v hold=%s", m.merged, e.treeHold)
+				}
+			} else if len(m.merged) != 1 || !strings.Contains(e.treeHold, "merge_tree_mismatch: PR #1") {
+				t.Fatalf("lost mismatch: merged=%v hold=%s", m.merged, e.treeHold)
+			}
+		})
+	}
+}
+
+func TestDiscardedCheckpointDropsPendingOrigins(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e := traceEngine(m, 12)
+	drive(e, 2)
+	snap := e.snapshot()
+	if len(e.history.Pending) == 0 {
+		t.Fatal("missing pending split")
+	}
+	snap.GatePolicy = "obsolete"
+	restarted := New(e.cfg, m, m)
+	if err := restarted.applySnapshot(t.Context(), snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.history.Pending) != 0 || len(restarted.history.Attempts) == 0 {
+		t.Fatal("discard the pending split but retain its completed parent")
+	}
+}
+
 func TestVerifyMergeTrees(t *testing.T) {
 	for _, mode := range []string{"matching", "different", "unavailable", "base unavailable", "invalid", "native invalid", "missing parent", "wrong base", "restart", "suffix", "off"} {
 		t.Run(mode, func(t *testing.T) {
