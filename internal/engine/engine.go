@@ -141,6 +141,7 @@ type Engine struct {
 	retired []retiredStage
 	now     func() time.Time
 
+	recovering     []checkpoint.ActiveBatchSnapshot
 	lingerSince    time.Time
 	queueFirstSeen map[int]time.Time
 	waitSince      map[int]time.Time
@@ -260,6 +261,14 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if e.labels != nil {
 		defer e.syncLabels()
 	}
+	// Keep the original checkpoint until every interrupted stage is idle.
+	for len(e.recovering) > 0 {
+		a := e.recovering[0]
+		if busy, err := e.stageBusy(ctx, a.StagingBranch, a.StagingSHA); busy || err != nil {
+			return err
+		}
+		e.recovering = e.recovering[1:]
+	}
 	e.retireOne(ctx)
 	resolved, err := e.checkActive(ctx)
 	if err == nil && !resolved {
@@ -366,6 +375,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.orphanChecks = nil
 	e.readyHeads = nil
 	e.retired = nil
+	e.recovering = nil
 	e.lingerSince = time.Time{}
 	e.queueFirstSeen = map[int]time.Time{}
 	e.waitSince = nil

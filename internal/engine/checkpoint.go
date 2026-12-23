@@ -44,6 +44,9 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if e.labels != nil {
 		e.labels.restored = maps.Clone(snapshot.PendingMergeLabels)
 	}
+	if e.cfg.GateTimeout > 0 && (e.cfg.Holds == nil || e.cfg.Holds.MaxTests == 0) {
+		e.recovering = snapshot.Active
+	}
 	e.applySnapshot(snapshot)
 	e.logger.Info("checkpoint restored", "event", "checkpoint_restored", "active", len(snapshot.Active), "pending", len(snapshot.Pending))
 	e.checkpointLoaded = true

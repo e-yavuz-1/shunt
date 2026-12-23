@@ -272,7 +272,9 @@ timeout never counts as a failed test. Shunt keeps checking the final
 attempt for a late result. A timeout retry requires confirmation that
 the previous staging branch has no active runs, even without a global
 capacity limit. An empty or incomplete run list does not confirm this.
-Retries never cancel existing CI runs. Restart resets the gate retry budget.
+Retries never cancel existing CI runs. With timeouts enabled, restart waits
+for checkpointed attempts to stop before staging again. This requires a
+runs endpoint with branch filtering. Restart resets the gate retry budget.
 
 With checkpoints enabled, restart restores queue order and native merge
 timeout counts per head. Active work is tested again. Existing snapshots
@@ -551,7 +553,8 @@ share limits only when they use the same PostgreSQL store.
   from `SHUNT_REQUIRED_WORKFLOWS`. Only its `error` status signals an outage.
   Ordinary test failures retain normal isolation. A retry of the same
   ordered PRs and head SHAs counts once. Shunt backs off that group for
-  the configured cooldown. When distinct affected groups reach `SHUNT_INFRA_THRESHOLD` (default 3), the queue pauses new
+  the configured cooldown. When distinct affected groups reach
+  `SHUNT_INFRA_THRESHOLD` (default 3), the queue pauses new
   attempts for `SHUNT_INFRA_COOLDOWN` (default 10m) and allows one probe.
   A running probe keeps its reservation even after another cooldown. On
   restart, Shunt checks the forge before replacing an interrupted probe.
