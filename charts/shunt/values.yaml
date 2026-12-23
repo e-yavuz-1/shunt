@@ -55,6 +55,7 @@ holds:
   acl: {}
   comments: false
   retention: "0"
+  runNowFailure: hold
   quarantineFailures: 0
   resetOnSuccess: false
   requireIfHold: false

@@ -259,6 +259,19 @@ the acceleration. Read a fresh window before requesting another start.
 Let outstanding requests settle before rolling back to a version without
 this command. Back up both stores before changing versions.
 
+By default, a manual staging check that ends in failure or error puts the
+tested batch on hold, even for a single PR. Shunt neither splits the batch
+nor retries those heads automatically. Other PRs and new commits remain
+eligible. Inspect the batch with `shunt holds` and use `shunt unhold` with
+scope `batch`, the reported batch name and `if_hold` set to the hold's
+`actor/id`. Released heads return to normal scheduling.
+
+Set `SHUNT_RUN_NOW_FAILURE=bisect` (Helm `holds.runNowFailure: bisect`)
+to keep normal failure isolation for manual starts. The default is `hold`.
+The policy applies at admission and survives restart. It does not change
+ordinary batches, cancellations or infrastructure backoff. Finish manual
+batches before rolling back to a version without this policy.
+
 ## Drain and resume
 
 Use the same operator permissions, Helm settings and API as Run now.

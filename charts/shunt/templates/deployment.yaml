@@ -1,6 +1,9 @@
 {{- with .Values.holds }}
-{{- if and (not .enabled) (or .comments .acl .requireIfHold .resetOnSuccess (ne (int .quarantineFailures) 0) (ne (toString .retention) "0") .events.url .events.existingSecret .events.durable) }}
+{{- if and (not .enabled) (or (ne .runNowFailure "hold") .comments .acl .requireIfHold .resetOnSuccess (ne (int .quarantineFailures) 0) (ne (toString .retention) "0") .events.url .events.existingSecret .events.durable) }}
 {{- fail "operator settings require holds.enabled=true" }}
+{{- end }}
+{{- if not (has .runNowFailure (list "hold" "bisect")) }}
+{{- fail "holds.runNowFailure must be hold or bisect" }}
 {{- end }}
 {{- if or (lt (int .quarantineFailures) 0) (and .resetOnSuccess (eq (int .quarantineFailures) 0)) }}
 {{- fail "holds.quarantineFailures must be nonnegative and positive with resetOnSuccess" }}
@@ -84,6 +87,8 @@ spec:
               value: {{ .Values.holds.acl | toJson | quote }}
             - name: SHUNT_HOLD_RETENTION
               value: {{ .Values.holds.retention | quote }}
+            - name: SHUNT_RUN_NOW_FAILURE
+              value: {{ .Values.holds.runNowFailure | quote }}
             - name: SHUNT_QUARANTINE_FAILURES
               value: {{ .Values.holds.quarantineFailures | quote }}
             - name: SHUNT_REQUIRE_IF_HOLD
