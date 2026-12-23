@@ -10,11 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: a463982edd756893d92c496998967d8ed3f3205d
+          ref: 04945f5716a60fbf2dc1450ecf43cb2064a81b3b
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Reproduce unwanted bisection after a manual start
+      - name: Verify manual failures and recovery
         run: |
           gofmt -l .
           go test ./internal/engine ./cmd/shunt -count=1 -run 'TestRunNow|TestHoldSettingsRequireStorage'
