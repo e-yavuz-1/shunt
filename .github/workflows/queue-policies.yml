@@ -16,6 +16,7 @@ jobs:
       - name: Trace tests
         run: |
           gofmt -d .
+          go vet ./...
           go test ./... -count=1 -run 'Trace|History'
       - name: Checkpoint takeover
         if: ${{ !cancelled() }}
