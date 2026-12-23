@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -27,6 +28,7 @@ type labelCatalog struct {
 	repo    string
 	expires time.Time
 	labels  map[string]label
+	next    int
 }
 
 func (c *Client) repoLabels(ctx context.Context, repo string, want []string) (map[string]label, error) {
@@ -37,7 +39,7 @@ func (c *Client) repoLabels(ctx context.Context, repo string, want []string) (ma
 		for _, name := range want {
 			if l, ok := cached.labels[name]; ok {
 				if hit.ID != 0 {
-					return c.loadLabels(ctx, repo)
+					return c.loadLabels(ctx, repo, want, nil)
 				}
 				hit = l
 			}
@@ -54,32 +56,58 @@ func (c *Client) repoLabels(ctx context.Context, repo string, want []string) (ma
 				return nil, errors.New("cached label changed")
 			}
 		}
-		return cached.labels, nil
+		if cached.next == 0 || hasLabels(cached.labels, want) {
+			return cached.labels, nil
+		}
+		return c.loadLabels(ctx, repo, want, cached)
 	}
-	return c.loadLabels(ctx, repo)
+	return c.loadLabels(ctx, repo, want, nil)
 }
 
-func (c *Client) loadLabels(ctx context.Context, repo string) (map[string]label, error) {
-	labels := make(map[string]label)
-	for page := 1; ; page++ {
+func hasLabels(labels map[string]label, want []string) bool {
+	for _, name := range want {
+		if _, ok := labels[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) loadLabels(ctx context.Context, repo string, want []string, cached *labelCatalog) (map[string]label, error) {
+	catalog := labelCatalog{repo: repo, labels: make(map[string]label), next: 1}
+	if cached != nil {
+		catalog = *cached
+		catalog.labels = maps.Clone(cached.labels)
+	}
+	labels := catalog.labels
+	for page := catalog.next; ; page++ {
 		var batch []label
 		path := fmt.Sprintf("%s/labels?limit=%d&page=%d", repo, issuePageLimit, page)
 		if err := c.do(ctx, http.MethodGet, path, nil, &batch); err != nil {
 			return nil, err
 		}
+		if len(batch) == 0 {
+			catalog.next = 0
+			break
+		}
 		before := len(labels)
 		for _, l := range batch {
 			labels[l.Name] = l
 		}
-		if len(batch) < issuePageLimit {
-			break
-		}
 		if len(labels) == before {
 			return nil, errors.New("repeated label page")
 		}
+		// Servers can cap page size. Resume only if another name is needed.
+		if hasLabels(labels, want) {
+			catalog.next = page + 1
+			break
+		}
 	}
 	if c.background {
-		c.catalog.Store(&labelCatalog{repo, time.Now().Add(30 * time.Second), labels})
+		if cached == nil {
+			catalog.expires = time.Now().Add(30 * time.Second)
+		}
+		c.catalog.Store(&catalog)
 	}
 	return labels, nil
 }
