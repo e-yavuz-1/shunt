@@ -226,6 +226,21 @@ heads from the observed window can start early. New arrivals wait their turn.
 The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
 does not guarantee that staging succeeded. A crash or takeover can discard
 the acceleration. Read a fresh window before requesting another start.
+
+The status response includes `run_now_failure`. The default `hold` records
+a failed manual batch against its exact PR heads instead of splitting it.
+Inspect the failure and the current hold before releasing it. For example,
+substitute the observed batch and hold IDs in this conditional request.
+
+```sh
+shunt unhold '{"owner":"org","repo":"app","base":"main","scope":"batch","batch":"<batch>","id":"review-1","reason":"Failure investigated","if_hold":"system:run-now/<id>"}'
+```
+
+Set `SHUNT_RUN_NOW_FAILURE=bisect` or Helm `holds.runNowFailure=bisect`
+to keep the earlier automatic isolation policy. Use the same policy on all
+replicas. Finish manual runs before downgrade. Older binaries do not honor
+the manual marker in the existing hold store.
+
 Let outstanding requests settle before rolling back to a version without
 this command. Back up both stores before changing versions.
 

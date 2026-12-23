@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Failed Run now batches default to a hold for review. Set
+  `SHUNT_RUN_NOW_FAILURE=bisect` to keep automatic splitting.
+- With operator controls enabled, check for shared heads across branches
+  before release. This can require an extra paginated scan per release.
+- Reject conflicting staging event metadata and keep manual workflow runs
+  from satisfying staging push checks.
+
 - Queue comments reuse admission results while the queue is idle or
   waiting for a batch. Monitor `queue_comment_sync_failed` for acknowledgement
   errors previously logged as `queue_ack_failed`.

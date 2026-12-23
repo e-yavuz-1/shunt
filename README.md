@@ -609,6 +609,9 @@ active work while keeping new arrivals out of the queue.
 With [operator controls](docs/holds.md#run-now) enabled, use `shunt holds` to read
 the current window and `shunt run-now` to end its wait once. Existing tests,
 holds, admission rules and batch limits still apply.
+By default a failed manual batch is held for review. To keep automatic
+splitting for these batches, set `SHUNT_RUN_NOW_FAILURE=bisect` (Helm
+`holds.runNowFailure`). Automatic batches retain their usual behavior.
 
 ## Upgrading with checkpoints
 
