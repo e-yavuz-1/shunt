@@ -142,7 +142,8 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 		if live != nil && len(state.Resolved) > 0 {
 			before := len(state.Resolved)
 			for name := range state.Resolved {
-				if !live[name] {
+				// A probe can outlive its slot until the cooldown expires.
+				if !live[name] && (state.Outage == nil || state.Outage.Probe != name) {
 					delete(state.Resolved, name)
 				}
 			}
