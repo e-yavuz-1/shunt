@@ -619,10 +619,18 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
-		if run := latestMatchingRun(runs, sha, branch); run != nil {
-			if run.HTMLURL != "" {
-				return run.HTMLURL, nil
+		latest := latestRuns(runs, sha, branch)
+		if latest == nil {
+			return "", nil
+		}
+		var newest workflowRun
+		for _, run := range latest {
+			if run.IndexInRepo > newest.IndexInRepo {
+				newest = run
 			}
+		}
+		if newest.HTMLURL != "" {
+			return newest.HTMLURL, nil
 		}
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
@@ -632,25 +640,27 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 	if err != nil {
 		return "", err
 	}
-	runNumber, workflowID := latestRun(tasks, sha, branch)
-	if runNumber == 0 {
-		return "", nil
-	}
+	var number int
+	var workflow, target string
 	for _, task := range tasks {
 		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
 			continue
 		}
-		if task.RunNumber != runNumber || task.WorkflowID != workflowID {
+		event := stagingEvent(task.Event, task.TriggerEvent)
+		if event == "" {
+			return "", nil
+		}
+		if event != "push" || task.RunNumber <= 0 {
 			continue
 		}
-		if task.HTMLURL != "" {
-			return task.HTMLURL, nil
+		if task.RunNumber > number {
+			number, workflow, target = task.RunNumber, task.WorkflowID, ""
 		}
-		if task.TargetURL != "" {
-			return task.TargetURL, nil
+		if task.RunNumber == number && task.WorkflowID == workflow && target == "" {
+			target = cmp.Or(task.HTMLURL, task.TargetURL)
 		}
 	}
-	return "", nil
+	return target, nil
 }
 
 // Preserve legacy payloads without events. Conflicting fields cannot prove a gate.
@@ -730,34 +740,6 @@ func gateStatus(statuses []string) string {
 		return pending
 	}
 	return "success"
-}
-
-func latestMatchingRun(runs []workflowRun, sha, branch string) *workflowRun {
-	var out *workflowRun
-	for i := range runs {
-		run := &runs[i]
-		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
-			continue
-		}
-		if out == nil || run.IndexInRepo > out.IndexInRepo {
-			out = run
-		}
-	}
-	return out
-}
-
-func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
-	var runNumber int
-	var workflowID string
-	for _, task := range tasks {
-		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
-			if task.RunNumber > runNumber {
-				runNumber = task.RunNumber
-				workflowID = task.WorkflowID
-			}
-		}
-	}
-	return runNumber, workflowID
 }
 
 func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([]workflowRun, error) {

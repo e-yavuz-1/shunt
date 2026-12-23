@@ -146,14 +146,17 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 				return "", errors.New("incomplete or duplicate workflow run")
 			}
 			seen[run.ID] = true
-			if run.Event == "push" {
-				if run.CommitSHA == sha && run.PrettyRef == branch {
+			if run.CommitSHA == sha && run.PrettyRef == branch {
+				switch stagingEvent(run.Event, run.TriggerEvent) {
+				case "":
+					return "", errors.New("conflicting staging events")
+				case "push":
 					if indices[run.IndexInRepo] {
 						return "", errors.New("ambiguous staging run index")
 					}
 					indices[run.IndexInRepo] = true
+					runs = append(runs, run)
 				}
-				runs = append(runs, run)
 			}
 		}
 		if len(seen) == page.TotalCount {
