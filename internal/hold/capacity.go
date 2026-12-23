@@ -1,0 +1,156 @@
+package hold
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+type capacityEntry struct {
+	Queue
+	Branch string
+	At     time.Time
+}
+
+type retryHistory map[string][]time.Time
+
+func (h retryHistory) expire(now time.Time) {
+	for key, times := range h {
+		times = slices.DeleteFunc(times, func(t time.Time) bool { return now.Sub(t) >= time.Hour })
+		if len(times) == 0 {
+			delete(h, key)
+		} else {
+			h[key] = times
+		}
+	}
+}
+
+type capacity struct {
+	Limit   int
+	Retries retryHistory // Inline history from earlier snapshots.
+	Active  []capacityEntry
+	Waiting []capacityEntry
+}
+
+// Reservations returns the current owner's slots before checkpoint recovery.
+func (s *Store) Reservations(q Queue) (map[string]time.Time, error) {
+	slots := make(map[string]time.Time)
+	_, err := s.capacity(q, "", "", nil, time.Time{}, slots)
+	return slots, err
+}
+
+// Share a short transaction across all queues using the same operator store.
+// The caller's queue lease is locked by access before touching the global row.
+func (s *Store) Capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time) (bool, error) {
+	return s.capacity(q, branch, fingerprint, live, now, nil)
+}
+
+func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time, slots map[string]time.Time) (bool, error) {
+	if s.MaxTests == 0 {
+		return true, nil
+	}
+	granted := false
+	err := s.access(q, true, func(local bucket) error {
+		state, err := readState(local)
+		if err != nil {
+			return err
+		}
+		for _, p := range state.Pending {
+			if slots == nil && p.Run != 0 {
+				live[p.Stage] = true
+			}
+		}
+		var global bucket
+		key := []byte("staging-capacity")
+		switch b := local.(type) {
+		case *bolt.Bucket:
+			row, err := b.Tx().CreateBucketIfNotExists(key)
+			if err != nil {
+				return err
+			}
+			global = row
+		case *pgBucket:
+			if _, err := b.tx.ExecContext(b.ctx, "SELECT pg_advisory_xact_lock(hashtext('shunt.staging.capacity'))"); err != nil {
+				return err
+			}
+			b.key = key
+			global = b
+		default:
+			return ErrInvalid
+		}
+		var c capacity
+		raw := global.Get([]byte("slots"))
+		if raw != nil {
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return err
+			}
+		}
+		if c.Limit != 0 && c.Limit != s.MaxTests && len(c.Active) > 0 {
+			return errors.New("inconsistent SHUNT_MAX_ACTIVE_TESTS")
+		}
+		if slots != nil {
+			for _, slot := range c.Active {
+				if slot.Queue == q {
+					slots[slot.Branch] = slot.At
+				}
+			}
+			return nil
+		}
+		c.Limit = s.MaxTests
+		c.Active = slices.DeleteFunc(c.Active, func(slot capacityEntry) bool {
+			return slot.Queue == q && !live[slot.Branch]
+		})
+		for name := range live {
+			if !slices.ContainsFunc(c.Active, func(slot capacityEntry) bool { return slot.Queue == q && slot.Branch == name }) {
+				c.Active = append(c.Active, capacityEntry{q, name, now})
+			}
+		}
+		c.Waiting = slices.DeleteFunc(c.Waiting, func(slot capacityEntry) bool {
+			return now.Sub(slot.At) > 2*time.Minute
+		})
+		var history retryHistory
+		var shard string
+		if branch != "" && s.RetryBudget > 0 {
+			// Use one byte of the hex digest. Releases never read retry history.
+			shard = "retry:" + fingerprint[:min(2, len(fingerprint))]
+			history = make(retryHistory)
+			if data := global.Get([]byte(shard)); data != nil {
+				if json.Unmarshal(data, &history) != nil || history == nil {
+					return ErrInvalid
+				}
+			}
+			history.expire(now)
+			c.Retries.expire(now)
+			if len(c.Retries[fingerprint])+len(history[fingerprint]) > s.RetryBudget {
+				c.Waiting = slices.DeleteFunc(c.Waiting, func(slot capacityEntry) bool { return slot.Queue == q })
+				branch = ""
+			}
+		}
+		if branch != "" {
+			if !slices.ContainsFunc(c.Waiting, func(slot capacityEntry) bool { return slot.Queue == q }) {
+				c.Waiting = append(c.Waiting, capacityEntry{q, "", now})
+			}
+			if len(c.Active) < c.Limit && c.Waiting[0].Queue == q {
+				c.Waiting = c.Waiting[1:]
+				c.Active = append(c.Active, capacityEntry{q, branch, now})
+				if s.RetryBudget > 0 {
+					history[fingerprint] = append(history[fingerprint], now)
+					if err := put(global, shard, history); err != nil {
+						return err
+					}
+				}
+				granted = true
+			}
+		}
+		data, err := json.Marshal(c)
+		if err != nil || bytes.Equal(data, raw) {
+			return err
+		}
+		return global.Put([]byte("slots"), data)
+	})
+	return granted, err
+}

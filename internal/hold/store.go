@@ -4,6 +4,7 @@ package hold
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,6 +58,7 @@ type Event struct {
 type Decision struct{ Held, Cancel bool }
 
 type State struct {
+	Outage  *Outage  `json:"outage,omitempty"`
 	Drain   *Event   `json:"drain,omitempty"`
 	Holds   []Event  `json:"holds"`
 	Release *Release `json:"release,omitempty"`
@@ -92,7 +94,7 @@ func (c Command) Valid() bool {
 	switch c.Action {
 	case "run_now", "drain":
 		return queue && c.Run == 0 && c.IfHold == ""
-	case "resume":
+	case "resume", "reset_budget":
 		return queue && c.Run == 0 && c.IfHold != ""
 	case "resolve_cancel":
 		return queue && c.Run > 0 && c.IfHold != ""
@@ -144,6 +146,8 @@ func (s *Store) WithContext(ctx context.Context) *Store {
 
 type backend struct {
 	db        *bolt.DB
+	pg        *sql.DB
+	holder    string
 	threshold int
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
@@ -152,6 +156,10 @@ type backend struct {
 	Allowed   func(context.Context, Queue, string) bool
 	Dispatch  func(context.Context, Queue, func()) error
 
+	MaxTests       int
+	RetryBudget    int
+	InfraThreshold int
+	Cooldown       time.Duration
 	ResetOnSuccess bool
 }
 
@@ -262,7 +270,20 @@ func (q Queue) key() []byte {
 }
 
 func (s *Store) Read(q Queue) (State, error) {
+	return s.read(q, "")
+}
+
+// ReadOwned checks the lease in the same query as the decision snapshot.
+func (s *Store) ReadOwned(q Queue) (State, error) {
+	return s.read(q, s.holder)
+}
+
+func (s *Store) read(q Queue, holder string) (State, error) {
 	state := State{Holds: []Event{}}
+	if s.pg != nil {
+		err := s.readPostgres(q, holder, &state)
+		return state, err
+	}
 	err := s.access(q, false, func(b bucket) error {
 		var err error
 		state, err = readState(b)
@@ -524,6 +545,12 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			e.StagingSHA = stagingSHA
 			state.Pending = append(state.Pending, e)
 			changed = true
+		case "reset_budget":
+			if state.Outage == nil || e.IfHold != state.Outage.ID {
+				return ErrConflict
+			}
+			state.Outage = nil
+			changed = true
 		case "drain":
 			if state.Drain != nil {
 				return ErrConflict
@@ -573,7 +600,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 
 // Refresh expires holds only against a current forge head, never a staged copy.
 func (s *Store) Refresh(q Queue, now time.Time, heads map[int]string) error {
-	state, err := s.Read(q)
+	state, err := s.ReadOwned(q)
 	if err != nil {
 		return err
 	}
@@ -600,7 +627,7 @@ func (s *Store) RefreshState(q Queue, state State, now time.Time, heads map[int]
 		}
 	}
 	if changed {
-		return s.Read(q)
+		return s.ReadOwned(q)
 	}
 	return state, nil
 }
@@ -677,32 +704,5 @@ func (s *Store) TrackCleanup(q Queue, branch, sha string, id int64, members map[
 		}
 		state.Pending = append(state.Pending, e)
 		return s.saveEvent(b, e, &state)
-	})
-}
-
-type bucket interface {
-	Get([]byte) []byte
-	Put([]byte, []byte) error
-	Delete([]byte) error
-}
-
-func (s *Store) access(q Queue, write bool, fn func(bucket) error) error {
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
-	if !write {
-		return s.db.View(func(tx *bolt.Tx) error {
-			if b := tx.Bucket(q.key()); b != nil {
-				return fn(b)
-			}
-			return nil
-		})
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists(q.key())
-		if err != nil {
-			return err
-		}
-		return fn(b)
 	})
 }
