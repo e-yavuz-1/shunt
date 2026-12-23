@@ -60,6 +60,8 @@ func TestReleasePageCount(t *testing.T) {
 		{"last page conflict", "2", "2", 2, false},
 		{"changing count", "3", "2", 2, false},
 		{"truncated", "3", "3", 3, false},
+		{"strict truncated", "3", "3", 3, false},
+		{"strict complete", "2", "2", 3, true},
 		{"missing count", "", "", 3, true},
 		{"malformed count", "bad", "2", 3, true},
 		{"next link", "1", "1", 2, false},
@@ -94,8 +96,14 @@ func TestReleasePageCount(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(items)
 			}))
 			defer srv.Close()
-			e.fc = releasePages{m, forge.New(srv.URL, "")}
-			err := e.Reconcile(t.Context())
+			cfg := forge.DefaultConfig()
+			cfg.StrictPagination = tc.name == "strict truncated" || tc.name == "strict complete"
+			client, err := forge.NewWithConfig(srv.URL, "", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.fc = releasePages{m, client}
+			err = e.Reconcile(t.Context())
 			if tc.release && err != nil || (m.nativePending[1] != "") != tc.release || int(calls.Load()) != tc.calls {
 				t.Fatalf("release=%v pages=%d err=%v", m.nativePending, calls.Load(), err)
 			}
