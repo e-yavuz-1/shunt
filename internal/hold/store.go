@@ -596,7 +596,11 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			} else if _, known := batches[e.Stage]; !known && (state.Outage == nil || state.Outage.Probe != e.Stage) {
 				return ErrConflict
 			}
-			state.confirm(e.Stage, "missing")
+			sha := batches[e.Stage].SHA
+			if sha == "" {
+				sha = "missing"
+			}
+			state.confirm(e.Stage, sha)
 			e.Result, changed = "resolved", true
 		case "resolve_cancel":
 			for i, p := range state.Pending {

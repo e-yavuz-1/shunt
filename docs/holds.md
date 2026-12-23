@@ -352,3 +352,8 @@ The equivalent action is `resolve_stage`. Operator permissions, audit and
 idempotency apply. Shunt checks for an accessible base, an absent stage ref
 and no runs. Active batches and pending cancellations cannot be cleared this
 way. The next reconciliation checks runs again before releasing capacity.
+After a restart or leadership change, interrupted checkpoints appear with
+empty members. If the checkpoint recorded a staging SHA, confirmation is
+bound to that SHA. A queue removed from discovery before the push boundary
+automatically releases its unused probe with the reservation. Rediscovery
+still respects the remaining cooldown.
