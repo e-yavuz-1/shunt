@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
@@ -36,7 +37,32 @@ func TestTracePostgres(t *testing.T) {
 	if err := store.ApplyMigrations(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	ctx := t.Context()
+	key := checkpoint.QueueKey{Owner: "owner", Repo: "project", Base: "main"}
+	if ok, err := store.AcquireLease(ctx, key, "first", time.Minute); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
 	checkTrace(t, store)
+
+	second, err := sql.Open("pgx", "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	next := postgres.New(second, "history")
+	if ok, err := next.AcquireLease(ctx, key, "second", time.Minute); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_history SET expires_at = now() WHERE owner = 'owner' AND repo = 'project' AND base = 'main'"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := next.AcquireLease(ctx, key, "second", time.Microsecond); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	got, ok, err := next.LoadQueue(ctx, key)
+	if err != nil || !ok || len(got.Trace) == 0 {
+		t.Fatalf("missing history after takeover: %v", err)
+	}
 }
 
 func checkTrace(t *testing.T, store checkpoint.Store) {
