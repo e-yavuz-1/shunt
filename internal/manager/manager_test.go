@@ -14,6 +14,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -583,4 +584,20 @@ func TestTickEngineReplacementCancelsReconcile(t *testing.T) {
 	}
 	<-drainDone
 	<-tickDone
+}
+
+func TestContractRetireOperatorQueue(t *testing.T) {
+	store, err := hold.Open(t.TempDir()+"/holds.db", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	q := hold.Queue{Owner: "org", Repo: "app", Base: "main"}
+	cfg := engine.Config{Owner: q.Owner, Repo: q.Repo, Base: q.Base, Holds: store}
+	store.Publish(q, map[string]hold.Batch{"stage": {SHA: "old"}})
+	store.SetWindow(q, map[int]string{1: "head"})
+	newManagedEngine(engine.New(cfg, nil, nil), cfg).drain()
+	if _, ok := store.Batches(q); ok || store.Window(q).ID != "" {
+		t.Fatal("removed queue still accepts operator commands")
+	}
 }
