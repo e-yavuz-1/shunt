@@ -38,3 +38,18 @@ func TestTimeoutRetryCost(t *testing.T) {
 	}
 	assertMetric(t, c, `shunt_cost_seconds_sum{owner="o",repo="r",base="main",phase="retired"} 30`)
 }
+
+func TestQueueCostBeyondBatchLimit(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	c := metrics.New()
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", Metrics: c, MaxBatch: 1}, m, m)
+	now := time.Unix(100, 0)
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(10 * time.Minute)
+	drive(e, 4)
+	if len(m.staged) != 2 {
+		t.Fatal(m.staged)
+	}
+	assertMetric(t, c, `shunt_cost_seconds_sum{owner="o",repo="r",base="main",phase="queue"} 600`)
+}

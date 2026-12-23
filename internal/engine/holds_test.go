@@ -363,3 +363,24 @@ func TestLegacyPendingDuringDrain(t *testing.T) {
 		t.Fatal(m.staged)
 	}
 }
+
+func TestRequeueReasonAfterHoldOrCancellation(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		m := newMock(-1, 1, 2)
+		e, s, q := holdEngine(t, 0, m)
+		drive(e, 1)
+		want := "requeued after test cancellation"
+		if held {
+			if _, err := s.Apply(q, "alice", hold.Command{ID: "pause", Scope: "pr", PR: 1, Action: "hold", Reason: "review"}); err != nil {
+				t.Fatal(err)
+			}
+			want = "requeued after hold"
+		} else {
+			m.runStatus = "cancelled"
+		}
+		drive(e, 1)
+		if got := e.requeueStates[2]; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}

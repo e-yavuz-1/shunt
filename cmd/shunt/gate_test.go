@@ -29,6 +29,7 @@ func TestGateConfig(t *testing.T) {
 
 func TestGateChecks(t *testing.T) {
 	t.Setenv("SHUNT_FORGE_RATE_BURST", "100")
+	t.Setenv("SHUNT_FORGE_RETRY_ATTEMPTS", "0")
 	const run = `{"id":2,"index_in_repo":2,"workflow_id":"ci","commit_sha":"tip","prettyref":"stage","event":"push","run_attempt":2,"status":"success"}`
 	const job = `{"run_id":2,"attempt":2,"name":"unit","status":"success"}`
 	change := func(from, to string) string { return strings.Replace(run, from, to, 1) }
@@ -50,6 +51,8 @@ func TestGateChecks(t *testing.T) {
 		{"skipped job", "", "ci:unit", "", run, strings.Replace(job, "success", "skipped", 1), ""},
 		{"fast path", "", "", "full|ci:unit,ci:build", run, job + "," + build, "success"},
 		{"partial", "", "", "full|ci:unit,ci:build", run, job, ""},
+		{"jobs unavailable", "", "", "ci:unit|base", run, "503", "success"},
+		{"jobs unavailable reversed", "", "", "base|ci:unit", run, "503", "success"},
 		{"full path", "", "", "base|ci:build", change("success", "failure"), "", "success"},
 		{"mandatory", "ci", "", "base|ci:build", change("success", "skipped"), "", ""},
 		{"shared jobs", "", "", "ci:missing|ci:unit", run, job, "success"},
@@ -79,6 +82,10 @@ func TestGateChecks(t *testing.T) {
 					}
 					fmt.Fprintf(w, `{"total_count":2,"workflow_runs":[%s]}`, row)
 				case "/api/v1/repos/o/r/actions/runs/2/jobs":
+					if tc.rows == "503" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					fmt.Fprintf(w, "[%s]", tc.rows)
 				default:
 					t.Errorf("unexpected request %s", r.URL)

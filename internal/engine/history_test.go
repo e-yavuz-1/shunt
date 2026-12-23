@@ -603,3 +603,22 @@ func TestTraceRetryAfterPrePushFailure(t *testing.T) {
 		t.Fatal(a)
 	}
 }
+
+func TestTraceEvictedSubmission(t *testing.T) {
+	m := newMock(-1, 1)
+	e := traceEngine(m, 1)
+	drive(e, 1)
+	a := e.active[0]
+	refs, from := stagingRefs(a.prs), origin{From: a.traceID, Reason: "gate_timeout"}
+	e.st = unavailableStager{}
+	_, _, err, lost := e.buildAttempt(t.Context(), "retry", refs, from)
+	if err == nil {
+		t.Fatal("expected an unknown push result")
+	}
+	e.trimHistory()
+	e.st = m
+	_, _, err, id := e.buildAttempt(t.Context(), "next", refs, from)
+	if next := e.history.find(id); err != nil || next == nil || next.Number != 3 || next.Previous != lost {
+		t.Fatal(next, err)
+	}
+}

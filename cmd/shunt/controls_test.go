@@ -289,9 +289,18 @@ func TestCancellationViews(t *testing.T) {
 		t.Fatal(state, err)
 	}
 	p := state.Pending[0]
-	p.Result = "unknown"
-	if err := s.Finish(p); err != nil {
-		t.Fatal(err)
+	for _, result := range []string{"active", "failed", "unknown"} {
+		p.Result = result
+		p, err = s.FinishEvent(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.execute(t.Context(), w, "user", operation{Queue: q, Command: c})
+		var got hold.Event
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Result != result || got.Sequence != p.Sequence {
+			t.Fatalf("replay %s: %d %s", result, w.Code, w.Body)
+		}
 	}
 	resolve(43, 409)
 	visible.Store(true)

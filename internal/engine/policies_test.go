@@ -81,6 +81,118 @@ func (m *mock) StageBusy(context.Context, string, string, string, string) (bool,
 	return m.runStatus == "running", m.runStatusErr
 }
 
+type busyStage struct {
+	infraForge
+	branch string
+}
+
+func (f *busyStage) StageBusy(_ context.Context, _, _, branch, _ string) (bool, error) {
+	return branch == f.branch, nil
+}
+
+func TestTimeoutTracksUncertainReplacement(t *testing.T) {
+	t.Run("live", func(t *testing.T) { checkUncertainReplacement(t, false) })
+	t.Run("restart", func(t *testing.T) { checkUncertainReplacement(t, true) })
+}
+
+func checkUncertainReplacement(t *testing.T, restart bool) {
+	m := newMock(-1, 1)
+	f := &busyStage{infraForge: infraForge{m}}
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Second}
+	if restart {
+		cfg.Checkpoint = &memoryCheckpointStore{}
+	}
+	e := New(cfg, f, m)
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "pending"
+	drive(e, 1)
+	e.st = lostPushReply{m}
+	now = now.Add(time.Minute)
+	if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != 2 {
+		t.Fatal(m.staged, err)
+	}
+	e.st, f.branch = m, m.stagingBranches[1]
+	if restart {
+		e = New(cfg, f, m)
+		e.now = func() time.Time { return now }
+	}
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 2 {
+		t.Fatal("duplicated uncertain replacement", m.staged)
+	}
+	f.branch = ""
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 3 {
+		t.Fatal("retry never resumed", m.staged)
+	}
+}
+
+func TestInfraRetryWaitsForOtherWorkflows(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, _ := holdEngine(t, 0, m)
+	f := &busyStage{infraForge: infraForge{m}}
+	e.fc = f
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "infrastructure_error"
+	drive(e, 1)
+	f.branch = m.stagingBranches[0]
+	drive(e, 1)
+	now = now.Add(2 * time.Minute)
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatal("duplicated running workflow", m.staged)
+	}
+	f.branch = ""
+	now = now.Add(2 * time.Minute)
+	drive(e, 2)
+	if len(m.staged) != 2 {
+		t.Fatal("retry never resumed", m.staged)
+	}
+}
+
+func TestBusyTimeoutReleasesCompletedSiblingSlot(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests, e.cfg.BisectFanout, e.cfg.GateTimeout = 2, 2, time.Second
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	e.enqueue([]int{1}, []int{2})
+	drive(e, 1)
+	e.fc = &busyStage{infraForge: infraForge{m}, branch: m.stagingBranches[0]}
+	m.beforeRunStatus = func(sha string) {
+		m.runStatus = "success"
+		if m.batchOf[sha][0] == 1 {
+			m.runStatus = "running"
+		}
+	}
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if slots, err := s.Reservations(q); err != nil || len(slots) != 1 || slots[m.stagingBranches[0]].IsZero() || len(m.merged) != 0 {
+		t.Fatal(slots, m.merged, err)
+	}
+}
+
+func TestSpeculativeConflictWaitsForEarlierBatch(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.conflictPR, m.conflictFirst, m.runStatus = 2, true, "running"
+	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", BisectFanout: 2}, m, m)
+	e.enqueue([]int{1}, []int{2})
+	drive(e, 3)
+	if len(m.bounced) != 0 || len(m.staged) != 2 {
+		t.Fatal(m.bounced, m.staged)
+	}
+	m.conflictFirst, m.runStatus = false, "success"
+	drive(e, 8)
+	if fmt.Sprint(m.merged) != "[1 2]" {
+		t.Fatal(m.merged)
+	}
+}
+
 func TestTimeoutKeepsBusySlot(t *testing.T) {
 	for _, limit := range []int{0, 1} {
 		m := newMock(-1, 1)

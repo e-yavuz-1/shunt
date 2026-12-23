@@ -85,3 +85,21 @@ func TestExplainRequiredGate(t *testing.T) {
 		t.Fatalf("gate requirements: %v, %v", rows, err)
 	}
 }
+
+func TestPreviewSkipsMissingHead(t *testing.T) {
+	m := newMock(-1)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.Reports = &Reports{}
+	drive(e, 1)
+	m.addPR(1)
+	m.addPR(2)
+	m.prs[2].Head.Sha = ""
+	v, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if fmt.Sprint(v.(map[string]any)["batch"]) != "[1]" || fmt.Sprint(m.staged) != "[[1]]" {
+		t.Fatal(v, m.staged)
+	}
+}
