@@ -348,6 +348,9 @@ The CLI calls `GET /explain?owner=org&repo=app&base=main` with a bearer token
 and prints JSON. The default URL is `http://127.0.0.1:8080`. Each open PR
 targeting the branch has a SHA, eligibility, code and next action. Positions
 count eligible heads in the last published batch order, then by PR number.
+A valid Run now request gives its selected heads the first positions.
+During infrastructure backoff, `retry_delay` shows the retry time for the
+affected group. Dry-run excludes that group until the delay ends.
 The `required` list includes branch checks and staging workflows. A colon
 names a job, commas combine checks and `|` separates alternative groups.
 `changed` indicates a new head on an active PR or a pending selection. `unknown` means evidence was
@@ -573,7 +576,10 @@ preview cannot reserve capacity, predict combined conflicts or authorize
 a merge. Check the live gate before acting. The `shunt_cost_seconds`
 histogram separates queue wait, observed workflow runtime (including
 infrastructure errors), cancellation confirmation and elapsed time for
-retired attempts. Use runner billing records for actual charges.
+retired attempts. The `wasted` phase is a subset of `test`. It counts
+observed workflow runtime for successful gates discarded before any member
+was released or merged. It excludes unknown runtime and partial landings.
+Use runner billing records for actual charges.
 
 Before rollback, stop admission and let outstanding tests and cancellations
 finish. Clear pauses and verify there are no active reservations before
