@@ -158,7 +158,7 @@ func (p *Store) CheckUnmanaged(ctx context.Context, key checkpoint.QueueKey, hol
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return err
 	}
-	if len(state.Holds) == 0 && state.Release == nil && state.Drain == nil {
+	if len(state.Holds) == 0 && state.Release == nil && state.Drain == nil && state.Outage == nil {
 		return nil
 	}
 	_, err = p.db.ExecContext(ctx, `UPDATE shunt_queue_leases SET expires_at=clock_timestamp()

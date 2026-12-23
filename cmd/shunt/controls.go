@@ -226,7 +226,7 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 			respond(w, 503, "state_unavailable")
 			return
 		}
-		respond(w, 200, map[string]any{"holds": showResults(state.Holds...), "batches": batches, "window": h.store.Window(q), "drain": state.Drain})
+		respond(w, 200, map[string]any{"holds": showResults(state.Holds...), "batches": batches, "window": h.store.Window(q), "drain": state.Drain, "outage": state.Outage})
 		return
 	}
 	if !c.Valid() || c.Cancel && h.workflows == "" {
@@ -300,7 +300,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 
 func runControl(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: shunt <drain|resume|run-now|hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
+		return errors.New("usage: shunt <reset-budget|drain|resume|run-now|hold|unhold|cancel|cancel-hold|holds> '<JSON>'")
 	}
 	op, err := decodeOperation(strings.NewReader(args[1]))
 	if err != nil {

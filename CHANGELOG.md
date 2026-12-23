@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Optionally pause staging on repeated errors from an infrastructure workflow.
+
 - Drain admitted batches and resume a queue independently of operator holds.
 
 - Operators can end one batch linger window with `shunt run-now`.

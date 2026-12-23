@@ -483,6 +483,23 @@ If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
 comments link to a public-safe forge URL instead of private infrastructure names.
 
+## Infrastructure failures
+
+With operator storage enabled, set `SHUNT_INFRA_WORKFLOW` to a dedicated
+infrastructure check. This makes the workflow required. Only the latest
+matching staging push with an explicit `error` counts. A test `failure`
+still takes the normal isolation path. Do not use a general test workflow.
+
+After `SHUNT_INFRA_THRESHOLD` distinct staging attempts (default 3), the
+queue pauses new staging for `SHUNT_INFRA_COOLDOWN` (default 10m). One
+retry can probe recovery per interval. Success clears the incident.
+Helm uses `config.infraWorkflow`, `infraThreshold` and `infraCooldown`.
+
+Read `outage.id` from operator status and use `shunt reset-budget` with
+queue scope, a new ID, a reason and that ID as `if_hold`. The HTTP action
+is `reset_budget`. Reset before disabling the policy or rolling back.
+The existing operator store persists incidents without a schema change.
+
 ## Drain a queue
 
 Use [drain and resume](docs/holds.md#drain-and-resume) to finish pending and

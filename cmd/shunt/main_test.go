@@ -530,3 +530,11 @@ func TestOpenCheckpointStoreRejectsMultipleBackends(t *testing.T) {
 		t.Fatal("open checkpoint store should reject multiple backends")
 	}
 }
+
+func TestInfraBudgetRequiresWorkflow(t *testing.T) {
+	t.Setenv("SHUNT_INFRA_THRESHOLD", "2")
+	t.Setenv("SHUNT_INFRA_WORKFLOW", "")
+	if _, err := forgeConfigFromEnv(); err == nil {
+		t.Fatal("accepted a budget with no infrastructure signal")
+	}
+}
