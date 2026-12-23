@@ -81,12 +81,12 @@ func (m *mock) StageBusy(context.Context, string, string, string, string) (bool,
 	return m.runStatus == "running", m.runStatusErr
 }
 
-type busyStage struct {
+type busyBranchForge struct {
 	infraForge
 	branch string
 }
 
-func (f *busyStage) StageBusy(_ context.Context, _, _, branch, _ string) (bool, error) {
+func (f *busyBranchForge) StageBusy(_ context.Context, _, _, branch, _ string) (bool, error) {
 	return branch == f.branch, nil
 }
 
@@ -97,7 +97,7 @@ func TestTimeoutTracksUncertainReplacement(t *testing.T) {
 
 func checkUncertainReplacement(t *testing.T, restart bool) {
 	m := newMock(-1, 1)
-	f := &busyStage{infraForge: infraForge{m}}
+	f := &busyBranchForge{infraForge: infraForge{m}}
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Second}
 	if restart {
 		cfg.Checkpoint = &memoryCheckpointStore{}
@@ -133,7 +133,7 @@ func checkUncertainReplacement(t *testing.T, restart bool) {
 func TestInfraRetryWaitsForOtherWorkflows(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, _ := holdEngine(t, 0, m)
-	f := &busyStage{infraForge: infraForge{m}}
+	f := &busyBranchForge{infraForge: infraForge{m}}
 	e.fc = f
 	s.InfraThreshold, s.Cooldown = 2, time.Minute
 	now := time.Now()
@@ -163,7 +163,7 @@ func TestBusyTimeoutReleasesCompletedSiblingSlot(t *testing.T) {
 	e.now = func() time.Time { return now }
 	e.enqueue([]int{1}, []int{2})
 	drive(e, 1)
-	e.fc = &busyStage{infraForge: infraForge{m}, branch: m.stagingBranches[0]}
+	e.fc = &busyBranchForge{infraForge: infraForge{m}, branch: m.stagingBranches[0]}
 	m.beforeRunStatus = func(sha string) {
 		m.runStatus = "success"
 		if m.batchOf[sha][0] == 1 {
