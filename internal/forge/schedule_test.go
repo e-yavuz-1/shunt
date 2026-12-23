@@ -19,12 +19,17 @@ func TestScheduleActorAndHead(t *testing.T) {
 		{"alice", "", true},
 		{"bot", "", true},
 		{"member", "", true},
+		{"offline", "", false},
 		{"outsider", "", false},
 		{"", "", false},
 		{"alice", "pull_cancel_scheduled_merge", false},
 		{"alice", "pull_push", false},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/teams/7/members/offline") {
+				w.WriteHeader(503)
+				return
+			}
 			if strings.HasSuffix(r.URL.Path, "/teams/7/members/member") {
 				w.WriteHeader(204)
 				return
@@ -55,6 +60,12 @@ func TestScheduleActorAndHead(t *testing.T) {
 		}
 		state, err := c.ScheduleForBase(t.Context(), "org", "app", "main", 1)
 		srv.Close()
+		if tc.actor == "offline" {
+			if err == nil || state.Scheduled {
+				t.Error("membership outage treated as withdrawal")
+			}
+			continue
+		}
 		if err != nil || state.ForHead(sha) != tc.want || state.ForHead("changed") {
 			t.Fatalf("%+v: %+v %v", tc, state, err)
 		}

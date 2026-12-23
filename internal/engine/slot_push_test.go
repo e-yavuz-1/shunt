@@ -70,3 +70,22 @@ func TestSlotSurvivesLostPushReply(t *testing.T) {
 		t.Fatalf("could not retry after stop: %v, %v", m.staged, err)
 	}
 }
+
+func TestRestartBeforePushIntent(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	if ok, err := e.reserveProbe(t.Context(), "never-pushed", nil, nil); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	m.runStatusErr = errors.New("no staging runs to confirm completion")
+	restarted := New(e.cfg, m, m)
+	restarted.now = func() time.Time { return now.Add(time.Hour) }
+	drive(restarted, 1)
+	slots, err := s.Reservations(q)
+	if err != nil || len(m.staged) != 1 || len(slots) != 1 || !slots["never-pushed"].IsZero() {
+		t.Fatal(m.staged, slots, err)
+	}
+}
