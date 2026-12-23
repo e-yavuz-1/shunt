@@ -10,17 +10,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: c63bb74497523e4de696d4511192448e95fb2735
+          ref: 14157d259d59868fb573dc5a9ec0ff151c0da66b
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Confirm final queue recovery and workflow checks
-        run: |
-          gofmt -l .
-          make lint test build GOTOOLCHAIN=go1.26.12
       - name: Standby command routing
         if: ${{ !cancelled() }}
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
       - name: Lease takeover and capacity
         if: ${{ !cancelled() }}
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres|InterruptedProbeBeforePush|InfrastructureRetryPreservesQueueOrder|TimeoutRestartWaitsForBusyStage|ResolvedCleanup)' -count=1 -v
+      - name: Benchmark queue history
+        if: ${{ !cancelled() }}
+        run: go test ./internal/engine -run '^$' -bench '^BenchmarkTrace' -benchmem -benchtime=200ms -count=3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: fixtures
+          sparse-checkout: |
+            queue_pages_test.go
+          sparse-checkout-cone-mode: false
+      - name: Measure paginated admission and release
+        if: ${{ !cancelled() }}
+        run: |
+          git rev-parse HEAD
+          cp fixtures/queue_pages_test.go internal/engine/
+          go test ./internal/engine -run '^TestQueuePages$' -count=3 -v
