@@ -160,12 +160,24 @@ func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.
 }
 
 // Custom stagers do not expose a pre-push hook. Mark them before entry.
-func (e *Engine) buildStage(ctx context.Context, base, branch string, refs []gitops.MergedRef) (string, int, error) {
+func (e *Engine) buildStage(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (string, int, error) {
 	s, o := e.cfg.Holds, e.holds.Outage
-	if s != nil && (s.MaxTests > 0 || o != nil && !o.Until.IsZero()) {
+	slot := s != nil && s.MaxTests > 0
+	probe := s != nil && o != nil && !o.Until.IsZero()
+	checkpoint := replacing != nil && e.cfg.Checkpoint != nil
+	if slot || probe || checkpoint {
 		mark := func() error {
-			if s.MaxTests > 0 {
+			if slot {
 				return s.WithContext(ctx).BeginPush(e.holdQueue(), branch)
+			}
+			// A lost lease can prevent the end-of-tick checkpoint after push.
+			if checkpoint {
+				replacing.retryBranch = branch
+				err := e.saveCheckpoint(ctx)
+				replacing.retryBranch = ""
+				if err != nil || !probe {
+					return err
+				}
 			}
 			// Without slots, reserve only at the push boundary.
 			ok, err := s.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
@@ -184,5 +196,5 @@ func (e *Engine) buildStage(ctx context.Context, base, branch string, refs []git
 			return "", 0, fmt.Errorf("%w: %w", gitops.ErrBeforePush, err)
 		}
 	}
-	return e.st.BuildStaging(ctx, base, branch, refs)
+	return e.st.BuildStaging(ctx, e.cfg.Base, branch, refs)
 }
