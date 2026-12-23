@@ -171,6 +171,8 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+		case "3":
+			_, _ = w.Write([]byte("[]"))
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
