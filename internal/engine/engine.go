@@ -357,7 +357,8 @@ func (e *Engine) resetVolatileQueueState() {
 
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
-func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
+// The second result reports whether admission consumed a valid run-now request.
+func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, bool, error) {
 	var heads map[int]string
 	if track && (e.cfg.Holds != nil || e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0) {
 		heads = make(map[int]string)
@@ -365,7 +366,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	}
 	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Fetch the base-branch protection rule once per admission pass. If the
 	// rule requires approvals or blocks on reviews, a PR that cannot satisfy
@@ -374,7 +375,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	// native-merge timeout bounce catches it.
 	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx, rejectBouncedHeads: e.cfg.RejectBouncedHeads, logger: e.logger}
 	var nums []int
@@ -393,7 +394,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		// or cancelled PR — skip without the admission gate.
 		state, err := schedule(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, p.Number)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !state.ForHead(p.Head.Sha) {
 			e.logger.Debug("PR not eligible for merge queue", "event", "pr_skipped", "pr", p.Number, "head_sha", p.Head.Sha, "reason", "not scheduled")
@@ -420,7 +421,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		// a PR blocked by a required status or review policy would never merge
 		// and must not consume a staging/CI run.
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
-			return nil, err
+			return nil, false, err
 		} else if blocked {
 			gate.logBlock(p, reason, "admission")
 			e.observeQueueExit(p.Number, "ineligible")
@@ -428,7 +429,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		}
 		ok, err := e.queueEligibility(ctx, p)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if ok {
 			nums = append(nums, p.Number)
@@ -441,19 +442,30 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		e.mergeStrikes = remaining
 	}
 	sort.Ints(nums)
-	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
-		nums = nums[:e.cfg.MaxBatch]
-	}
+	var run bool
 	if track && e.cfg.Holds != nil {
 		e.readyHeads = heads
+		// A newly eligible lower PR must not displace an observed window member.
+		nums, run, err = e.runNow(ctx, nums)
+		if err != nil {
+			return nil, false, err
+		}
 	}
+	nums = limitBatch(nums, e.cfg.MaxBatch)
 	if heads != nil && e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0 {
 		e.labels.admitted(heads, prs, e.now())
 	}
 	if track {
 		e.observeReady(nums, prs)
 	}
-	return nums, nil
+	return nums, run, nil
+}
+
+func limitBatch(nums []int, limit int) []int {
+	if limit > 0 && len(nums) > limit {
+		return nums[:limit]
+	}
+	return nums
 }
 
 const rejectedHead = "head previously rejected"
@@ -615,11 +627,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		if len(e.active) > 0 || e.holds.Drain != nil {
 			return false, nil
 		}
-		ready, err := e.readyNumbers(ctx, true)
-		if err != nil {
-			return false, err
-		}
-		ready, run, err := e.runNow(ctx, ready)
+		ready, run, err := e.readyNumbers(ctx, true)
 		if err != nil {
 			return false, err
 		}
@@ -838,6 +846,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				if status == "infrastructure_error" {
 					a.outcome = status
+					if runtime > 0 && e.cfg.Metrics != nil {
+						e.cfg.Metrics.ObserveCost(e.metricLabels(), "test", runtime)
+					}
 					e.cleanupBatch(ctx, a)
 					e.enqueue(numbersOf(a.prs))
 					return true, nil
@@ -1731,7 +1742,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 	}
 	if len(states) == 0 {
-		ready, err := e.readyNumbers(ctx, false)
+		ready, _, err := e.readyNumbers(ctx, false)
 		if err != nil {
 			return nil, err
 		}

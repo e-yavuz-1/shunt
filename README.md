@@ -508,12 +508,14 @@ share limits only when they use the same PostgreSQL store.
 
 Use `shunt dry-run '{"owner":"org","repo":"app","base":"main"}'` with
 operator credentials to inspect the next candidate batch. After a split,
-only the first pending group is shown, including during drain. The read-only
+only the first pending group is shown, including during drain. Missing
+evidence for a later group does not hide this group. Heads awaiting
+cancellation confirmation stay out of the candidate batch. The read-only
 preview cannot reserve capacity, predict combined conflicts or authorize
 a merge. Check the live gate before acting. The `shunt_cost_seconds`
-histogram separates queue wait, observed workflow runtime, cancellation
-confirmation and elapsed time for retired attempts. Retired time is an
-estimate, not a runner billing measurement.
+histogram separates queue wait, observed workflow runtime (including
+infrastructure errors), cancellation confirmation and elapsed time for
+retired attempts. Use runner billing records for actual charges.
 
 Before rollback, stop admission and let outstanding tests and cancellations
 finish. Clear pauses and verify there are no active reservations before

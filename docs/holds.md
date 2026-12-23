@@ -249,7 +249,8 @@ For HTTP, POST the same JSON with `"action":"run_now"` to `/api/v1/holds`.
 An empty window ID means there is no waiting batch on this replica. A stale
 window or competing request returns HTTP 409. Reuse the ID for retries.
 The owner rechecks access and normal admission. Only unchanged, eligible
-heads from the observed window can start early. New arrivals wait their turn.
+heads from the observed window can start early. Shunt applies the batch limit
+after selecting these heads in queue order. New arrivals wait their turn.
 The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
 does not guarantee that staging succeeded. A crash or takeover can discard
 the acceleration. Read a fresh window before requesting another start.

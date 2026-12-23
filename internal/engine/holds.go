@@ -38,6 +38,7 @@ func (e *Engine) publishBatches() {
 	e.cfg.Holds.Publish(e.holdQueue(), batches)
 	if reports := e.cfg.Reports; reports != nil {
 		key, store, queue := e.metricLabels(), e.cfg.Holds, e.holdQueue()
+		limit := e.cfg.MaxBatch
 		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, preview bool) (any, error) {
 			rows, err := reports.Explain(ctx, key)
 			if err != nil || !preview {
@@ -45,16 +46,20 @@ func (e *Engine) publishBatches() {
 			}
 			batch := []int{}
 			heads := make(map[int]string)
-			lingering := false
+			lingering, pending := false, false
 			for _, row := range rows {
-				if row.Code == "cancelling" || row.Code == "unknown" {
+				if !row.candidate {
+					continue
+				}
+				if row.Code == "unknown" {
 					batch = []int{}
 					break
 				}
-				if row.nextPending || row.Code == "ready" || row.Code == "linger" {
+				if row.Code == "pending" || row.Code == "ready" || row.Code == "linger" || row.Code == "waiting" {
 					batch = append(batch, row.PR)
 					heads[row.PR] = row.SHA
 					lingering = lingering || row.Code == "linger"
+					pending = pending || row.Code == "pending"
 				}
 			}
 			if lingering && len(batch) > 0 {
@@ -71,6 +76,9 @@ func (e *Engine) publishBatches() {
 						break
 					}
 				}
+			}
+			if !pending {
+				batch = limitBatch(batch, limit)
 			}
 			return map[string]any{"batch": batch, "prs": rows, "conflicts": "unknown until staging", "merge_authorized": false}, nil
 		})
