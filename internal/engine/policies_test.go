@@ -258,3 +258,18 @@ func TestDependencyWaitDoesNotHideCycle(t *testing.T) {
 		t.Fatal(why, err)
 	}
 }
+
+func TestInfrastructureRetryPreservesQueueOrder(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, _ := holdEngine(t, 0, m)
+	e.fc = infraForge{m}
+	s.InfraThreshold, s.Cooldown = 2, time.Minute
+	e.enqueue([]int{1}, []int{2})
+	m.runStatus = "infrastructure_error"
+	drive(e, 2)
+	m.runStatus = "success"
+	drive(e, 2)
+	if fmt.Sprint(m.staged) != "[[1]]" {
+		t.Fatal("staged later group before its predecessor", m.staged)
+	}
+}

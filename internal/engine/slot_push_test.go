@@ -89,3 +89,28 @@ func TestRestartBeforePushIntent(t *testing.T) {
 		t.Fatal(m.staged, slots, err)
 	}
 }
+
+func TestInterruptedProbeBeforePush(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests, s.InfraThreshold, s.Cooldown = 1, 2, time.Minute
+	e.fc = infraForge{m}
+	now := time.Now()
+	for _, name := range []string{"first", "second"} {
+		if _, err := s.Budget(q, "signal", name, "infrastructure_error", now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.reserveProbe(t.Context(), "never-pushed", nil, nil); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	m.runStatusErr = errors.New("no remote run")
+	restarted := New(e.cfg, infraForge{m}, m)
+	restarted.now = func() time.Time { return now.Add(time.Hour) }
+	if err := restarted.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
+		t.Fatal(err, m.staged)
+	}
+}
