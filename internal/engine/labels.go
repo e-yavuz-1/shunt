@@ -16,6 +16,7 @@ type QueueLabels struct {
 }
 
 type labelAPI interface {
+	GetPR(context.Context, string, string, int) (forge.PullRequest, error)
 	SyncPRLabels(context.Context, string, string, string, int, string, bool, []string, []string) error
 }
 
@@ -31,6 +32,8 @@ type labelQueue struct {
 	managed []string
 
 	mu       sync.Mutex
+	deadline time.Time
+	restored map[int]string
 	waiting  map[int]string
 	landed   map[int]string
 	current  map[int]labelTarget
@@ -70,6 +73,7 @@ func (q *labelQueue) confirm(n int, sha string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.revision++
+	delete(q.restored, n)
 	q.landed[n] = sha
 	delete(q.waiting, n)
 }
@@ -80,7 +84,9 @@ func (q *labelQueue) receipts() map[int]string {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return maps.Clone(q.landed)
+	receipts := maps.Clone(q.landed)
+	maps.Copy(receipts, q.restored)
+	return receipts
 }
 
 func (q *labelQueue) admitted(heads map[int]string, prs []forge.PullRequest, now time.Time) {
@@ -115,6 +121,9 @@ func (e *Engine) syncLabels() {
 	q := e.labels
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if e.durableLease {
+		q.deadline = e.leaseUntil
+	}
 	now := e.now()
 	if c, ok := q.client.(*forge.Client); ok && !q.scanning && !now.Before(q.nextScan) && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) != 0 {
 		q.scanning = true
@@ -123,7 +132,9 @@ func (e *Engine) syncLabels() {
 	}
 	next := make(map[int]labelTarget)
 	for n, sha := range q.waiting {
-		next[n] = labelTarget{sha, "queued"}
+		if !e.holds.Match(n, sha).Held {
+			next[n] = labelTarget{sha, "queued"}
+		}
 	}
 	for _, a := range e.active {
 		if len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) == 0 {
@@ -133,6 +144,15 @@ func (e *Engine) syncLabels() {
 			if q.waiting == nil || q.waiting[pr.Number] == pr.Head.Sha {
 				next[pr.Number] = labelTarget{pr.Head.Sha, "testing"}
 			}
+		}
+	}
+	// Checkpoint receipts also cover releases awaiting native merge.
+	// An open, admitted head takes precedence over an old receipt.
+	for n, sha := range q.restored {
+		if _, open := next[n]; open {
+			delete(q.restored, n)
+		} else {
+			next[n] = labelTarget{sha, "restore"}
 		}
 	}
 	for n, sha := range q.landed {
@@ -206,7 +226,10 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, rev uint64) {
 // Serialize writes per PR, with at most four independent requests per queue.
 // No network operation runs with the lock held.
 func (q *labelQueue) dispatch(cfg Config, logger *slog.Logger) {
-	for _, phase := range []string{"testing", "merged", "", "queued"} {
+	if !q.deadline.IsZero() && !time.Now().Before(q.deadline) {
+		return
+	}
+	for _, phase := range []string{"testing", "merged", "restore", "", "queued"} {
 		for n, target := range q.pending {
 			if len(q.active) >= 4 || q.ctx.Err() != nil {
 				return
@@ -215,7 +238,13 @@ func (q *labelQueue) dispatch(cfg Config, logger *slog.Logger) {
 				continue
 			}
 			delete(q.pending, n)
-			ctx, cancel := context.WithCancel(q.ctx)
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if q.deadline.IsZero() {
+				ctx, cancel = context.WithCancel(q.ctx)
+			} else {
+				ctx, cancel = context.WithDeadline(q.ctx, q.deadline)
+			}
 			q.active[n] = cancel
 			go q.apply(ctx, cfg, logger, n, target)
 		}
@@ -229,18 +258,34 @@ func (q *labelQueue) apply(ctx context.Context, cfg Config, logger *slog.Logger,
 		want = cfg.QueueLabels.Testing
 	case "queued":
 		want = cfg.QueueLabels.Queued
-	case "merged":
+	case "merged", "restore":
 		want = cfg.QueueLabels.Merged
 	}
-	err := q.client.SyncPRLabels(ctx, cfg.Owner, cfg.Repo, cfg.Base, n, target.sha, target.state == "merged", q.managed, want)
+	merged := target.state == "merged" || target.state == "restore"
+	var err error
+	write := true
+	if target.state == "restore" {
+		var pr forge.PullRequest
+		pr, err = q.client.GetPR(ctx, cfg.Owner, cfg.Repo, n)
+		write = err == nil && pr.Merged && pr.Base.Ref == cfg.Base && pr.Head.Sha == target.sha
+	}
+	if write {
+		err = q.client.SyncPRLabels(ctx, cfg.Owner, cfg.Repo, cfg.Base, n, target.sha, merged, q.managed, want)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if ctx.Err() == nil {
+	if ctx.Err() == context.DeadlineExceeded {
+		q.failed[n] = true
+	} else if ctx.Err() == nil {
 		if err != nil {
 			q.failed[n] = true
 			logger.Warn("label update failed", "event", "label_update_failed", "pr", n)
-		} else if target.state == "merged" {
-			delete(q.landed, n)
+		} else if merged {
+			if target.state == "restore" {
+				delete(q.restored, n)
+			} else {
+				delete(q.landed, n)
+			}
 			delete(q.current, n)
 		} else if target.state == "" {
 			delete(q.current, n)

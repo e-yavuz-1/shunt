@@ -36,15 +36,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
 	if e.labels != nil {
-		for n, sha := range snapshot.PendingMergeLabels {
-			pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
-			if err != nil {
-				return err
-			}
-			if pr.Merged && pr.Base.Ref == e.cfg.Base && pr.Head.Sha == sha {
-				e.labels.confirm(n, sha)
-			}
-		}
+		e.labels.restored = maps.Clone(snapshot.PendingMergeLabels)
 	}
 	e.applySnapshot(snapshot)
 	e.logger.Info("checkpoint restored", "event", "checkpoint_restored", "active", len(snapshot.Active), "pending", len(snapshot.Pending))
