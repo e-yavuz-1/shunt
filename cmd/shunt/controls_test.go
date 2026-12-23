@@ -272,6 +272,12 @@ func TestCancellationViews(t *testing.T) {
 	visible.Store(false)
 	resolve(42, 200)
 	resolve(42, 200)
+	w := httptest.NewRecorder()
+	h.execute(t.Context(), w, "user", operation{Queue: q, Command: c})
+	var replay hold.Event
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &replay) != nil || replay.ID != c.ID || replay.Result != "resolved" {
+		t.Fatalf("original cancellation replay: %d %s", w.Code, w.Body)
+	}
 	if err := s.Finish(p); err == nil {
 		t.Fatal("accepted stale poll after resolution")
 	}
