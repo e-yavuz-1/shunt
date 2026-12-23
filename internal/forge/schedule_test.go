@@ -17,6 +17,8 @@ func TestScheduleActorAndHead(t *testing.T) {
 		want        bool
 	}{
 		{"alice", "", true},
+		{"alice", "null", false},
+		{"alice", "empty", false},
 		{"bot", "", true},
 		{"member", "", true},
 		{"offline", "", false},
@@ -39,14 +41,20 @@ func TestScheduleActorAndHead(t *testing.T) {
 				return
 			}
 			if r.URL.Query().Get("page") != "1" {
-				fmt.Fprint(w, "[]")
+				switch tc.last {
+				case "null":
+					fmt.Fprint(w, "null")
+				case "empty":
+				default:
+					fmt.Fprint(w, "[]")
+				}
 				return
 			}
 			now := time.Now().UTC()
 			events := []timelineComment{{ID: 1, Type: "pull_push", CreatedAt: now, Body: fmt.Sprintf(`{"commit_ids":[%q]}`, sha)},
 				{ID: 2, Type: "pull_scheduled_merge", CreatedAt: now}}
 			events[1].User.Login = tc.actor
-			if tc.last != "" {
+			if strings.HasPrefix(tc.last, "pull_") {
 				events = append(events, timelineComment{ID: 3, Type: tc.last, CreatedAt: now})
 			}
 			_ = json.NewEncoder(w).Encode(events)
@@ -60,9 +68,9 @@ func TestScheduleActorAndHead(t *testing.T) {
 		}
 		state, err := c.ScheduleForBase(t.Context(), "org", "app", "main", 1)
 		srv.Close()
-		if tc.actor == "offline" {
+		if tc.actor == "offline" || tc.last == "null" || tc.last == "empty" {
 			if err == nil || state.Scheduled {
-				t.Error("membership outage treated as withdrawal")
+				t.Errorf("%+v: missing schedule evidence treated as a valid decision", tc)
 			}
 			continue
 		}
