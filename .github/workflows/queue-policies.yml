@@ -27,25 +27,10 @@ jobs:
           make lint test build helm-lint GOTOOLCHAIN=go1.26.12
       - name: PostgreSQL takeover
         if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run '^TestHoldTakeoverPostgres
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run '^TestHoldTakeoverPostgres$' -v
       - name: PostgreSQL import into an empty database
         if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run '^TestHoldImportPostgres
-      - name: Race detection
-        if: ${{ !cancelled() }}
-        run: go test -race ./...
- -v
-      - name: Race detection
-        if: ${{ !cancelled() }}
-        run: go test -race ./...
- -v
-      - name: PostgreSQL import into an empty database
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run '^TestHoldImportPostgres
-      - name: Race detection
-        if: ${{ !cancelled() }}
-        run: go test -race ./...
- -v
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v
       - name: Race detection
         if: ${{ !cancelled() }}
         run: go test -race ./...
