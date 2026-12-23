@@ -259,6 +259,8 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 	respond(w, code, value)
 }
 
+var errOperatorForbidden = errors.New("forbidden")
+
 func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold.Command) (int, any) {
 	if h.strict && c.Action == "unhold" && c.IfHold == "" {
 		return 409, "hold_identity_required"
@@ -278,6 +280,8 @@ func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold
 			h.wake()
 		}
 		return 200, event
+	case errors.Is(err, errOperatorForbidden):
+		return 403, "forbidden"
 	case errors.Is(err, hold.ErrInvalid):
 		return 400, "invalid_command"
 	case errors.Is(err, hold.ErrConflict), errors.Is(err, hold.ErrBatch), errors.Is(err, forge.ErrIneligibleRun):
@@ -326,6 +330,9 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 		return e, hold.ErrBatch
 	}
 	err = h.client.CancelSelectedRun(ctx, q.Owner, q.Repo, c.Stage, b.SHA, h.bot, h.workflows, c.Run, func() error {
+		if !h.allowed(ctx, q, actor) {
+			return errOperatorForbidden
+		}
 		e, err = h.store.WithContext(ctx).ApplySelected(q, actor, c, b.SHA)
 		return err
 	})
@@ -334,9 +341,11 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 		if err != nil {
 			e.Result = "unconfirmed"
 		}
-		if saveErr := h.store.Finish(e); saveErr != nil {
+		saved, saveErr := h.store.FinishEvent(e)
+		if saveErr != nil {
 			return e, saveErr
 		}
+		e = saved
 	}
 	return e, err
 }
