@@ -1876,21 +1876,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			recovery.Info("queue entry restored for a fresh test", "event", "merge_restored")
 			return true, merged, nil
 		}
-		// Recheck the base before each release, even within a single tick.
-		if expected := e.rootAnchor[rootID]; expected != "" {
-			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
-			if err != nil {
-				return false, merged, err
-			}
-			if head != expected {
-				e.requeue(e.batchLogger(a), "requeued after base branch advanced", numbersOf(a.prs))
-				e.markBatchSuperseded(a, "base branch advanced before release")
-				e.cleanupBatch(ctx, a)
-				return true, merged, nil
-			}
-		}
-		var finish func() error
-		if s := e.cfg.Policy.Holds; s != nil {
+		if e.cfg.Policy.Holds != nil {
 			scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
 			open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
 			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
@@ -1907,9 +1893,27 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				}
 			}
 			if err != nil || !unique {
-				e.requeueChangedActive(ctx, a)
+				e.requeue(e.batchLogger(a), "requeued after shared head", numbersOf(a.prs))
+				e.markBatchSuperseded(a, "head ownership changed before release")
+				e.cleanupBatch(ctx, a)
 				return true, merged, nil
 			}
+		}
+		// Recheck the base before each release, even within a single tick.
+		if expected := e.rootAnchor[rootID]; expected != "" {
+			head, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+			if err != nil {
+				return false, merged, err
+			}
+			if head != expected {
+				e.requeue(e.batchLogger(a), "requeued after base branch advanced", numbersOf(a.prs))
+				e.markBatchSuperseded(a, "base branch advanced before release")
+				e.cleanupBatch(ctx, a)
+				return true, merged, nil
+			}
+		}
+		var finish func() error
+		if s := e.cfg.Policy.Holds; s != nil {
 			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
 			if finish == nil {
 				return false, merged, err

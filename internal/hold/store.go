@@ -374,6 +374,9 @@ func (s *Store) Finish(e Event) error {
 			return ErrConflict
 		}
 		saved.Result = e.Result
+		if e.Action == "run_now" {
+			saved.Members = e.Members
+		}
 		if e.Run != 0 || e.Action == "run_now" {
 			state, err := readState(b)
 			if err != nil {
