@@ -31,6 +31,13 @@ config:
   batchTarget: "0"
   bisectFanout: "1"
   cancelStaleWorkflows: ""
+  infraWorkflow: ""
+  infraThreshold: 3
+  infraCooldown: 10m
+  maxActiveTests: 0
+  retryBudget: 0
+  prDependencies: false
+  scheduleActors: ""
   gateTimeout: "0"
   rejectBouncedHeads: "false"
   queueComments: "false"

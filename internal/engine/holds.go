@@ -34,8 +34,18 @@ func (e *Engine) publishBatches() {
 	e.cfg.Holds.Publish(e.holdQueue(), batches)
 	if reports := e.cfg.Reports; reports != nil {
 		key := e.metricLabels()
-		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, _ bool) (any, error) {
-			return reports.Explain(ctx, key)
+		e.cfg.Holds.SetReport(e.holdQueue(), func(ctx context.Context, preview bool) (any, error) {
+			rows, err := reports.Explain(ctx, key)
+			if err != nil || !preview {
+				return rows, err
+			}
+			batch := []int{}
+			for _, row := range rows {
+				if row.Code == "ready" || row.Code == "linger" {
+					batch = append(batch, row.PR)
+				}
+			}
+			return map[string]any{"batch": batch, "prs": rows, "conflicts": "unknown until staging", "merge_authorized": false}, nil
 		})
 	}
 }
@@ -63,6 +73,9 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 			pending.Result = result
 			if saveErr := s.Finish(pending); saveErr != nil {
 				return saveErr
+			}
+			if (result == "cancelled" || result == "completed") && e.cfg.Metrics != nil {
+				e.cfg.Metrics.ObserveCost(e.metricLabels(), "cancellation", e.now().Sub(pending.At))
 			}
 			if err != nil {
 				e.logger.Warn("cancellation reconciliation failed", "event", "cancel_check_failed", "error", logging.Error(err))

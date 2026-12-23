@@ -33,6 +33,7 @@ type Config struct {
 	Reports            *engine.Reports
 	Holds              *hold.Store
 	StaleWorkflows     string
+	Dependencies       bool
 
 	QueueLabels *engine.QueueLabels
 
@@ -305,6 +306,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		Reports:            m.cfg.Reports,
 		Holds:              m.cfg.Holds,
 		StaleWorkflows:     m.cfg.StaleWorkflows,
+		Dependencies:       m.cfg.Dependencies,
 		QueueLabels:        m.cfg.QueueLabels,
 	}
 }

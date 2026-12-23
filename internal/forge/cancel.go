@@ -104,3 +104,24 @@ func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sh
 	}
 	return "unknown", nil
 }
+
+func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string) (bool, error) {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?branch=" + url.QueryEscape(branch) + "&"
+	runs, err := listActions[workflowRun](ctx, c, path, runPageLimit, true)
+	if err != nil {
+		return false, err
+	}
+	seen := make(map[int64]bool)
+	for _, run := range runs {
+		if run.ID <= 0 || seen[run.ID] || run.PrettyRef != branch || run.CommitSHA == "" || sha != "" && run.CommitSHA != sha {
+			return false, ErrIneligibleRun
+		}
+		seen[run.ID] = true
+		switch run.Status {
+		case "success", "failure", "error", "skipped", "cancelled":
+		default:
+			return true, nil
+		}
+	}
+	return false, nil
+}
