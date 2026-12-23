@@ -1,0 +1,65 @@
+name: Queue policy comparison
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        options: [all, interruptions, comparison, sustained, controls]
+        default: all
+permissions:
+  contents: read
+
+jobs:
+  exercise:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [interruptions, comparison, sustained, controls]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      GOMAXPROCS: "2"
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: inputs.suite == 'all' || inputs.suite == matrix.suite
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: inputs.suite == 'all' || inputs.suite == matrix.suite
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Exercise the integrated queue
+        if: inputs.suite == 'all' || inputs.suite == matrix.suite
+        run: |
+          set -euo pipefail
+          case "$SUITE" in
+          interruptions)
+            POLICIES=on LOAD_RECOVERY=1 LOAD_PROFILE=soak go test -race -timeout 26m -count=1 -v -run '^TestQueueLoad$' ./internal/engine
+            ;;
+          sustained)
+            POLICIES=on LOAD_PROFILE=soak go test -timeout 12m -count=1 -v -run '^TestQueueLoad$' ./internal/engine
+            ;;
+          controls)
+            go test -race -count=100 -timeout 14m -run '^Test(RunNowWindow|DrainKeepsAdmittedWork|InfrastructureProbe|DependencyOrderAndCycle|PreviewRespectsPendingCancellation|DryRunLeavesQueueUntouched|InterruptedCancellation|RestartReconcilesUncheckpointedSlot|CapacityAcrossEngines|TimeoutKeepsBusySlot|MissingGateReusesSingleSlot|SharedCapacity|CancellationViews)$' ./internal/engine ./internal/hold ./cmd/shunt
+            for i in {1..5}; do
+              pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race -count=1 -run '^Test(Hold|HeldBatch|Lease)TakeoverPostgres$' ./internal/engine ./internal/hold ./internal/checkpoint/postgres
+            done
+            ;;
+          comparison)
+            go test -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
+            failed=0
+            sample_queue() {
+              POLICIES="$1" LOAD_PROFILE="$2" "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 120s || failed=1
+            }
+            for mode in off on controls labels labels controls on off off on labels controls controls labels on off; do
+              for profile in fast dense slow limited; do
+                sample_queue "$mode" "$profile"
+              done
+            done
+            for mode in off on on off; do sample_queue "$mode" busy; done
+            for profile in fault restart lost throttled outage extended; do sample_queue on "$profile"; done
+            exit "$failed"
+            ;;
+          esac
