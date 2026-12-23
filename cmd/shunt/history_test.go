@@ -32,3 +32,51 @@ func TestHistoryCommand(t *testing.T) {
 		t.Fatalf("history: %s %v", out, err)
 	}
 }
+
+func TestHistoryReports(t *testing.T) {
+	mux := http.NewServeMux()
+	t.Setenv("SHUNT_EXPLAIN_TOKEN", "test")
+	t.Setenv("SHUNT_TRACE_ATTEMPTS", "0")
+	t.Setenv("SHUNT_TRACE_TITLES", "legacy")
+	if _, err := reportsFromEnv(mux); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/history?owner=org&repo=app&base=main"
+	if _, route := mux.Handler(httptest.NewRequest("GET", path, nil)); route != "" {
+		t.Fatal("registered history by default")
+	}
+	for _, tc := range []struct{ count, style, token string }{
+		{"1", "legacy", ""}, {"257", "legacy", "test"}, {"-1", "legacy", "test"},
+		{"0", "compact", "test"}, {"1", "other", "test"},
+	} {
+		t.Setenv("SHUNT_TRACE_ATTEMPTS", tc.count)
+		t.Setenv("SHUNT_TRACE_TITLES", tc.style)
+		t.Setenv("SHUNT_EXPLAIN_TOKEN", tc.token)
+		if _, err := reportsFromEnv(http.NewServeMux()); err == nil {
+			t.Error("accepted invalid trace settings")
+		}
+	}
+	t.Setenv("SHUNT_TRACE_ATTEMPTS", "256")
+	t.Setenv("SHUNT_TRACE_TITLES", "compact")
+	mux = http.NewServeMux()
+	reports, err := reportsFromEnv(mux)
+	if err != nil || reports.TraceAttempts != 256 || !reports.CompactTitles {
+		t.Fatalf("trace configuration: %v", err)
+	}
+	for _, tc := range []struct {
+		token, extra string
+		status       int
+	}{
+		{"", "", 401}, {"other", "&pr=0", 401}, {"test", "", 404},
+		{"test", "&limit=51", 400}, {"test", "&pr=-1", 400},
+		{"test", "&repo=elsewhere", 400}, {"test", "&unknown=value", 400},
+	} {
+		req := httptest.NewRequest("GET", path+tc.extra, nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("query %q: got %d, want %d", tc.extra, w.Code, tc.status)
+		}
+	}
+}
