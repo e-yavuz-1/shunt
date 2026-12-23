@@ -243,3 +243,21 @@ func BenchmarkTraceWarm(b *testing.B) {
 		}
 	}
 }
+
+func TestTraceUnchangedCheckpoint(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e := traceEngine(m, 8)
+	drive(e, 2)
+	store := e.cfg.Checkpoint.(*memoryCheckpointStore)
+	saves := store.saves
+	drive(e, 3)
+	if store.saves != saves {
+		t.Fatalf("unchanged gate rewrote history %d times", store.saves-saves)
+	}
+	m.runStatus = "success"
+	drive(e, 1)
+	if store.saves == saves || !strings.Contains(string(store.saved.Trace), "success") {
+		t.Fatal("lost gate transition")
+	}
+}
