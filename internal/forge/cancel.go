@@ -28,14 +28,26 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 	if err != nil {
 		return err
 	}
+	observed := false
 	for _, run := range runs {
-		if run.Attempt > 1 || run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
-			run.Event != "push" || run.TriggerEvent != "push" || (run.Status != "waiting" && run.Status != "running" && run.Status != "queued") {
+		if run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
+			run.Event != "push" || run.TriggerEvent != "push" {
 			continue
 		}
 		for name := range strings.SplitSeq(workflows, ",") {
 			if run.WorkflowID == "" || run.WorkflowID != strings.TrimSpace(name) {
 				continue
+			}
+			switch run.Status {
+			case "success", "failure", "error", "skipped", "cancelled":
+				observed = true
+				continue
+			case "waiting", "running", "queued":
+				if run.Attempt > 1 {
+					return ErrIneligibleRun
+				}
+			default:
+				return ErrIneligibleRun
 			}
 			path := fmt.Sprintf("/repos/%s/actions/runs/%d", repoPath(owner, repo), run.ID)
 			var jobs []struct {
@@ -49,20 +61,22 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			for _, job := range jobs {
 				original = original && job.RunID == run.ID && job.Attempt == 1
 			}
-			if original {
-				if record != nil {
-					if err := record(run.ID); err != nil {
-						return err
-					}
-				}
-				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
+			if !original {
+				return ErrIneligibleRun
+			}
+			if record != nil {
+				if err := record(run.ID); err != nil {
 					return err
 				}
 			}
+			if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
+				return err
+			}
+			observed = true
 			break
 		}
 	}
-	if id != 0 {
+	if id != 0 || !observed {
 		return ErrIneligibleRun
 	}
 	return nil

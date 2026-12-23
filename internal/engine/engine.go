@@ -779,8 +779,11 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
 		decision := e.heldBatch(a)
-		if decision.Cancel && a.releasedPR == 0 && a.outcome == "" {
-			if err := e.cancelUnused(ctx, a); err != nil {
+		if decision.Cancel && e.cfg.StaleWorkflows != "" && a.releasedPR == 0 && a.outcome == "" {
+			if err := e.cancelUnused(ctx, a); errors.Is(err, forge.ErrIneligibleRun) {
+				// An empty Actions page does not prove the staging run stopped.
+				continue
+			} else if err != nil {
 				return false, err
 			}
 			e.requeueChangedActive(ctx, a)

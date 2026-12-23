@@ -234,16 +234,16 @@ func windowSelection(ctx context.Context, s *hold.Store, q hold.Queue, request h
 func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	s, c := e.cfg.Holds, e.cfg
 	if s == nil || c.StaleWorkflows == "" || a.outcome != "" || !strings.HasPrefix(a.stagingBranch, c.StagingBranch+"-") {
-		return nil
+		return forge.ErrIneligibleRun
 	}
 	for _, other := range e.active {
 		if other != a && (other.stagingBranch == a.stagingBranch || other.stagingSHA == a.stagingSHA) {
-			return nil
+			return forge.ErrIneligibleRun
 		}
 	}
 	client, ok := e.fc.(*forge.Client)
 	if !ok {
-		return nil
+		return forge.ErrIneligibleRun
 	}
 	members := a.members()
 	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, func(id int64) error {
