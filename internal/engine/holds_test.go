@@ -1,0 +1,140 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+func holdEngine(t *testing.T, threshold int, m *mock) (*Engine, *hold.Store, hold.Queue) {
+	t.Helper()
+	s, err := hold.Open(filepath.Join(t.TempDir(), "holds.db"), threshold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
+	cfg := Config{Owner: q.Owner, Repo: q.Repo, Base: q.Base, StatusCtx: "queue", StagingBranch: "stage", Holds: s}
+	return New(cfg, m, m), s, q
+}
+
+func TestHoldActiveHead(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		sha := strings.Repeat("a", 40)
+		m.prs[1].Head.Sha = sha
+		e, s, q := holdEngine(t, 0, m)
+		m.runStatus = "running"
+		drive(e, 1)
+		c := hold.Command{ID: "hold", Action: "hold", Scope: "sha", PR: 1, SHA: sha, Reason: "investigate", Cancel: cancel}
+		if _, err := s.Apply(q, "alice", c); err != nil {
+			t.Fatal(err)
+		}
+		drive(e, 1)
+		if !cancel && (len(e.active) != 1 || len(m.staged) != 1) {
+			t.Fatal("interrupted an active run by default")
+		}
+		m.runStatus = "cancelled"
+		if !cancel {
+			drive(e, 1)
+		}
+		m.runStatus = "success"
+		drive(e, 5)
+		if fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
+			t.Fatalf("cancel=%v merged=%v staged=%v", cancel, m.merged, m.staged)
+		}
+		m.prs[1].Head.Sha = strings.Repeat("b", 40)
+		drive(e, 3)
+		if fmt.Sprint(m.merged) != "[2 1]" {
+			t.Fatalf("new head stayed blocked: %v", m.merged)
+		}
+	}
+}
+
+func TestRunNowWindow(t *testing.T) {
+	for _, mode := range []string{"ready", "revoked", "restart", "held", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e, s, q := holdEngine(t, 0, m)
+			e.cfg.BatchLinger = time.Hour
+			s.Allowed = func(_ context.Context, queue hold.Queue, actor string) bool {
+				return mode != "revoked" && actor == "alice" && queue == q
+			}
+			drive(e, 1)
+			c := hold.Command{ID: "one", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
+			if _, err := s.Apply(q, "alice", c); err != nil {
+				t.Fatal(err)
+			}
+			m.prs[1].Head.Sha = "new"
+			m.addPR(3)
+			want := "[]"
+			switch mode {
+			case "ready":
+				want = "[[2]]"
+			case "restart":
+				e = New(e.cfg, m, m)
+				s.SetWindow(q, nil)
+			case "held":
+				if _, err := s.Apply(q, "alice", hold.Command{ID: "pause", Scope: "pr", PR: 2, Action: "hold", Reason: "review"}); err != nil {
+					t.Fatal(err)
+				}
+			case "empty":
+				m.prs = map[int]*forge.PullRequest{}
+			}
+			drive(e, 1)
+			if _, err := s.Apply(q, "alice", c); err != nil {
+				t.Fatal(err)
+			}
+			m.addPR(4)
+			drive(e, 1)
+			if fmt.Sprint(m.staged) != want {
+				t.Fatalf("staged %v, want %s", m.staged, want)
+			}
+			state, err := s.Read(q)
+			if err != nil || len(state.Pending) != 0 {
+				t.Fatalf("request carried over: %v %v", state, err)
+			}
+		})
+	}
+}
+
+func TestDrainKeepsAdmittedWork(t *testing.T) {
+	m := newMock(2, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	m.addPR(3)
+	apply := func(id, action, target string) error {
+		_, err := s.Apply(q, "alice", hold.Command{ID: id, Action: action, Scope: "queue", Reason: "maintenance", IfHold: target})
+		return err
+	}
+	if err := apply("stop", "drain", ""); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 12)
+	if fmt.Sprint(m.merged) != "[1]" || !m.bounced[2] {
+		t.Fatalf("drain: merged %v bounced %v", m.merged, m.bounced)
+	}
+	if apply("bad", "resume", "alice/other") != hold.ErrConflict {
+		t.Fatal("resumed a different drain")
+	}
+	if apply("pause", "hold", "") != nil || apply("start", "resume", "alice/stop") != nil {
+		t.Fatal("hold and drain could not coexist")
+	}
+	drive(e, 2)
+	if len(m.merged) != 1 {
+		t.Fatal("resume cleared a queue hold")
+	}
+	if err := apply("release", "unhold", "alice/pause"); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 5)
+	if fmt.Sprint(m.merged) != "[1 3]" {
+		t.Fatalf("resume: %v", m.merged)
+	}
+}

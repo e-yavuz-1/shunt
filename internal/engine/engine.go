@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/metrics"
 )
@@ -24,6 +25,9 @@ type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
 	Reports            *Reports
+	Holds          *hold.Store
+	StaleWorkflows string
+
 	QueueLabels        *QueueLabels
 
 	Owner         string
@@ -112,6 +116,9 @@ type Stager interface {
 }
 
 type Engine struct {
+	holds      hold.State
+	readyHeads map[int]string
+
 	labels  *labelQueue
 	cfg     Config
 	fc      ForgeAPI
@@ -215,6 +222,17 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
+	if s := e.cfg.Holds; s != nil {
+		if s.Dispatch != nil {
+			if err := s.Dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
+				return err
+			}
+		}
+		if err := e.refreshHolds(ctx); err != nil {
+			return err
+		}
+		defer e.publishBatches()
+	}
 	if e.labels != nil {
 		defer e.syncLabels()
 	}
@@ -285,7 +303,10 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
-		e.StopLabels()
+		if e.cfg.Holds != nil {
+		e.cfg.Holds.Unpublish(e.holdQueue())
+	}
+	e.StopLabels()
 		e.cfg.Reports.Forget(e.metricLabels())
 		e.leaseHeld = false
 		return held, err
@@ -319,7 +340,7 @@ func (e *Engine) resetVolatileQueueState() {
 // scheduled, ordered FIFO, capped to MaxBatch.
 func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	var heads map[int]string
-	if track && e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0 {
+	if track && (e.cfg.Holds != nil || e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0) {
 		heads = make(map[int]string)
 		ctx = forge.WithAdmission(ctx)
 	}
@@ -340,7 +361,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	var nums []int
 	remaining := make(map[string]int)
 	for _, p := range prs {
-		if p.Head.Sha == "" || p.Base.Ref != e.cfg.Base {
+		if e.holds.Match(p.Number, p.Head.Sha).Held || p.Head.Sha == "" || p.Base.Ref != e.cfg.Base {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -401,7 +422,10 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
 		nums = nums[:e.cfg.MaxBatch]
 	}
-	if heads != nil {
+	if track && e.cfg.Holds != nil {
+		e.readyHeads = heads
+	}
+	if heads != nil && e.labels != nil && len(e.cfg.QueueLabels.Queued)+len(e.cfg.QueueLabels.Testing) > 0 {
 		e.labels.admitted(heads, prs, e.now())
 	}
 	if track {
@@ -514,7 +538,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+		if e.holds.Match(n, pr.Head.Sha).Held || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -551,12 +575,33 @@ func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bo
 
 func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if len(e.pending) == 0 {
-		if len(e.active) > 0 {
+		if len(e.active) > 0 || e.holds.Drain != nil {
 			return false, nil
 		}
 		ready, err := e.readyNumbers(ctx, true)
 		if err != nil {
 			return false, err
+		}
+		if s := e.cfg.Holds; s != nil {
+			var prs []forge.PullRequest
+			for _, n := range ready {
+				pr := forge.PullRequest{Number: n}
+				pr.Head.Sha = e.readyHeads[n]
+				prs = append(prs, pr)
+			}
+			selected, now, err := e.runNow(ctx, prs)
+			if err != nil {
+				return false, err
+			}
+			if now {
+				ready = numbersOf(selected)
+				e.lingerSince = e.now().Add(-e.cfg.BatchLinger)
+			}
+			if len(ready) > 0 && e.linger(ready) {
+				s.SetWindow(e.holdQueue(), e.readyHeads)
+			} else {
+				s.SetWindow(e.holdQueue(), nil)
+			}
 		}
 		if len(ready) == 0 {
 			e.lingerSince = time.Time{}
@@ -585,6 +630,17 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
+	if blocked, err := e.heldInput(ctx, stagingRefs(prs)); blocked || err != nil {
+		return false, err
+	}
+	for _, pr := range prs {
+		if sha := e.readyHeads[pr.Number]; sha != "" && sha != pr.Head.Sha {
+			e.pending = e.pending[1:]
+			e.readyHeads = nil
+			return false, nil
+		}
+	}
+	e.readyHeads = nil
 	stagingBranch := e.stagingBranch()
 	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, stagingRefs(prs))
 	if err != nil {
@@ -664,6 +720,9 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 			return nil
 		}
 	}
+	if blocked, err := e.heldInput(ctx, stagingRefs(prs)); blocked || err != nil {
+		return err
+	}
 	branch := e.stagingBranch()
 	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, stagingRefs(prs))
 	if err != nil {
@@ -685,6 +744,14 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
+		decision := e.heldBatch(a)
+		if decision.Cancel && a.releasedPR == 0 && a.outcome == "" {
+			if err := e.cancelUnused(ctx, a); err != nil {
+				return false, err
+			}
+			e.requeueChangedActive(ctx, a)
+			return true, nil
+		}
 		if a.outcome == "" {
 			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
 			if err != nil {
@@ -726,11 +793,15 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					a.phaseSince = e.now()
 				}
 			default:
-				if e.cfg.GateTimeout > 0 && a.gateRetries < 3 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout && e.readyToResolve(a) {
+				if !decision.Held && e.cfg.GateTimeout > 0 && a.gateRetries < 3 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout && e.readyToResolve(a) {
 					return true, e.retryGate(ctx, a)
 				}
 				continue
 			}
+		}
+		if a.releasedPR == 0 && (decision.Held || e.cfg.Holds != nil && a.outcome == "cancelled") {
+			e.requeueChangedActive(ctx, a)
+			return true, nil
 		}
 		if !e.readyToResolve(a) {
 			continue
@@ -756,6 +827,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return merged > 0, nil
 			}
 		case "failure", "cancelled", "error":
+			if held, err := e.quarantine(ctx, a, a.outcome); err != nil {
+				return false, err
+			} else if held {
+				e.cleanupBatch(ctx, a)
+				return true, nil
+			}
 			resolved, err := e.bisectOrBounce(ctx, a, a.outcome)
 			if err != nil {
 				return false, err
@@ -996,6 +1073,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
+		var finish func() error
+		if s := e.cfg.Holds; s != nil {
+			if err := s.WithContext(ctx).Success(e.holdQueue(), staged.Number, staged.Head.Sha); err != nil {
+				return false, merged, err
+			}
+			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
+			if err != nil || finish == nil {
+				return false, merged, err
+			}
+		}
 		if err := e.fc.SetCommitStatus(
 			ctx,
 			e.cfg.Owner,
@@ -1011,6 +1098,11 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		a.releasedPR = staged.Number
 		a.releasedAt = e.now()
+		if finish != nil {
+			if err := finish(); err != nil {
+				return false, merged, err
+			}
+		}
 		e.batchLogger(a).Info("PR released to native auto-merge", "event", "merge_released", "head_sha", staged.Head.Sha, "pr", staged.Number)
 
 		// Wait for the forge to complete the scheduled merge so the

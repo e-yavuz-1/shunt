@@ -197,22 +197,29 @@ func (c *Client) EnsureWebhook(ctx context.Context, owner, repo, targetURL, secr
 		if !isGiteaWebhook(hook.Type) || hook.Config["url"] != targetURL {
 			continue
 		}
-		if webhookMatches(hook, targetURL, secret) {
+		if c.webhookMatches(hook, targetURL, secret) {
 			return false, nil
 		}
-		return true, c.do(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/hooks/%d", path, hook.ID), webhookBody(targetURL, secret, false), nil)
+		return true, c.do(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/hooks/%d", path, hook.ID), c.webhookBody(targetURL, secret, false), nil)
 	}
-	return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/hooks", path), webhookBody(targetURL, secret, true), nil)
+	return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/hooks", path), c.webhookBody(targetURL, secret, true), nil)
 }
 
 func isGiteaWebhook(hookType string) bool {
 	return hookType == "gitea" || hookType == "forgejo"
 }
 
-func webhookBody(targetURL, secret string, includeType bool) map[string]any {
+func (c *Client) webhookEvents() []string {
+	if c.cfg.HoldComments {
+		return append(append([]string(nil), shuntWebhookEvents...), "issue_comment")
+	}
+	return shuntWebhookEvents
+}
+
+func (c *Client) webhookBody(targetURL, secret string, includeType bool) map[string]any {
 	body := map[string]any{
 		"active": true,
-		"events": shuntWebhookEvents,
+		"events": c.webhookEvents(),
 		"config": map[string]string{
 			"url":          targetURL,
 			"content_type": "json",
@@ -225,10 +232,10 @@ func webhookBody(targetURL, secret string, includeType bool) map[string]any {
 	return body
 }
 
-func webhookMatches(hook Hook, targetURL, secret string) bool {
+func (c *Client) webhookMatches(hook Hook, targetURL, secret string) bool {
 	returnedSecret, hasReturnedSecret := hook.Config["secret"]
 	return hook.Active &&
-		sameStringSet(hook.Events, shuntWebhookEvents) &&
+		sameStringSet(hook.Events, c.webhookEvents()) &&
 		hook.Config["url"] == targetURL &&
 		hook.Config["content_type"] == "json" &&
 		(!hasReturnedSecret || returnedSecret == secret)
