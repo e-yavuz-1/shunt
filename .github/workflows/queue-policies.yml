@@ -36,4 +36,11 @@ jobs:
         run: |
           git rev-parse HEAD
           cp fixtures/queue_pages_test.go internal/engine/
-          go test ./internal/engine -run '^TestQueuePages$' -count=3 -v
+          go test ./internal/engine -run '^TestQueuePages$/_100000' -count=3 -v
+          # Each process starts with the same full token bucket.
+          for trial in 1 2 3; do
+            go test ./internal/engine -run '^TestQueuePages$/_2\}_false
+ -count=1 -v
+            go test ./internal/engine -run '^TestQueuePages$/_2\}_true
+ -count=1 -v
+          done
