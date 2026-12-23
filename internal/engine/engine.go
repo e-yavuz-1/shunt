@@ -134,6 +134,7 @@ type Engine struct {
 
 	lingerSince    time.Time
 	queueFirstSeen map[int]time.Time
+	waitSince      map[int]time.Time
 	baseGen        int
 	stagingSeq     int
 
@@ -339,6 +340,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.readyHeads = nil
 	e.lingerSince = time.Time{}
 	e.queueFirstSeen = map[int]time.Time{}
+	e.waitSince = nil
 	e.bisectOrigins = map[int]bool{}
 	e.baseGen = 0
 	e.stagingSeq = 0
@@ -688,8 +690,9 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBatchesStarted(e.metricLabels())
 		for _, pr := range prs {
-			if at := e.queueFirstSeen[pr.Number]; !at.IsZero() {
+			if at, ok := e.waitSince[pr.Number]; ok {
 				e.cfg.Metrics.ObserveCost(e.metricLabels(), "queue", e.now().Sub(at))
+				delete(e.waitSince, pr.Number)
 			}
 		}
 	}
@@ -1883,8 +1886,14 @@ func (e *Engine) markQueued(nums ...int) {
 	if e.queueFirstSeen == nil {
 		e.queueFirstSeen = map[int]time.Time{}
 	}
+	if e.cfg.Metrics != nil && e.waitSince == nil {
+		e.waitSince = make(map[int]time.Time)
+	}
 	now := e.now()
 	for _, n := range nums {
+		if _, ok := e.waitSince[n]; !ok && e.waitSince != nil {
+			e.waitSince[n] = now
+		}
 		if _, ok := e.queueFirstSeen[n]; !ok {
 			e.queueFirstSeen[n] = now
 		}
@@ -1926,6 +1935,7 @@ func (e *Engine) observeQueueExit(num int, outcome string) {
 		e.cfg.Metrics.ObserveTimeInQueue(e.metricLabels(), outcome, age)
 	}
 	delete(e.queueFirstSeen, num)
+	delete(e.waitSince, num)
 }
 
 func (e *Engine) oldestQueueAge() time.Duration {
