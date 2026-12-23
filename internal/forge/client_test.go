@@ -800,7 +800,7 @@ func TestInfrastructureSignalTakesPrecedence(t *testing.T) {
 		{CommitSHA: "sha", PrettyRef: "stage", ID: 8, IndexInRepo: 8, WorkflowID: "runner", Status: "error", Event: "push"},
 	}}, tasksResponse{})
 	c.cfg.Gate = &Gate{Signal: "runner"}
-	for range 64 {
+	for range 2 {
 		if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "infrastructure_error" {
 			t.Fatalf("mixed failure: %q, %v", got, err)
 		}

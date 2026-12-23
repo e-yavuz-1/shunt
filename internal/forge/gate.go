@@ -116,6 +116,9 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 	}
 	measureRuns(ctx, latest)
 	g := c.cfg.Gate
+	if latest[g.Signal].Status == "error" {
+		return "infrastructure_error", nil
+	}
 	independent := make(map[string]workflowRun)
 	for id, run := range latest {
 		if !g.optional[id] {
@@ -123,9 +126,6 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 		}
 	}
 	if status := aggregateStatus(independent); len(independent) != 0 && status != "success" {
-		if status == "error" && latest[g.Signal].Status == "error" {
-			return "infrastructure_error", nil
-		}
 		return status, nil
 	}
 
