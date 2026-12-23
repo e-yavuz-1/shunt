@@ -228,6 +228,9 @@ type workflowTask struct {
 type tasksResponse = actionPage[workflowTask]
 
 type workflowRun struct {
+	Started json.RawMessage `json:"started_at,omitempty"`
+	Stopped json.RawMessage `json:"stopped_at,omitempty"`
+
 	Attempt      int    `json:"run_attempt,omitempty"`
 	TriggerEvent string `json:"trigger_event"`
 	TriggerUser  struct {
@@ -520,7 +523,9 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err == nil {
-		return aggregateMatchingRuns(runs, sha, branch), nil
+		latest := latestRuns(runs, sha, branch)
+		measureRuns(ctx, latest)
+		return aggregateStatus(latest), nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
@@ -1093,9 +1098,36 @@ type API interface {
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
 }
 
-// CancellationResult inspects the selected attempt without repeating a POST.
 func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, id int64) error {
-	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?head_sha=" + url.QueryEscape(sha)
+	return c.checkRuns(ctx, owner, repo, "head_sha="+url.QueryEscape(sha), func(run workflowRun) bool {
+		return run.ID != id && run.CommitSHA == sha
+	})
+}
+
+func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string) (bool, error) {
+	filter := "branch=" + url.QueryEscape(branch)
+	if sha != "" {
+		filter = "head_sha=" + url.QueryEscape(sha)
+	}
+	busy := false
+	err := c.checkRuns(ctx, owner, repo, filter, func(run workflowRun) bool {
+		if run.PrettyRef == "" || run.CommitSHA == "" {
+			return false
+		}
+		if run.PrettyRef == branch {
+			switch run.Status {
+			case "success", "failure", "error", "skipped", "cancelled":
+			default:
+				busy = true
+			}
+		}
+		return true
+	})
+	return busy, err
+}
+
+func (c *Client) checkRuns(ctx context.Context, owner, repo, filter string, accept func(workflowRun) bool) error {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?" + filter
 	next := pages[runsResponse](ctx, c, path, runPageLimit)
 	seen := make(map[int64]bool)
 	total := -1
@@ -1111,7 +1143,7 @@ func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, 
 			return ErrIneligibleRun
 		}
 		for _, run := range page.WorkflowRuns {
-			if run.ID <= 0 || run.ID == id || seen[run.ID] || run.CommitSHA != sha {
+			if run.ID <= 0 || seen[run.ID] || !accept(run) {
 				return ErrIneligibleRun
 			}
 			seen[run.ID] = true
@@ -1125,6 +1157,7 @@ func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, 
 	}
 }
 
+// CancellationResult inspects the selected attempt without repeating a POST.
 func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err != nil {
@@ -1143,4 +1176,25 @@ func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sh
 		}
 	}
 	return "unknown", nil
+}
+
+type timingKey struct{}
+
+// WithRunTime reports only observed workflow execution, excluding runner wait.
+func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
+	return context.WithValue(ctx, timingKey{}, d)
+}
+
+func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	d, _ := ctx.Value(timingKey{}).(*time.Duration)
+	if d == nil {
+		return
+	}
+	for _, run := range runs {
+		var start, stop time.Time
+		if json.Unmarshal(run.Started, &start) == nil && json.Unmarshal(run.Stopped, &stop) == nil &&
+			!start.IsZero() && stop.After(start) {
+			*d += stop.Sub(start)
+		}
+	}
 }

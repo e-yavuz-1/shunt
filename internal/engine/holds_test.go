@@ -641,3 +641,84 @@ func TestDryRunLeavesQueueUntouched(t *testing.T) {
 		}
 	}
 }
+
+func TestCapacityAcrossEngines(t *testing.T) {
+	m := newMock(-1, 1)
+	first, store, _ := holdEngine(t, 0, m)
+	store.MaxTests = 1
+	cfg := first.cfg
+	cfg.Repo = "other"
+	n := newMock(-1, 2)
+	second := New(cfg, n, n)
+	m.runStatus = "running"
+	drive(first, 1)
+	drive(second, 3)
+	if len(m.staged) != 1 || len(n.staged) != 0 || len(second.rootAnchor) > 0 {
+		t.Fatalf("capacity exceeded or anchor leaked: %v %v %v", m.staged, n.staged, second.rootAnchor)
+	}
+	m.runStatus = "success"
+	drive(first, 3)
+	drive(second, 1)
+	if fmt.Sprint(n.staged) != "[[2]]" {
+		t.Fatalf("slot not released: %v", n.staged)
+	}
+}
+
+func TestMissingGateReusesSingleSlot(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatusSet = true
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(missingGateGrace(0))
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.staged) != 2 || len(e.active) != 1 || e.active[0].missingGateRetries != 1 {
+		t.Fatalf("single-slot retry stalled: %v", m.staged)
+	}
+}
+
+func (m *mock) StageBusy(context.Context, string, string, string, string) (bool, error) {
+	return m.runStatus == "running", m.runStatusErr
+}
+
+func TestTimeoutKeepsBusySlot(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	e.cfg.GateTimeout = time.Second
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	now = now.Add(time.Minute)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatalf("duplicated running test: %v", m.staged)
+	}
+}
+
+func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	if ok, err := s.Capacity(q, "orphan", "", map[string]bool{}, time.Now().Add(-time.Hour)); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	m.runStatus = "running"
+	drive(e, 2)
+	if len(m.staged) != 0 {
+		t.Fatalf("reused a live reservation after restart: %v", m.staged)
+	}
+	now = now.Add(time.Minute)
+	m.runStatus = "success"
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatalf("did not release a completed reservation: %v", m.staged)
+	}
+}

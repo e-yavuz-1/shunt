@@ -164,6 +164,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		}
 	}
 	latest := latestRuns(runs, sha, branch)
+	measureRuns(ctx, latest)
 	required := c.cfg.Required
 	independent := make(map[string]workflowRun)
 	for name, run := range latest {

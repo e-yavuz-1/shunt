@@ -8,6 +8,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -156,6 +157,10 @@ type Stager interface {
 }
 
 type Engine struct {
+	capacityDirty bool
+	orphanChecks  map[string]time.Time
+	waitRecorded  map[int]bool
+
 	holds hold.State
 
 	cfg     Config
@@ -325,12 +330,45 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
+	if !e.checkpointLoaded {
+		e.capacityDirty = true
+		if s := e.cfg.Policy.Holds; s != nil && s.MaxTests > 0 {
+			slots, err := s.WithContext(ctx).Reservations(e.holdQueue())
+			if err != nil {
+				return err
+			}
+			e.orphanChecks = slots
+			for branch, at := range slots {
+				slots[branch] = at.Add(missingGateGrace(0))
+			}
+		}
+	}
 	if err := e.loadCheckpoint(ctx); err != nil {
 		if e.cfg.Metrics != nil {
 			e.cfg.Metrics.IncReconcileError(e.metricLabels())
 		}
 		e.observeQueue()
 		return err
+	}
+	if len(e.orphanChecks) > 0 {
+		for _, a := range e.active {
+			delete(e.orphanChecks, a.stagingBranch)
+		}
+		for branch, after := range e.orphanChecks {
+			if e.now().Before(after) {
+				continue
+			}
+			busy, err := e.stageBusy(ctx, branch, "")
+			if err != nil || busy {
+				e.orphanChecks[branch] = e.now().Add(30 * time.Second)
+				if err != nil {
+					e.logger.Warn("cannot verify staging reservation", "branch", branch, "error", logging.Error(err))
+				}
+				continue
+			}
+			delete(e.orphanChecks, branch)
+			e.capacityDirty = true
+		}
 	}
 	if e.labels != nil {
 		defer e.syncLabels()
@@ -367,6 +405,10 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			err = fmt.Errorf("%v; checkpoint: %w", err, checkpointErr)
 		} else {
 			err = checkpointErr
+		}
+	} else if e.capacityDirty {
+		if _, capacityErr := e.capacity(ctx, "", nil, nil); capacityErr != nil {
+			err = errors.Join(err, capacityErr)
 		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -449,6 +491,7 @@ func (e *Engine) resetVolatileQueueState() {
 		s.SetWindow(e.holdQueue(), nil)
 	}
 	e.queueFirstSeen = map[int]time.Time{}
+	e.waitRecorded = nil
 	e.bisectOrigins = map[int]bool{}
 	e.baseGen = 0
 	e.stagingSeq = 0
@@ -779,7 +822,57 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	return out, nil
 }
 
-func (e *Engine) reserveProbe(ctx context.Context, branch string) (bool, error) {
+func (e *Engine) stageBusy(ctx context.Context, branch, sha string) (bool, error) {
+	f, ok := e.fc.(interface {
+		StageBusy(context.Context, string, string, string, string) (bool, error)
+	})
+	if !ok {
+		return false, errors.New("test capacity requires run lookup")
+	}
+	return f.StageBusy(ctx, e.cfg.Owner, e.cfg.Repo, branch, sha)
+}
+
+func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
+	s := e.cfg.Policy.Holds
+	if s == nil || s.MaxTests == 0 {
+		e.capacityDirty = false
+		return true, nil
+	}
+	if branch != "" && len(e.orphanChecks) > 0 {
+		return false, nil
+	}
+	if replacing != nil {
+		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
+			return false, err
+		}
+	}
+	live := make(map[string]bool)
+	for name := range e.orphanChecks {
+		live[name] = true
+	}
+	for _, a := range e.active {
+		if a != replacing && a.outcome == "" {
+			live[a.stagingBranch] = true
+		}
+	}
+	e.staleMu.Lock()
+	for name := range e.staleRuns {
+		live[name] = true
+	}
+	e.staleMu.Unlock()
+	key := ""
+	if branch != "" && s.RetryBudget > 0 {
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(e.holdQueue(), refs))))
+	}
+	ok, err := s.WithContext(ctx).Capacity(e.holdQueue(), branch, key, live, e.now())
+	e.capacityDirty = err != nil || ok || len(live) > len(e.active)
+	return ok, err
+}
+
+func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
+	if ok, err := e.capacity(ctx, branch, refs, replacing); err != nil || !ok {
+		return false, err
+	}
 	if o := e.holds.Outage; o != nil && !o.Until.IsZero() {
 		return e.cfg.Policy.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
 	}
@@ -914,7 +1007,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 	}
 	stagingBranch := e.stagingBranchFor(runID, lineagePath)
-	if ok, err := e.reserveProbe(ctx, stagingBranch); err != nil || !ok {
+	if ok, err := e.reserveProbe(ctx, stagingBranch, refs, nil); err != nil || !ok {
+		if e.trees[runID] == nil {
+			delete(e.rootAnchor, runID)
+		}
 		return false, err
 	}
 	// Build each root child on the root's fixed base anchor.
@@ -976,6 +1072,17 @@ func (e *Engine) batchLogger(a *activeBatch) *slog.Logger {
 }
 
 func (e *Engine) recordStaged(a *activeBatch) {
+	if e.cfg.Metrics != nil && a.missingGateRetries == 0 {
+		if e.waitRecorded == nil {
+			e.waitRecorded = make(map[int]bool)
+		}
+		for _, pr := range a.prs {
+			if at, ok := e.queueFirstSeen[pr.Number]; ok && !e.waitRecorded[pr.Number] {
+				e.waitRecorded[pr.Number] = true
+				e.cfg.Metrics.ObserveCost(e.metricLabels(), "queue", e.now().Sub(at))
+			}
+		}
+	}
 	if e.cfg.Policy.StaleWorkflows != "" {
 		e.staleMu.Lock()
 		if req := e.staleRuns[a.stagingBranch]; req.cancel != nil {
@@ -1080,7 +1187,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		}
 		freshGate := a.outcome == ""
 		if freshGate {
-			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			var runtime time.Duration
+			gateCtx := ctx
+			if e.cfg.Metrics != nil {
+				gateCtx = forge.WithRunTime(ctx, &runtime)
+			}
+			status, err := e.fc.RunStatus(gateCtx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 			timedOut := e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
 			if err != nil {
 				// Successful polls check heads below. On errors, still let a
@@ -1169,7 +1281,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				// The old ref may be protected. Keep the attempt live until its
 				// replacement exists, and keep the same logical run and path.
 				branch := e.stagingBranchFor(a.runID, a.lineagePath)
-				if ok, err := e.reserveProbe(ctx, branch); err != nil || !ok {
+				if ok, err := e.reserveProbe(ctx, branch, refs, a); err != nil || !ok {
 					return false, err
 				}
 				sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, e.rootAnchor[a.runID], branch, refs)
@@ -1204,6 +1316,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				if err := e.observeGate(ctx, a, status); err != nil {
 					return false, err
+				}
+				if runtime > 0 {
+					e.cfg.Metrics.ObserveCost(e.metricLabels(), "test", runtime)
 				}
 				e.withdrawAttempt(a)
 				a.debugURL = debugURL
@@ -2861,6 +2976,7 @@ func (e *Engine) sharedAttempt(a *activeBatch) bool {
 }
 
 func (e *Engine) withdrawAttempt(a *activeBatch) {
+	e.capacityDirty = true
 	if s := e.cfg.Policy.Holds; s != nil {
 		s.Retire(e.holdQueue(), a.stagingBranch)
 	}
@@ -2868,6 +2984,9 @@ func (e *Engine) withdrawAttempt(a *activeBatch) {
 
 // cleanupBatch removes a batch and its Shunt-owned staging branch.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
+	if e.cfg.Metrics != nil && a.outcome == "" && !a.phaseSince.IsZero() {
+		e.cfg.Metrics.ObserveCost(e.metricLabels(), "retired", e.now().Sub(a.phaseSince))
+	}
 	e.withdrawAttempt(a)
 	e.cancelStaleRuns(ctx, a)
 	e.removeActive(a)
@@ -3244,6 +3363,7 @@ func (e *Engine) observeReady(nums []int) {
 }
 
 func (e *Engine) observeQueueExit(num int, outcome string) {
+	delete(e.waitRecorded, num)
 	delete(e.mergeStrikes, num)
 	delete(e.requeueStates, num)
 	if e.queueFirstSeen == nil {

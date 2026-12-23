@@ -34,6 +34,8 @@ config:
   infraWorkflow: ""
   infraThreshold: 3
   infraCooldown: 10m
+  maxActiveTests: 0
+  retryBudget: 0
   prDependencies: false
   scheduleActors: ""
   gateAlternatives: ""

@@ -1425,3 +1425,32 @@ func TestAlternativeOutcomes(t *testing.T) {
 		}
 	}
 }
+
+func TestMeasuredRuntimeExcludesQueueDelay(t *testing.T) {
+	var d time.Duration
+	measureRuns(WithRunTime(t.Context(), &d), map[string]workflowRun{
+		"done":    {Started: json.RawMessage(`"2025-01-01T00:01:00Z"`), Stopped: json.RawMessage(`"2025-01-01T00:01:07Z"`)},
+		"missing": {},
+	})
+	if d != 7*time.Second {
+		t.Fatal(d)
+	}
+}
+
+func TestStageBusyChecksAllPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("branch") != "stage" {
+			t.Error("missing branch filter")
+		}
+		if r.URL.Query().Get("page") == "1" {
+			fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"id":1,"prettyref":"stage","commit_sha":"tip","status":"success"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"id":2,"prettyref":"stage","commit_sha":"tip","status":"running"}]}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "test")
+	if busy, err := c.StageBusy(t.Context(), "org", "app", "stage", ""); err != nil || !busy {
+		t.Fatalf("missed running workflow: %v %v", busy, err)
+	}
+}

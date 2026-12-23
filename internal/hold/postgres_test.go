@@ -46,6 +46,10 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 		return s
 	}
 	first := take(db, "first")
+	first.MaxTests = 1
+	if ok, err := first.Capacity(q, "before", "", map[string]bool{}, time.Now()); err != nil || !ok {
+		t.Fatalf("first reservation: %v %v", ok, err)
+	}
 	first.SetWindow(q, map[int]string{1: "head"})
 	now := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Reason: "ready", Window: first.Window(q).ID}
 	request, err := first.Apply(q, "alice", now)
@@ -75,6 +79,16 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := take(standby, "second")
+	second.MaxTests = 1
+	if _, err := first.Capacity(q, "", "", map[string]bool{}, time.Now()); err == nil {
+		t.Fatal("old leader released capacity")
+	}
+	if slots, err := second.Reservations(q); err != nil || len(slots) != 1 || slots["before"].IsZero() {
+		t.Fatalf("lost reservation during takeover: %v %v", slots, err)
+	}
+	if ok, err := second.Capacity(q, "after", "", map[string]bool{"before": true}, time.Now()); err != nil || ok {
+		t.Fatalf("duplicated capacity after takeover: %v %v", ok, err)
+	}
 	if state, err := second.ReadOwned(q); err != nil || state.Drain == nil || state.Drain.ID != drain.ID {
 		t.Fatalf("lost drain: %v %v", state, err)
 	}
