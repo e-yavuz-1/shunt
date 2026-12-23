@@ -706,7 +706,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if ok, err := e.reserveProbe(ctx, stagingBranch, refs, nil); !ok || err != nil {
 		return false, err
 	}
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
+	sha, conflictPR, err := e.buildStage(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 || errors.Is(err, gitops.ErrBeforePush) {
 			if releaseErr := e.releaseUnused(ctx, stagingBranch); releaseErr != nil || conflictPR == 0 {
@@ -810,7 +810,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	if ok, err := e.reserveProbe(ctx, branch, stagingRefs(prs), a); !ok || err != nil {
 		return err
 	}
-	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, stagingRefs(prs))
+	sha, conflict, err := e.buildStage(ctx, e.cfg.Base, branch, stagingRefs(prs))
 	if err != nil {
 		if conflict > 0 || errors.Is(err, gitops.ErrBeforePush) {
 			if releaseErr := e.releaseUnused(ctx, branch); releaseErr != nil || conflict == 0 {

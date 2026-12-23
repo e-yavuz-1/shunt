@@ -65,6 +65,8 @@ type AdmittedHead struct {
 }
 
 type State struct {
+	Resolved map[string]string `json:"resolved_stages,omitempty"`
+
 	Manual   map[int]string   `json:"manual,omitempty"`
 	Admitted [][]AdmittedHead `json:"admitted,omitempty"`
 
@@ -569,6 +571,12 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				if p.Run != e.Run || p.Actor+"/"+p.ID != e.IfHold || p.Result != "unknown" || previous == nil ||
 					p.Checks != previous.Checks || !p.At.Equal(previous.At) || p.StagingSHA != previous.StagingSHA || p.Stage != previous.Stage {
 					continue
+				}
+				if s.MaxTests > 0 {
+					if state.Resolved == nil {
+						state.Resolved = make(map[string]string)
+					}
+					state.Resolved[p.Stage] = p.StagingSHA
 				}
 				p.Result, e.Result = "resolved", "resolved"
 				state.recordResult(i, &p, true)

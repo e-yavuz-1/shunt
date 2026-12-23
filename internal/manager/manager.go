@@ -232,8 +232,10 @@ func (m *Manager) recoverRetired(ctx context.Context, seen map[string]bool) erro
 				continue
 			}
 		}
-		if busy, err := m.fc.StageBusy(ctx, slot.Owner, slot.Repo, slot.Branch, ""); busy || err != nil {
-			continue
+		if !slot.Preparing {
+			if busy, err := m.fc.StageBusy(ctx, slot.Owner, slot.Repo, slot.Branch, ""); busy || err != nil {
+				continue
+			}
 		}
 		if err := s.ReleaseRetired(slot); err != nil {
 			return err

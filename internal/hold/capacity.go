@@ -13,8 +13,9 @@ import (
 // Reservation identifies a staging slot, including when it was granted.
 type Reservation struct {
 	Queue
-	Branch string
-	At     time.Time
+	Branch    string
+	At        time.Time
+	Preparing bool `json:",omitempty"`
 }
 
 type retryHistory map[string][]time.Time
@@ -65,24 +66,34 @@ func (s *Store) ActiveReservations() ([]Reservation, error) {
 
 // ReleaseRetired removes only the verified generation of a retired queue's slot.
 func (s *Store) ReleaseRetired(slot Reservation) error {
-	_, err := s.capacity(slot.Queue, "", "", nil, time.Time{}, nil, &slot)
+	_, err := s.capacity(slot.Queue, "", "", nil, time.Time{}, nil, &slot, "")
 	return err
 }
 
 // Reservations returns the current owner's slots before checkpoint recovery.
 func (s *Store) Reservations(q Queue) (map[string]time.Time, error) {
 	slots := make(map[string]time.Time)
-	_, err := s.capacity(q, "", "", nil, time.Time{}, slots, nil)
+	_, err := s.capacity(q, "", "", nil, time.Time{}, slots, nil, "")
 	return slots, err
 }
 
 // Share a short transaction across all queues using the same operator store.
 // The caller's queue lease is locked by access before touching the global row.
 func (s *Store) Capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time) (bool, error) {
-	return s.capacity(q, branch, fingerprint, live, now, nil, nil)
+	return s.capacity(q, branch, fingerprint, live, now, nil, nil, "")
 }
 
-func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time, slots map[string]time.Time, retired *Reservation) (bool, error) {
+// Reserve keeps an interrupted local build distinct from a possible push.
+func (s *Store) Reserve(q Queue, branch, fingerprint string, live map[string]bool, now time.Time) (bool, error) {
+	return s.capacity(q, branch, fingerprint, live, now, nil, nil, "prepare")
+}
+
+func (s *Store) BeginPush(q Queue, branch string) error {
+	_, err := s.capacity(q, branch, "", nil, time.Time{}, nil, nil, "push")
+	return err
+}
+
+func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time, slots map[string]time.Time, retired *Reservation, phase string) (bool, error) {
 	if s.MaxTests == 0 {
 		return true, nil
 	}
@@ -96,8 +107,21 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 			if retired != nil && p.Run != 0 && p.Stage == retired.Branch {
 				return nil
 			}
-			if slots == nil && retired == nil && p.Run != 0 {
+			if live != nil && p.Run != 0 {
 				live[p.Stage] = true
+			}
+		}
+		if live != nil && len(state.Resolved) > 0 {
+			before := len(state.Resolved)
+			for name := range state.Resolved {
+				if !live[name] {
+					delete(state.Resolved, name)
+				}
+			}
+			if len(state.Resolved) != before {
+				if err := put(local, "state", state); err != nil {
+					return err
+				}
 			}
 		}
 		var global bucket
@@ -128,6 +152,15 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 		if c.Limit != 0 && c.Limit != s.MaxTests && len(c.Active) > 0 {
 			return errors.New("inconsistent SHUNT_MAX_ACTIVE_TESTS")
 		}
+		if phase == "push" {
+			for i, slot := range c.Active {
+				if slot.Queue == q && slot.Branch == branch && slot.Preparing {
+					c.Active[i].Preparing = false
+					return put(global, "slots", c)
+				}
+			}
+			return ErrConflict
+		}
 		if retired != nil {
 			i := slices.Index(c.Active, *retired)
 			if i < 0 {
@@ -138,7 +171,7 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 		}
 		if slots != nil {
 			for _, slot := range c.Active {
-				if slot.Queue == q {
+				if slot.Queue == q && !slot.Preparing {
 					slots[slot.Branch] = slot.At
 				}
 			}
@@ -150,7 +183,7 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 		})
 		for name := range live {
 			if !slices.ContainsFunc(c.Active, func(slot Reservation) bool { return slot.Queue == q && slot.Branch == name }) {
-				c.Active = append(c.Active, Reservation{q, name, now})
+				c.Active = append(c.Active, Reservation{q, name, now, false})
 			}
 		}
 		c.Waiting = slices.DeleteFunc(c.Waiting, func(slot Reservation) bool {
@@ -177,14 +210,14 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 		if branch != "" {
 			i := slices.IndexFunc(c.Waiting, func(slot Reservation) bool { return slot.Queue == q })
 			if i < 0 {
-				c.Waiting = append(c.Waiting, Reservation{q, "", now})
+				c.Waiting = append(c.Waiting, Reservation{q, "", now, false})
 			} else if now.Sub(c.Waiting[i].At) >= time.Minute {
 				// Renew in place without writing the shared row on every poll.
 				c.Waiting[i].At = now
 			}
 			if len(c.Active) < c.Limit && c.Waiting[0].Queue == q {
 				c.Waiting = c.Waiting[1:]
-				c.Active = append(c.Active, Reservation{q, branch, now})
+				c.Active = append(c.Active, Reservation{q, branch, now, phase == "prepare"})
 				if s.RetryBudget > 0 {
 					history[fingerprint] = append(history[fingerprint], now)
 					if err := put(global, shard, history); err != nil {

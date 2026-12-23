@@ -55,7 +55,7 @@ func (e *Engine) recoverSlots(ctx context.Context) error {
 		}
 	}
 	for branch, at := range e.orphanChecks {
-		if e.now().Before(at.Add(30 * time.Second)) {
+		if e.holds.Resolved[branch] == "" && e.now().Before(at.Add(30*time.Second)) {
 			continue
 		}
 		if busy, err := e.stageBusy(ctx, branch, ""); busy || err != nil {
@@ -75,7 +75,11 @@ func (e *Engine) stageBusy(ctx context.Context, branch, sha string) (bool, error
 	if !ok {
 		return false, errors.New("test capacity requires run lookup")
 	}
-	return f.StageBusy(ctx, e.cfg.Owner, e.cfg.Repo, branch, sha)
+	busy, err := f.StageBusy(ctx, e.cfg.Owner, e.cfg.Repo, branch, sha)
+	if confirmed := e.holds.Resolved[branch]; confirmed != "" && (sha == "" || sha == confirmed) && err == forge.ErrNoStagingRuns {
+		return false, nil
+	}
+	return busy, err
 }
 
 func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
@@ -105,7 +109,7 @@ func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.Merg
 	if branch != "" && s.RetryBudget > 0 {
 		key = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(e.holdQueue(), refs))))
 	}
-	ok, err := s.WithContext(ctx).Capacity(e.holdQueue(), branch, key, live, e.now())
+	ok, err := s.WithContext(ctx).Reserve(e.holdQueue(), branch, key, live, e.now())
 	e.capacityDirty = err != nil || ok || len(live) > len(e.active)
 	return ok, err
 }
@@ -141,4 +145,17 @@ func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.
 		return ok, err
 	}
 	return true, nil
+}
+
+// Custom stagers do not expose a pre-push hook. Mark them before entry.
+func (e *Engine) buildStage(ctx context.Context, base, branch string, refs []gitops.MergedRef) (string, int, error) {
+	if s := e.cfg.Holds; s != nil && s.MaxTests > 0 {
+		mark := func() error { return s.WithContext(ctx).BeginPush(e.holdQueue(), branch) }
+		if _, ok := e.st.(*gitops.Stager); ok {
+			ctx = gitops.BeforePush(ctx, mark)
+		} else if err := mark(); err != nil {
+			return "", 0, fmt.Errorf("%w: %w", gitops.ErrBeforePush, err)
+		}
+	}
+	return e.st.BuildStaging(ctx, base, branch, refs)
 }
