@@ -1396,3 +1396,32 @@ func TestScheduleActorAndHead(t *testing.T) {
 		}
 	}
 }
+
+func TestAlternativeOutcomes(t *testing.T) {
+	for _, tc := range []struct{ a, b, want string }{
+		{"running", "failure", "running"},
+		{"failure", "failure", "failure"},
+		{"failure", "error", "error"},
+		{"failure", "cancelled", "cancelled"},
+		{"skipped", "failure", ""},
+		{"success", "running", "success"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+				{ID: 1, IndexInRepo: 1, WorkflowID: "a", Event: "push", CommitSHA: "tip", PrettyRef: "stage", Status: tc.a},
+				{ID: 2, IndexInRepo: 2, WorkflowID: "b", Event: "push", CommitSHA: "tip", PrettyRef: "stage", Status: tc.b},
+			}})
+		}))
+		cfg := DefaultConfig()
+		cfg.Required, _ = cfg.Required.WithAlternatives("a|b")
+		c, err := NewWithConfig(srv.URL, "test", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.RunStatus(t.Context(), "org", "app", "tip", "stage")
+		srv.Close()
+		if err != nil || got != tc.want {
+			t.Errorf("%+v: got %q, %v", tc, got, err)
+		}
+	}
+}
