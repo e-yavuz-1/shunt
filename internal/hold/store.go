@@ -371,6 +371,7 @@ func (s *Store) Finish(e Event) error {
 			saved.Action == "run_now" && saved.Result != "" {
 			return ErrConflict
 		}
+		saved.Result = e.Result
 		if e.Run != 0 || e.Action == "run_now" {
 			state, err := readState(b)
 			if err != nil {
@@ -383,12 +384,11 @@ func (s *Store) Finish(e Event) error {
 					} else {
 						saved.Checks++
 						saved.CheckAfter = time.Now().UTC().Add(30 * time.Second << min(saved.Checks-1, 4))
-						saved.Result = e.Result
 						state.Pending[i] = saved
 					}
 					for j, h := range state.Holds {
 						if h.Actor == e.Actor && h.ID == e.ID {
-							state.Holds[j].Result = e.Result
+							state.Holds[j] = saved
 						}
 					}
 					if err := put(b, "state", state); err != nil {
@@ -398,7 +398,7 @@ func (s *Store) Finish(e Event) error {
 				}
 			}
 		}
-		saved.Result = e.Result
+		e = saved
 		return s.saveEvent(b, key, saved)
 	})
 	if err == nil && s.Notify != nil {
@@ -544,7 +544,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
 				for j, h := range state.Holds {
 					if h.Actor == p.Actor && h.ID == p.ID {
-						state.Holds[j].Result = p.Result
+						state.Holds[j] = p
 					}
 				}
 				if err := s.saveEvent(b, receiptKey(p.Actor, p.ID), p); err != nil {
