@@ -169,3 +169,21 @@ func TestContractRestartClearsUnscheduledLabels(t *testing.T) {
 	drive(e, 1)
 	m.expect(t, "1 head-1 []")
 }
+
+func TestRescanKeepsPendingLabelRemoval(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 1)}
+	if err := json.Unmarshal([]byte(`{"labels":[{"name":"waiting"}]}`), m.prs[1]); err != nil {
+		t.Fatal(err)
+	}
+	e := New(Config{Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}, m, m)
+	defer e.StopLabels()
+	m.automerge[1], m.scheduleLive[1] = false, false
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	e.labels.current[1] = labelTarget{sha: "head-1"}
+	e.labels.active[1] = cancel
+	drive(e, 1)
+	if ctx.Err() != nil || len(e.labels.pending) != 0 {
+		t.Fatal("restarted an in-flight label removal")
+	}
+}

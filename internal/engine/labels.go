@@ -111,7 +111,11 @@ func (q *labelQueue) track(heads map[int]string, prs []forge.PullRequest) {
 	q.waiting = maps.Clone(heads)
 	for _, pr := range prs {
 		n := pr.Number
-		if heads[n] == "" && q.landed[n] == "" && q.current[n].state == "" && pr.HasAnyLabel(q.managed) {
+		current, tracked := q.current[n]
+		if tracked && (current.state != "" || current.sha == pr.Head.Sha) {
+			continue
+		}
+		if heads[n] == "" && q.landed[n] == "" && pr.HasAnyLabel(q.managed) {
 			q.current[n] = labelTarget{pr.Head.Sha, "stale"}
 		}
 	}
@@ -134,7 +138,7 @@ func (e *Engine) syncLabels() {
 	}
 	next := make(map[int]labelTarget)
 	for n, sha := range q.waiting {
-		if !e.holds.Match(n, sha).Held {
+		if !e.holds.Match(n, sha).Held && !cancelling(e.holds, n, sha) {
 			next[n] = labelTarget{sha, "queued"}
 		}
 	}

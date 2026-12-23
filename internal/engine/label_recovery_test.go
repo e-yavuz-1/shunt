@@ -38,6 +38,20 @@ func TestLabelRecoveryHonorsHold(t *testing.T) {
 	}
 }
 
+func TestLabelRecoveryWaitsForCancellation(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 1)}
+	e := New(Config{Base: "main", QueueLabels: &QueueLabels{Queued: []string{"queued"}}}, m, m)
+	defer e.StopLabels()
+	e.holds.Pending = []hold.Event{{Command: hold.Command{Action: "cancel", Run: 2, PR: 1, SHA: "head-1"}}}
+	e.labels.track(map[int]string{1: "head-1"}, nil)
+	e.syncLabels()
+	e.labels.mu.Lock()
+	defer e.labels.mu.Unlock()
+	if e.labels.current[1].state == "queued" {
+		t.Fatal("background scan requeued a cancelling head")
+	}
+}
+
 type labelDeadlineMock struct {
 	*mock
 	deadline chan time.Time
