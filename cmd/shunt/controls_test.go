@@ -160,6 +160,7 @@ func TestHoldSettingsRequireStorage(t *testing.T) {
 		"SHUNT_MAX_ACTIVE_TESTS":            "2",
 		"SHUNT_RETRY_BUDGET":                "1",
 		"SHUNT_QUARANTINE_FAILURES":         "2",
+		"SHUNT_RUN_NOW_FAILURE":             "bisect",
 		"SHUNT_QUARANTINE_RESET_ON_SUCCESS": "true",
 	} {
 		t.Run(key, func(t *testing.T) {
@@ -278,5 +279,14 @@ func TestCancellationViews(t *testing.T) {
 	state, err = s.Read(q)
 	if err != nil || len(state.Pending) != 0 || len(state.Holds) != 1 || state.Holds[0].Result != "resolved" {
 		t.Fatal(state, err)
+	}
+}
+
+func TestRunNowFailureConfig(t *testing.T) {
+	t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
+	t.Setenv("SHUNT_RUN_NOW_FAILURE", "ignore")
+	if h, err := openControls(forge.New("https://example.org", ""), "", "", nil, nil, ""); err == nil {
+		h.store.Close()
+		t.Fatal("accepted unknown manual failure policy")
 	}
 }
