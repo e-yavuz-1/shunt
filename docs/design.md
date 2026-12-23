@@ -58,15 +58,23 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    uses to read and reconcile this rule.
 
 4. **CI result is the Actions run `status`.** Forgejo Actions don't publish a
-   pollable commit *status*; shunt reads the newest matching workflow run from
+   pollable commit *status*; shunt reads the newest matching run per workflow from
    `GET /repos/{o}/{r}/actions/runs`, matched on `(commit_sha, prettyref)`, and
    uses that run's aggregate `status` (`success` / `failure` / `running` / …).
    This is intentionally run-level instead of task-level: Forgejo creates
    dependent job rows lazily, so a multi-job workflow can briefly show every
    materialized task as green while later jobs are not even present yet. shunt
    falls back to `GET /repos/{o}/{r}/actions/tasks` only when the run endpoint is
-   unavailable on older compatible forges. Scope your gate workflow to
+   unavailable on older compatible forges and no explicit checks are configured.
+   Scope your gate workflow to
    `push: [mq/**]` so per-PR merges to the base don't re-trigger it.
+
+   A skipped check contributes no success. With explicit checks, shunt limits
+   the search to staging pushes and reads through short pages to the reported
+   run count. It selects the highest run index for each workflow. Named jobs
+   must succeed exactly once on that run's current attempt. If the run omits
+   its attempt number, shunt uses the highest attempt in the complete job list.
+   A failed alternative alone does not trigger bisection while another can pass.
 
 ## The algorithm
 

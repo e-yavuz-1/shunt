@@ -107,6 +107,10 @@ func forgeConfigFromEnv() (forge.Config, error) {
 	if err != nil {
 		return cfg, errors.New("invalid SHUNT_FORGE_OUTAGE_MAX")
 	}
+	cfg.Gate, err = forge.ParseGate(os.Getenv("SHUNT_REQUIRED_WORKFLOWS"), os.Getenv("SHUNT_REQUIRED_JOBS"), os.Getenv("SHUNT_GATE_ALTERNATIVES"))
+	if err != nil {
+		return cfg, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}

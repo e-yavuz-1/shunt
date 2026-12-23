@@ -68,6 +68,12 @@ spec:
               value: {{ .Values.config.statusContext | quote }}
             - name: SHUNT_MERGE_STYLE
               value: {{ .Values.config.mergeStyle | quote }}
+            - name: SHUNT_REQUIRED_WORKFLOWS
+              value: {{ .Values.config.requiredWorkflows | quote }}
+            - name: SHUNT_REQUIRED_JOBS
+              value: {{ .Values.config.requiredJobs | quote }}
+            - name: SHUNT_GATE_ALTERNATIVES
+              value: {{ .Values.config.gateAlternatives | quote }}
             - name: SHUNT_MAX_BATCH
               value: {{ .Values.config.maxBatch | quote }}
             - name: SHUNT_BATCH_LINGER
