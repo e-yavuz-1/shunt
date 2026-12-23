@@ -43,6 +43,27 @@ func TestRecheckSharedHeadBetweenReleases(t *testing.T) {
 	}
 }
 
+func TestRefreshHeadAfterSiblingLookup(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	m.beforeAutomergeState = func(n int) {
+		if n == 1 && m.latestStatus[1].Description == landingClaimDescription {
+			m.prs[2].State = "closed"
+		}
+	}
+	m.beforeGetPR = func(n int) {
+		if n == 2 && m.prs[2].State == "closed" {
+			m.addPR(3)
+			m.prs[3].Head.Sha = m.prs[1].Head.Sha
+		}
+	}
+	drive(e, 1)
+	if m.prs[3] == nil || m.prs[1].Merged || m.nativePending[1] != "" {
+		t.Fatalf("shared head during lookup: %v", m.statuses)
+	}
+}
+
 func TestSharedHeadHoldBeforeRelease(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
