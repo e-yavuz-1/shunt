@@ -512,7 +512,10 @@ listings keep the reservation. Checks reuse reconciliation at most once per
 30 seconds per unresolved branch. No extra worker or schema change is needed.
 An optional `SHUNT_RETRY_BUDGET` (`config.retryBudget`) limits additional
 reservations per identical ordered set of heads per hour. Both default to
-zero (off). Reservations include failed pushes. Queues waiting for slots
+zero (off). Retry history is partitioned by digest prefix and imported
+with the operator store. Earlier inline records still count until expiry.
+Before reverting to an inline-only build, drain and wait one retry window
+(one hour) after the last reservation. Reservations include failed pushes. Queues waiting for slots
 take turns in request order. Unused waiting tickets expire after two minutes.
 
 Drain all queues before changing limits, removing queues, importing state or
