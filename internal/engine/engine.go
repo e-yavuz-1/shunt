@@ -363,7 +363,13 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 	var nums []int
 	remaining := make(map[string]int)
 	for _, p := range prs {
-		if e.holds.Match(p.Number, p.Head.Sha).Held || p.Head.Sha == "" || p.Base.Ref != e.cfg.Base {
+		if p.Head.Sha == "" || p.Base.Ref != e.cfg.Base {
+			continue
+		}
+		if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
+			remaining[p.Head.Sha] = strikes
+		}
+		if e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -411,9 +417,6 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 			nums = append(nums, p.Number)
 			if heads != nil {
 				heads[p.Number] = p.Head.Sha
-			}
-			if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
-				remaining[p.Head.Sha] = strikes
 			}
 		}
 	}
@@ -1357,6 +1360,12 @@ func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, s
 	if err != nil || pr.Merged || pr.State != "open" || pr.Head.Sha != expectedHeadSHA || pr.Base.Ref != e.cfg.Base {
 		return false
 	}
+	// Cancellation targets a PR number. Keep it next to the head check.
+	if _, err := e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num); err != nil {
+		if !errors.Is(err, forge.ErrUnavailable) {
+			e.logger.Warn("cancel auto-merge failed", "pr", num, "error", err)
+		}
+	}
 	if e.labels != nil {
 		e.labels.mu.Lock()
 		delete(e.labels.waiting, num)
@@ -1368,11 +1377,6 @@ func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, s
 		e.cfg.Metrics.IncBounce(e.metricLabels())
 	}
 	e.observeQueueExit(num, "bounced")
-	if _, err := e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num); err != nil {
-		if !errors.Is(err, forge.ErrUnavailable) {
-			e.logger.Warn("cancel auto-merge failed", "pr", num, "error", err)
-		}
-	}
 	e.logger.Info("PR bounced", "event", "bounced", "head_sha", expectedHeadSHA, "pr", num, "reason", reason)
 	return true
 }
