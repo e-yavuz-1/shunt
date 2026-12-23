@@ -63,13 +63,13 @@ func (e *Engine) publishReport() {
 	}
 	for _, a := range e.active {
 		for _, p := range a.prs {
-			v.order[p.Number] = len(v.order) + 1
+			v.order[p.Number] = firstPR(a.prs)
 			v.active[p.Number] = p.Head.Sha
 		}
 	}
 	for _, batch := range e.pending {
 		for _, n := range batch {
-			v.order[n] = len(v.order) + 1
+			v.order[n] = batch[0]
 		}
 	}
 	e.cfg.Reports.queues.Store(e.metricLabels(), v)
@@ -134,7 +134,15 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		case state.Outage != nil && time.Now().Before(state.Outage.Until) && v.active[n] == "":
 			row.Code, row.Next = "outage", "Wait for a probe"
 		case !scheduled.ForHead(sha):
-			row.Code, row.Next = "unscheduled", "Schedule auto-merge"
+			rejected, err := v.gate.rejected(ctx, v.fc, key.Owner, key.Repo, sha)
+			if err != nil {
+				break
+			}
+			if rejected {
+				row.Code, row.Reason, row.Next = "rejected", rejectedHead, "Push a new commit"
+			} else {
+				row.Code, row.Next = "unscheduled", "Schedule auto-merge"
+			}
 		default:
 			if v.dependencies {
 				why, err := dependencyBlocker(ctx, v.fc, key.Owner, key.Repo, p)
