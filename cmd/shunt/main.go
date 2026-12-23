@@ -112,13 +112,40 @@ func newLeaseHolderID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+func newLogger(w io.Writer) (*slog.Logger, error) {
+	level := slog.LevelInfo
+	var err error
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SHUNT_LOG_LEVEL"))) {
+	case "", "info":
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		err = errors.New("SHUNT_LOG_LEVEL must be debug, info, warn, or error")
+	}
+	// Keep a working JSON logger for startup errors.
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), err
+}
+
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	baseLogger := slog.Default()
+	baseLogger, err := newLogger(os.Stdout)
+	if err != nil {
+		fatal(baseLogger, err.Error())
+	}
+	slog.SetDefault(baseLogger)
 	logger := baseLogger.With("component", "main")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if len(os.Args) > 1 && os.Args[1] == "explain" {
+		if err := explain(ctx, os.Args[2:], os.Stdout); err != nil {
+			fatal(logger, err.Error())
+		}
+		return
+	}
 	instance := os.Getenv("SHUNT_INSTANCE")
 	if instance == "" {
 		fatal(logger, "SHUNT_INSTANCE required")
@@ -198,6 +225,13 @@ func main() {
 		Logger: baseLogger.With("component", "webhook"),
 	}
 
+	mux := newHTTPMux(metricsCollector, webhook)
+	var reports *engine.Reports
+	if token := strings.TrimSpace(os.Getenv("SHUNT_EXPLAIN_TOKEN")); token != "" {
+		reports = &engine.Reports{}
+		mux.HandleFunc("GET /explain", explainHandler(reports, token))
+	}
+
 	fc, err := forge.NewWithConfig(instance, token, forgeCfg)
 	if err != nil {
 		fatal(logger, "forge client config error", "error", err)
@@ -209,7 +243,7 @@ func main() {
 
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
-			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout,
+			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports,
 			WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
@@ -218,7 +252,7 @@ func main() {
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		})
 		logger.Info("multi-repo mode", "topic", topic, "interval", interval)
-		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
+		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
 			if err := mgr.Refresh(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 				logger.Error("discovery failed", "error", err)
 			}
@@ -264,13 +298,13 @@ func main() {
 	cloneURL := strings.TrimRight(instance, "/") + "/" + owner + "/" + repo + ".git"
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
-		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, BotUser: botUser,
+		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, RejectBouncedHeads: rejectBouncedHeads, GateTimeout: gateTimeout, Reports: reports, BotUser: botUser,
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger.With("component", "engine"),
 	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
 	queueLogger.Info("single-repo mode", "interval", interval)
-	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
+	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 			queueLogger.Error("reconcile failed", "error", err)
 		}
@@ -327,14 +361,14 @@ func openCheckpointStore(ctx context.Context, logger *slog.Logger) (checkpointSt
 			_ = db.Close()
 			return nil, err
 		}
-		logger.Info("using postgres queue state")
+		logger.Info("using postgres queue state", "event", "checkpoint_opened", "backend", "postgres")
 		return &postgresCheckpointStore{Store: store, db: db}, nil
 	}
 	store, err := checkpointbolt.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open SHUNT_STATE_PATH: %w", err)
 	}
-	logger.Info("using bbolt queue state", "path", path)
+	logger.Info("using bbolt queue state", "event", "checkpoint_opened", "backend", "bolt")
 	return store, nil
 }
 
@@ -345,10 +379,10 @@ func configurePostgresDB(db *sql.DB) {
 	db.SetConnMaxIdleTime(5 * time.Minute)
 }
 
-func runDaemon(ctx context.Context, logger *slog.Logger, addr string, metricsCollector *metrics.Collector, webhook webhookConfig, interval time.Duration, wake <-chan struct{}, reconcile func(context.Context)) error {
+func runDaemon(ctx context.Context, logger *slog.Logger, addr string, mux http.Handler, interval time.Duration, wake <-chan struct{}, reconcile func(context.Context)) error {
 	errc := make(chan error, 2)
 	go func() {
-		errc <- serveHealth(ctx, logger.With("component", "http"), addr, metricsCollector, webhook)
+		errc <- serveHealth(ctx, logger.With("component", "http"), addr, mux)
 	}()
 	go func() {
 		errc <- runReconcileLoop(ctx, interval, wake, reconcile)
@@ -361,10 +395,10 @@ func runDaemon(ctx context.Context, logger *slog.Logger, addr string, metricsCol
 	return err
 }
 
-func serveHealth(ctx context.Context, logger *slog.Logger, addr string, metricsCollector *metrics.Collector, webhook webhookConfig) error {
+func serveHealth(ctx context.Context, logger *slog.Logger, addr string, mux http.Handler) error {
 	server := &http.Server{
 		Addr:    addr,
-		Handler: newHTTPMux(metricsCollector, webhook),
+		Handler: mux,
 	}
 	go func() {
 		<-ctx.Done()
@@ -426,7 +460,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !webhookWakes(event) {
-		c.logger().Debug("webhook ignored", "event", event)
+		c.logger().Debug("webhook ignored", "event", "webhook_ignored")
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte("ignored\n"))
 		return
@@ -436,7 +470,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Wake()
-	c.logger().Info("webhook wake requested", "event", event)
+	c.logger().Info("webhook wake requested", "event", "webhook_received", "webhook_event", event)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("wake\n"))
 }

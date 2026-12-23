@@ -1,0 +1,142 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/rbtr/shunt/internal/metrics"
+)
+
+// Reports holds immutable queue views. Forge reads happen only on request.
+type Reports struct {
+	queues sync.Map
+}
+
+type Explanation struct {
+	PR       int    `json:"pr"`
+	SHA      string `json:"sha"`
+	Eligible bool   `json:"eligible"`
+	Position int    `json:"position,omitempty"`
+	Code     string `json:"code"`
+	Reason   string `json:"reason,omitempty"`
+	Check    string `json:"check,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Next     string `json:"next"`
+}
+
+type view struct {
+	fc        ForgeAPI
+	gate      admissionGate
+	active    map[int]string
+	order     map[int]int
+	maxBatch  int
+	lingering bool
+	expires   time.Time
+}
+
+func (r *Reports) Forget(key metrics.Labels) {
+	if r != nil {
+		r.queues.Delete(key)
+	}
+}
+
+func (e *Engine) publishReport() {
+	if e.cfg.Reports == nil {
+		return
+	}
+	v := view{fc: e.fc, maxBatch: e.cfg.MaxBatch, lingering: !e.lingerSince.IsZero(),
+		active: make(map[int]string), order: make(map[int]int)}
+	v.gate.statusCtx, v.gate.rejectBouncedHeads = e.cfg.StatusCtx, e.cfg.RejectBouncedHeads
+	if e.durableLease {
+		v.expires = e.now().Add(e.cfg.LeaseTTL / 2)
+	}
+	for _, a := range e.active {
+		for _, p := range a.prs {
+			v.order[p.Number] = len(v.order) + 1
+			v.active[p.Number] = p.Head.Sha
+		}
+	}
+	for _, batch := range e.pending {
+		for _, n := range batch {
+			v.order[n] = len(v.order) + 1
+		}
+	}
+	e.cfg.Reports.queues.Store(e.metricLabels(), v)
+}
+
+var ErrNoReport = errors.New("queue report unavailable")
+
+func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanation, error) {
+	raw, ok := r.queues.Load(key)
+	if !ok {
+		return nil, ErrNoReport
+	}
+	v := raw.(view)
+	if !v.expires.IsZero() && !time.Now().Before(v.expires) {
+		return nil, ErrNoReport
+	}
+	prs, err := v.fc.ListOpenPRs(ctx, key.Owner, key.Repo, key.Base)
+	if err != nil {
+		return nil, err
+	}
+	v.gate.protection, err = v.fc.ProtectedBranch(ctx, key.Owner, key.Repo, key.Base)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(prs, func(i, j int) bool {
+		a, b := v.order[prs[i].Number], v.order[prs[j].Number]
+		if a != b {
+			return a != 0 && (b == 0 || a < b)
+		}
+		return prs[i].Number < prs[j].Number
+	})
+	rows := make([]Explanation, 0, len(prs))
+	position := 0
+	for _, p := range prs {
+		if p.State != "open" || p.Merged || p.Base.Ref != key.Base {
+			continue
+		}
+		n, sha := p.Number, p.Head.Sha
+		row := Explanation{PR: n, SHA: sha, Code: "unknown", Next: "Refresh forge evidence"}
+		state, err := v.fc.AutomergeState(ctx, key.Owner, key.Repo, n)
+		switch {
+		case err != nil || sha == "":
+		case !state.Scheduled:
+			row.Code, row.Next = "unscheduled", "Schedule auto-merge"
+		default:
+			blocked, reason, err := v.gate.blocks(ctx, v.fc, key.Owner, key.Repo, n, sha)
+			if err != nil {
+				break
+			}
+			if blocked {
+				row.Code, row.Reason, row.Next = "blocked", reason, "Resolve the admission blocker"
+				row.Check, row.Status = v.gate.check, v.gate.status
+				if reason == rejectedHead {
+					row.Code, row.Next = "rejected", "Push a new commit"
+				}
+				break
+			}
+			position++
+			row.Eligible, row.Position = true, position
+			switch {
+			case v.active[n] == sha:
+				row.Code, row.Next = "active", "Wait for the gate and merge checks"
+			case v.active[n] != "":
+				row.Code, row.Next = "changed", "Wait for the new head to be staged"
+			case v.order[n] != 0:
+				row.Code, row.Next = "pending", "Wait for staging"
+			case len(v.order) != 0 || v.maxBatch > 0 && position > v.maxBatch:
+				row.Code, row.Next = "waiting", "Wait for the next batch"
+			case v.lingering:
+				row.Code, row.Next = "linger", "Wait for the batch window to close"
+			default:
+				row.Code, row.Next = "ready", "Wait for admission"
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows, ctx.Err()
+}

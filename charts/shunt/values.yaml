@@ -10,6 +10,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 config:
+  logLevel: "info"
   instance: "https://forge.example.com"
   publicUrl: ""
   topic: "merge-queue"
@@ -33,6 +34,10 @@ config:
 
 token:
   existingSecret: shunt-bot
+  key: token
+
+explainSecret:
+  existingSecret: ""
   key: token
 
 webhookSecret:

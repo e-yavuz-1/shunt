@@ -25,6 +25,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("load queue checkpoint: %w", err)
 	}
 	if !ok {
+		e.logger.Debug("no checkpoint", "event", "checkpoint_missing")
 		e.checkpointLoaded = true
 		return nil
 	}
@@ -35,6 +36,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
 	e.applySnapshot(snapshot)
+	e.logger.Info("checkpoint restored", "event", "checkpoint_restored", "active", len(snapshot.Active), "pending", len(snapshot.Pending))
 	e.checkpointLoaded = true
 	e.checkpointExists = true
 	return nil
@@ -51,6 +53,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 		if err := e.cfg.Checkpoint.DeleteQueue(ctx, e.queueKey()); err != nil {
 			return fmt.Errorf("delete queue checkpoint: %w", err)
 		}
+		e.logger.Debug("checkpoint deleted", "event", "checkpoint_deleted")
 		e.checkpointExists = false
 		return nil
 	}
@@ -61,6 +64,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 	if err := e.cfg.Checkpoint.SaveQueue(ctx, snapshot); err != nil {
 		return fmt.Errorf("save queue checkpoint: %w", err)
 	}
+	e.logger.Debug("checkpoint saved", "event", "checkpoint_saved")
 	e.checkpointExists = true
 	return nil
 }

@@ -103,6 +103,8 @@ is discovered and managed automatically. For a single repo, set
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
+| `SHUNT_LOG_LEVEL` | `info` | Minimum JSON log level (`debug`, `info`, `warn`, `error`). Invalid values stop startup. |
+| `SHUNT_EXPLAIN_TOKEN` | — | Enable read-only reports for all managed queues with a dedicated bearer token. |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
@@ -212,6 +214,39 @@ start with no timeouts. The PostgreSQL startup migration adds a
 counts. Drain queues before rolling back to avoid stale counts.
 
 ## Observability
+
+Filter JSON logs by `owner`, `repo`, `base` and `event`. Follow a pull request
+by `pr` and `head_sha`, or a staging attempt by `staging_branch` and
+`staging_sha`. The normal sequence is `staged`, `gate_success`,
+`merge_released` and `landed`. Only the last event confirms the merge.
+Gate and native merge durations are in milliseconds. Look for
+`pr_blocked` (including `check` and `status` for external CI),
+`bisected`, `batch_requeued`, `merge_timeout` and `checkpoint_restored`.
+Debug logging adds passing checks, unscheduled PRs and checkpoint writes.
+Webhook events use `webhook_event` for the incoming event type.
+
+### Explain a queue
+
+Leave `SHUNT_EXPLAIN_TOKEN` unset to disable the endpoint. Use a separate
+secret on the server and CLI. It grants read access to **all** queues on
+that process. Keep the listener private and use TLS outside loopback.
+For Helm set `explainSecret.existingSecret` and `explainSecret.key`.
+Use `config.logLevel` to change log verbosity.
+
+```sh
+SHUNT_EXPLAIN_URL=https://queue.example.org shunt explain org app main
+```
+
+The CLI calls `GET /explain?owner=org&repo=app&base=main` with a bearer token
+and prints JSON. The default URL is `http://127.0.0.1:8080`. Each open PR
+targeting the branch has a SHA, eligibility, code and next action. Positions
+count eligible heads in the last published batch order, then by PR number.
+`changed` indicates a new head on an active PR. `unknown` means evidence was
+unavailable. The report checks schedules, statuses and reviews on demand
+without scheduling, staging or granting merge permission. The forge can still
+refuse admission. Use the queue owner in multi-replica deployments. A missing
+report returns 404 and concurrent requests return 429. Reports share the
+forge rate limit and time out after two minutes. No storage changes are needed.
 
 `GET /healthz` is process liveness only; it does not report Forge availability.
 `GET /metrics` on `SHUNT_LISTEN` exposes dependency-free Prometheus text metrics

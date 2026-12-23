@@ -29,6 +29,7 @@ type reconciler interface {
 type Config struct {
 	RejectBouncedHeads bool
 	GateTimeout        time.Duration
+	Reports            *engine.Reports
 
 	Topic         string
 	StatusCtx     string
@@ -177,16 +178,18 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		// new engine loading state under the same (owner, repo, base) key.
 		if old, ok := m.engines[k]; ok {
 			old.drain()
+			m.cfg.Reports.Forget(labelsOfKey(k))
 		}
 		m.engines[k] = newManagedEngine(engine.New(cfg, m.fc, st), cfg)
-		queueLogger.Info("repo managed")
+		queueLogger.Info("repo managed", "event", "queue_managed")
 	}
 	for k := range m.engines {
 		if !seen[k] {
 			m.engines[k].drain() // wait for any in-flight Reconcile before removing
 			delete(m.engines, k)
 			m.cfg.Metrics.ForgetQueue(labelsOfKey(k))
-			m.logger.Info("repo no longer managed", "queue", k)
+			m.cfg.Reports.Forget(labelsOfKey(k))
+			m.logger.Info("repo no longer managed", "event", "queue_removed", "queue", k)
 		}
 	}
 	return nil
@@ -291,6 +294,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 
 		RejectBouncedHeads: m.cfg.RejectBouncedHeads,
 		GateTimeout:        m.cfg.GateTimeout,
+		Reports:            m.cfg.Reports,
 	}
 }
 

@@ -31,6 +31,15 @@ spec:
           image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
+            - name: SHUNT_LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            {{- if .Values.explainSecret.existingSecret }}
+            - name: SHUNT_EXPLAIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.explainSecret.existingSecret | quote }}
+                  key: {{ .Values.explainSecret.key | quote }}
+            {{- end }}
             - name: SHUNT_INSTANCE
               value: {{ .Values.config.instance | quote }}
             {{- if .Values.config.topic }}
