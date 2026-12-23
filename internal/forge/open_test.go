@@ -55,16 +55,23 @@ func TestOpenPageFallback(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if attempts.Load() == 1 {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
 		_, _ = w.Write([]byte("[]"))
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "")
+	if _, err := c.ListOpenPRs(t.Context(), "o", "r", ""); err == nil {
+		t.Fatal("accepted a rejected fallback")
+	}
 	for range 2 {
 		if _, err := c.ListOpenPRs(t.Context(), "o", "r", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if attempts.Load() != 1 {
+	if attempts.Load() != 2 {
 		t.Fatalf("rejected page size tried %d times", attempts.Load())
 	}
 }
