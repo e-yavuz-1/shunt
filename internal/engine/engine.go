@@ -775,7 +775,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
-		if a.outcome == "" {
+		fresh := a.outcome == ""
+		if fresh {
 			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
 			if err != nil {
 				return false, err
@@ -855,7 +856,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		}
 		switch a.outcome {
 		case "success":
-			resolved, merged, err := e.land(ctx, a)
+			resolved, merged, err := e.land(ctx, a, fresh)
 			if merged > 0 {
 				e.baseGen++
 				if !resolved {
@@ -915,7 +916,7 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 // complete the merge, so the whole queue can land within one tick; if the
 // merge has not completed by the deadline it returns unresolved and the next
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
-func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merged int, err error) {
+func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved bool, merged int, err error) {
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -1126,6 +1127,37 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return true, merged, nil
 			}
 		}
+		// A native merge can span ticks. A rerun or an external merge
+		// while waiting invalidates the evidence for the next release.
+		for _, batch := range e.active {
+			if batch == a && fresh {
+				continue
+			}
+			for _, pr := range batch.prs {
+				if pr.Number == staged.Number {
+					continue
+				}
+				other, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+				if err != nil {
+					return false, merged, err
+				}
+				if other.Merged {
+					e.requeueStaleActive(ctx, a)
+					return true, merged + 1, nil
+				}
+			}
+		}
+		if !fresh {
+			result, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			if err != nil {
+				return false, merged, err
+			}
+			if result != "success" {
+				a.outcome = ""
+				return false, merged, nil
+			}
+		}
+		fresh = false
 		var finish func() error
 		if s := e.cfg.Holds; s != nil {
 			if len(a.prs) == 1 {
