@@ -26,6 +26,16 @@ func TestSkippedPushIgnoresManualSuccess(t *testing.T) {
 	}
 }
 
+func TestConflictingGateEventBlocksOlderSuccess(t *testing.T) {
+	runs := []workflowRun{
+		{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 1, TriggerEvent: "push", Status: "success"},
+		{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 2, Event: "push", TriggerEvent: "workflow_dispatch", Status: "skipped"},
+	}
+	if got := aggregateMatchingRuns(runs, "sha", "stage"); got != "" {
+		t.Fatalf("conflicting run event: %q", got)
+	}
+}
+
 func TestNullPageCannotConfirmSchedule(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("page") == "1" {

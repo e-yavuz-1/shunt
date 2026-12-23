@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -223,6 +224,8 @@ type workflowTask struct {
 	Event      string `json:"event"`
 	HTMLURL    string `json:"html_url"`
 	TargetURL  string `json:"target_url"`
+
+	TriggerEvent string `json:"trigger_event"`
 }
 
 type tasksResponse = actionPage[workflowTask]
@@ -409,6 +412,9 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 		if err != nil {
 			return AutomergeState{}, err
 		}
+		if comments == nil {
+			return AutomergeState{}, errors.New("missing timeline page")
+		}
 		for _, comment := range comments {
 			if strict && (comment.Type == "pull_push" || comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") {
 				if comment.ID <= lastID || comment.CreatedAt.IsZero() || comment.CreatedAt.Before(lastAt) {
@@ -535,16 +541,24 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		return "", err
 	}
 
+	matches := func(task workflowTask) bool {
+		return task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch)
+	}
 	latest := make(map[string]int)
 	for _, task := range tasks {
-		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
+		if !matches(task) {
+			continue
+		}
+		switch stagingEvent(task.Event, task.TriggerEvent) {
+		case "":
+			return "", nil
+		case "push":
 			latest[task.WorkflowID] = max(latest[task.WorkflowID], task.RunNumber)
 		}
 	}
 	var statuses []string
 	for _, task := range tasks {
-		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) &&
-			task.RunNumber > 0 && task.RunNumber == latest[task.WorkflowID] {
+		if matches(task) && stagingEvent(task.Event, task.TriggerEvent) == "push" && task.RunNumber > 0 && task.RunNumber == latest[task.WorkflowID] {
 			statuses = append(statuses, task.Status)
 		}
 	}
@@ -591,10 +605,25 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 	return "", nil
 }
 
+// Preserve legacy payloads without events. Conflicting fields cannot prove a gate.
+func stagingEvent(event, trigger string) string {
+	if event != "" && trigger != "" && event != trigger {
+		return ""
+	}
+	return cmp.Or(event, trigger, "push")
+}
+
 func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
+			continue
+		}
+		event := stagingEvent(run.Event, run.TriggerEvent)
+		if event == "" {
+			return nil
+		}
+		if event != "push" {
 			continue
 		}
 		key := run.WorkflowID
