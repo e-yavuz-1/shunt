@@ -136,6 +136,29 @@ For cancellation, `sent` means Forgejo accepted the request, and
 `unconfirmed` means no acknowledgement was recorded. Querying a receipt
 never sends a second cancellation. Check Forgejo for the final run state.
 
+## Operator reports
+
+Send these commands to the queue owner with `SHUNT_API_URL` and
+`SHUNT_OPERATOR_TOKEN`. Both are read-only and use the repository ACL.
+They work without the separate process-wide `SHUNT_EXPLAIN_TOKEN`.
+
+```sh
+shunt explain '{"owner":"org","repo":"app","base":"main"}'
+shunt dry-run '{"owner":"org","repo":"app","base":"main"}'
+```
+
+For HTTP, POST the same JSON to `/api/v1/holds` with `"action":"explain"`
+or `"action":"dry_run"`. Explain lists open PRs. Dry-run previews the
+next selection without reserving capacity or granting merge permission.
+
+After restoring infrastructure, inspect `outage.id` in `shunt holds`.
+To reset the matching pause, use that exact ID in `if_hold`. This is a
+separate operator decision. The HTTP action is `reset_budget`.
+
+```sh
+shunt reset-budget '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"reset-1","reason":"Runner recovered","if_hold":"<outage.id>"}'
+```
+
 ## Optional PR commands and events
 
 Set `SHUNT_HOLD_COMMENTS=true` and a strong `SHUNT_WEBHOOK_SECRET`. Use
@@ -211,6 +234,16 @@ holds:
   acl:
     example/project:
       roles: [write]
+```
+
+For example, add these settings alongside the `holds` block above to
+limit concurrent staging attempts to four and allow two additional
+reservations per ordered head set per queue per hour.
+
+```yaml
+config:
+  maxActiveTests: 4
+  retryBudget: 2
 ```
 
 Enable comments with `holds.comments` and `webhookSecret.existingSecret`.

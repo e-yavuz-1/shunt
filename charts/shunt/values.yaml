@@ -1,6 +1,7 @@
 replicaCount: 1
 
 image:
+  # Override both fields for source builds. Release packaging sets the repository and appVersion.
   repository: ghcr.io/rbtr/shunt
   tag: ""
   pullPolicy: IfNotPresent
@@ -37,6 +38,7 @@ config:
   infraWorkflow: ""
   infraThreshold: 3
   infraCooldown: 10m
+  # Positive limits require holds.enabled. A retry budget also requires a positive limit.
   maxActiveTests: 0
   retryBudget: 0
   prDependencies: false
