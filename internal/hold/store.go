@@ -350,7 +350,9 @@ func (s *Store) Lookup(q Queue, actor, id string) (Event, error) {
 
 // Keep the visible hold in sync with the decision that requested cancellation.
 func (state *State) recordResult(i int, e *Event, done bool) {
-	e.Sequence++
+	if state.Pending[i].Result != e.Result {
+		e.Sequence++
+	}
 	if done {
 		state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
 	} else {
