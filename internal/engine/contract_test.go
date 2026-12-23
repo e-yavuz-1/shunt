@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -89,4 +90,17 @@ func TestRestartRetriesUnacknowledgedMergedLabels(t *testing.T) {
 	defer resumed.StopLabels()
 	drive(resumed, 1)
 	restarted.expect(t, "1 head-1 [done]")
+}
+
+func TestContractRestartClearsUnscheduledLabels(t *testing.T) {
+	m := &labelMock{newMock(-1, 1), make(chan string, 1)}
+	m.automerge[1] = false
+	m.scheduleLive[1] = false
+	if err := json.Unmarshal([]byte(`{"labels":[{"name":"waiting"}]}`), m.prs[1]); err != nil {
+		t.Fatal(err)
+	}
+	e := New(Config{Base: "main", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}, m, m)
+	defer e.StopLabels()
+	drive(e, 1)
+	m.expect(t, "1 head-1 []")
 }
