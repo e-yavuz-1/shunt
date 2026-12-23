@@ -108,6 +108,17 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			return nil, err
 		}
 	}
+	var required []string
+	if v.gate.protection.EnableStatusCheck {
+		for _, check := range v.gate.protection.StatusCheckContexts {
+			if check != v.gate.statusCtx {
+				required = append(required, check)
+			}
+		}
+	}
+	if client, ok := v.fc.(interface{ GateRequirements() []string }); ok {
+		required = append(required, client.GateRequirements()...)
+	}
 	rows := make([]Explanation, 0, len(prs))
 	position := 0
 	for _, p := range prs {
@@ -117,13 +128,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		n, sha := p.Number, p.Head.Sha
 		row := Explanation{PR: n, SHA: sha, Code: "unknown", Next: "Refresh forge evidence"}
 		row.Mergeable = p.Mergeable
-		if v.gate.protection.EnableStatusCheck {
-			for _, check := range v.gate.protection.StatusCheckContexts {
-				if check != v.gate.statusCtx {
-					row.Required = append(row.Required, check)
-				}
-			}
-		}
+		row.Required = required
 		scheduled, err := schedule(ctx, v.fc, key.Owner, key.Repo, key.Base, n)
 		switch {
 		case err != nil || sha == "":

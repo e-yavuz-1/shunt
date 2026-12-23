@@ -20,6 +20,39 @@ type Gate struct {
 
 type checks map[string][]string
 
+func (c *Client) GateRequirements() []string {
+	return c.cfg.Gate.GateRequirements()
+}
+
+func (g *Gate) GateRequirements() []string {
+	if g == nil {
+		return nil
+	}
+	required := g.required.names()
+	var alternatives []string
+	for _, group := range g.any {
+		alternatives = append(alternatives, strings.Join(group.names(), ","))
+	}
+	if len(alternatives) != 0 {
+		required = append(required, strings.Join(alternatives, "|"))
+	}
+	return required
+}
+
+func (c checks) names() []string {
+	var names []string
+	for id, jobs := range c {
+		if len(jobs) == 0 {
+			names = append(names, id)
+		}
+		for _, job := range jobs {
+			names = append(names, id+":"+job)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 func ParseGate(workflows, jobs, alternatives string) (*Gate, error) {
 	workflows, jobs, alternatives = strings.TrimSpace(workflows), strings.TrimSpace(jobs), strings.TrimSpace(alternatives)
 	if workflows == "" && jobs == "" && alternatives == "" {
