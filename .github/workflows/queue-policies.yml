@@ -10,11 +10,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 41f6806f94d982759282578d5794ceb2d154cabf
+          ref: 683cac74613f36bc40f0a1ecf259e85fefa6d285
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Exercise lease and probe edge cases
+      - name: Validate recovery and operator controls together
         run: |
           gofmt -l .
-          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/engine ./internal/checkpoint -count=1 -run 'Test(InterruptedProbeBeforePush|InfrastructureRetryPreservesQueueOrder|TracePostgres$|ResolvedCleanup)'
+          make lint test build GOTOOLCHAIN=go1.26.12
+      - name: Standby command routing
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
+      - name: Lease takeover and capacity
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres)' -count=1 -v
