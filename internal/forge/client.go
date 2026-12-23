@@ -407,6 +407,18 @@ func (c *Client) gitCommit(ctx context.Context, owner, repo, sha string) (gitCom
 	return commit, err
 }
 
+// CommitTree returns only unambiguous API evidence for a read-only report.
+func (c *Client) CommitTree(ctx context.Context, owner, repo, sha string) (string, error) {
+	commit, err := c.gitCommit(ctx, owner, repo, sha)
+	if err != nil {
+		return "", err
+	}
+	if commit.SHA != sha || commit.Commit.Tree.SHA == "" || commit.Commit.Tree.SHA == sha {
+		return "", ErrInvalidTree
+	}
+	return commit.Commit.Tree.SHA, nil
+}
+
 // StagingTrees walks Shunt's --no-ff merges backwards. Each second parent
 // must be the tested PR head, even when the batch contains a prior prefix.
 func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs []PullRequest) (map[int]string, error) {
@@ -765,7 +777,9 @@ func gateStatus(statuses []string) string {
 		case "":
 			missing = true
 		default:
-			pending = status
+			if pending != "running" {
+				pending = status
+			}
 		}
 	}
 	if terminal != "" {
@@ -1287,6 +1301,7 @@ func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
 }
 
 func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	collectEvidence(ctx, runs)
 	d, _ := ctx.Value(timingKey{}).(*time.Duration)
 	if d == nil {
 		return

@@ -92,7 +92,19 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 	if out, err := run("checkout", "-B", stagingBranch, startPoint); err != nil {
 		return "", 0, fmt.Errorf("checkout base %q: %v: %s", startPoint, err, out)
 	}
-	for _, r := range refs {
+	trace, _ := ctx.Value(traceKey{}).(*Trace)
+	var subject string
+	if trace != nil {
+		trace.BaseSHA, err = run("rev-parse", "HEAD")
+		if err != nil {
+			return "", 0, err
+		}
+		trace.TreeSHA = ""
+		if trace.Compact {
+			subject = trace.subject(refs)
+		}
+	}
+	for i, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
 			return "", 0, fmt.Errorf("fetch pr %d (%s): %w: %s", r.PR, r.Ref, err, out)
 		}
@@ -105,7 +117,14 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 				return "", 0, fmt.Errorf("PR #%d changed during staging", r.PR)
 			}
 		}
-		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
+		message := fmt.Sprintf("mq: merge PR #%d", r.PR)
+		if subject != "" {
+			message = subject
+			if i+1 < len(refs) {
+				message = fmt.Sprintf("MQ-%.10s part %d/%d", trace.Batch, i+1, len(refs))
+			}
+		}
+		if out, err := run("merge", "--no-ff", "-m", message, "FETCH_HEAD"); err != nil {
 			files, checkErr := run("ls-files", "--unmerged")
 			if checkErr == nil && files != "" {
 				return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
@@ -116,6 +135,11 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 	sha, err = run("rev-parse", "HEAD")
 	if err != nil {
 		return "", 0, err
+	}
+	if trace != nil {
+		if id, err := run("rev-parse", "HEAD^{tree}"); err == nil && id != sha {
+			trace.TreeSHA = id
+		}
 	}
 	if out, err := run("push", "--quiet", "origin", stagingBranch); err != nil {
 		return "", 0, fmt.Errorf("push staging: %v: %s", err, out)
@@ -215,7 +239,8 @@ func gitCommand(ctx context.Context, dir string, auth gitAuth, args ...string) *
 func filteredEnv() []string {
 	var out []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "SHUNT_TOKEN=") ||
+		if strings.HasPrefix(kv, "SHUNT_EXPLAIN_TOKEN=") ||
+			strings.HasPrefix(kv, "SHUNT_TOKEN=") ||
 			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN=") ||
 			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN_FILE=") {
 			continue

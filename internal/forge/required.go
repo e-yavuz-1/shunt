@@ -181,13 +181,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		}
 		return status, nil
 	}
-	type jobResult struct {
-		RunID   int64  `json:"run_id"`
-		Name    string `json:"name"`
-		Status  string `json:"status"`
-		Attempt int    `json:"attempt"`
-	}
-	cache := make(map[int64][]jobResult)
+	cache := make(map[int64][]gateJob)
 	evaluate := func(group map[string][]string) (string, error) {
 		statuses := []string{"success"}
 		add := func(status string) {
@@ -209,6 +203,9 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 			if !ok {
 				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
 					return "", err
+				}
+				if ctx.Value(evidenceKey{}) != nil {
+					currentJobs(ctx, run, jobs)
 				}
 				cache[run.ID] = jobs
 			}
