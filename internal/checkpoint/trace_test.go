@@ -43,6 +43,13 @@ func TestTracePostgres(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	checkTrace(t, store)
+	prior := store.LeaseContext(ctx, key)
+	if ok, err := store.AcquireLease(ctx, key, "first", 2*time.Minute); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := store.DeleteQueue(prior, key); err == nil {
+		t.Fatal("previous lease term deleted checkpoint")
+	}
 
 	second, err := sql.Open("pgx", "sslmode=disable")
 	if err != nil {
@@ -80,6 +87,12 @@ func TestTracePostgres(t *testing.T) {
 	saved, ok, err := next.LoadQueue(ctx, key)
 	if err != nil || !ok || len(saved.Retired) != 1 || saved.Retired[0].Retries != 3 {
 		t.Fatal("lost new owner's checkpoint", err)
+	}
+	if err := next.DeleteQueue(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_history SET expires_at = now() WHERE owner = 'owner' AND repo = 'project' AND base = 'main'"); err != nil {
+		t.Fatal(err)
 	}
 }
 
