@@ -595,7 +595,22 @@ func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
 }
 
 func (c *Client) listActionRuns(ctx context.Context, owner, repo string) ([]workflowRun, error) {
-	return listActions[workflowRun](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/runs?", runPageLimit, false)
+	runs, err := listActions[workflowRun](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/runs?", runPageLimit, false)
+	if err != nil {
+		return nil, err
+	}
+	// Overlapping pages can hide a run even when the row count matches.
+	seen := make(map[int64]bool, len(runs))
+	for _, run := range runs {
+		if run.ID == 0 {
+			continue // Older responses may omit the ID.
+		}
+		if seen[run.ID] {
+			return nil, errors.New("duplicate workflow run")
+		}
+		seen[run.ID] = true
+	}
+	return runs, nil
 }
 
 func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
