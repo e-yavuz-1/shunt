@@ -91,9 +91,17 @@ func TestRestartBeforePushIntent(t *testing.T) {
 }
 
 func TestInterruptedProbeBeforePush(t *testing.T) {
+	interruptedProbe(t, 1)
+}
+
+func TestInterruptedProbeWithoutCapacity(t *testing.T) {
+	interruptedProbe(t, 0)
+}
+
+func interruptedProbe(t *testing.T, limit int) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
-	s.MaxTests, s.InfraThreshold, s.Cooldown = 1, 2, time.Minute
+	s.MaxTests, s.InfraThreshold, s.Cooldown = limit, 2, time.Minute
 	e.fc = infraForge{m}
 	now := time.Now()
 	for _, name := range []string{"first", "second"} {
