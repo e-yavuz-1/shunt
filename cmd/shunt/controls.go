@@ -350,11 +350,11 @@ func (h *controls) resolveCancel(ctx context.Context, q hold.Queue, actor string
 	}
 	for _, p := range state.Pending {
 		if p.Run == c.Run && p.Actor+"/"+p.ID == c.IfHold && p.Result == "unknown" {
-			if err := h.client.VerifyMissingRun(ctx, q.Owner, q.Repo, p.StagingSHA, p.Run); err != nil {
+			if err := h.client.VerifyMissingRun(ctx, q.Owner, q.Repo, p.Stage, p.StagingSHA, p.Run); err != nil {
 				return hold.Event{}, err
 			}
 			if !h.allowed(ctx, q, actor) {
-				return hold.Event{}, hold.ErrConflict
+				return hold.Event{}, errOperatorForbidden
 			}
 			return s.ResolveCancel(q, actor, c, p)
 		}

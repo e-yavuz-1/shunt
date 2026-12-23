@@ -254,7 +254,9 @@ The owner rechecks access and normal admission. Only unchanged, eligible
 heads from the observed window can start early. Shunt applies the batch limit
 after selecting these heads in queue order. New arrivals wait their turn.
 The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
-does not guarantee that staging succeeded. A crash or takeover can discard
+does not guarantee that staging succeeded. A request processed at or after
+the linger deadline expires. Normal ordering and failure handling then
+apply. A crash or takeover can discard
 the acceleration. Read a fresh window before requesting another start.
 Let outstanding requests settle before rolling back to a version without
 this command. Back up both stores before changing versions.
@@ -311,7 +313,10 @@ cancellation is sent by the confirmation check.
 
 `sent` records acceptance, `active` means still running, `failed` means
 still running after ten minutes and `unknown` means missing or unreadable
-evidence. Only `cancelled` or `completed` automatically releases the guard. Check the
+evidence. The results `cancelled_waiting` and `completed_waiting` mean the
+selected run stopped but another workflow on the same staging branch and
+commit has no terminal evidence. This also blocks manual resolution of a
+purged run. Only `cancelled` or `completed` automatically releases the guard. Check the
 run on the forge, stop it there if needed and restore API access for
 confirmation. Unholding alone cannot bypass confirmation. Let pending
 requests settle before downgrade. Existing Helm and storage settings apply.
