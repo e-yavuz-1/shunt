@@ -260,7 +260,20 @@ cancellation is sent by the confirmation check.
 
 `sent` records acceptance, `active` means still running, `failed` means
 still running after ten minutes and `unknown` means missing or unreadable
-evidence. Only `cancelled` or `completed` releases the guard. Check the
+evidence. Only `cancelled` or `completed` automatically releases the guard. Check the
 run on the forge, stop it there if needed and restore API access for
 confirmation. Unholding alone cannot bypass confirmation. Let pending
 requests settle before downgrade. Existing Helm and storage settings apply.
+
+If a run was purged, first independently verify it has stopped. An authorized
+operator can acknowledge an `unknown` entry from `holds.pending` with
+`resolve_cancel` on the same endpoint or the CLI equivalent.
+
+```sh
+shunt resolve-cancel '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"check-1","reason":"runner confirmed stopped","run":42,"if_hold":"alice/stop-1"}'
+```
+
+Use the original actor/decision ID and run ID. Shunt rechecks absence on
+the staging commit and refuses visible runs, failed lookups or changed
+decisions. The audit result is `resolved`. This acknowledges the operator's
+confirmation, never sends a cancellation and leaves any hold in effect.

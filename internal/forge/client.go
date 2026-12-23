@@ -1092,6 +1092,37 @@ type API interface {
 }
 
 // CancellationResult inspects the selected attempt without repeating a POST.
+func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, id int64) error {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?head_sha=" + url.QueryEscape(sha)
+	next := pages[runsResponse](ctx, c, path, runPageLimit)
+	seen := make(map[int64]bool)
+	total := -1
+	for {
+		page, err := next()
+		if err != nil {
+			return err
+		}
+		if total == -1 {
+			total = page.TotalCount
+		}
+		if page.WorkflowRuns == nil || total != page.TotalCount || total < 0 {
+			return ErrIneligibleRun
+		}
+		for _, run := range page.WorkflowRuns {
+			if run.ID <= 0 || run.ID == id || seen[run.ID] || run.CommitSHA != sha {
+				return ErrIneligibleRun
+			}
+			seen[run.ID] = true
+		}
+		if len(seen) == total {
+			return nil
+		}
+		if len(seen) > total || len(page.WorkflowRuns) == 0 {
+			return ErrIneligibleRun
+		}
+	}
+}
+
 func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
 	runs, err := c.listActionRuns(ctx, owner, repo, sha)
 	if err != nil {
