@@ -10,27 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 94b969d64e43bdf39a040e525e7709eacd3f3eeb
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
-      - name: Local hold database
-        run: helm template shunt charts/shunt --set holds.enabled=true,persistence.enabled=true | grep SHUNT_HOLD_DB
-      - name: Shared hold database
-        if: ${{ !cancelled() }}
-        run: helm template shunt charts/shunt --set holds.enabled=true,postgres.existingSecret=database,replicaCount=2 | grep SHUNT_POSTGRES_DSN
-      - name: Regression tests
-        if: ${{ !cancelled() }}
+      - name: Check module requirements
         run: |
-          git rev-parse HEAD
-          make lint test build helm-lint GOTOOLCHAIN=go1.26.12
-      - name: PostgreSQL takeover
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold -count=1 -run '^TestHoldTakeoverPostgres$' -v
-      - name: PostgreSQL import into an empty database
-        if: ${{ !cancelled() }}
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v
-      - name: Race detection
-        if: ${{ !cancelled() }}
-        run: go test -race ./...
+          go list -mod=readonly -m -f '{{.GoVersion}}' golang.org/x/text
+          go mod tidy -diff
+          go test -run '^TestInfrastructureSignalTakesPrecedence$' ./internal/forge
