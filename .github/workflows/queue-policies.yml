@@ -10,10 +10,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: f8a34adb2ae4f25a10ab07e4496dec270452e11d
+          ref: a2d1e3ac1f2e3258e9227a092a21373a7bbd0609
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
+      - name: Validate the static build and test suite
+        run: make lint test build GOTOOLCHAIN=go1.26.12
       - name: Standby command routing
         if: ${{ !cancelled() }}
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
