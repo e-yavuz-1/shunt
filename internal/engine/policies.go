@@ -114,9 +114,13 @@ func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.Merg
 	return ok, err
 }
 
+func groupID(refs []gitops.MergedRef) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(refs))))
+}
+
 func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
 	o := e.holds.Outage
-	if o != nil && e.now().Before(o.Until) {
+	if o != nil && (e.now().Before(o.Until) || o.Until.IsZero() && e.now().Before(o.RetryAt) && o.Attempts[groupID(refs)]) {
 		return false, nil
 	}
 	if o != nil && o.Probe != "" {

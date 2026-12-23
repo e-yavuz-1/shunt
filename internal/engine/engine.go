@@ -880,7 +880,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 			}
 			if s := e.cfg.Holds; s != nil && s.InfraThreshold > 0 && (status == "infrastructure_error" || status == "success" && e.holds.Outage != nil) {
-				if _, err := s.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), a.stagingBranch, status, e.now()); err != nil {
+				if _, err := s.WithContext(ctx).GroupBudget(e.holdQueue(), e.gatePolicy(), a.stagingBranch, groupID(stagingRefs(a.prs)), status, e.now()); err != nil {
 					return false, err
 				}
 				if status == "infrastructure_error" {
@@ -889,7 +889,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						e.cfg.Metrics.ObserveCost(e.metricLabels(), "test", runtime)
 					}
 					e.cleanupBatch(ctx, a)
-					e.enqueue(numbersOf(a.prs))
+					// Let the next independent group run before retrying this one.
+					e.pending = append(e.pending, numbersOf(a.prs))
 					return true, nil
 				}
 			}

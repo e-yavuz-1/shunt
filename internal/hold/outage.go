@@ -5,8 +5,10 @@ import (
 	"time"
 )
 
-// Outage records distinct staging attempts for one configured signal.
+// Outage records distinct staging groups for one configured signal.
 type Outage struct {
+	RetryAt time.Time `json:"retry_at,omitzero"`
+
 	ID       string          `json:"id"`
 	Signal   string          `json:"signal"`
 	Attempts map[string]bool `json:"attempts"`
@@ -17,6 +19,10 @@ type Outage struct {
 // Budget serializes probe reservations and observations with lease changes.
 // An empty result reserves the next attempt before any staging push.
 func (s *Store) Budget(q Queue, signal, branch, result string, now time.Time) (bool, error) {
+	return s.GroupBudget(q, signal, branch, branch, result, now)
+}
+
+func (s *Store) GroupBudget(q Queue, signal, branch, group, result string, now time.Time) (bool, error) {
 	allowed := false
 	err := s.access(q, true, func(b bucket) error {
 		state, err := readState(b)
@@ -48,11 +54,12 @@ func (s *Store) Budget(q Queue, signal, branch, result string, now time.Time) (b
 				o = &Outage{ID: rand.Text(), Signal: signal, Attempts: map[string]bool{}}
 				state.Outage = o
 			}
-			if o.Probe != "" && o.Probe != branch || o.Attempts[branch] {
+			if o.Probe != "" && o.Probe != branch {
 				return nil
 			}
 			if len(o.Attempts) < s.InfraThreshold {
-				o.Attempts[branch] = true
+				o.Attempts[group] = true
+				o.RetryAt = now.Add(s.Cooldown)
 			}
 			if len(o.Attempts) >= s.InfraThreshold {
 				o.Until, o.Probe = now.Add(s.Cooldown), ""

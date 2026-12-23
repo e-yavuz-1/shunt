@@ -23,10 +23,11 @@ func TestInfrastructureProbe(t *testing.T) {
 	now := time.Now()
 	e.now = func() time.Time { return now }
 	m.runStatus = "infrastructure_error"
+	e.enqueue([]int{1}, []int{2})
 	drive(e, 10)
 	state, err := s.Read(q)
 	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 2 ||
-		fmt.Sprint(m.staged) != "[[1 2] [1 2]]" || len(m.bounced) != 0 {
+		fmt.Sprint(m.staged) != "[[1] [2]]" || len(m.bounced) != 0 {
 		t.Fatalf("budget: %+v %v staged=%v bounced=%v", state, err, m.staged, m.bounced)
 	}
 	now = now.Add(time.Minute)
