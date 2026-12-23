@@ -305,8 +305,13 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 	start := e.now()
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
-		if e.cfg.Holds != nil {
-			e.cfg.Holds.Unpublish(e.holdQueue())
+		if s := e.cfg.Holds; s != nil {
+			if err == nil && s.Shared() {
+				// A managed standby can forward commands without serving owner data.
+				s.Publish(e.holdQueue(), nil)
+			} else {
+				s.Unpublish(e.holdQueue())
+			}
 		}
 		e.StopLabels()
 		e.cfg.Reports.Forget(e.metricLabels())
@@ -322,6 +327,9 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) resetVolatileQueueState() {
+	if s := e.cfg.Holds; s != nil {
+		s.Unpublish(e.holdQueue())
+	}
 	e.StopLabels()
 	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil

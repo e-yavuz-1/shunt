@@ -13,8 +13,10 @@ A standby can return HTTP 403 for a queue it has not published. If the owner
 changes, check the receipt on the new owner and reuse the same decision ID
 when retrying. HTTP 503 means the operation could not be confirmed.
 
-When a queue is published with a null batch list, authenticated commands
-can be forwarded through one PostgreSQL slot per queue. The slot expires
+After a successful lease check identifies another owner, a PostgreSQL
+standby publishes a null batch list and forwards authenticated commands.
+Removing a managed queue also removes its forwarding entry. Lease errors
+disable forwarding until a successful poll. The per-queue slot expires
 after 25 seconds. Only the queue owner rechecks permissions and applies the
 command on its next poll. The slot never stores the operator token.
 
