@@ -9,5 +9,7 @@ resources:
   - service.yaml
 
 images:
+  # Set newName and newTag to the image repository and tag for your release.
   - name: ghcr.io/rbtr/shunt
-    newTag: 0.8.0
+    newName: ghcr.io/rbtr/shunt
+    newTag: replace-me

@@ -320,8 +320,13 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 	start := e.now()
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
-		if e.cfg.Holds != nil {
-			e.cfg.Holds.Unpublish(e.holdQueue())
+		if s := e.cfg.Holds; s != nil {
+			if err == nil && s.Shared() {
+				// A managed standby can forward commands without serving owner data.
+				s.Publish(e.holdQueue(), nil)
+			} else {
+				s.Unpublish(e.holdQueue())
+			}
 		}
 		e.StopLabels()
 		e.cfg.Reports.Forget(e.metricLabels())
@@ -337,6 +342,9 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) resetVolatileQueueState() {
+	if s := e.cfg.Holds; s != nil {
+		s.Unpublish(e.holdQueue())
+	}
 	e.StopLabels()
 	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil
@@ -697,6 +705,14 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			e.pending = nil
 		}
 		return false, err
+	}
+	if admitting && e.cfg.Holds != nil {
+		// A drain may arrive during the push, before the end-of-tick save.
+		e.pending[0] = numbersOf(prs)
+		if err := e.saveCheckpoint(ctx); err != nil {
+			e.pending = nil
+			return false, err
+		}
 	}
 	var testedBase string
 	ctx, err = e.stageContext(ctx, &testedBase)

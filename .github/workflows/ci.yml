@@ -32,3 +32,5 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: helm lint
         run: helm lint charts/shunt
+      - name: Check the packaged chart image
+        run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION=0.8.0-r1

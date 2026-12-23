@@ -1,3 +1,11 @@
+{{- with .Values.holds }}
+{{- if and (not .enabled) (or .comments .acl .requireIfHold .resetOnSuccess (ne (int .quarantineFailures) 0) (ne (toString .retention) "0") .events.url .events.existingSecret .events.durable) }}
+{{- fail "operator settings require holds.enabled=true" }}
+{{- end }}
+{{- if or (lt (int .quarantineFailures) 0) (and .resetOnSuccess (eq (int .quarantineFailures) 0)) }}
+{{- fail "holds.quarantineFailures must be nonnegative and positive with resetOnSuccess" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,6 +54,58 @@ spec:
                   name: {{ .Values.explainSecret.existingSecret | quote }}
                   key: {{ .Values.explainSecret.key | quote }}
             {{- end }}
+            {{- if .Values.postgres.existingSecret }}
+            {{- if .Values.config.statePath }}
+            {{- fail "set only one of postgres.existingSecret and config.statePath" }}
+            {{- end }}
+            - name: SHUNT_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret | quote }}
+                  key: {{ required "postgres.key is required" .Values.postgres.key | quote }}
+            {{- end }}
+            {{- if .Values.holds.enabled }}
+            {{- if .Values.postgres.existingSecret }}
+            - name: SHUNT_HOLD_POSTGRES
+              value: "true"
+            {{- else }}
+            {{- if or (not .Values.persistence.enabled) (ne (int .Values.replicaCount) 1) (eq .Values.config.statePath "/var/lib/shunt/holds.db") }}
+            {{- fail "local holds require one replica, persistence.enabled and a separate checkpoint path" }}
+            {{- end }}
+            - name: SHUNT_HOLD_DB
+              value: "/var/lib/shunt/holds.db"
+            {{- end }}
+            {{- if and .Values.holds.comments (not .Values.webhookSecret.existingSecret) }}
+            {{- fail "hold comments require webhookSecret.existingSecret" }}
+            {{- end }}
+            - name: SHUNT_HOLD_COMMENTS
+              value: {{ .Values.holds.comments | quote }}
+            - name: SHUNT_HOLD_ACL
+              value: {{ .Values.holds.acl | toJson | quote }}
+            - name: SHUNT_HOLD_RETENTION
+              value: {{ .Values.holds.retention | quote }}
+            - name: SHUNT_QUARANTINE_FAILURES
+              value: {{ .Values.holds.quarantineFailures | quote }}
+            - name: SHUNT_REQUIRE_IF_HOLD
+              value: {{ .Values.holds.requireIfHold | quote }}
+            - name: SHUNT_QUARANTINE_RESET_ON_SUCCESS
+              value: {{ .Values.holds.resetOnSuccess | quote }}
+            {{- with .Values.holds.events }}
+            {{- if or .url .existingSecret .durable }}
+            - name: SHUNT_HOLD_EVENTS_DURABLE
+              value: {{ .durable | quote }}
+            - name: SHUNT_HOLD_EVENTS_URL
+              value: {{ required "hold events require a URL" .url | quote }}
+            - name: SHUNT_HOLD_EVENTS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hold events require a signing secret" .existingSecret | quote }}
+                  key: {{ .key | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            - name: SHUNT_CANCEL_STALE_WORKFLOWS
+              value: {{ .Values.config.cancelStaleWorkflows | quote }}
             - name: SHUNT_INSTANCE
               value: {{ .Values.config.instance | quote }}
             {{- if .Values.config.topic }}

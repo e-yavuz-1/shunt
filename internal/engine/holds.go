@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"time"
 
@@ -21,6 +22,66 @@ func (a *activeBatch) members() map[int]string {
 		heads[pr.Number] = pr.Head.Sha
 	}
 	return heads
+}
+
+func (e *Engine) restoreDrain(ctx context.Context) error {
+	s := e.cfg.Holds
+	if s == nil || s.Shared() {
+		return nil
+	}
+	state, err := s.WithContext(ctx).ReadOwned(e.holdQueue())
+	if err != nil || state.Drain == nil {
+		return err
+	}
+	e.readyHeads = make(map[int]string)
+	for _, group := range state.Admitted {
+		var nums []int
+		for _, head := range group {
+			if head.PR <= 0 || head.SHA == "" {
+				return hold.ErrInvalid
+			}
+			nums = append(nums, head.PR)
+			e.readyHeads[head.PR] = head.SHA
+		}
+		e.enqueue(nums)
+	}
+	return nil
+}
+
+// Local controls can run without a checkpoint store. Keep only group
+// membership there, never a previous gate result or merge authorization.
+func (e *Engine) saveDrain(ctx context.Context) error {
+	s := e.cfg.Holds
+	if s == nil || s.Shared() {
+		return nil
+	}
+	var groups [][]hold.AdmittedHead
+	for _, nums := range e.pending {
+		var group []hold.AdmittedHead
+		for _, n := range nums {
+			if sha := e.readyHeads[n]; sha != "" {
+				group = append(group, hold.AdmittedHead{PR: n, SHA: sha})
+			}
+		}
+		if len(group) > 0 {
+			groups = append(groups, group)
+		}
+	}
+	for _, a := range e.active {
+		var group []hold.AdmittedHead
+		for _, pr := range a.prs {
+			group = append(group, hold.AdmittedHead{PR: pr.Number, SHA: pr.Head.Sha})
+		}
+		groups = append(groups, group)
+	}
+	if reflect.DeepEqual(e.holds.Admitted, groups) {
+		return nil
+	}
+	if err := s.WithContext(ctx).SaveAdmitted(e.holdQueue(), groups); err != nil {
+		return err
+	}
+	e.holds.Admitted = groups
+	return nil
 }
 
 func (e *Engine) publishBatches() {

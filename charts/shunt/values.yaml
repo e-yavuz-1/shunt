@@ -30,6 +30,7 @@ config:
   batchLinger: "0"
   batchTarget: "0"
   bisectFanout: "1"
+  cancelStaleWorkflows: ""
   gateTimeout: "0"
   rejectBouncedHeads: "false"
   queueComments: "false"
@@ -37,6 +38,24 @@ config:
   pollInterval: "10s"
   listen: ":8080"
   webhookUrl: ""
+
+postgres:
+  existingSecret: ""
+  key: dsn
+
+holds:
+  enabled: false
+  acl: {}
+  comments: false
+  retention: "0"
+  quarantineFailures: 0
+  resetOnSuccess: false
+  requireIfHold: false
+  events:
+    durable: false
+    url: ""
+    existingSecret: ""
+    key: signing-secret
 
 token:
   existingSecret: shunt-bot
