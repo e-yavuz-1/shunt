@@ -402,7 +402,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		nums = nums[:e.cfg.MaxBatch]
 	}
 	if heads != nil {
-		e.labels.admitted(heads, e.now())
+		e.labels.admitted(heads, prs, e.now())
 	}
 	if track {
 		e.observeReady(nums, prs)

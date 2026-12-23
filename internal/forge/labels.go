@@ -64,9 +64,8 @@ func conflicts(l label, others []label) bool {
 	})
 }
 
-type LabelPR struct {
-	PullRequest
-	Labels []label `json:"labels"`
+func (p PullRequest) HasAnyLabel(names []string) bool {
+	return slices.ContainsFunc(p.Labels, func(l label) bool { return slices.Contains(names, l.Name) })
 }
 
 // SyncPRLabels only changes individual issue associations. Never replace the
@@ -83,7 +82,7 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 			return err
 		}
 	}
-	var pr LabelPR
+	var pr PullRequest
 	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", root, num), nil, &pr); err != nil {
 		return err
 	}

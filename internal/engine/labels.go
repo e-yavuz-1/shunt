@@ -83,17 +83,28 @@ func (q *labelQueue) receipts() map[int]string {
 	return maps.Clone(q.landed)
 }
 
-func (q *labelQueue) admitted(heads map[int]string, now time.Time) {
+func (q *labelQueue) admitted(heads map[int]string, prs []forge.PullRequest, now time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.revision++
-	q.waiting = heads
+	q.track(heads, prs)
 	if !now.Before(q.nextScan) {
 		q.nextScan = now.Add(30 * time.Second)
 		for n := range heads {
 			if q.active[n] == nil {
 				delete(q.current, n)
 			}
+		}
+	}
+}
+
+// Seed cleanup from the list response, even after a cold restart.
+func (q *labelQueue) track(heads map[int]string, prs []forge.PullRequest) {
+	q.waiting = heads
+	for _, pr := range prs {
+		n := pr.Number
+		if heads[n] == "" && q.landed[n] == "" && q.current[n].state == "" && pr.HasAnyLabel(q.managed) {
+			q.current[n] = labelTarget{pr.Head.Sha, "stale"}
 		}
 	}
 }
@@ -119,7 +130,9 @@ func (e *Engine) syncLabels() {
 			break
 		}
 		for _, pr := range a.prs {
-			next[pr.Number] = labelTarget{pr.Head.Sha, "testing"}
+			if q.waiting == nil || q.waiting[pr.Number] == pr.Head.Sha {
+				next[pr.Number] = labelTarget{pr.Head.Sha, "testing"}
+			}
 		}
 	}
 	for n, sha := range q.landed {
@@ -177,7 +190,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, rev uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if rev == q.revision {
-		q.waiting = heads
+		q.track(heads, prs)
 	}
 }
 
