@@ -48,23 +48,26 @@ func checkTrace(t *testing.T, store checkpoint.Store) {
 			t.Fatal(err)
 		}
 		snapshot.Key = key
-		if err := store.SaveQueue(t.Context(), snapshot.Clone()); err != nil {
+		saved := snapshot.Clone()
+		if len(snapshot.Trace) > 0 {
+			snapshot.Trace[0] = '!'
+		}
+		if err := store.SaveQueue(t.Context(), saved); err != nil {
 			t.Fatal(err)
 		}
 		got, ok, err := store.LoadQueue(t.Context(), key)
 		if err != nil || !ok {
 			t.Fatalf("load: %t %v", ok, err)
 		}
-		raw, err := json.Marshal(got)
-		if err != nil {
-			t.Fatal(err)
+		if data == "{}" {
+			if len(got.Trace) != 0 {
+				t.Fatal("unexpected history in a legacy snapshot")
+			}
+			continue
 		}
-		var result struct{ Trace []struct{ ID string } }
-		if err := json.Unmarshal(raw, &result); err != nil {
-			t.Fatal(err)
-		}
-		if data == "{}" && result.Trace != nil || data != "{}" && (len(result.Trace) != 1 || result.Trace[0].ID != "original") {
-			t.Fatalf("unexpected history after round trip: %s", raw)
+		var history []struct{ ID string }
+		if err := json.Unmarshal(got.Trace, &history); err != nil || len(history) != 1 || history[0].ID != "original" {
+			t.Fatalf("unexpected history after round trip: %s (%v)", got.Trace, err)
 		}
 	}
 }

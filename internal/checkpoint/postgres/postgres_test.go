@@ -139,8 +139,8 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if err := store.DeleteQueue(context.Background(), checkpoint.QueueKey{Owner: "octo", Repo: "app", Base: "main"}); err != nil {
 		t.Fatalf("DeleteQueue: %v", err)
 	}
-	if len(db.execs) != 6 {
-		t.Fatalf("execs = %d, want 6", len(db.execs))
+	if len(db.execs) != 7 {
+		t.Fatalf("execs = %d, want 7", len(db.execs))
 	}
 	if !strings.Contains(db.execs[0].query, "CREATE TABLE IF NOT EXISTS shunt_queue_state") {
 		t.Fatalf("first migration query = %q", db.execs[0].query)
@@ -151,10 +151,13 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if !strings.Contains(db.execs[2].query, "ADD COLUMN IF NOT EXISTS merge_strikes") {
 		t.Fatalf("third migration query = %q", db.execs[2].query)
 	}
-	if !strings.Contains(db.execs[5].query, "DELETE FROM shunt_queue_state") {
-		t.Fatalf("delete query = %q", db.execs[5].query)
+	if !strings.Contains(db.execs[5].query, "ADD COLUMN IF NOT EXISTS trace jsonb") {
+		t.Fatalf("history migration = %q", db.execs[5].query)
 	}
-	if got := db.execs[5].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
+	if !strings.Contains(db.execs[6].query, "DELETE FROM shunt_queue_state") {
+		t.Fatalf("delete query = %q", db.execs[6].query)
+	}
+	if got := db.execs[6].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
 		t.Fatalf("delete args = %#v", got)
 	}
 }
