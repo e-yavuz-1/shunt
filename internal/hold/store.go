@@ -384,8 +384,13 @@ func (s *Store) Finish(e Event) error {
 			}
 			for i, pending := range state.Pending {
 				if pending.Actor == e.Actor && pending.ID == e.ID {
-					if e.Action == "run_now" && e.Result == "linger_ended" && s.RunNowFailure != "bisect" {
-						state.Manual = e.Members
+					if e.Action == "run_now" && e.Result == "linger_ended" {
+						if state.Drain != nil || state.Match(0, "").Held {
+							return ErrConflict
+						}
+						if s.RunNowFailure != "bisect" {
+							state.Manual = e.Members
+						}
 					}
 					if e.Run == 0 || e.Result == "cancelled" || e.Result == "completed" {
 						state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)

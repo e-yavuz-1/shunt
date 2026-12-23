@@ -592,12 +592,13 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	matches := func(task workflowTask) bool {
 		return task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch)
 	}
+	var events stagingEvents
 	latest := make(map[string]int)
 	for _, task := range tasks {
 		if !matches(task) {
 			continue
 		}
-		switch stagingEvent(task.Event, task.TriggerEvent) {
+		switch events.check(task.Event, task.TriggerEvent) {
 		case "":
 			return "", nil
 		case "push":
@@ -606,7 +607,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 	var statuses []string
 	for _, task := range tasks {
-		if matches(task) && stagingEvent(task.Event, task.TriggerEvent) == "push" && task.RunNumber > 0 && task.RunNumber == latest[task.WorkflowID] {
+		if matches(task) && events.check(task.Event, task.TriggerEvent) == "push" && task.RunNumber > 0 && task.RunNumber == latest[task.WorkflowID] {
 			statuses = append(statuses, task.Status)
 		}
 	}
@@ -641,12 +642,13 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 		return "", err
 	}
 	var number int
+	var events stagingEvents
 	var workflow, target string
 	for _, task := range tasks {
 		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
 			continue
 		}
-		event := stagingEvent(task.Event, task.TriggerEvent)
+		event := events.check(task.Event, task.TriggerEvent)
 		if event == "" {
 			return "", nil
 		}
@@ -663,7 +665,21 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 	return target, nil
 }
 
-// Preserve legacy payloads without events. Conflicting fields cannot prove a gate.
+// Older servers omit events entirely. A partial omission is ambiguous.
+type stagingEvents struct{ known, missing bool }
+
+func (s *stagingEvents) check(event, trigger string) string {
+	if event == "" && trigger == "" {
+		s.missing = true
+	} else {
+		s.known = true
+	}
+	if s.known && s.missing {
+		return ""
+	}
+	return stagingEvent(event, trigger)
+}
+
 func stagingEvent(event, trigger string) string {
 	if event != "" && trigger != "" && event != trigger {
 		return ""
@@ -672,12 +688,13 @@ func stagingEvent(event, trigger string) string {
 }
 
 func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
+	var events stagingEvents
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
 			continue
 		}
-		event := stagingEvent(run.Event, run.TriggerEvent)
+		event := events.check(run.Event, run.TriggerEvent)
 		if event == "" {
 			return nil
 		}
