@@ -84,6 +84,12 @@ var (
 )
 
 func (c Command) Valid() bool {
+	if c.Action == "resolve_cancel" {
+		if c.Run <= 0 || c.IfHold == "" || c.Scope != "queue" {
+			return false
+		}
+		c.Action, c.Run, c.IfHold = "unhold", 0, ""
+	}
 	if c.Action == "drain" || c.Action == "resume" || c.Action == "reset_budget" {
 		if c.Scope != "queue" || c.Cancel || !c.Until.IsZero() || (c.Action != "drain") != (c.IfHold != "") {
 			return false
@@ -311,6 +317,13 @@ func (s *Store) Apply(q Queue, actor string, c Command) (Event, error) {
 	return s.ApplySelected(q, actor, c, "")
 }
 
+func (s *Store) ResolveCancel(q Queue, actor string, c Command, checked Event) (Event, error) {
+	if !c.Valid() || c.Action != "resolve_cancel" || actor == "" || strings.HasPrefix(actor, "system:") {
+		return Event{}, ErrInvalid
+	}
+	return s.apply(Event{Queue: q, Command: c, Actor: actor, At: time.Now().UTC()}, &checked, "")
+}
+
 func (s *Store) ApplySelected(q Queue, actor string, c Command, stagingSHA string) (Event, error) {
 	c.Until = c.Until.UTC()
 	if !c.Valid() || actor == "" || strings.HasPrefix(actor, "system:") {
@@ -352,7 +365,7 @@ func (s *Store) Finish(e Event) error {
 		if json.Unmarshal(b.Get([]byte(key)), &saved) != nil || (saved.Run == 0 && saved.Action != "run_now") || saved.Command != e.Command || !saved.At.Equal(e.At) {
 			return ErrConflict
 		}
-		if saved.Result == "completed" || saved.Result == "cancelled" || saved.Checks != e.Checks ||
+		if saved.Result == "resolved" || saved.Result == "completed" || saved.Result == "cancelled" || saved.Checks != e.Checks ||
 			saved.Action == "run_now" && saved.Result != "" {
 			return ErrConflict
 		}
@@ -519,7 +532,29 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			state.Pending = append(state.Pending, e)
 			changed = true
 		}
-		if e.Run != 0 {
+		if e.Action == "resolve_cancel" {
+			for i, p := range state.Pending {
+				if p.Run != e.Run || p.Actor+"/"+p.ID != e.IfHold || p.Result != "unknown" || previous == nil ||
+					p.Checks != previous.Checks || !p.At.Equal(previous.At) || p.StagingSHA != previous.StagingSHA || p.Stage != previous.Stage {
+					continue
+				}
+				p.Result, e.Result = "resolved", "resolved"
+				state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
+				for j, h := range state.Holds {
+					if h.Actor == p.Actor && h.ID == p.ID {
+						state.Holds[j].Result = p.Result
+					}
+				}
+				if err := s.saveEvent(b, receiptKey(p.Actor, p.ID), p); err != nil {
+					return err
+				}
+				changed = true
+				break
+			}
+			if !changed {
+				return ErrConflict
+			}
+		} else if e.Run != 0 {
 			for _, p := range state.Pending {
 				if p.Run == e.Run {
 					return ErrConflict
@@ -555,7 +590,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			state.Drain = nil
 			changed = true
 		}
-		if e.Action == "cancel" || e.Action == "run_now" || e.Action == "drain" || e.Action == "resume" || e.Action == "reset_budget" {
+		if e.Action == "resolve_cancel" || e.Action == "cancel" || e.Action == "run_now" || e.Action == "drain" || e.Action == "resume" || e.Action == "reset_budget" {
 			if err := put(b, "state", state); err != nil {
 				return err
 			}

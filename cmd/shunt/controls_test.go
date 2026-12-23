@@ -226,7 +226,12 @@ func TestCancellationViews(t *testing.T) {
 			}
 		}
 	}
+	var visible atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if visible.Load() {
+			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"commit_sha":"tip","status":"running"}],"total_count":1}`)
+			return
+		}
 		if r.Method != http.MethodGet {
 			t.Error("unexpected write")
 		}
@@ -258,8 +263,14 @@ func TestCancellationViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolve(43, 409)
+	visible.Store(true)
+	resolve(42, 409)
+	visible.Store(false)
 	resolve(42, 200)
 	resolve(42, 200)
+	if err := s.Finish(p); err == nil {
+		t.Fatal("accepted stale poll after resolution")
+	}
 	state, err = s.Read(q)
 	if err != nil || len(state.Pending) != 0 || len(state.Holds) != 1 || state.Holds[0].Result != "resolved" {
 		t.Fatal(state, err)
