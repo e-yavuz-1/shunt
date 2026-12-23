@@ -25,7 +25,7 @@ func TestQueueCostExcludesPreviousTest(t *testing.T) {
 
 func TestTimeoutRetryCost(t *testing.T) {
 	m := newMock(-1, 1)
-	m.runStatus = "running"
+	m.runStatus = "pending"
 	c := metrics.New()
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", Metrics: c, GateTimeout: time.Second}, m, m)
 	now := time.Unix(100, 0)

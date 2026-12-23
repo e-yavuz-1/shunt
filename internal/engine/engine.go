@@ -825,7 +825,11 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 		return err
 	}
 	old := retiredStage{Branch: a.stagingBranch, SHA: a.stagingSHA}
-	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
+	now := e.now()
+	if e.cfg.Metrics != nil {
+		e.cfg.Metrics.ObserveCost(e.metricLabels(), "retired", now.Sub(a.phaseSince))
+	}
+	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, now
 	a.testedBase, a.mergedTip = testedBase, ""
 	a.gateRetries++
 	a.partial = false

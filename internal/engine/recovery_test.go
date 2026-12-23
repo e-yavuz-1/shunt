@@ -125,7 +125,7 @@ func TestRecoveryFetch(t *testing.T) {
 
 func TestRecoveryGateDeadline(t *testing.T) {
 	m := newMock(-1, 1, 2)
-	m.runStatus = "running"
+	m.runStatus = "pending"
 	cfg := Config{Base: "main", StagingBranch: "stage", GateTimeout: time.Minute}
 	e := New(cfg, m, m)
 	now := time.Now()

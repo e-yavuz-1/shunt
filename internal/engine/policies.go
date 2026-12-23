@@ -84,10 +84,6 @@ func (e *Engine) stageBusy(ctx context.Context, branch, sha string) (bool, error
 
 func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
 	s := e.cfg.Holds
-	if s == nil || s.MaxTests == 0 {
-		e.capacityDirty = false
-		return true, nil
-	}
 	if branch != "" && len(e.orphanChecks) > 0 {
 		return false, nil
 	}
@@ -95,6 +91,10 @@ func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.Merg
 		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
 			return false, err
 		}
+	}
+	if s == nil || s.MaxTests == 0 {
+		e.capacityDirty = false
+		return true, nil
 	}
 	live := make(map[string]bool)
 	for name := range e.orphanChecks {
