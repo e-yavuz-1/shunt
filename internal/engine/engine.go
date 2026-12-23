@@ -1557,6 +1557,7 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 		return
 	}
 	a := e.active[idx]
+	e.history.plan(a.traceID, "queue_order", 0, numbersOf(a.prs))
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued; waiting for an earlier queue entry", numbersOf(a.prs))
 }
@@ -1568,6 +1569,7 @@ func (e *Engine) requeueStaleActive(ctx context.Context, a *activeBatch) {
 }
 
 func (e *Engine) requeueChangedActive(ctx context.Context, a *activeBatch) {
+	e.history.plan(a.traceID, "revalidation", 0, numbersOf(a.prs))
 	e.cleanupBatch(ctx, a)
 	e.enqueueWithState("requeued after PR head changed", numbersOf(a.prs))
 }

@@ -279,7 +279,10 @@ func (r *Reports) History(key metrics.Labels, f HistoryFilter) (HistoryPage, err
 		}
 		member, revision := f.PR == 0, f.Commit == "" || f.Commit == a.BaseSHA || f.Commit == a.StagingSHA
 		for _, m := range a.Members {
-			member = member || m.PR == f.PR
+			if f.PR != 0 && m.PR != f.PR {
+				continue
+			}
+			member = true
 			revision = revision || m.SHA == f.Commit || m.MergedSHA == f.Commit
 		}
 		if !member || !revision {

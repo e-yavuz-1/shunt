@@ -27,6 +27,9 @@ func TestTraceSplitAndHistory(t *testing.T) {
 	if parent.ID == "" || parent.Batch == "" || len(parent.Members) != 2 {
 		t.Fatal(parent)
 	}
+	if p, err := reports.History(key, HistoryFilter{PR: 1, Commit: "head-2"}); err != nil || len(p.Attempts) != 0 {
+		t.Fatal("attributed sibling head to wrong PR")
+	}
 	// The children have not been staged yet. Recover from the pending split.
 	e = New(e.cfg, m, m)
 	drive(e, 14)
