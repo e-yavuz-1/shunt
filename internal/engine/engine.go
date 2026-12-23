@@ -903,8 +903,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						e.cfg.Metrics.ObserveCost(e.metricLabels(), "test", runtime)
 					}
 					e.cleanupBatch(ctx, a)
-					// Let the next independent group run before retrying this one.
-					e.pending = append(e.pending, numbersOf(a.prs))
+					e.enqueue(numbersOf(a.prs))
 					return true, nil
 				}
 			}

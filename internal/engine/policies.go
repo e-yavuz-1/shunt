@@ -42,9 +42,17 @@ func (e *Engine) releaseUnused(ctx context.Context, branch string) error {
 
 func (e *Engine) recoverSlots(ctx context.Context) error {
 	if e.orphanChecks == nil {
-		slots, err := e.cfg.Holds.WithContext(ctx).Reservations(e.holdQueue())
+		s := e.cfg.Holds.WithContext(ctx)
+		slots, err := s.RecoverReservations(e.holdQueue())
 		if err != nil {
 			return err
+		}
+		if o := e.holds.Outage; o != nil && o.Probe != "" {
+			state, err := s.ReadOwned(e.holdQueue())
+			if err != nil {
+				return err
+			}
+			e.holds.Outage = state.Outage
 		}
 		e.orphanChecks = slots
 		e.capacityDirty = true

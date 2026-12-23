@@ -77,6 +77,14 @@ func (s *Store) Reservations(q Queue) (map[string]time.Time, error) {
 	return slots, err
 }
 
+// RecoverReservations drops only builds which never crossed BeginPush.
+// Retire the corresponding probe in the same lease-checked transaction.
+func (s *Store) RecoverReservations(q Queue) (map[string]time.Time, error) {
+	slots := make(map[string]time.Time)
+	_, err := s.capacity(q, "", "", nil, time.Time{}, slots, nil, "recover")
+	return slots, err
+}
+
 // Share a short transaction across all queues using the same operator store.
 // The caller's queue lease is locked by access before touching the global row.
 func (s *Store) Capacity(q Queue, branch, fingerprint string, live map[string]bool, now time.Time) (bool, error) {
@@ -170,8 +178,31 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 			return put(global, "slots", c)
 		}
 		if slots != nil {
+			if phase == "recover" {
+				before := len(c.Active)
+				c.Active = slices.DeleteFunc(c.Active, func(slot Reservation) bool {
+					if slot.Queue != q || !slot.Preparing {
+						return false
+					}
+					if o := state.Outage; o != nil && o.Probe == slot.Branch {
+						o.Probe = ""
+					}
+					return true
+				})
+				if len(c.Active) != before {
+					if err := put(global, "slots", c); err != nil {
+						return err
+					}
+					if b, ok := local.(*pgBucket); ok {
+						b.key = q.key()
+					}
+					if err := put(local, "state", state); err != nil {
+						return err
+					}
+				}
+			}
 			for _, slot := range c.Active {
-				if slot.Queue == q && !slot.Preparing {
+				if slot.Queue == q {
 					slots[slot.Branch] = slot.At
 				}
 			}
