@@ -62,7 +62,10 @@ type activeBatch struct {
 	prs           []forge.PullRequest
 	stagingBranch string
 	stagingSHA    string
+	testedBase    string
+	mergedTip     string
 	debugURL      string
+	cleanupID     string
 	baseGen       int
 	outcome       string
 	releasedPR    int
@@ -378,7 +381,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
 			remaining[p.Head.Sha] = strikes
 		}
-		if e.holds.Match(p.Number, p.Head.Sha).Held {
+		if e.holds.Match(p.Number, p.Head.Sha).Held || cancelling(e.holds, p.Number, p.Head.Sha) {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -556,6 +559,9 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
+		if cancelling(e.holds, n, pr.Head.Sha) {
+			continue
+		}
 		if sha := e.readyHeads[n]; sha != "" && sha != pr.Head.Sha {
 			continue
 		}
@@ -657,6 +663,11 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
+	var testedBase string
+	ctx, err = e.stageContext(ctx, &testedBase)
+	if err != nil {
+		return false, err
+	}
 	stagingBranch := e.stagingBranch()
 	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
@@ -679,6 +690,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		prs:           prs,
 		stagingBranch: stagingBranch,
 		stagingSHA:    sha,
+		testedBase:    testedBase,
 		baseGen:       e.baseGen,
 		phase:         phase,
 		phaseSince:    e.now(),
@@ -739,6 +751,11 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	if blocked, err := e.heldInput(ctx, stagingRefs(prs), false); blocked || err != nil {
 		return err
 	}
+	var testedBase string
+	ctx, err = e.stageContext(ctx, &testedBase)
+	if err != nil {
+		return err
+	}
 	branch := e.stagingBranch()
 	sha, conflict, err := e.st.BuildStaging(ctx, e.cfg.Base, branch, stagingRefs(prs))
 	if err != nil {
@@ -750,6 +767,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	}
 	old := a.stagingBranch
 	a.stagingBranch, a.stagingSHA, a.phaseSince = branch, sha, e.now()
+	a.testedBase, a.mergedTip = testedBase, ""
 	a.gateRetries++
 	a.partial = false
 	e.batchLogger(a).Warn("retrying stalled gate", "event", "gate_retry", "branch", branch, "retry", a.gateRetries)
@@ -772,8 +790,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
-		fresh := a.outcome == ""
-		if fresh {
+		cached := a.outcome != ""
+		if a.outcome == "" {
 			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
 			if err != nil {
 				return false, err
@@ -833,7 +851,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		}
 		switch a.outcome {
 		case "success":
-			resolved, merged, err := e.land(ctx, a, fresh)
+			resolved, merged, err := e.land(ctx, a)
 			if merged > 0 {
 				e.baseGen++
 				if !resolved {
@@ -851,6 +869,31 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if a.partial {
 				// A rerun of the original group cannot isolate the remaining PRs.
 				e.requeueStaleActive(ctx, a)
+				return true, nil
+			}
+			// A speculative failure can be superseded while earlier PRs run.
+			// Resolve changes through the normal gate path on the next tick.
+			if cached {
+				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
+				if err != nil || changed {
+					return changed, err
+				}
+				status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+				if err != nil {
+					return false, err
+				}
+				if status != a.outcome {
+					a.outcome = ""
+					return true, nil
+				}
+			}
+			match, err := e.baseMatches(ctx, a)
+			if err != nil {
+				return false, err
+			}
+			if !match {
+				e.baseGen++
+				e.requeueStaleActives(ctx)
 				return true, nil
 			}
 			if held, err := e.quarantine(ctx, a, a.outcome); err != nil {
@@ -898,7 +941,7 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 // complete the merge, so the whole queue can land within one tick; if the
 // merge has not completed by the deadline it returns unresolved and the next
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
-func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved bool, merged int, err error) {
+func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merged int, err error) {
 	for len(a.prs) > 0 {
 		staged := a.prs[0]
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -914,7 +957,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 				e.requeueStaleActive(ctx, a)
 				return true, merged + 1, nil
 			}
-			e.recordLanded(ctx, a, staged)
+			e.recordLanded(ctx, a, current)
 			a.prs = a.prs[1:]
 			a.releasedPR = 0
 			a.releasedAt = time.Time{}
@@ -1117,17 +1160,22 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 				}
 			}
 		}
-		if !fresh {
-			result, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
-			if err != nil {
-				return false, merged, err
-			}
-			if result != "success" {
-				a.outcome = ""
-				return false, merged, nil
-			}
+		result, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+		if err != nil {
+			return false, merged, err
 		}
-		fresh = false
+		if result != "success" {
+			a.outcome = ""
+			return false, merged, nil
+		}
+		match, err := e.baseMatches(ctx, a)
+		if err != nil {
+			return false, merged, err
+		}
+		if !match {
+			e.requeueStaleActive(ctx, a)
+			return true, merged + 1, nil
+		}
 		var finish func() error
 		if s := e.cfg.Holds; s != nil {
 			if len(a.prs) == 1 {
@@ -1182,7 +1230,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch, fresh bool) (resolved
 					e.requeueChangedActive(ctx, a)
 					return true, merged + 1, nil
 				}
-				e.recordLanded(ctx, a, staged)
+				e.recordLanded(ctx, a, current)
 				a.prs = a.prs[1:]
 				a.releasedPR = 0
 				a.releasedAt = time.Time{}
@@ -1255,6 +1303,10 @@ func (e *Engine) clearMergeFailure(headSHA string) {
 }
 
 func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.PullRequest) {
+	if a.partial {
+		a.testedBase = a.mergedTip
+	}
+	a.mergedTip = staged.MergeCommitSHA
 	a.partial = true
 	if e.labels != nil {
 		e.labels.confirm(staged.Number, staged.Head.Sha)

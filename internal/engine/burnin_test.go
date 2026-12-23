@@ -14,6 +14,21 @@ import (
 	"github.com/rbtr/shunt/internal/gitops"
 )
 
+func TestStagingRecordsCheckedOutBase(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	f := newBurnInForge(t, dir, 1)
+	f.addPRRef(t, 1, map[string]string{"one": "one"})
+	st := gitops.NewStager(dir, "bot", "", "bot", "bot@example.invalid")
+	var base string
+	ctx := gitops.WithBaseSHA(t.Context(), &base)
+	refs := stagingRefs([]forge.PullRequest{*f.prs[1]})
+	sha, _, err := st.BuildStaging(ctx, "main", "stage", refs)
+	if err != nil || base == sha || base != gitOutput(t, dir, "rev-parse", "main") {
+		t.Fatalf("base=%s, stage=%s, err=%v", base, sha, err)
+	}
+}
+
 func TestBurnInBisectionWithRealGitStaging(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found")

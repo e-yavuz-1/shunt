@@ -212,12 +212,7 @@ func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef, admitti
 			return true, nil
 		}
 		for _, ref := range refs {
-			for _, p := range state.Pending {
-				if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[ref.PR] == ref.HeadSHA || p.PR == ref.PR && p.SHA == ref.HeadSHA) {
-					return true, nil
-				}
-			}
-			if state.Match(ref.PR, ref.HeadSHA).Held {
+			if cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
 				return true, nil
 			}
 		}
@@ -279,11 +274,32 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	if !ok {
 		return forge.ErrIneligibleRun
 	}
+	// After an interrupted POST, confirmation owns the next check. A
+	// restart requeues the batch and keeps the durable per-head guard.
+	resolved := false
+	if a.cleanupID != "" {
+		last, err := s.WithContext(ctx).Lookup(e.holdQueue(), "system:cleanup", a.cleanupID)
+		if err != nil {
+			return err
+		}
+		if last.Stage == a.stagingBranch && last.StagingSHA == a.stagingSHA {
+			switch last.Result {
+			case "resolved":
+				resolved = true
+			case "cancelled", "completed":
+			default:
+				return forge.ErrIneligibleRun
+			}
+		}
+	}
 	members := a.members()
 	var intent hold.Event
 	record := func(id int64) error {
 		var err error
 		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
+		if err == nil {
+			a.cleanupID = intent.ID
+		}
 		return err
 	}
 	finish := func(err error) error {
@@ -293,5 +309,18 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 		}
 		return s.Finish(intent)
 	}
-	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
+	err := client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
+	if resolved && err == forge.ErrNoStagingRuns {
+		return nil
+	}
+	return err
+}
+
+func cancelling(state hold.State, n int, sha string) bool {
+	for _, p := range state.Pending {
+		if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[n] == sha || p.PR == n && p.SHA == sha) {
+			return true
+		}
+	}
+	return false
 }
