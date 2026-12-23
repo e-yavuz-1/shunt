@@ -205,8 +205,19 @@ func TestTraceConflict(t *testing.T) {
 	}
 }
 
-// Fill a complete history window with synthetic staging retries before timing
-// an unchanged, still-running gate. Include snapshot serialization in the cost.
+type measuredCheckpoint struct {
+	memoryCheckpointStore
+	bytes int
+}
+
+func (s *measuredCheckpoint) SaveQueue(_ context.Context, snap checkpoint.QueueSnapshot) error {
+	raw, err := json.Marshal(snap)
+	s.bytes += len(raw)
+	s.saves++
+	return err
+}
+
+// Serialize only when the engine actually saves the checkpoint.
 func BenchmarkTraceWarm(b *testing.B) {
 	for _, size := range []int{3, 44, 250} {
 		for _, limit := range []int{0, 32} {
@@ -218,6 +229,8 @@ func BenchmarkTraceWarm(b *testing.B) {
 				}
 				m.runStatus = "running"
 				e := traceEngine(m, limit)
+				store := &measuredCheckpoint{}
+				e.cfg.Checkpoint = store
 				e.logger = slog.New(slog.DiscardHandler)
 				e.cfg.GateTimeout = time.Minute
 				for i := 0; i < 32; i++ {
@@ -233,7 +246,11 @@ func BenchmarkTraceWarm(b *testing.B) {
 					b.Fatal(len(m.staged))
 				}
 				e.cfg.GateTimeout = 0
-				gets, runs, writes, size := 0, 0, len(m.calls), 0
+				if err := e.Reconcile(b.Context()); err != nil {
+					b.Fatal(err)
+				}
+				store.bytes, store.saves = 0, 0
+				gets, runs, writes := 0, 0, len(m.calls)
 				m.beforeGetPR = func(int) { gets++ }
 				m.beforeRunStatus = func(string) { runs++ }
 				b.ReportAllocs()
@@ -242,13 +259,9 @@ func BenchmarkTraceWarm(b *testing.B) {
 					if err := e.Reconcile(b.Context()); err != nil {
 						b.Fatal(err)
 					}
-					raw, err := json.Marshal(e.snapshot())
-					if err != nil {
-						b.Fatal(err)
-					}
-					size = len(raw)
 				}
-				b.ReportMetric(float64(size), "checkpoint-B")
+				b.ReportMetric(float64(store.bytes)/float64(b.N), "checkpoint-B/op")
+				b.ReportMetric(float64(store.saves)/float64(b.N), "saves/op")
 				b.ReportMetric(float64(gets+runs)/float64(b.N), "reads/op")
 				b.ReportMetric(float64(len(m.calls)-writes)/float64(b.N), "writes/op")
 			})

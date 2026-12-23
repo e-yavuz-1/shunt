@@ -67,7 +67,6 @@ type TraceMember struct {
 type HistoryFilter struct {
 	Verify bool
 
-
 	PR, Limit                      int
 	Commit, Batch, Attempt, Before string
 }
@@ -214,6 +213,9 @@ func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, err
 			i := slices.IndexFunc(a.Runs, func(v forge.RunEvidence) bool {
 				return v.ID == run.ID && v.Attempt == run.Attempt
 			})
+			if i >= 0 && run.Jobs == nil {
+				run.Jobs = a.Runs[i].Jobs
+			}
 			if i >= 0 && reflect.DeepEqual(run, a.Runs[i]) {
 				continue
 			}
