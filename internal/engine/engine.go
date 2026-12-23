@@ -663,7 +663,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
-			return false, e.handleStagingConflict(ctx, prs, conflictPR)
+			return false, e.handleStagingConflict(ctx, prs, conflictPR, testedBase)
 		}
 		return false, err
 	}
@@ -748,7 +748,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 	if err != nil {
 		if conflict > 0 {
 			e.cleanupBatch(ctx, a)
-			return e.handleStagingConflict(ctx, prs, conflict)
+			return e.handleStagingConflict(ctx, prs, conflict, testedBase)
 		}
 		return err
 	}
@@ -1117,16 +1117,6 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.State != "open" || current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
 			continue
 		}
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if !state.Scheduled {
-			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
-		}
 		// A native merge can span ticks. A rerun or an external merge
 		// while waiting invalidates the evidence for the next release.
 		// Even a fresh gate predates the claim and its schedule checks.
@@ -1160,6 +1150,26 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if !match {
 			e.requeueStaleActive(ctx, a)
 			return true, merged + 1, nil
+		}
+		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if current.Merged {
+			continue
+		}
+		if current.State != "open" || current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base {
+			continue
+		}
+		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if !state.Scheduled {
+			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
+			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
 		}
 		var finish func() error
 		if s := e.cfg.Holds; s != nil {
@@ -1331,13 +1341,17 @@ func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {
 	}
 }
 
-func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int) error {
+func (e *Engine) handleStagingConflict(ctx context.Context, prs []forge.PullRequest, conflictPR int, testedBase string) error {
 	nums := numbersOf(prs)
 	idx := indexOfNum(nums, conflictPR)
 	if idx < 0 {
 		return fmt.Errorf("stager reported conflict on PR #%d outside candidate %v", conflictPR, nums)
 	}
 	if idx == 0 {
+		if match, err := e.baseMatches(ctx, &activeBatch{testedBase: testedBase}); err != nil || !match {
+			e.enqueue(nums)
+			return err
+		}
 		e.bounce(ctx, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
