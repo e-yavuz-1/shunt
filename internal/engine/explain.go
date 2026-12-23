@@ -107,7 +107,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 	if !v.expires.IsZero() && !time.Now().Before(v.expires) {
 		return nil, ErrNoReport
 	}
-	prs, err := v.fc.ListOpenPRs(ctx, key.Owner, key.Repo, key.Base)
+	prs, owners, err := openHeads(ctx, v.fc, key.Owner, key.Repo, key.Base, v.holds != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -167,6 +167,8 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 			row.Code, row.Next = "held", "Wait for release"
 		case cancellingHead:
 			row.Code, row.Next = "cancelling", "Wait for cancellation confirmation"
+		case owners != nil && owners[sha] != n:
+			row.Code, row.Next = "shared_head", "Use a distinct head or close the other pull request"
 		case scheduleErr != nil:
 		case state.Drain != nil && v.active[n] != sha && v.pending[n] != sha:
 			row.Code, row.Next = "draining", "Wait for resume"

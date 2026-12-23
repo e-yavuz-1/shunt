@@ -1,5 +1,11 @@
 # Queue holds
 
+Commit statuses apply to all pull requests with the same head SHA.
+With holds enabled, Shunt waits for each open head to be unique across
+the repository, even across target branches. It checks open requests
+again before publishing success. Close the duplicate or push a new head
+to clear `shared_head`. An existing status cannot be scoped to one PR.
+
 Holds are optional. For one daemon, set `SHUNT_HOLD_DB` to a dedicated
 persistent bbolt file separate from the checkpoint file. For PostgreSQL
 checkpoints, set `SHUNT_HOLD_POSTGRES=true` on every replica instead.
