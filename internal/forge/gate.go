@@ -195,6 +195,7 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 			if _, ok := cache[run.ID]; !ok {
 				var jobs []gateJob
 				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
+					cache[run.ID] = nil
 					return "", err
 				}
 				cache[run.ID] = currentJobs(ctx, run, jobs)
@@ -210,18 +211,39 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 	if status, err := evaluate(g.required); err != nil || status != "success" || len(g.any) == 0 {
 		return status, err
 	}
+	// Avoid job requests when the runs already prove an alternative.
+	for _, group := range g.any {
+		complete := true
+		for id, jobs := range group {
+			if len(jobs) != 0 || latest[id].Status != "success" {
+				complete = false
+				break
+			}
+		}
+		if complete {
+			return "success", nil
+		}
+	}
 	// A single failed alternative cannot justify bisecting the batch.
+	var lookupErr error
 	result := "failure"
 	for _, group := range g.any {
 		status, err := evaluate(group)
-		if err != nil || status == "success" {
-			return status, err
+		if err != nil {
+			lookupErr = err
+			continue
+		}
+		if status == "success" {
+			return status, nil
 		}
 		if status == "" {
 			result = ""
 		} else if result != "" {
 			result = terminalOutcome(result, status)
 		}
+	}
+	if lookupErr != nil {
+		return "", lookupErr
 	}
 	return result, nil
 }
