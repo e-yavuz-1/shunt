@@ -382,7 +382,10 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 	var intent hold.Event
 	record := func(id int64) error {
 		var err error
-		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
+		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members, e.holds.Holds...)
+		if err == hold.ErrConflict {
+			return forge.ErrIneligibleRun
+		}
 		if err == nil {
 			a.cleanupID = intent.ID
 		}

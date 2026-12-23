@@ -199,6 +199,9 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		default:
+			fmt.Fprintln(os.Stderr, "unknown command")
+			os.Exit(1)
 		}
 	}
 	instance := os.Getenv("SHUNT_INSTANCE")
