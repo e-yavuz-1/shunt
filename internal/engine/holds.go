@@ -51,7 +51,7 @@ func (e *Engine) publishBatches() {
 					batch = []int{}
 					break
 				}
-				if row.Code == "ready" || row.Code == "linger" {
+				if row.nextPending || row.Code == "ready" || row.Code == "linger" {
 					batch = append(batch, row.PR)
 					heads[row.PR] = row.SHA
 					lingering = lingering || row.Code == "linger"
