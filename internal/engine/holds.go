@@ -151,12 +151,7 @@ func (e *Engine) heldInput(ctx context.Context, refs []gitops.MergedRef, admitti
 			return true, nil
 		}
 		for _, ref := range refs {
-			for _, p := range state.Pending {
-				if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[ref.PR] == ref.HeadSHA || p.PR == ref.PR && p.SHA == ref.HeadSHA) {
-					return true, nil
-				}
-			}
-			if state.Match(ref.PR, ref.HeadSHA).Held {
+			if cancelling(state, ref.PR, ref.HeadSHA) || state.Match(ref.PR, ref.HeadSHA).Held {
 				return true, nil
 			}
 		}
@@ -233,4 +228,13 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 		return s.Finish(intent)
 	}
 	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
+}
+
+func cancelling(state hold.State, n int, sha string) bool {
+	for _, p := range state.Pending {
+		if p.Run != 0 && (p.Action == "cancel_auto" && len(p.Members) == 0 || p.Members[n] == sha || p.PR == n && p.SHA == sha) {
+			return true
+		}
+	}
+	return false
 }

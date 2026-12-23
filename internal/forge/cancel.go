@@ -23,8 +23,13 @@ func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha
 	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, func(int64) error { return record() }, nil)
 }
 
+func (c *Client) cancellationRuns(ctx context.Context, owner, repo, sha string, requireCount bool) ([]workflowRun, error) {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?head_sha=" + url.QueryEscape(sha) + "&"
+	return listActions[workflowRun](ctx, c, path, runPageLimit, requireCount)
+}
+
 func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error, finish func(error) error) error {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, false)
 	if err != nil {
 		return err
 	}
@@ -89,8 +94,7 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 }
 
 func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, id int64) error {
-	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?head_sha=" + url.QueryEscape(sha) + "&"
-	runs, err := listActions[workflowRun](ctx, c, path, runPageLimit, true)
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, true)
 	if err != nil {
 		return err
 	}
@@ -106,7 +110,7 @@ func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, 
 
 // CancellationResult inspects the selected attempt without repeating a POST.
 func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, false)
 	if err != nil {
 		return "", err
 	}

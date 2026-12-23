@@ -372,7 +372,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, error) {
 		if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
 			remaining[p.Head.Sha] = strikes
 		}
-		if e.holds.Match(p.Number, p.Head.Sha).Held {
+		if e.holds.Match(p.Number, p.Head.Sha).Held || cancelling(e.holds, p.Number, p.Head.Sha) {
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -549,6 +549,9 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
 		if err != nil {
 			return nil, err
+		}
+		if cancelling(e.holds, n, pr.Head.Sha) {
+			continue
 		}
 		if sha := e.readyHeads[n]; sha != "" && sha != pr.Head.Sha {
 			continue
