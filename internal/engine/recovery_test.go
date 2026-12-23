@@ -128,6 +128,25 @@ func TestTreeReleaseCrash(t *testing.T) {
 	}
 }
 
+func TestTreeReleaseRequiresDurableIntent(t *testing.T) {
+	m := newMock(-1, 1)
+	store := &retryCheckpoint{}
+	cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+		Checkpoint: store, Policy: Policy{VerifyMergeTrees: true}}
+	e := New(cfg, m, &treeStager{mock: m})
+	drive(e, 1)
+	store.fail = true
+	drive(e, 1)
+	if len(m.merged) != 0 || m.latestStatus[1].Status == "success" {
+		t.Fatal("released despite a failed checkpoint")
+	}
+	store.fail = false
+	drive(e, 2)
+	if len(m.merged) != 1 || len(m.staged) != 1 {
+		t.Fatalf("retry merged=%v staged=%v", m.merged, m.staged)
+	}
+}
+
 func TestDiscardedCheckpointDropsPendingOrigins(t *testing.T) {
 	m := newMock(2, 1, 2)
 	e := traceEngine(m, 12)

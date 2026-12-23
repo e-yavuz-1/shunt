@@ -46,7 +46,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if snapshot.Key != e.queueKey() {
 		return e.checkpointError("validate_key", fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base))
 	}
-	if err := e.applySnapshot(ctx, snapshot); err != nil {
+	if err := e.applySnapshot(ctx, snapshot); err != nil && e.treeHold == "" {
 		return e.checkpointError("restore", err)
 	}
 	e.checkpointLoaded = true
@@ -218,6 +218,7 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 		BaseGeneration:     a.baseGen,
 		Outcome:            a.outcome,
 		PhaseSince:         a.phaseSince,
+		ReleaseTree:        a.releaseTree,
 		ReleasedPR:         a.releasedPR,
 		ReleasedAt:         a.releasedAt,
 		MissingGateRetries: a.missingGateRetries,
@@ -241,6 +242,7 @@ func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.P
 		outcome:            snap.Outcome,
 		phase:              phaseForOutcome(snap.Outcome),
 		phaseSince:         orNow(snap.PhaseSince, e.now()),
+		releaseTree:        snap.ReleaseTree,
 		releasedPR:         snap.ReleasedPR,
 		releasedAt:         snap.ReleasedAt,
 		missingGateRetries: snap.MissingGateRetries,
@@ -327,11 +329,62 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 	return current, nil
 }
 
+// Check a possibly completed release before discarding a stale suffix. The
+// tested tree records intent. Only a successful status proves delivery after
+// a crash between the forge write and the end-of-tick checkpoint.
+func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBatchSnapshot, anchor string) error {
+	if len(b.PRs) == 0 || b.ReleaseTree == "" && b.ReleasedPR == 0 {
+		return nil
+	}
+	first := b.PRs[0]
+	if b.ReleasedPR == 0 {
+		status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.HeadSHA, e.cfg.StatusCtx)
+		if err != nil || !ok || status.Status != "success" || status.Description != landingSuccessDescription {
+			return err
+		}
+		b.ReleasedPR, b.ReleasedAt = first.Number, status.CreatedAt
+	}
+	if b.ReleasedPR != first.Number {
+		return nil
+	}
+	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
+	if err != nil || !pr.Merged || pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
+		return err
+	}
+	want := b.ReleaseTree
+	if want == "" {
+		// Older checkpoints persisted delivery but not the tested prefix.
+		heads := make([]string, len(b.PRs))
+		for i, p := range b.PRs {
+			heads[i] = p.HeadSHA
+		}
+		if trees := e.readTrees(ctx, b.StagingSHA, heads); trees != nil {
+			want = trees[1]
+		}
+	}
+	return e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), pr, anchor, want)
+}
+
 func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSnapshot) error {
 	if snapshot.FormatVersion > checkpoint.CurrentFormatVersion {
 		// A newer engine wrote this. Refuse rather than mis-read it (rollback
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
+	}
+	if e.cfg.Policy.VerifyMergeTrees {
+		for i := range snapshot.Active {
+			b := &snapshot.Active[i]
+			if err := e.recoverTreeRelease(ctx, b, b.BaseAnchor); err != nil {
+				return err
+			}
+		}
+		for _, tree := range snapshot.Trees {
+			for i := tree.Cursor; i < len(tree.Held); i++ {
+				if err := e.recoverTreeRelease(ctx, &tree.Held[i].Batch, tree.Anchor); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	trace := snapshot.Trace
 	cleanup := snapshot.PendingCancellations
@@ -412,6 +465,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	}
 
 	e.restoreHistory(trace)
+	if current == nil {
+		e.history.Pending = nil
+	}
 	for branch, sha := range cleanup {
 		suffix, ok := strings.CutPrefix(branch, e.cfg.StagingBranch+"-")
 		if run, _, found := strings.Cut(suffix, "-"); ok && found {

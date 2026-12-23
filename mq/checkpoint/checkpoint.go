@@ -111,6 +111,7 @@ type ActiveBatchSnapshot struct {
 	BaseGeneration     int                   `json:"BaseGeneration"`
 	Outcome            string                `json:"Outcome"`
 	PhaseSince         time.Time             `json:"PhaseSince"`
+	ReleaseTree        string                `json:"ReleaseTree,omitempty"`
 	ReleasedPR         int                   `json:"ReleasedPR,omitempty"`
 	ReleasedAt         time.Time             `json:"ReleasedAt,omitzero"`
 	MissingGateRetries int                   `json:"MissingGateRetries"`

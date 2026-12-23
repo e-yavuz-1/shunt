@@ -97,6 +97,7 @@ type activeBatch struct {
 	debugURL           string
 	baseGen            int
 	outcome            string
+	releaseTree        string // tested prefix for the first PR, not proof of release
 	releasedPR         int
 	releasedAt         time.Time
 	phase              string    // "waiting_gate", "waiting_merge", or "bisecting"
@@ -1979,6 +1980,14 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				return true, merged, nil
 			}
 		}
+		// Persist the green prefix before the forge can merge it. Do this
+		// outside the hold reservation so a failed save never reserves a PR.
+		if e.cfg.Policy.VerifyMergeTrees && e.cfg.Checkpoint != nil {
+			a.releaseTree = a.testedTrees[staged.Number]
+			if err := e.saveCheckpoint(ctx); err != nil {
+				return false, merged, err
+			}
+		}
 		var finish func() error
 		if s := e.cfg.Policy.Holds; s != nil {
 			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
@@ -2053,6 +2062,23 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 	return true, merged, nil
 }
 
+func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current forge.PullRequest, expected, want string) error {
+	if current.MergeParentSHA == "" {
+		return e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")
+	}
+	if expected != "" && current.MergeParentSHA == expected {
+		got := e.readTrees(ctx, current.MergeCommitSHA, nil)
+		if want == "" || got == nil {
+			return e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge tree with Git")
+		}
+		if got[0] != want {
+			return e.holdTrees(a, "merge_tree_mismatch", fmt.Sprintf("tested_tree=%s merged_tree=%s", want, got[0]),
+				"tested_tree", want, "merged_tree", got[0])
+		}
+	}
+	return nil
+}
+
 // confirmMerge consumes one PR only if the forge merged the staged head
 // directly onto the expected base. A different parent means the remaining
 // PRs were tested against a different history.
@@ -2065,18 +2091,9 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
 	verified := released && sameHead
 	expected := e.rootAnchor[rootID]
-	if verified && e.cfg.Policy.VerifyMergeTrees && current.MergeParentSHA == "" {
-		return false, e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")
-	}
-	if verified && expected != "" && current.MergeParentSHA == expected && e.cfg.Policy.VerifyMergeTrees {
-		want := a.testedTrees[staged.Number]
-		got := e.readTrees(ctx, current.MergeCommitSHA, nil)
-		if want == "" || got == nil {
-			return false, e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge tree with Git")
-		}
-		if got[0] != want {
-			return false, e.holdTrees(a, "merge_tree_mismatch", fmt.Sprintf("tested_tree=%s merged_tree=%s", want, got[0]),
-				"tested_tree", want, "merged_tree", got[0])
+	if verified && e.cfg.Policy.VerifyMergeTrees {
+		if err := e.verifyNativeTree(ctx, a, current, expected, a.testedTrees[staged.Number]); err != nil {
+			return false, err
 		}
 	}
 	if !verified || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
@@ -2097,6 +2114,7 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	}
 	e.rootAnchor[rootID] = current.MergeCommitSHA
 	a.prs = a.prs[1:]
+	a.releaseTree = ""
 	a.releasedPR = 0
 	a.releasedAt = time.Time{}
 	return true, nil
