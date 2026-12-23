@@ -272,19 +272,27 @@ func main() {
 		Logger: baseLogger.With("component", "webhook"),
 	}
 
+	webhook.Comments, err = envBool("SHUNT_HOLD_COMMENTS", false)
+	if err != nil || webhook.Comments && webhookSecret == "" {
+		fatal(logger, "hold comments require signed webhooks")
+	}
+	forgeCfg.HoldComments = webhook.Comments
 	fc, err := forge.NewWithConfig(instance, token, forgeCfg)
 	if err != nil {
 		fatal(logger, "forge client config error", "error", err)
 	}
 	flows := strings.TrimSpace(os.Getenv("SHUNT_CANCEL_STALE_WORKFLOWS"))
 	webhook.Controls, err = openControls(fc, botUser, flows, webhook.Wake, checkpointStore, leaseHolderID)
-	if err != nil || webhook.Controls == nil && flows != "" {
+	if err != nil || webhook.Controls == nil && (webhook.Comments || flows != "") {
 		fatal(logger, "invalid operator configuration")
 	}
 	var holds *hold.Store
 	if webhook.Controls != nil {
 		holds = webhook.Controls.store
 		defer holds.Close()
+		if err := configureHoldEvents(ctx, holds); err != nil {
+			fatal(logger, "invalid hold event configuration")
+		}
 	}
 	mux := newHTTPMux(metricsCollector, webhook)
 	var reports *engine.Reports
@@ -510,6 +518,7 @@ func newHTTPMux(metricsCollector *metrics.Collector, webhook webhookConfig) *htt
 
 type webhookConfig struct {
 	Controls *controls
+	Comments bool
 
 	Secret string
 	Wake   func()
@@ -536,6 +545,10 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 	event := webhookEvent(r.Header)
 	if event == "" {
 		http.Error(w, "missing webhook event header", http.StatusBadRequest)
+		return
+	}
+	if event == "issue_comment" && c.Comments && c.Controls != nil && c.Secret != "" {
+		c.Controls.comment(r.Context(), w, body)
 		return
 	}
 	if !webhookWakes(event) {

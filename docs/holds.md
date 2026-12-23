@@ -122,6 +122,49 @@ For cancellation, `sent` means Forgejo accepted the request, and
 `unconfirmed` means no acknowledgement was recorded. Querying a receipt
 never sends a second cancellation. Check Forgejo for the final run state.
 
+## Optional PR commands and events
+
+Set `SHUNT_HOLD_COMMENTS=true` and a strong `SHUNT_WEBHOOK_SECRET`. Use
+the managed webhook or subscribe to `issue_comment` on the configured
+Forgejo instance. Only newly created, signed PR comments with matching
+author and sender are processed. The daemon resolves the PR and base.
+The same repository access policy applies. Do not put secrets in reasons.
+
+```text
+/shunt hold {"scope":"pr","reason":"Investigating a regression"}
+/shunt unhold {"scope":"pr","reason":"Ready for another test"}
+```
+
+Use the same JSON fields as HTTP for other scopes, including
+`/shunt cancel` and `/shunt cancel-hold`. Omit owner, repo, base, pr,
+action and id. The comment ID identifies the request. Editing or deleting
+a comment does not undo an operation.
+
+Set `SHUNT_HOLD_EVENTS_URL` to a trusted HTTPS receiver and
+`SHUNT_HOLD_EVENTS_SECRET` to a separate signing secret to receive
+JSON events. Verify `X-Hub-Signature-256` as the hexadecimal HMAC-SHA256
+of the raw request body prefixed with `sha256=`. The action is in
+`X-Shunt-Event` and in the signed body. Events include actor, time, reason
+and scope. Cancellation sends an intent followed by a delivery result.
+Correlate by queue, actor, id and result. Delivery is best effort with a bounded
+buffer. Network errors and 5xx responses without Retry-After get one
+immediate retry. Deduplicate by queue, actor, ID and result.
+
+For at-least-once delivery set `SHUNT_HOLD_EVENTS_DURABLE=true` with the
+URL and secret on all replicas. Decisions and pending deliveries commit
+together. Each poll schedules up to 32 events per queue on the background
+worker. Failure defers that queue until another poll. A restart or takeover
+may resend an event before acknowledgement. Undelivered payloads remain
+in storage independently of receipt retention, so monitor disk usage and
+`hold_delivery_deferred`. A changed URL also receives any outstanding events.
+
+Authorized operators can request `history=true` on status or pass
+`"history":true` to `shunt holds`. Pass the returned `next` as `after` until
+it is absent. This lists the latest retained receipt per command in chronological
+order, oldest first. Ties use the receipt key. Restart at the first page
+to pick up concurrent changes. Older cursors finish in key order. Each
+history request scans retained receipts. Set retention to bound this cost.
+
 ### Interrupted cancellation delivery
 
 After 30 seconds without a confirmed response the queue checks the selected

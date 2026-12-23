@@ -45,6 +45,8 @@ func (e *UnavailableError) Unwrap() []error {
 
 // Config controls process-wide request limiting and per-client resilience.
 type Config struct {
+	HoldComments bool
+
 	Gate          *Gate
 	RatePerSecond float64
 	RateBurst     int
