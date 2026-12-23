@@ -27,3 +27,21 @@ func TestRecoveryOpenPages(t *testing.T) {
 		t.Fatalf("last page: %v, %v", prs, err)
 	}
 }
+
+func TestSharedHeadAcrossShortPages(t *testing.T) {
+	for _, last := range []string{"[]", "null", ""} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("page") {
+			case "1", "2":
+				_, _ = w.Write([]byte(`[{"number":` + r.URL.Query().Get("page") + `,"head":{"sha":"shared"}}]`))
+			default:
+				_, _ = w.Write([]byte(last))
+			}
+		}))
+		prs, err := New(srv.URL, "test").ListOpenPRs(t.Context(), "o", "r", "")
+		srv.Close()
+		if last == "[]" && (err != nil || len(prs) != 2) || last != "[]" && err == nil {
+			t.Errorf("last page %q: %v, %v", last, prs, err)
+		}
+	}
+}
