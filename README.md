@@ -324,7 +324,12 @@ Webhook events use `webhook_event` for the incoming event type.
 
 ### Explain a queue
 
-Leave `SHUNT_EXPLAIN_TOKEN` unset to disable the endpoint. Use a separate
+With [operator controls](docs/holds.md#operator-reports), use
+`shunt explain '{"owner":"org","repo":"app","base":"main"}'` for a
+repository-scoped report. This uses the same credentials as Dry-run.
+
+Leave `SHUNT_EXPLAIN_TOKEN` unset to disable the separate `GET /explain`
+endpoint. To enable it, use a separate
 secret on the server and CLI. It grants read access to **all** queues on
 that process. Keep the listener private and use TLS outside loopback.
 For Helm set `explainSecret.existingSecret` and `explainSecret.key`.
@@ -415,22 +420,28 @@ complete its scheduled merge receive an error status and an explanatory outcome.
 
 ## Deploy
 
-Download a binary from the GitHub release, run the GHCR image, or deploy with
-Helm/Kustomize. The container intentionally includes native `git` rather than a
-pure-Go git library so staging merges match real Git behavior.
+Choose a published release containing the features you need. Set
+`IMAGE_NAME` to its full image repository, `CHART` to the OCI chart URL
+and `VERSION` to the published version without the leading `v`. The
+packaged chart defaults to the image built for that release. The
+container includes native `git` for staging merges.
 
 ```sh
 cp examples/.env.example .env
 $EDITOR .env
-docker run --rm --env-file .env ghcr.io/rbtr/shunt:0.8.0
+docker run --rm --env-file .env "${IMAGE_NAME:?}:${VERSION:?}"
 
-helm install shunt oci://ghcr.io/rbtr/charts/shunt \
-  --version 0.8.0 \
+helm install shunt "${CHART:?}" --version "${VERSION:?}" \
   --set config.instance=https://forge.example.com \
   --set token.existingSecret=shunt-bot
-
-kubectl apply -k deploy/kustomize/base
 ```
+
+For a contribution branch, use an image built from the same commit.
+The source chart defaults do not track branch builds. Set `image.repository`
+and `image.tag` explicitly when installing from `./charts/shunt`.
+For Kustomize, set `newName` and `newTag` in
+[`deploy/kustomize/base/kustomization.yaml`](deploy/kustomize/base/kustomization.yaml)
+before running `kubectl apply -k deploy/kustomize/base`.
 
 - Kubernetes manifest: [`examples/kubernetes.yaml`](examples/kubernetes.yaml)
 - Docker Compose: [`examples/docker-compose.yml`](examples/docker-compose.yml)
