@@ -447,6 +447,10 @@ func TestRunNowWindow(t *testing.T) {
 			switch mode {
 			case "ready":
 				want = "[[2]]"
+				value, err := s.Report(q)(t.Context(), true)
+				if err != nil || fmt.Sprint(value.(preview).Batch) != "[2]" {
+					t.Errorf("preview ignored captured heads: %+v %v", value, err)
+				}
 			case "restart":
 				e = New(e.cfg, m, m)
 				s.SetWindow(q, nil)
@@ -595,6 +599,27 @@ func TestDependencyOrderAndCycle(t *testing.T) {
 	drive(e, 8)
 	if fmt.Sprint(m.merged) != "[2 1]" || fmt.Sprint(m.staged) != "[[2] [1]]" {
 		t.Fatalf("dependency order: %v %v", m.merged, m.staged)
+	}
+}
+
+func TestPreviewRespectsPendingCancellation(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	sha := strings.Repeat("a", 40)
+	m.prs[1].Head.Sha = sha
+	e.publishBatches()
+	s.Publish(q, map[string]hold.Batch{"stage": {SHA: "tip", Members: map[int]string{1: sha}}})
+	c := hold.Command{ID: "stop", Action: "cancel", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "review"}
+	if _, err := s.ApplySelected(q, "operator", c, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	value, err := s.Report(q)(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if out := value.(preview); len(out.Batch) != 0 || len(m.staged) != 0 {
+		t.Fatalf("preview %v, staged %v", out.Batch, m.staged)
 	}
 }
 
