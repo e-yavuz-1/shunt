@@ -279,7 +279,12 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 				out = append(out, p)
 			}
 		}
-		if len(prs) < limit {
+		// An unfiltered scan establishes unique ownership of commit statuses.
+		// A server may cap each page below the requested limit.
+		if base == "" && prs == nil {
+			return nil, errors.New("missing pull request page")
+		}
+		if len(prs) == 0 || base != "" && len(prs) < limit {
 			return out, nil
 		}
 	}
