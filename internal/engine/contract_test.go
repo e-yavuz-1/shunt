@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -53,6 +54,46 @@ func TestContractLabels(t *testing.T) {
 	m.advanceNative()
 	drive(e, 1)
 	m.expect(t, "1 head-1 [done release]")
+}
+
+func TestNativeMergeCompletesAfterLabelRecovery(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &labelMock{newMock(-1, 1), make(chan string, 8)}
+				cfg := Config{
+					Owner: "example", Repo: "project", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+					Checkpoint:  &memoryCheckpointStore{},
+					QueueLabels: &QueueLabels{Merged: []string{"done"}},
+				}
+				if queued {
+					cfg.QueueLabels.Queued = []string{"waiting"}
+				}
+				first := New(cfg, m, m)
+				drive(first, 2)
+				first.StopLabels()
+				synctest.Wait()
+				m.updates = make(chan string, 8)
+				e := New(cfg, m, m)
+				defer e.StopLabels()
+				drive(e, 1)
+				synctest.Wait()
+				if e.labels.receipts()[1] != "head-1" {
+					t.Fatal("lost release before native merge completed")
+				}
+				for len(m.updates) > 0 {
+					if got := <-m.updates; got == "1 head-1 [done]" {
+						t.Fatal("labeled open PR as merged")
+					}
+				}
+				m.advanceNative()
+				time.Sleep(time.Minute)
+				drive(e, 1)
+				synctest.Wait()
+				m.expect(t, "1 head-1 [done]")
+			})
+		})
+	}
 }
 
 func TestMergedLabelsAfterRestart(t *testing.T) {
