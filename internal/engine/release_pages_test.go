@@ -1,0 +1,67 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
+	"testing"
+
+	"github.com/rbtr/shunt/internal/forge"
+)
+
+type releasePages struct {
+	*mock
+	client *forge.Client
+}
+
+func (p releasePages) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	return p.client.ListOpenPRs(ctx, owner, repo, base)
+}
+
+func TestReleaseScan(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		conflict, cap, want int
+	}{
+		{"early conflict", 2, 50, 1},
+		{"late conflict", 72, 20, 4},
+		{"unique", 0, 100, 2},
+		{"capped", 0, 20, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e, _, _ := holdEngine(t, 0, m)
+			drive(e, 1)
+			for i := 2; i <= 72; i++ {
+				m.addPR(i)
+				m.prs[i].Base.Ref = "other"
+				if i == tc.conflict {
+					m.prs[i].Head.Sha = m.prs[1].Head.Sha
+				}
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+				size := min(tc.cap, limit)
+				items := []forge.PullRequest{}
+				for n := (page-1)*size + 1; n <= min(page*size, 72); n++ {
+					items = append(items, *m.prs[n])
+				}
+				_ = json.NewEncoder(w).Encode(items)
+			}))
+			defer srv.Close()
+			e.fc = releasePages{m, forge.New(srv.URL, "")}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if (m.nativePending[1] != "") != (tc.conflict == 0) || int(calls.Load()) != tc.want {
+				t.Fatalf("release=%v pages=%d, want %d", m.nativePending, calls.Load(), tc.want)
+			}
+		})
+	}
+}
