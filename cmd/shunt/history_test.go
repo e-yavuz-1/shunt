@@ -8,6 +8,9 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/rbtr/shunt/internal/engine"
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 func TestHistoryCommand(t *testing.T) {
@@ -68,6 +71,7 @@ func TestHistoryReports(t *testing.T) {
 		status       int
 	}{
 		{"", "", 401}, {"other", "&pr=0", 401}, {"test", "", 404},
+		{"test", "&pr=%2B1", 400}, {"test", "&limit=%2B1", 400},
 		{"test", "&limit=51", 400}, {"test", "&pr=-1", 400},
 		{"test", "&repo=elsewhere", 400}, {"test", "&unknown=value", 400},
 	} {
@@ -78,5 +82,25 @@ func TestHistoryReports(t *testing.T) {
 		if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" {
 			t.Errorf("query %q: got %d, want %d", tc.extra, w.Code, tc.status)
 		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pulls") {
+			_, _ = io.WriteString(w, "[]")
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	e := engine.New(engine.Config{Owner: "org", Repo: "app", Base: "main", Reports: reports}, forge.New(srv.URL, "test"), nil)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", path, nil)
+	req.Header.Set("Authorization", "Bearer test")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"version":1`) || !strings.Contains(w.Body.String(), `"attempts":[]`) {
+		t.Fatalf("empty history: %d %s", w.Code, w.Body.String())
 	}
 }

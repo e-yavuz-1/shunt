@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 
@@ -49,7 +50,11 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 	if e.cfg.Checkpoint == nil || !e.checkpointLoaded {
 		return nil
 	}
-	if e.emptyCheckpoint() {
+	empty := e.emptyCheckpoint()
+	if empty && e.history.idle && !e.history.dirty {
+		return nil
+	}
+	if empty && len(e.history.raw) == 0 && !e.history.dirty {
 		if !e.checkpointExists {
 			return nil
 		}
@@ -67,6 +72,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 	if err := e.cfg.Checkpoint.SaveQueue(ctx, snapshot); err != nil {
 		return fmt.Errorf("save queue checkpoint: %w", err)
 	}
+	e.history.idle = empty && len(snapshot.Trace) > 0
 	e.logger.Debug("checkpoint saved", "event", "checkpoint_saved")
 	e.checkpointExists = true
 	return nil
@@ -115,6 +121,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		}
 	}
 	return checkpoint.QueueSnapshot{
+		Trace:              e.history.encode(),
 		PendingHeads:       heads,
 		PendingMergeLabels: receipts,
 
@@ -133,6 +140,14 @@ func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
 	maps.Copy(e.mergeStrikes, snapshot.MergeStrikes)
 	e.pending = clonePending(snapshot.Pending)
 	e.readyHeads = maps.Clone(snapshot.PendingHeads)
+	e.history = journal{raw: snapshot.Trace}
+	if limit := e.traceLimit(); limit > 0 && len(snapshot.Trace) > 0 {
+		if err := json.Unmarshal(snapshot.Trace, &e.history); err != nil {
+			e.history = journal{}
+			e.logger.Warn("could not restore history", "event", "history_unavailable")
+		}
+		e.history.dirty = true
+	}
 	for _, active := range snapshot.Active {
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
@@ -144,7 +159,18 @@ func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
 				e.readyHeads[pr.Number] = pr.HeadSHA
 			}
 		}
+		for _, a := range e.history.Attempts {
+			if a.Stage == active.StagingBranch && a.StagingSHA == active.StagingSHA && a.Ended.IsZero() {
+				e.history.finish(a.ID, "interrupted", e.now())
+				e.history.plan(a.ID, "recovery", 0, nums)
+			}
+		}
 		e.enqueue(nums)
+	}
+	for _, a := range e.history.Attempts {
+		if a.Ended.IsZero() {
+			e.history.finish(a.ID, "interrupted", e.now())
+		}
 	}
 	e.active = nil
 	e.lingerSince = snapshot.LingerSince

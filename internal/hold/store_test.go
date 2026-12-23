@@ -325,6 +325,50 @@ func TestExpiryAfterReceiptReuse(t *testing.T) {
 	}
 }
 
+func TestCleanupNotifications(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	var events []Event
+	s.Notify = func(e Event) { events = append(events, e) }
+	if _, err := s.TrackCleanup(q, "stage", "sha", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TrackCleanup(q, "stage", "sha", 1, nil); err != ErrConflict {
+		t.Fatal("duplicate cleanup accepted")
+	}
+	if len(events) != 1 || events[0].Action != "cancel_auto" || events[0].Run != 1 || events[0].Result != "" {
+		t.Errorf("cleanup intent: %+v", events)
+	}
+	state, err := s.Read(q)
+	if err != nil || len(state.Pending) != 1 {
+		t.Fatal(state, err)
+	}
+	p := state.Pending[0]
+	p.Result = "unknown"
+	if err := s.Finish(p); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.Lookup(q, p.Actor, p.ID)
+	if err != nil || p.Result != "unknown" {
+		t.Fatal(p, err)
+	}
+	events = nil
+	c := Command{Action: "resolve_cancel", Scope: "queue", ID: "confirm", Reason: "verified stopped", Run: p.Run, IfHold: p.Actor + "/" + p.ID}
+	for range 2 {
+		if _, err := s.ResolveCancel(q, "operator", c, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(events) != 2 || events[0].ID != p.ID || events[0].Sequence != 2 || events[0].Result != "resolved" ||
+		events[1].ID != c.ID || events[1].Result != "resolved" {
+		t.Fatalf("resolution events: %+v", events)
+	}
+}
+
 func TestCancellationReplayOrder(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
 	if err != nil {
@@ -333,7 +377,7 @@ func TestCancellationReplayOrder(t *testing.T) {
 	defer s.Close()
 	s.Replay = func(Queue) {}
 	q := Queue{"org", "repo", "main"}
-	if err := s.TrackCleanup(q, "stage", "sha", 1, map[int]string{1: "head"}); err != nil {
+	if _, err := s.TrackCleanup(q, "stage", "sha", 1, map[int]string{1: "head"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, result := range []string{"sent", "active", "active", "cancelled"} {

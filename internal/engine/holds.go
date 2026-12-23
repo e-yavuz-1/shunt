@@ -64,7 +64,10 @@ func (e *Engine) publishBatches() {
 				}
 				for _, req := range state.Pending {
 					if req.Action == "run_now" {
-						batch, _ = windowSelection(ctx, store, queue, req, batch, heads, true)
+						// Like runNow, retain normal admission if the request no longer applies.
+						if selected, _ := windowSelection(ctx, store, queue, req, batch, heads, true); len(selected) > 0 {
+							batch = selected
+						}
 						break
 					}
 				}
@@ -246,9 +249,20 @@ func (e *Engine) cancelUnused(ctx context.Context, a *activeBatch) error {
 		return forge.ErrIneligibleRun
 	}
 	members := a.members()
-	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, func(id int64) error {
-		return s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
-	})
+	var intent hold.Event
+	record := func(id int64) error {
+		var err error
+		intent, err = s.WithContext(ctx).TrackCleanup(e.holdQueue(), a.stagingBranch, a.stagingSHA, id, members)
+		return err
+	}
+	finish := func(err error) error {
+		intent.Result = "sent"
+		if err != nil {
+			intent.Result = "unconfirmed"
+		}
+		return s.Finish(intent)
+	}
+	return client.CancelStaleRuns(ctx, c.Owner, c.Repo, a.stagingBranch, a.stagingSHA, c.BotUser, c.StaleWorkflows, record, finish)
 }
 
 func cancelling(state hold.State, n int, sha string) bool {

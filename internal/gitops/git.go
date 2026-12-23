@@ -97,14 +97,32 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	if out, err := run("checkout", "-B", stagingBranch, "origin/"+base); err != nil {
 		return "", 0, fmt.Errorf("checkout base %q: %v: %s", base, err, out)
 	}
-	for _, r := range refs {
+	trace, _ := ctx.Value(traceKey{}).(*Trace)
+	var subject string
+	if trace != nil {
+		trace.BaseSHA, trace.TreeSHA = "", ""
+		if id, err := run("rev-parse", "HEAD"); err == nil {
+			trace.BaseSHA = id
+		}
+		if trace.Compact {
+			subject = trace.subject(refs)
+		}
+	}
+	for i, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
 			return "", 0, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
 		}
 		if head, err := run("rev-parse", "FETCH_HEAD"); err != nil || head != r.HeadSHA {
 			return "", 0, fmt.Errorf("unexpected head for PR #%d: got %q, want %q", r.PR, head, r.HeadSHA)
 		}
-		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
+		message := fmt.Sprintf("mq: merge PR #%d", r.PR)
+		if subject != "" {
+			message = subject
+			if i+1 < len(refs) {
+				message = fmt.Sprintf("MQ-%.10s part %d/%d", trace.Batch, i+1, len(refs))
+			}
+		}
+		if out, err := run("merge", "--no-ff", "-m", message, "FETCH_HEAD"); err != nil {
 			if files, diffErr := run("diff", "--name-only", "--diff-filter=U"); diffErr != nil || files == "" {
 				return "", 0, fmt.Errorf("merge pr %d: %w: %s", r.PR, err, out)
 			}
@@ -114,6 +132,11 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	sha, err = run("rev-parse", "HEAD")
 	if err != nil {
 		return "", 0, err
+	}
+	if trace != nil {
+		if id, err := run("rev-parse", "HEAD^{tree}"); err == nil {
+			trace.TreeSHA = id
+		}
 	}
 	if out, err := run("push", "--quiet", "origin", stagingBranch); err != nil {
 		return "", 0, fmt.Errorf("push staging: %v: %s", err, out)

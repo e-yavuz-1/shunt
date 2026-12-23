@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -133,7 +135,8 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
-	Mergeable *bool `json:"mergeable,omitempty"`
+	Mergeable      *bool  `json:"mergeable,omitempty"`
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
 
 	Body   string  `json:"body,omitempty"`
 	Labels []label `json:"labels,omitempty"`
@@ -606,6 +609,7 @@ func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]wor
 // count and only use short pages as a stop signal on older servers.
 func listActions[T any](ctx context.Context, c *Client, prefix string, limit int, requireCount bool) ([]T, error) {
 	var out []T
+	var seen map[int64]bool
 	var total int
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("%slimit=%d&page=%d", prefix, limit, page)
@@ -622,6 +626,23 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 		}
 		if page == 1 {
 			total = result.TotalCount
+		}
+		// Count distinct runs as pages arrive. Older responses may only
+		// provide the repository index, so keep it in a separate key range.
+		if runs, ok := any(result.WorkflowRuns).([]workflowRun); ok {
+			if seen == nil {
+				seen = make(map[int64]bool, len(runs))
+			}
+			for _, run := range runs {
+				key := run.ID
+				if key == 0 {
+					key = -int64(run.IndexInRepo)
+				}
+				if seen[key] || key == 0 && (page > 1 || total > len(runs)) {
+					return nil, errors.New("ambiguous workflow run page")
+				}
+				seen[key] = true
+			}
 		}
 		out = append(out, result.WorkflowRuns...)
 		if total != result.TotalCount || total < 0 {
@@ -793,6 +814,22 @@ type API interface {
 	ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error)
 }
 
+// RunEvidence identifies the execution observed by one gate poll.
+// A missing attempt number means the forge did not supply one.
+type RunEvidence struct {
+	ID      int64  `json:"id"`
+	Attempt int    `json:"attempt,omitempty"`
+	Status  string `json:"status"`
+}
+
+type evidenceKey struct{}
+
+// WithRunEvidence captures the latest matched runs without another forge read.
+// Use a separate destination for each RunStatus call.
+func WithRunEvidence(ctx context.Context, runs *[]RunEvidence) context.Context {
+	return context.WithValue(ctx, evidenceKey{}, runs)
+}
+
 type timingKey struct{}
 
 // WithRunTime reports only observed workflow execution, excluding runner wait.
@@ -801,6 +838,23 @@ func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
 }
 
 func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	if dst, _ := ctx.Value(evidenceKey{}).(*[]RunEvidence); dst != nil {
+		observed := make([]RunEvidence, 0, len(runs))
+		for _, run := range runs {
+			if run.ID <= 0 {
+				continue
+			}
+			status := run.Status
+			switch status {
+			case "waiting", "queued", "running", "success", "failure", "error", "cancelled", "skipped":
+			default:
+				status = "unknown"
+			}
+			observed = append(observed, RunEvidence{run.ID, max(0, run.Attempt), status})
+		}
+		slices.SortFunc(observed, func(a, b RunEvidence) int { return cmp.Compare(a.ID, b.ID) })
+		*dst = observed
+	}
 	d, _ := ctx.Value(timingKey{}).(*time.Duration)
 	if d == nil {
 		return

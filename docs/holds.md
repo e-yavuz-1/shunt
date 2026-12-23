@@ -304,3 +304,7 @@ Use the original actor/decision ID and run ID. Shunt rechecks absence on
 the staging commit and refuses visible runs, failed lookups or changed
 decisions. The audit result is `resolved`. This acknowledges the operator's
 confirmation, never sends a cancellation and leaves any hold in effect.
+Replaying the original cancellation returns its updated `resolved` receipt.
+Event subscribers receive the original cancellation update and the separate
+resolution decision. Automatic cleanup (`cancel_auto`) also records intent
+before each POST and reports `sent` or `unconfirmed` while awaiting confirmation.

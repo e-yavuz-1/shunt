@@ -42,6 +42,23 @@ forge. Run names, commit rendering, hyperlinks and notification behavior
 depend on provider version and workflow. No provider UI guarantee follows
 from a mock. Keep the existing branch protection contracts.
 
+### References and scope
+
+[GitHub's queue documentation](https://github.com/github/docs/blob/main/content/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue.md)
+distinguishes a temporary merge group SHA from the source revision.
+[Bors](https://github.com/rust-lang/bors) separates automatic and try
+builds. These examples inform the separation of attempt and PR evidence.
+Shunt continues to use its existing push gate.
+
+Gitea's [queue types](https://github.com/go-gitea/gitea/blob/main/modules/structs/pull_merge_queue.go)
+distinguish a PR head from a merge group.
+[Actions](https://github.com/go-gitea/gitea/blob/main/modules/structs/repo_actions.go)
+can expose an attempt number and display title. The [PR response](https://github.com/go-gitea/gitea/blob/main/modules/structs/pull.go)
+can omit the merge commit. Treat each field as optional. For Forgejo,
+use the existing client contracts and integration fixtures as the
+baseline. Provider rendering and field availability across releases
+still need live verification.
+
 ## Delivery and acceptance
 
 1. Reuse the checkpoint transaction for local and PostgreSQL durability.

@@ -13,7 +13,9 @@ import (
 
 // Reports holds immutable queue views. Forge reads happen only on request.
 type Reports struct {
-	queues sync.Map
+	TraceAttempts int
+	CompactTitles bool
+	queues        sync.Map
 }
 
 type Explanation struct {
@@ -34,6 +36,8 @@ type Explanation struct {
 }
 
 type view struct {
+	trace        []byte
+	linkBase     string
 	dependencies bool
 	holds        *hold.Store
 
@@ -41,7 +45,8 @@ type view struct {
 	gate      admissionGate
 	active    map[int]string
 	order     map[int]int
-	next      map[int]string
+	pending   map[int]string
+	next      int
 	maxBatch  int
 	lingering bool
 	expires   time.Time
@@ -59,6 +64,9 @@ func (e *Engine) publishReport() {
 	}
 	v := view{fc: e.fc, maxBatch: e.cfg.MaxBatch, lingering: !e.lingerSince.IsZero(),
 		active: make(map[int]string), order: make(map[int]int)}
+	if e.traceLimit() > 0 {
+		v.trace, v.linkBase = e.history.encode(), e.cfg.PublicURL
+	}
 	v.dependencies, v.holds = e.cfg.Dependencies, e.cfg.Holds
 	v.gate.statusCtx, v.gate.rejectBouncedHeads = e.cfg.StatusCtx, e.cfg.RejectBouncedHeads
 	if e.durableLease {
@@ -70,15 +78,14 @@ func (e *Engine) publishReport() {
 			v.active[p.Number] = p.Head.Sha
 		}
 	}
+	if len(e.pending) > 0 {
+		v.pending = make(map[int]string)
+		v.next = e.pending[0][0]
+	}
 	for _, batch := range e.pending {
 		for _, n := range batch {
 			v.order[n] = batch[0]
-		}
-	}
-	if len(e.pending) > 0 {
-		v.next = make(map[int]string, len(e.pending[0]))
-		for _, n := range e.pending[0] {
-			v.next[n] = e.readyHeads[n]
+			v.pending[n] = e.readyHeads[n]
 		}
 	}
 	e.cfg.Reports.queues.Store(e.metricLabels(), v)
@@ -189,10 +196,10 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 				row.Code, row.Next = "active", "Wait for the gate and merge checks"
 			case v.active[n] != "":
 				row.Code, row.Next = "changed", "Wait for the new head to be staged"
-			case v.next[n] != "" && v.next[n] != sha:
+			case v.pending[n] != "" && v.pending[n] != sha:
 				row.Code, row.Next = "changed", "Wait for admission of the new head"
 			case v.order[n] != 0:
-				_, row.nextPending = v.next[n]
+				row.nextPending = v.order[n] == v.next
 				row.Code, row.Next = "pending", "Wait for staging"
 			case len(v.order) != 0 || v.maxBatch > 0 && position > v.maxBatch:
 				row.Code, row.Next = "waiting", "Wait for the next batch"

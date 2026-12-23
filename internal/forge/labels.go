@@ -29,10 +29,37 @@ type labelCatalog struct {
 	labels  map[string]label
 }
 
-func (c *Client) repoLabels(ctx context.Context, repo string) (map[string]label, error) {
+func (c *Client) repoLabels(ctx context.Context, repo string, want []string) (map[string]label, error) {
 	if cached := c.catalog.Load(); cached != nil && cached.repo == repo && time.Now().Before(cached.expires) {
+		// A rename preserves the ID. Verify a cached positive before reading
+		// the PR, and use one catalog refresh for multiple positive hits.
+		var hit label
+		for _, name := range want {
+			if l, ok := cached.labels[name]; ok {
+				if hit.ID != 0 {
+					return c.loadLabels(ctx, repo)
+				}
+				hit = l
+			}
+		}
+		if hit.ID != 0 {
+			var current label
+			path := fmt.Sprintf("%s/labels/%d", repo, hit.ID)
+			if err := c.do(ctx, http.MethodGet, path, nil, &current); err != nil {
+				c.catalog.CompareAndSwap(cached, nil)
+				return nil, err
+			}
+			if current != hit {
+				c.catalog.CompareAndSwap(cached, nil)
+				return nil, errors.New("cached label changed")
+			}
+		}
 		return cached.labels, nil
 	}
+	return c.loadLabels(ctx, repo)
+}
+
+func (c *Client) loadLabels(ctx context.Context, repo string) (map[string]label, error) {
 	labels := make(map[string]label)
 	for page := 1; ; page++ {
 		var batch []label
@@ -77,7 +104,7 @@ func (c *Client) SyncPRLabels(ctx context.Context, owner, repo, base string, num
 	var available map[string]label
 	if len(want) > 0 {
 		var err error
-		available, err = c.repoLabels(ctx, root)
+		available, err = c.repoLabels(ctx, root, want)
 		if err != nil {
 			return err
 		}
