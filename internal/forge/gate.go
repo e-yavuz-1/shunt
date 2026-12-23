@@ -121,7 +121,7 @@ func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string
 	}
 	independent := make(map[string]workflowRun)
 	for id, run := range latest {
-		if !g.optional[id] {
+		if !g.optional[id] && run.Status != "skipped" {
 			independent[id] = run
 		}
 	}
