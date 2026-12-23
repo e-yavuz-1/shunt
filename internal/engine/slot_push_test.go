@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 type lostPushReply struct{ *mock }
@@ -120,5 +122,41 @@ func interruptedProbe(t *testing.T, limit int) {
 	restarted.now = func() time.Time { return now.Add(time.Hour) }
 	if err := restarted.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
 		t.Fatal(err, m.staged)
+	}
+}
+
+func TestResolveMissingProbeDuringCooldown(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests, s.InfraThreshold, s.Cooldown = 1, 2, 10*time.Minute
+	now := time.Now().Add(-time.Minute)
+	e.now = func() time.Time { return now }
+	e.fc = infraForge{m}
+	for _, name := range []string{"first", "second"} {
+		if _, err := s.Budget(q, "signal", name, "infrastructure_error", now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.refreshHolds(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := e.reserveProbe(t.Context(), "missing", nil, nil); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := s.BeginPush(q, "missing"); err != nil {
+		t.Fatal(err)
+	}
+	c := hold.Command{ID: "ack", Action: "resolve_stage", Scope: "queue", Stage: "missing", Reason: "push rejected"}
+	if _, err := s.ApplySelected(q, "operator", c, c.Stage); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	m.runStatusErr = forge.ErrNoStagingRuns
+	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 0 {
+		t.Fatal("cooldown bypassed", err, m.staged)
+	}
+	now = now.Add(s.Cooldown)
+	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
+		t.Fatal("missing probe blocked retry", err, m.staged)
 	}
 }
