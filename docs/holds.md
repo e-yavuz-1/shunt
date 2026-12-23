@@ -286,7 +286,8 @@ Read the current `drain` from status. Use its exact actor and ID for
 `if_hold`. A mismatch returns 409. A queue hold and a drain can coexist.
 Only unhold removes a hold. Only resume removes a drain.
 
-Drain closes fresh admission. Existing pending work, retries and split
+Drain closes fresh admission. Pending heads without a recorded SHA wait for resume.
+A pending cancellation keeps its admitted group until confirmation. Existing pending work, retries and split
 children follow normal revalidation, test and merge rules. New arrivals,
 replacement commits and waiting batches stay outside until resume. A drain persists in the
 operator store across restarts and leadership transfers. Upgrade all
@@ -325,7 +326,8 @@ shunt resolve-cancel '{"owner":"org","repo":"app","base":"main","scope":"queue",
 
 Use the original actor/decision ID and run ID. Shunt rechecks absence on
 the staging commit and refuses visible runs, failed lookups or changed
-decisions. The audit result is `resolved`. This acknowledges the operator's
+decisions. The audit result is `resolved`. With a test limit, this also permits
+release of the matching slot once no other runs or cancellations remain. This acknowledges the operator's
 confirmation, never sends a cancellation and leaves any hold in effect.
 Replaying the original cancellation returns its updated `resolved` receipt.
 Event subscribers receive the original cancellation update and the separate

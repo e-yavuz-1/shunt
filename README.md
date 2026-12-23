@@ -148,6 +148,10 @@ to report `push`. If both are present they must agree. Other events are
 ignored. Missing or conflicting evidence on the staging SHA and branch
 blocks release, even with an earlier successful push. Check the server's
 Actions API before upgrading. Servers omitting both fields need an upgrade.
+Each matching workflow needs an identifier and a positive run number.
+Conflicting staging indices or overlapping task pages prevent release.
+On task-only servers, identical rows without IDs on separate pages cannot
+be distinguished from repeated results. Shunt waits for clear evidence.
 At least one check must succeed. Skipped checks alone
 cannot pass the gate, and an empty task status keeps the gate waiting.
 
@@ -243,6 +247,10 @@ its first parent must be the previous tested tip. Missing merge evidence
 or a multi-commit rebase causes a fresh test of the remaining PRs.
 Custom forge adapters without branch lookup retain their existing checks.
 
+With PostgreSQL leases, Shunt locks and verifies the acquired lease term
+before updating or removing a checkpoint. A standby cannot replace the
+current owner's state. Keep holder IDs distinct across processes.
+
 The built-in client checks the staging branch name and SHA before cleanup.
 On restart, interrupted branches from the active checkpoint are retired.
 Existing queue ticks process at most one deferred cleanup each, with a
@@ -261,9 +269,10 @@ If a gate can stall, set `SHUNT_GATE_TIMEOUT` (Helm `config.gateTimeout`)
 above the longest expected CI run, for example `2h`. The first eligible
 group gets up to three fresh staging attempts after the initial one. A
 timeout never counts as a failed test. Shunt keeps checking the final
-attempt for a late result. Retries do not cancel existing CI runs and may
-consume additional runner time. Restart starts a new staging attempt with
-a fresh gate retry budget.
+attempt for a late result. A timeout retry requires confirmation that
+the previous staging branch has no active runs, even without a global
+capacity limit. An empty or incomplete run list does not confirm this.
+Retries never cancel existing CI runs. Restart resets the gate retry budget.
 
 With checkpoints enabled, restart restores queue order and native merge
 timeout counts per head. Active work is tested again. Existing snapshots
@@ -515,6 +524,9 @@ camelCase keys under `config`. Configure the same policies on all replicas.
   push with the exact head SHA. A missing push record, ambiguous timeline,
   later push or withdrawal leaves the PR out of the queue. Other bases
   keep their existing behavior.
+  Explain distinguishes `schedule_actor`, `stale_schedule`, `missing_push`,
+  `ambiguous_schedule` and `withdrawn`. A failed team lookup leaves the
+  decision unknown until a successful read.
 
 The following limits require [operator storage](docs/holds.md). Replicas
 share limits only when they use the same PostgreSQL store.
@@ -528,14 +540,18 @@ share limits only when they use the same PostgreSQL store.
   including after restart. Only the lease owner can release a matching slot.
   Pending cancellations still require confirmation on the original queue.
   A failure before Git attempts the push frees the unused slot and probe.
-  After an uncertain push or crash, an empty or incomplete Actions list
-  cannot prove completion. The slot stays reserved until terminal runs are
-  visible. Restore forge access and re-enable a retired queue if necessary
+  The built-in stager records push intent after building the commit.
+  Restart reclaims reservations interrupted before this point. Custom
+  stagers record intent on entry. After an uncertain push, an empty list
+  alone cannot prove completion. For a purged run with a pending cancellation,
+  see [operator confirmation](docs/holds.md#confirmation). Restore forge
+  access and re-enable a retired queue if necessary
   to reconcile pending cancellations. Drain queues before removing them.
 - `SHUNT_INFRA_WORKFLOW=runner-check` selects a dedicated mandatory workflow
   from `SHUNT_REQUIRED_WORKFLOWS`. Only its `error` status signals an outage.
-  Ordinary test failures retain normal isolation. After distinct affected
-  attempts reach `SHUNT_INFRA_THRESHOLD` (default 3), the queue pauses new
+  Ordinary test failures retain normal isolation. A retry of the same
+  ordered PRs and head SHAs counts once. Shunt backs off that group for
+  the configured cooldown. When distinct affected groups reach `SHUNT_INFRA_THRESHOLD` (default 3), the queue pauses new
   attempts for `SHUNT_INFRA_COOLDOWN` (default 10m) and allows one probe.
   A running probe keeps its reservation even after another cooldown. On
   restart, Shunt checks the forge before replacing an interrupted probe.
