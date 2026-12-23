@@ -44,6 +44,8 @@ func TestLabelCatalogReuse(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/labels"):
 			reads.Add(1)
 			fmt.Fprint(w, `[{"id":1,"name":"testing"}]`)
+		case strings.HasSuffix(r.URL.Path, "/labels/1"):
+			fmt.Fprint(w, `{"id":1,"name":"testing"}`)
 		default:
 			fmt.Fprint(w, `{"state":"open","head":{"sha":"head"},"base":{"ref":"main"}}`)
 		}
@@ -69,6 +71,36 @@ func TestLabelCatalogReuse(t *testing.T) {
 	}
 	if got := reads.Load(); got != 3 {
 		t.Fatalf("missing label caused %d extra catalog reads", got-3)
+	}
+}
+
+func TestRenamedCachedLabelIsNotAttached(t *testing.T) {
+	var writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			writes.Add(1)
+		case strings.HasSuffix(r.URL.Path, "/labels/1"):
+			fmt.Fprint(w, `{"id":1,"name":"unrelated"}`)
+		case strings.HasSuffix(r.URL.Path, "/labels"):
+			if writes.Load() == 0 {
+				fmt.Fprint(w, `[{"id":1,"name":"testing"}]`)
+			} else {
+				fmt.Fprint(w, `[{"id":1,"name":"unrelated"}]`)
+			}
+		default:
+			fmt.Fprint(w, `{"state":"open","head":{"sha":"head"},"base":{"ref":"main"}}`)
+		}
+	}))
+	defer server.Close()
+	c := New(server.URL, "").BackgroundClient()
+	c.limiter = newTokenBucket(100, 100)
+	names := []string{"testing"}
+	for n := 1; n <= 2; n++ {
+		err := c.SyncPRLabels(t.Context(), "o", "r", "main", n, "head", false, names, names)
+		if (err != nil) != (n == 2) || writes.Load() != 1 {
+			t.Fatalf("PR %d: writes=%d, err=%v", n, writes.Load(), err)
+		}
 	}
 }
 

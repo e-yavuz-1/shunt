@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, check func(int64) error) error {
-	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, check)
+func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, record func(int64) error, finish func(error) error) error {
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, 0, record, finish)
 }
 
 var ErrIneligibleRun = errors.New("not an active Shunt staging run")
@@ -20,10 +20,10 @@ func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha
 	if id <= 0 || record == nil || bot == "" || sha == "" || branch == "" {
 		return ErrIneligibleRun
 	}
-	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, func(int64) error { return record() })
+	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, func(int64) error { return record() }, nil)
 }
 
-func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error) error {
+func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error, finish func(error) error) error {
 	runs, err := c.listActionRuns(ctx, owner, repo)
 	if err != nil {
 		return err
@@ -69,7 +69,13 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 					return err
 				}
 			}
-			if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
+			err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil)
+			if finish != nil {
+				if saveErr := finish(err); saveErr != nil {
+					return errors.Join(err, saveErr)
+				}
+			}
+			if err != nil || id != 0 {
 				return err
 			}
 			observed = true

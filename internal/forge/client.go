@@ -548,6 +548,7 @@ func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]wor
 // count and only use short pages as a stop signal on older servers.
 func listActions[T any](ctx context.Context, c *Client, prefix string, limit int, requireCount bool) ([]T, error) {
 	var out []T
+	var seen map[int64]bool
 	var total int
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("%slimit=%d&page=%d", prefix, limit, page)
@@ -564,6 +565,23 @@ func listActions[T any](ctx context.Context, c *Client, prefix string, limit int
 		}
 		if page == 1 {
 			total = result.TotalCount
+		}
+		// Count distinct runs as pages arrive. Older responses may only
+		// provide the repository index, so keep it in a separate key range.
+		if runs, ok := any(result.WorkflowRuns).([]workflowRun); ok {
+			if seen == nil {
+				seen = make(map[int64]bool, len(runs))
+			}
+			for _, run := range runs {
+				key := run.ID
+				if key == 0 {
+					key = -int64(run.IndexInRepo)
+				}
+				if seen[key] || key == 0 && (page > 1 || total > len(runs)) {
+					return nil, errors.New("ambiguous workflow run page")
+				}
+				seen[key] = true
+			}
 		}
 		out = append(out, result.WorkflowRuns...)
 		if total != result.TotalCount || total < 0 {
