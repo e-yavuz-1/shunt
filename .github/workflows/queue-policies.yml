@@ -38,11 +38,13 @@ jobs:
           git apply <<'PATCH'
           --- /dev/null
           +++ b/internal/engine/disposable_render_test.go
-          @@ -0,0 +1,66 @@
+          @@ -0,0 +1,102 @@
           +package engine
           +
           +import (
           +    "crypto/rand"
+          +    "encoding/base64"
+          +    "fmt"
           +    "encoding/json"
           +    "io"
           +    "net/http"
@@ -104,6 +106,40 @@ jobs:
           +    t.Setenv("SHUNT_TEST_RENDER_TOKEN",token.SHA1)
           +    t.Setenv("SHUNT_TEST_RENDER","1")
           +    t.Run("authenticated",TestTraceRendering)
+          +
+          +    const repo = "queue"
+          +    const project = name+"/"+repo
+          +    const path = "repos/"+project
+          +    var result map[string]any
+          +    api("POST","user/repos","{\"name\":\"queue\",\"auto_init\":true,\"default_branch\":\"main\",\"private\":false}",&result)
+          +    var file struct { Commit struct { SHA string } }
+          +    api("POST",path+"/contents/check.txt",fmt.Sprintf("{\"branch\":\"main\",\"new_branch\":\"candidate\",\"message\":\"Sample change\",\"content\":\"%s\"}",base64.StdEncoding.EncodeToString([]byte("example"))),&file)
+          +    if !validRevision(file.Commit.SHA) { t.Fatal("invalid fixture commit") }
+          +    var pr struct { Number int }
+          +    api("POST",path+"/pulls","{\"title\":\"Example change\",\"head\":\"candidate\",\"base\":\"main\"}",&pr)
+          +    if pr.Number != 1 { t.Fatal("unexpected pull request") }
+          +
+          +    m := newMock(-1,1)
+          +    e := traceEngine(m,3)
+          +    e.cfg.Owner, e.cfg.Repo, e.cfg.PublicURL = name,repo,"https://forge.example.org"
+          +    drive(e,1)
+          +    if len(e.history.Attempts) != 1 { t.Fatal("expected a staged attempt") }
+          +    a := &e.history.Attempts[0]
+          +    a.StagingSHA = file.Commit.SHA
+          +    rows,err := e.queueCommentStatuses(t.Context())
+          +    if err != nil || len(rows) != 1 { t.Fatal("no comment") }
+          +    data,_ := json.Marshal(map[string]string{"body":e.queueCommentBody(rows[0])})
+          +    api("POST",path+"/issues/1/comments",string(data),&result)
+          +    code,page := read(client.Get(host+"/"+project+"/pulls/1"))
+          +    dest := "/"+project+"/commit/"+file.Commit.SHA
+          +    if code != 200 || !strings.Contains(page,"href=\""+e.cfg.PublicURL+dest+"\"") || !strings.Contains(page,"MQ-"+a.Batch[:10]) {
+          +        t.Fatalf("PR link or batch missing, HTTP %d",code)
+          +    }
+          +    code,page = read(client.Get(host+dest))
+          +    if code != 200 || !strings.Contains(page,"Sample change") || !strings.Contains(page,file.Commit.SHA) {
+          +        t.Fatalf("expected commit page, HTTP %d",code)
+          +    }
+          +    t.Log("verified PR comment, batch ID, commit href and destination commit page")
           +}
           PATCH
           go test ./internal/engine -run '^TestDisposableRenderer$' -count=1 -v
