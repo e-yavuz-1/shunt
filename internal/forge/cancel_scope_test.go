@@ -26,6 +26,17 @@ func TestCancellationQueriesOnlyStagedCommit(t *testing.T) {
 	}
 }
 
+func TestCleanupRequiresCompleteStageEvidence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"workflow_runs":[{"id":42,"commit_sha":"tip","prettyref":"stage","status":"cancelled","workflow_id":"gate","event":"push","trigger_event":"push","trigger_user":{"login":"bot"}}]}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "bot")
+	if err := c.CancelStaleRuns(t.Context(), "o", "r", "stage", "tip", "bot", "gate", nil, nil); err == nil {
+		t.Error("retired stage without a complete run count")
+	}
+}
+
 func TestStoppedRunDoesNotClearBusyStage(t *testing.T) {
 	for _, branch := range []string{"stage", "other"} {
 		t.Run(branch, func(t *testing.T) {
