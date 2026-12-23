@@ -240,20 +240,28 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
-	var prs []PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?state=open&limit=50", repoPath(owner, repo)), nil, &prs); err != nil {
-		return nil, err
-	}
-	if base == "" {
-		return prs, nil
-	}
+	const limit = 50
 	var out []PullRequest
-	for _, p := range prs {
-		if p.Base.Ref == base {
-			out = append(out, p)
+	seen := make(map[int]bool)
+	for page := 1; ; page++ {
+		var prs []PullRequest
+		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), limit, page)
+		if err := c.do(ctx, http.MethodGet, path, nil, &prs); err != nil {
+			return nil, err
+		}
+		for _, p := range prs {
+			if seen[p.Number] {
+				return nil, fmt.Errorf("repeated PR #%d during pagination", p.Number)
+			}
+			seen[p.Number] = true
+			if base == "" || p.Base.Ref == base {
+				out = append(out, p)
+			}
+		}
+		if len(prs) < limit {
+			return out, nil
 		}
 	}
-	return out, nil
 }
 
 // GetPR fetches a single pull request.

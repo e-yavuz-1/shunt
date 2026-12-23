@@ -23,6 +23,7 @@ config:
   batchLinger: "0"
   batchTarget: "0"
   bisectFanout: "1"
+  rejectBouncedHeads: "false"
   queueComments: "false"
   statePath: ""
   pollInterval: "10s"

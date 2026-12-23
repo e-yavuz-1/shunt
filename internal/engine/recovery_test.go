@@ -1,0 +1,123 @@
+package engine
+
+import (
+	"fmt"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
+)
+
+func TestRecoveryFrontier(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	e.pending = [][]int{{1}, {2}}
+	m.getPRErrors[1] = 1
+	if _, err := e.startNext(t.Context()); err == nil || fmt.Sprint(e.pending) != "[[1] [2]]" {
+		t.Fatalf("read error lost frontier: %v, %v", e.pending, err)
+	}
+}
+
+func TestRecoveryRestart(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	e.pending = [][]int{{1}, {2}}
+	if ok, err := e.startNext(t.Context()); !ok || err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < mergeStrikeCap; i++ {
+		e.strikeMergeFailure(*m.prs[1])
+	}
+	next := New(e.cfg, m, m)
+	next.applySnapshot(e.snapshot().Clone())
+	if fmt.Sprint(next.pending) != "[[1] [2]]" {
+		t.Errorf("restore reordered queue: %v", next.pending)
+	}
+	if !next.strikeMergeFailure(*m.prs[1]) {
+		t.Error("restart reset the native merge retry budget")
+	}
+	m.prs[1].Head.Sha = "new"
+	if next.strikeMergeFailure(*m.prs[1]) {
+		t.Fatal("new head inherited timeouts")
+	}
+}
+
+func TestRecoveryAdmission(t *testing.T) {
+	for _, reason := range []string{"base", "approval", "empty head", "rejected"} {
+		t.Run(reason, func(t *testing.T) {
+			m := newMock(-1, 1)
+			cfg := Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue"}
+			switch reason {
+			case "base":
+				m.prs[1].Base.Ref = "other"
+			case "approval":
+				m.protection.RequiredApprovals = 1
+			case "empty head":
+				m.prs[1].Head.Sha = ""
+			case "rejected":
+				cfg.RejectBouncedHeads = true
+				m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "failure", Description: "merge queue: PR rejected"}
+			}
+			e := New(cfg, m, m)
+			e.pending = [][]int{{1}}
+			if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 0 {
+				t.Fatalf("staged ineligible PR: %v, %v", m.staged, err)
+			}
+			m.prs[1].Head.Sha = "replacement"
+			m.prs[1].Base.Ref = "main"
+			m.protection.RequiredApprovals = 0
+			delete(m.latestStatus, 1)
+			if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 {
+				t.Fatalf("replacement was not admitted: %v, %v", m.staged, err)
+			}
+		})
+	}
+}
+
+func TestRecoveryMergedDifferentHead(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
+	drive(e, 1)
+	m.prs[1].Merged = true
+	m.prs[1].Head.Sha = "other"
+	drive(e, 1)
+	if strings.Contains(fmt.Sprint(m.statuses), "head-2:success") {
+		t.Fatal("released suffix after a different head merged")
+	}
+}
+
+func TestRecoveryBounceReadError(t *testing.T) {
+	m := newMock(-1, 1)
+	m.getPRErrors[1] = 1
+	e := New(Config{Base: "main"}, m, m)
+	if e.bounce(t.Context(), 1, "head-1", "test", "failure", "") || !m.automerge[1] {
+		t.Fatal("cancelled without confirming the head")
+	}
+}
+
+func TestRecoveryFetch(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	git("init", "-b", "main")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "base")
+	for _, ref := range []string{"missing", "moved"} {
+		if ref == "moved" {
+			git("update-ref", "refs/pull/1/head", "HEAD")
+		}
+		m := newMock(-1, 1)
+		e := New(Config{Base: "main", StagingBranch: "stage"}, m, gitops.NewStager(dir, "", "", "Test", "test@example.org"))
+		e.pending = [][]int{{1}}
+		if started, err := e.startNext(t.Context()); err == nil || started || !m.automerge[1] || len(e.pending) != 1 {
+			t.Errorf("%s ref: started=%v err=%v scheduled=%v pending=%v", ref, started, err, m.automerge[1], e.pending)
+		}
+	}
+}

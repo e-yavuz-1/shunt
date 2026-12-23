@@ -27,6 +27,8 @@ type reconciler interface {
 }
 
 type Config struct {
+	RejectBouncedHeads bool // require a new commit after a queue rejection
+
 	Topic         string
 	StatusCtx     string
 	MergeStyle    string
@@ -277,6 +279,9 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		BatchTarget:   settings.BatchTarget,
 		BisectFanout:  settings.BisectFanout,
 		QueueComments: m.cfg.QueueComments,
+
+		RejectBouncedHeads: m.cfg.RejectBouncedHeads,
+
 		BotUser:       m.cfg.BotUser,
 		ConfigSource:  configSource,
 		Metrics:       m.cfg.Metrics,

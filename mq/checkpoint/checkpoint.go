@@ -9,6 +9,7 @@ package checkpoint
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 )
 
@@ -21,6 +22,7 @@ type QueueKey struct {
 
 // QueueSnapshot is the durable shape of queue state.
 type QueueSnapshot struct {
+	MergeStrikes    map[string]int        `json:"MergeStrikes,omitempty"`
 	Key             QueueKey              `json:"Key"`
 	Pending         [][]int               `json:"Pending"`
 	Active          []ActiveBatchSnapshot `json:"Active"`
@@ -68,6 +70,11 @@ func (s QueueSnapshot) Validate() error {
 	}
 	if s.StagingSequence < 0 {
 		return fmt.Errorf("queue checkpoint has negative staging sequence")
+	}
+	for sha, count := range s.MergeStrikes {
+		if sha == "" || count < 1 {
+			return fmt.Errorf("invalid queue checkpoint merge strike")
+		}
 	}
 	for i, cand := range s.Pending {
 		if len(cand) == 0 {
@@ -124,6 +131,7 @@ func (k QueueKey) Validate() error {
 // Clone returns a deep copy of the snapshot.
 func (s QueueSnapshot) Clone() QueueSnapshot {
 	out := s
+	out.MergeStrikes = maps.Clone(s.MergeStrikes)
 	out.Pending = clonePending(s.Pending)
 	out.Active = make([]ActiveBatchSnapshot, len(s.Active))
 	for i, active := range s.Active {

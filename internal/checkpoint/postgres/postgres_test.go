@@ -29,6 +29,7 @@ func TestPostgresSaveQueueUpsertsSnapshot(t *testing.T) {
 		LingerSince:     linger,
 		BaseGeneration:  2,
 		StagingSequence: 7,
+		MergeStrikes:    map[string]int{"abc123": 1},
 	}
 
 	if err := store.SaveQueue(context.Background(), snapshot); err != nil {
@@ -62,6 +63,9 @@ func TestPostgresSaveQueueUpsertsSnapshot(t *testing.T) {
 	if got, want := exec.args[5].(time.Time), linger.UTC(); !got.Equal(want) {
 		t.Fatalf("linger = %v, want %v", got, want)
 	}
+	if got := exec.args[8]; got != `{"abc123":1}` {
+		t.Fatalf("merge strikes = %v", got)
+	}
 	if got := exec.args[6:8]; !reflect.DeepEqual(got, []any{2, 7}) {
 		t.Fatalf("generation args = %#v", got)
 	}
@@ -76,6 +80,7 @@ func TestPostgresLoadQueueDecodesSnapshot(t *testing.T) {
 			*dest[2].(*sql.NullTime) = sql.NullTime{Time: linger, Valid: true}
 			*dest[3].(*int) = 2
 			*dest[4].(*int) = 7
+			*dest[5].(*[]byte) = []byte(`{"abc123":1}`)
 			return nil
 		},
 	}}}
@@ -101,7 +106,7 @@ func TestPostgresLoadQueueDecodesSnapshot(t *testing.T) {
 	if !reflect.DeepEqual(snapshot.Active, wantActive) {
 		t.Fatalf("active = %#v, want %#v", snapshot.Active, wantActive)
 	}
-	if !snapshot.LingerSince.Equal(linger) || snapshot.BaseGeneration != 2 || snapshot.StagingSequence != 7 {
+	if snapshot.MergeStrikes["abc123"] != 1 || !snapshot.LingerSince.Equal(linger) || snapshot.BaseGeneration != 2 || snapshot.StagingSequence != 7 {
 		t.Fatalf("snapshot metadata = %#v", snapshot)
 	}
 	if len(db.queries) != 1 || !strings.Contains(db.queries[0].query, "SELECT pending, active") {
@@ -132,8 +137,8 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if err := store.DeleteQueue(context.Background(), checkpoint.QueueKey{Owner: "octo", Repo: "app", Base: "main"}); err != nil {
 		t.Fatalf("DeleteQueue: %v", err)
 	}
-	if len(db.execs) != 3 {
-		t.Fatalf("execs = %d, want 3", len(db.execs))
+	if len(db.execs) != 4 {
+		t.Fatalf("execs = %d, want 4", len(db.execs))
 	}
 	if !strings.Contains(db.execs[0].query, "CREATE TABLE IF NOT EXISTS shunt_queue_state") {
 		t.Fatalf("first migration query = %q", db.execs[0].query)
@@ -141,10 +146,13 @@ func TestPostgresApplyMigrationsAndDelete(t *testing.T) {
 	if !strings.Contains(db.execs[1].query, "CREATE TABLE IF NOT EXISTS shunt_queue_leases") {
 		t.Fatalf("second migration query = %q", db.execs[1].query)
 	}
-	if !strings.Contains(db.execs[2].query, "DELETE FROM shunt_queue_state") {
-		t.Fatalf("delete query = %q", db.execs[2].query)
+	if !strings.Contains(db.execs[2].query, "ADD COLUMN IF NOT EXISTS merge_strikes") {
+		t.Fatalf("third migration query = %q", db.execs[2].query)
 	}
-	if got := db.execs[2].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
+	if !strings.Contains(db.execs[3].query, "DELETE FROM shunt_queue_state") {
+		t.Fatalf("delete query = %q", db.execs[3].query)
+	}
+	if got := db.execs[3].args; !reflect.DeepEqual(got, []any{"octo", "app", "main"}) {
 		t.Fatalf("delete args = %#v", got)
 	}
 }

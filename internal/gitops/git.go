@@ -38,8 +38,9 @@ func NewStager(remoteURL, gitUser, gitToken, name, email string) *Stager {
 
 // MergedRef identifies a PR head to merge.
 type MergedRef struct {
-	PR  int
-	Ref string // e.g. refs/pull/12/head
+	PR      int
+	HeadSHA string
+	Ref     string // e.g. refs/pull/12/head
 }
 
 type gitAuth struct {
@@ -98,10 +99,15 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	}
 	for _, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
-			return "", r.PR, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
+			return "", 0, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
+		}
+		if head, err := run("rev-parse", "FETCH_HEAD"); err != nil || head != r.HeadSHA {
+			return "", 0, fmt.Errorf("unexpected head for PR #%d: got %q, want %q", r.PR, head, r.HeadSHA)
 		}
 		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
-			_, _ = run("merge", "--abort")
+			if files, diffErr := run("diff", "--name-only", "--diff-filter=U"); diffErr != nil || files == "" {
+				return "", 0, fmt.Errorf("merge pr %d: %w: %s", r.PR, err, out)
+			}
 			return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
 		}
 	}

@@ -34,6 +34,8 @@ import (
 //	BisectFanout:  1
 //	Logger:        slog.Default()
 type Config struct {
+	RejectBouncedHeads bool // require a new commit after a queue rejection
+
 	Owner         string        // repository owner
 	Repo          string        // repository name
 	Base          string        // target branch for merge queue
@@ -114,8 +116,9 @@ type ScheduleAutomergeResult struct {
 
 // MergedRef represents a commit from a PR that needs to be included in the batch.
 type MergedRef struct {
-	PR  int
-	Ref string // e.g. refs/pull/12/head
+	PR      int
+	HeadSHA string // verify this commit before merging the fetched ref
+	Ref     string // e.g. refs/pull/12/head
 }
 
 // New creates a merge queue engine.
@@ -144,6 +147,9 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		BatchTarget:   cfg.BatchTarget,
 		BisectFanout:  cfg.BisectFanout,
 		QueueComments: cfg.QueueComments,
+
+		RejectBouncedHeads: cfg.RejectBouncedHeads,
+
 		BotUser:       cfg.BotUser,
 		Logger:        mqLogger(cfg),
 		Checkpoint:    cfg.Checkpoint,
@@ -361,7 +367,7 @@ type stagerAdapter struct {
 func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
 	refs2 := make([]MergedRef, len(refs))
 	for i, r := range refs {
-		refs2[i] = MergedRef{PR: r.PR, Ref: r.Ref}
+		refs2[i] = MergedRef{PR: r.PR, HeadSHA: r.HeadSHA, Ref: r.Ref}
 	}
 	return s.st.BuildStaging(ctx, base, stagingBranch, refs2)
 }

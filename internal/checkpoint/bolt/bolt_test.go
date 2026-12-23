@@ -36,6 +36,7 @@ func TestStoreSavesLoadsAndDeletesQueue(t *testing.T) {
 		LingerSince:     time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC),
 		BaseGeneration:  2,
 		StagingSequence: 7,
+		MergeStrikes:    map[string]int{"abc123": 1},
 	}
 
 	if err := store.SaveQueue(context.Background(), snapshot); err != nil {

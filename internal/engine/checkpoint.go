@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 )
@@ -65,7 +66,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 }
 
 func (e *Engine) emptyCheckpoint() bool {
-	return len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
+	return len(e.mergeStrikes) == 0 && len(e.pending) == 0 && len(e.active) == 0 && e.lingerSince.IsZero()
 }
 
 func (e *Engine) queueKey() checkpoint.QueueKey {
@@ -89,6 +90,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	}
 	return checkpoint.QueueSnapshot{
 		Key:             e.queueKey(),
+		MergeStrikes:    maps.Clone(e.mergeStrikes),
 		Pending:         clonePending(e.pending),
 		Active:          active,
 		LingerSince:     e.lingerSince,
@@ -98,13 +100,15 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 }
 
 func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
+	e.mergeStrikes = make(map[string]int)
+	maps.Copy(e.mergeStrikes, snapshot.MergeStrikes)
 	e.pending = clonePending(snapshot.Pending)
 	for _, active := range snapshot.Active {
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
 			nums[i] = pr.Number
 		}
-		e.pending = append(e.pending, nums)
+		e.enqueue(nums)
 	}
 	e.active = nil
 	e.lingerSince = snapshot.LingerSince

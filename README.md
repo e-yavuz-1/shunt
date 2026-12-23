@@ -115,6 +115,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BATCH_LINGER` | `0` | Optional duration to wait before forming the first batch, allowing more ready PRs to accumulate (0 = disabled) |
 | `SHUNT_BATCH_TARGET` | `0` | Start a lingering batch early once this many ready PRs are present (0 = wait the full linger window). |
 | `SHUNT_BISECT_FANOUT` | `1` | Maximum concurrent bisection staging runs per queue. `1` preserves serial bisection. |
+| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Skip a rescheduled head while its latest queue status records a shunt rejection. A new commit is evaluated normally. |
 | `SHUNT_QUEUE_COMMENTS` | `false` | When true, maintain one sticky queue-status comment on each queued PR. Disabled by default to avoid extra write traffic. |
 | `SHUNT_MAX_CONCURRENT_RECONCILES` | `1` | Maximum number of managed repos reconciled concurrently within a single poll tick. `1` (the default) preserves serial per-repo behaviour exactly and is safe for all deployments. Values greater than `1` improve throughput when many repos are managed and their reconciles are I/O-bound, but increase peak forge API usage proportionally. |
 | `SHUNT_STATE_PATH` | — | Optional path to a local bbolt database for durable queue checkpoints. Leave empty for in-memory state. |
@@ -182,6 +183,22 @@ batch_linger: 30s
 batch_target: 3
 bisect_fanout: 2
 ```
+
+### Queue recovery
+
+Shunt checks the current target branch, head and admission rules again before
+staging a retry. The built-in stager verifies each fetched pull ref against
+the admitted SHA. Custom stagers should check `MergedRef.HeadSHA` too.
+A missing or moved ref keeps the group queued. Only an actual merge conflict
+can split a group during staging. To require a new commit after rejection,
+set `SHUNT_REJECT_BOUNCED_HEADS=true` (Helm `config.rejectBouncedHeads`).
+This uses the queue status context on the commit, shared by PRs with that SHA.
+
+With checkpoints enabled, restart restores queue order and native merge
+timeout counts per head. Active work is tested again. Existing snapshots
+start with no timeouts. The PostgreSQL startup migration adds a
+`merge_strikes` column. Older versions ignore the column and do not maintain
+counts. Drain queues before rolling back to avoid stale counts.
 
 ## Observability
 
