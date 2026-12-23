@@ -80,6 +80,16 @@ func validRecord(q Queue, key string, data []byte) bool {
 		if json.Unmarshal(data, &state) != nil || state == nil {
 			return false
 		}
+		if o := state.Outage; o != nil {
+			if o.ID == "" || o.Signal == "" || len(o.Attempts) == 0 || o.Probe != "" && o.Until.IsZero() {
+				return false
+			}
+			for branch, failed := range o.Attempts {
+				if branch == "" || !failed {
+					return false
+				}
+			}
+		}
 		if d := state.Drain; d != nil && (d.Action != "drain" || !validEvent(q, *d)) {
 			return false
 		}
