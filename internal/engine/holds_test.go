@@ -138,3 +138,32 @@ func TestDrainKeepsAdmittedWork(t *testing.T) {
 		t.Fatalf("resume: %v", m.merged)
 	}
 }
+
+func TestPendingSelectionSurvivesRestart(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	e.enqueue([]int{1})
+	e.readyHeads = map[int]string{1: m.prs[1].Head.Sha}
+	next := New(e.cfg, m, m)
+	next.cfg.BatchLinger = time.Hour
+	next.applySnapshot(e.snapshot())
+	m.prs[1].Head.Sha = "changed"
+	drive(next, 1)
+	if len(m.staged) != 0 {
+		t.Fatal("new head inherited an earlier selection")
+	}
+}
+
+func TestDrainExcludesReplacementHead(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	if _, err := s.Apply(q, "alice", hold.Command{ID: "stop", Action: "drain", Scope: "queue", Reason: "maintenance"}); err != nil {
+		t.Fatal(err)
+	}
+	m.prs[1].Head.Sha = "changed"
+	drive(e, 3)
+	if len(m.staged) != 1 {
+		t.Fatalf("replacement admitted during drain: %v", m.staged)
+	}
+}

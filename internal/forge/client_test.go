@@ -793,3 +793,16 @@ func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
 		t.Fatalf("missing page: status=%q err=%v", got, err)
 	}
 }
+
+func TestInfrastructureSignalTakesPrecedence(t *testing.T) {
+	c := newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: []workflowRun{
+		{CommitSHA: "sha", PrettyRef: "stage", ID: 9, IndexInRepo: 9, WorkflowID: "gate", Status: "failure", Event: "push"},
+		{CommitSHA: "sha", PrettyRef: "stage", ID: 8, IndexInRepo: 8, WorkflowID: "runner", Status: "error", Event: "push"},
+	}}, tasksResponse{})
+	c.cfg.Gate = &Gate{Signal: "runner"}
+	for range 64 {
+		if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "infrastructure_error" {
+			t.Fatalf("mixed failure: %q, %v", got, err)
+		}
+	}
+}

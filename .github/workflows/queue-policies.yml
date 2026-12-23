@@ -13,5 +13,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.25.13'
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+      - name: Local hold database
+        run: helm template shunt charts/shunt --set holds.enabled=true,persistence.enabled=true | grep SHUNT_HOLD_DB
+      - name: Shared hold database
+        if: ${{ !cancelled() }}
+        run: helm template shunt charts/shunt --set holds.enabled=true,postgres.existingSecret=database,replicaCount=2 | grep SHUNT_POSTGRES_DSN
       - name: Regression tests
+        if: ${{ !cancelled() }}
         run: go test ./... -count=1
