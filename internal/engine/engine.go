@@ -538,6 +538,9 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
+		if sha := e.readyHeads[n]; sha != "" && sha != pr.Head.Sha {
+			continue
+		}
 		if e.holds.Match(n, pr.Head.Sha).Held || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(n, "dropped")
 			continue
@@ -574,7 +577,8 @@ func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bo
 }
 
 func (e *Engine) startNext(ctx context.Context) (bool, error) {
-	if len(e.pending) == 0 {
+	admitting := len(e.pending) == 0
+	if admitting {
 		if len(e.active) > 0 || e.holds.Drain != nil {
 			return false, nil
 		}
@@ -620,19 +624,15 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	if blocked, err := e.heldInput(ctx, stagingRefs(prs)); blocked || err != nil {
+	refs := stagingRefs(prs)
+	if blocked, err := e.heldInput(ctx, refs, admitting); blocked || err != nil {
+		if admitting && blocked {
+			e.pending = nil
+		}
 		return false, err
 	}
-	for _, pr := range prs {
-		if sha := e.readyHeads[pr.Number]; sha != "" && sha != pr.Head.Sha {
-			e.pending = e.pending[1:]
-			e.readyHeads = nil
-			return false, nil
-		}
-	}
-	e.readyHeads = nil
 	stagingBranch := e.stagingBranch()
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, stagingRefs(prs))
+	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 {
 			e.pending = e.pending[1:]
@@ -710,7 +710,7 @@ func (e *Engine) retryGate(ctx context.Context, a *activeBatch) error {
 			return nil
 		}
 	}
-	if blocked, err := e.heldInput(ctx, stagingRefs(prs)); blocked || err != nil {
+	if blocked, err := e.heldInput(ctx, stagingRefs(prs), false); blocked || err != nil {
 		return err
 	}
 	branch := e.stagingBranch()

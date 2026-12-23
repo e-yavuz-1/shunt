@@ -22,6 +22,7 @@ type QueueKey struct {
 
 // QueueSnapshot is the durable shape of queue state.
 type QueueSnapshot struct {
+	PendingHeads       map[int]string `json:"PendingHeads,omitempty"`
 	PendingMergeLabels map[int]string `json:"PendingMergeLabels,omitempty"`
 
 	MergeStrikes    map[string]int        `json:"MergeStrikes,omitempty"`
@@ -133,6 +134,7 @@ func (k QueueKey) Validate() error {
 // Clone returns a deep copy of the snapshot.
 func (s QueueSnapshot) Clone() QueueSnapshot {
 	out := s
+	out.PendingHeads = maps.Clone(s.PendingHeads)
 	out.PendingMergeLabels = maps.Clone(s.PendingMergeLabels)
 	out.MergeStrikes = maps.Clone(s.MergeStrikes)
 	out.Pending = clonePending(s.Pending)
