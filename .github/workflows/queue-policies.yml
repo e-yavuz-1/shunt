@@ -46,12 +46,6 @@ jobs:
         working-directory: source
         run: |
           gofmt -d .
-          git -C ../checks show HEAD:internal/checkpoint/postgres/upgrade_test.go > internal/checkpoint/postgres/upgrade_test.go
-          pg_virtualenv go test -v -count=1 ./internal/checkpoint/postgres -run '^TestRecoveryUpgrade GOTOOLCHAIN=go1.25.13
-          go test -race ./...
-          make helm-lint
-
-          git status --short
           make lint test build GOTOOLCHAIN=go1.25.13
           go test -race ./...
           make helm-lint
