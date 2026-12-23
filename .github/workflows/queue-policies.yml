@@ -1,0 +1,50 @@
+name: Queue policy comparison
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [before, after]
+        required: true
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          path: checks
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: contrib/controls
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.25.13'
+          cache: false
+      - name: Reproduce on unmodified implementations
+        if: inputs.phase == 'before'
+        run: |
+          git -C checks show HEAD:cmd/shunt/operator_contract_test.go > source/cmd/shunt/operator_contract_test.go
+      - name: Check queue contract
+        working-directory: source
+        run: |
+          git rev-parse HEAD
+          go test -count=1 -v ./cmd/shunt -run '^TestContract'
+      - name: Validate contribution
+        if: inputs.phase == 'after'
+        working-directory: source
+        run: |
+          gofmt -d .
+          make lint test build GOTOOLCHAIN=go1.25.13
+          go test -race ./...
+          make helm-lint
