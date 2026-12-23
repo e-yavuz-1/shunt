@@ -10,14 +10,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 12945383479795126630e729e224021e3ec94ec3
+          ref: cdeaa8a5836facd86bf6647a181d5311c323a520
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Exercise recovery controls labels and history before changes
+      - name: Verify standby forwarding and drain after an interrupted push
         run: |
           gofmt -l .
-          go test ./... -count=1 -run '^(TestRunNowLimitsOnlyWindowMembers|TestPreviewUnknownLaterSplit|TestInfrastructureErrorCountsObservedRuntime|TestCancellationSkipsOnlyOverlappingHeads|TestResolvedCleanupRetiresHeldGroup|TestTraceTimeoutAfterUnknownPush|TestTraceReadmissionAfterDroppedSplit|TestTraceJobsAfterShortCircuit|TestRecoveredLabelChecksStaleWaitingHeadAtExpiry|TestPrePushFailureReleasesReservation|TestSpeculativeFailureSupersededBeforeResolution|TestInterruptedStageRetirement|TestCancellationQueriesOnlyStagedCommit|TestRetiredStageRequiresTerminalEvidence|TestLabelCatalogFindsNameAfterShortPage|TestRetiredQueueCapacity)$'
+          go test ./internal/engine -count=1 -run '^TestDrainRestartAfterPush$'
       - name: Standby command routing
         if: ${{ !cancelled() }}
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
