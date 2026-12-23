@@ -10,11 +10,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: b316f156653add65efcde538b72843e4cc57034c
+          ref: 22afccf20cdb9599d2c4f311beca8e76bef237ea
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Reproduce ambiguous staging approvals
+      - name: Validate unambiguous workflow selection
         run: |
           gofmt -l .
-          go test ./internal/forge -run TestAmbiguousStagingEvidence -count=1
+          go test ./internal/forge -count=1
