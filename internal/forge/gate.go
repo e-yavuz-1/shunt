@@ -83,11 +83,17 @@ func (c *Client) stagingRuns(ctx context.Context, path, sha, branch string) (map
 	indices := make(map[int]bool)
 	for _, run := range runs {
 		event := stagingEvent(run.Event, run.TriggerEvent)
-		if run.ID <= 0 || seen[run.ID] || run.CommitSHA == "" || run.PrettyRef == "" || event == "" {
+		if run.ID <= 0 || seen[run.ID] || run.CommitSHA == "" || run.PrettyRef == "" {
 			return nil, errors.New("incomplete or duplicate workflow run")
 		}
 		seen[run.ID] = true
-		if run.CommitSHA != sha || run.PrettyRef != branch || event != "push" {
+		if run.CommitSHA != sha || run.PrettyRef != branch {
+			continue
+		}
+		if event == "" {
+			return nil, errors.New("unknown staging event")
+		}
+		if event != "push" {
 			continue
 		}
 		if run.Attempt < 0 || run.WorkflowID == "" || run.IndexInRepo <= 0 || indices[run.IndexInRepo] {
