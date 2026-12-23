@@ -13,6 +13,7 @@ services:
       # Optional shared controls. Uncomment together with a checkpoint DSN.
       # SHUNT_POSTGRES_DSN: ${SHUNT_POSTGRES_DSN:?set a checkpoint DSN}
       # SHUNT_HOLD_POSTGRES: "true"
+      # SHUNT_RUN_NOW_FAILURE: hold  # or bisect
       # SHUNT_REQUIRE_IF_HOLD: "true"
       # For file storage, mount a persistent directory writable by UID 65534
       # and use SHUNT_HOLD_DB instead of the PostgreSQL settings.

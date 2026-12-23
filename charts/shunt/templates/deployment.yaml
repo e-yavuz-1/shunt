@@ -1,5 +1,20 @@
+{{- $limit := toString .Values.config.maxActiveTests }}
+{{- $budget := toString .Values.config.retryBudget }}
+{{- if or (not (regexMatch "^[0-9]+$" $limit)) (not (regexMatch "^[0-9]+$" $budget)) }}
+{{- fail "config.maxActiveTests and config.retryBudget must be nonnegative integers" }}
+{{- end }}
+{{- if and (not (regexMatch "^0+$" $budget)) (regexMatch "^0+$" $limit) }}
+{{- fail "config.retryBudget requires a positive config.maxActiveTests" }}
+{{- end }}
+{{- if and (not (regexMatch "^0+$" $limit)) (not .Values.holds.enabled) }}
+{{- fail "config.maxActiveTests requires holds.enabled=true" }}
+{{- end }}
+{{- $failure := dig "runNowFailure" "hold" .Values.holds }}
+{{- if not (has $failure (list "hold" "bisect")) }}
+{{- fail "holds.runNowFailure must be hold or bisect" }}
+{{- end }}
 {{- with .Values.holds }}
-{{- if and (not .enabled) (or .comments .acl .requireIfHold .resetOnSuccess (ne (int .quarantineFailures) 0) (ne (toString .retention) "0") .events.url .events.existingSecret .events.durable) }}
+{{- if and (not .enabled) (or (ne $failure "hold") .comments .acl .requireIfHold .resetOnSuccess (ne (int .quarantineFailures) 0) (ne (toString .retention) "0") .events.url .events.existingSecret .events.durable) }}
 {{- fail "operator settings require holds.enabled=true" }}
 {{- end }}
 {{- if or (lt (int .quarantineFailures) 0) (and .resetOnSuccess (eq (int .quarantineFailures) 0)) }}
@@ -113,6 +128,8 @@ spec:
               value: {{ .Values.holds.acl | toJson | quote }}
             - name: SHUNT_HOLD_RETENTION
               value: {{ .Values.holds.retention | quote }}
+            - name: SHUNT_RUN_NOW_FAILURE
+              value: {{ $failure | quote }}
             - name: SHUNT_QUARANTINE_FAILURES
               value: {{ .Values.holds.quarantineFailures | quote }}
             - name: SHUNT_REQUIRE_IF_HOLD

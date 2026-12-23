@@ -34,6 +34,7 @@ config:
   infraWorkflow: ""
   infraThreshold: 3
   infraCooldown: 10m
+  # Positive limits require holds.enabled. A retry budget also needs a positive limit.
   maxActiveTests: 0
   retryBudget: 0
   prDependencies: false
@@ -59,6 +60,8 @@ holds:
   acl: {}
   comments: false
   retention: "0"
+  # Set to bisect to isolate failed manual batches automatically.
+  runNowFailure: hold
   quarantineFailures: 0
   resetOnSuccess: false
   requireIfHold: false
