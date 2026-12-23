@@ -57,3 +57,14 @@ func TestAmbiguousStagingEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestUnrelatedBranchWithoutEvent(t *testing.T) {
+	c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{ID: 1, IndexInRepo: 1, CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", Event: "push", Status: "success"},
+		{ID: 2, IndexInRepo: 2, CommitSHA: "sha", PrettyRef: "other", WorkflowID: "ci", Status: "success"},
+	}}, tasksResponse{})
+	c.cfg.Gate = &Gate{}
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "success" {
+		t.Fatal(got, err)
+	}
+}

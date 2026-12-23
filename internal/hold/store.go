@@ -398,6 +398,12 @@ func (state *State) recordResult(i int, e *Event, done bool) {
 // Finish records the result separately from the hold, which remains in
 // effect even if the forge response was lost.
 func (s *Store) Finish(e Event) error {
+	_, err := s.FinishEvent(e)
+	return err
+}
+
+// FinishEvent returns the exact receipt committed for idempotent replay.
+func (s *Store) FinishEvent(e Event) (Event, error) {
 	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		var saved Event
@@ -429,7 +435,7 @@ func (s *Store) Finish(e Event) error {
 	if err == nil && s.Notify != nil {
 		s.Notify(e)
 	}
-	return err
+	return e, err
 }
 
 // Persist the handoff before sending success. A replacement owner must

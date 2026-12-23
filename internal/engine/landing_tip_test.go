@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/rbtr/shunt/internal/gitops"
 )
 
 func TestFirstReleaseRechecksGateAfterClaim(t *testing.T) {
@@ -70,5 +72,41 @@ func TestLandingVerifiesTestedBase(t *testing.T) {
 				t.Fatalf("release=%t, statuses=%v", tc.release, f.statuses)
 			}
 		})
+	}
+}
+
+func TestWithdrawDuringFinalGate(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue"}, m, m)
+	m.beforeRunStatus = func(string) {
+		if m.latestStatus[1].Description == landingClaimDescription {
+			m.automerge[1], m.scheduleLive[1] = false, false
+		}
+	}
+	drive(e, 2)
+	if strings.Contains(fmt.Sprint(m.statuses), "head-1:success") {
+		t.Fatal(m.statuses)
+	}
+}
+
+type movedDuringBuild struct{ *tipForge }
+
+func (f movedDuringBuild) BuildStaging(ctx context.Context, b, r string, refs []gitops.MergedRef) (string, int, error) {
+	f.tip = "new"
+	return f.mock.BuildStaging(ctx, b, r, refs)
+}
+
+func TestConflictOnOldBase(t *testing.T) {
+	f := &tipForge{mock: newMock(-1, 1), tip: "old"}
+	f.conflictPR, f.conflictFirst = 1, true
+	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue"}, f, movedDuringBuild{f})
+	drive(e, 1)
+	if f.bounced[1] || !f.scheduleLive[1] || fmt.Sprint(e.pending) != "[[1]]" {
+		t.Fatal(f.statuses, e.pending)
+	}
+	f.conflictFirst = false
+	drive(e, 1)
+	if len(e.active) != 1 {
+		t.Fatal(e.pending)
 	}
 }
