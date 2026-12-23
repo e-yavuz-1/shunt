@@ -54,7 +54,7 @@ func newLabelQueue(labels *QueueLabels, fc ForgeAPI) *labelQueue {
 	return &labelQueue{
 		ctx: ctx, stop: stop, client: client,
 		managed: slices.Concat(labels.Queued, labels.Testing, labels.Merged),
-		landed: make(map[int]string), current: make(map[int]labelTarget),
+		landed:  make(map[int]string), current: make(map[int]labelTarget),
 		pending: make(map[int]labelTarget), failed: make(map[int]bool),
 		active: make(map[int]context.CancelFunc),
 	}

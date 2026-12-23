@@ -60,7 +60,6 @@ func queueLabelsFromEnv() engine.QueueLabels {
 	}
 }
 
-
 func envBool(k string, def bool) (bool, error) {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {

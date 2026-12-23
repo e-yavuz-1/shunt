@@ -112,7 +112,7 @@ type Stager interface {
 }
 
 type Engine struct {
-	labels *labelQueue
+	labels  *labelQueue
 	cfg     Config
 	fc      ForgeAPI
 	st      Stager
