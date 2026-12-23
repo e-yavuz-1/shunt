@@ -23,6 +23,29 @@ func (c *Client) BranchSHA(ctx context.Context, owner, repo, branch string) (str
 	return result.Commit.ID, nil
 }
 
+// VerifyMissingStage requires a readable repository, a missing ref and a
+// complete, empty run list before accepting an operator's confirmation.
+func (c *Client) VerifyMissingStage(ctx context.Context, owner, repo, base, branch string) error {
+	if _, err := c.BranchSHA(ctx, owner, repo, base); err != nil {
+		return err
+	}
+	path := "/repos/" + repoPath(owner, repo) + "/branches/" + url.PathEscape(branch)
+	if _, err := c.doRaw(ctx, http.MethodGet, path, nil); !errors.Is(err, ErrNotFound) {
+		if err != nil {
+			return err
+		}
+		return ErrIneligibleRun
+	}
+	_, err := c.StageBusy(ctx, owner, repo, branch, "")
+	if err == ErrNoStagingRuns {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return ErrIneligibleRun
+}
+
 // FirstParent identifies the base immediately before a native merge.
 func (c *Client) FirstParent(ctx context.Context, owner, repo, sha string) (string, error) {
 	var result struct {

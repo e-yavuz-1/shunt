@@ -89,6 +89,10 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	if err != nil {
 		return nil, err
 	}
+	interval, err := time.ParseDuration(env("SHUNT_POLL_INTERVAL", "10s"))
+	if err != nil || interval <= 0 {
+		return nil, errors.New("invalid SHUNT_POLL_INTERVAL")
+	}
 	limit, limitErr := strconv.Atoi(env("SHUNT_MAX_ACTIVE_TESTS", "0"))
 	retries, retryErr := strconv.Atoi(env("SHUNT_RETRY_BUDGET", "0"))
 	if limitErr != nil || retryErr != nil || limit < 0 || retries < 0 || retries > 0 && limit == 0 {
@@ -114,7 +118,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 		h.store, err = hold.Open(path, n)
 	}
 	if err == nil {
-		h.store.MaxTests, h.store.RetryBudget = limit, retries
+		h.store.MaxTests, h.store.RetryBudget, h.store.PollInterval = limit, retries, interval
 		h.store.Allowed = h.allowed
 		h.store.ResetOnSuccess = reset
 		h.store.BisectRunNow = failure == "bisect"
@@ -272,7 +276,9 @@ func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold
 	}
 	var event hold.Event
 	var err error
-	if c.Action == "resolve_cancel" {
+	if c.Action == "resolve_stage" {
+		event, err = h.resolveStage(ctx, q, actor, c)
+	} else if c.Action == "resolve_cancel" {
 		event, err = h.resolveCancel(ctx, q, actor, c)
 	} else if c.Run != 0 {
 		event, err = h.cancel(ctx, q, actor, c)
@@ -294,6 +300,43 @@ func (h *controls) apply(ctx context.Context, q hold.Queue, actor string, c hold
 	default:
 		return 503, "operation_incomplete"
 	}
+}
+
+func (h *controls) resolveStage(ctx context.Context, q hold.Queue, actor string, c hold.Command) (hold.Event, error) {
+	s := h.store.WithContext(ctx)
+	if e, err := s.Receipt(q, actor, c); err != nil || e.ID != "" {
+		return e, err
+	}
+	batches, _ := s.Batches(q)
+	batch, known := batches[c.Stage]
+	if len(batch.Members) != 0 {
+		return hold.Event{}, hold.ErrConflict
+	}
+	if !known && s.MaxTests > 0 {
+		slots, err := s.ActiveReservations()
+		if err != nil {
+			return hold.Event{}, err
+		}
+		known = slices.ContainsFunc(slots, func(slot hold.Reservation) bool {
+			return slot.Queue == q && slot.Branch == c.Stage && !slot.Preparing
+		})
+	} else if !known {
+		state, err := s.ReadOwned(q)
+		if err != nil {
+			return hold.Event{}, err
+		}
+		known = state.Outage != nil && state.Outage.Probe == c.Stage
+	}
+	if !known || c.Stage == q.Base {
+		return hold.Event{}, hold.ErrConflict
+	}
+	if err := h.client.VerifyMissingStage(ctx, q.Owner, q.Repo, q.Base, c.Stage); err != nil {
+		return hold.Event{}, err
+	}
+	if !h.allowed(ctx, q, actor) {
+		return hold.Event{}, errOperatorForbidden
+	}
+	return s.ApplySelected(q, actor, c, c.Stage)
 }
 
 func (h *controls) resolveCancel(ctx context.Context, q hold.Queue, actor string, c hold.Command) (hold.Event, error) {
@@ -354,7 +397,7 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 
 func runControl(args []string) error {
 	if len(args) != 2 {
-		return errors.New("usage: shunt <dry-run|explain|reset-budget|drain|resume|run-now|hold|unhold|cancel|cancel-hold|resolve-cancel|holds> '<JSON>'")
+		return errors.New("usage: shunt <dry-run|explain|reset-budget|drain|resume|run-now|hold|unhold|cancel|cancel-hold|resolve-cancel|resolve-stage|holds> '<JSON>'")
 	}
 	op, err := decodeOperation(strings.NewReader(args[1]))
 	if err != nil {

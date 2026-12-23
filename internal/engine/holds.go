@@ -91,6 +91,9 @@ func (e *Engine) publishBatches() {
 			batches[a.StagingBranch] = hold.Batch{}
 		}
 	}
+	for branch := range e.orphanChecks {
+		batches[branch] = hold.Batch{}
+	}
 	for _, a := range e.active {
 		if a.retryBranch != "" && a.retryBranch != a.stagingBranch {
 			batches[a.retryBranch] = hold.Batch{}

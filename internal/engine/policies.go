@@ -149,7 +149,7 @@ func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.
 	if ok, err := e.capacity(ctx, branch, refs, replacing); err != nil || !ok {
 		return false, err
 	}
-	if o != nil && !o.Until.IsZero() {
+	if o != nil && !o.Until.IsZero() && e.cfg.Holds.MaxTests > 0 {
 		ok, err := e.cfg.Holds.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
 		if ok && err == nil {
 			o.Probe = branch
@@ -161,8 +161,23 @@ func (e *Engine) reserveProbe(ctx context.Context, branch string, refs []gitops.
 
 // Custom stagers do not expose a pre-push hook. Mark them before entry.
 func (e *Engine) buildStage(ctx context.Context, base, branch string, refs []gitops.MergedRef) (string, int, error) {
-	if s := e.cfg.Holds; s != nil && s.MaxTests > 0 {
-		mark := func() error { return s.WithContext(ctx).BeginPush(e.holdQueue(), branch) }
+	s, o := e.cfg.Holds, e.holds.Outage
+	if s != nil && (s.MaxTests > 0 || o != nil && !o.Until.IsZero()) {
+		mark := func() error {
+			if s.MaxTests > 0 {
+				return s.WithContext(ctx).BeginPush(e.holdQueue(), branch)
+			}
+			// Without slots, reserve only at the push boundary.
+			ok, err := s.WithContext(ctx).Budget(e.holdQueue(), e.gatePolicy(), branch, "", e.now())
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("probe no longer available")
+			}
+			o.Probe = branch
+			return nil
+		}
 		if _, ok := e.st.(*gitops.Stager); ok {
 			ctx = gitops.BeforePush(ctx, mark)
 		} else if err := mark(); err != nil {

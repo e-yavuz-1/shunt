@@ -298,6 +298,21 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		} else {
 			err = checkpointErr
 		}
+	} else if s := e.cfg.Holds; s != nil && s.MaxTests == 0 && len(e.holds.Resolved) != 0 {
+		// A failed checkpoint must retain the same recovery evidence for the next leader.
+		live := make(map[string]bool)
+		for _, a := range e.active {
+			live[a.stagingBranch] = true
+		}
+		if o := e.holds.Outage; o != nil && o.Probe != "" {
+			live[o.Probe] = true
+		}
+		batches, _ := s.Batches(e.holdQueue())
+		for branch := range batches {
+			live[branch] = true
+		}
+		_, pruneErr := s.WithContext(ctx).Capacity(e.holdQueue(), "", "", live, e.now())
+		err = errors.Join(err, pruneErr)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if err == nil {
