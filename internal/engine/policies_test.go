@@ -23,6 +23,7 @@ func TestInfrastructureProbe(t *testing.T) {
 	now := time.Now()
 	e.now = func() time.Time { return now }
 	m.runStatus = "infrastructure_error"
+	e.cfg.BisectFanout = 2
 	e.enqueue([]int{1}, []int{2})
 	drive(e, 10)
 	state, err := s.Read(q)

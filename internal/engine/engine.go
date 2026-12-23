@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
@@ -212,6 +213,11 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if !held {
 		return nil
+	}
+	if store, ok := e.cfg.Lease.(interface {
+		LeaseContext(context.Context, checkpoint.QueueKey) context.Context
+	}); ok {
+		ctx = store.LeaseContext(ctx, e.queueKey())
 	}
 	// Record reconcile duration only for the instance that holds the lease,
 	// to avoid standby instances skewing the histogram in HA deployments.
@@ -913,8 +919,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					}
 					e.cleanupBatch(ctx, a)
 					e.history.plan(a.traceID, "infrastructure_retry", 0, numbersOf(a.prs))
-					// Let the next independent group run before retrying this one.
-					e.pending = append(e.pending, numbersOf(a.prs))
+					e.enqueue(numbersOf(a.prs))
 					return true, nil
 				}
 			}
