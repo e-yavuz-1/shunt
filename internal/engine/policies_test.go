@@ -274,3 +274,20 @@ func TestInfrastructureRetryPreservesQueueOrder(t *testing.T) {
 		t.Fatal("staged later group before its predecessor", m.staged)
 	}
 }
+
+func TestTimeoutRestartWaitsForBusyStage(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", GateTimeout: time.Minute, Checkpoint: &memoryCheckpointStore{}}, m, m)
+	drive(e, 1)
+	restarted := New(e.cfg, m, m)
+	drive(restarted, 2)
+	if len(m.staged) != 1 {
+		t.Fatal("restart duplicated a running stage", m.staged)
+	}
+	m.runStatus = "success"
+	drive(restarted, 1)
+	if len(m.staged) != 2 {
+		t.Fatal("restart failed to revalidate", m.staged)
+	}
+}
