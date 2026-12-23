@@ -201,7 +201,7 @@ jobs:
           _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
           key = registration["token"]
           print("::add-mask::" + key, flush=True)
-          image = "code.forgejo.org/forgejo/runner:6"
+          image = "code.forgejo.org/forgejo/runner:6@sha256:e8dd2880f2fc81984d2308b93f1bc064dfb41187942300676536c09a3b30043d"
           subprocess.run([
               "docker", "run", "-d", "--name", "shunt-gate", "--network", "container:shunt-forge-it",
               "--entrypoint", "/bin/sh", "-e", "REGISTRATION", image, "-ec",
@@ -209,7 +209,36 @@ jobs:
               '--name gate --labels queue:host --token "$REGISTRATION"; '
               'unset REGISTRATION; exec forgejo-runner daemon',
           ], env={**os.environ, "REGISTRATION": key}, check=True)
-          subprocess.run(["docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", image], check=True)
+          workflow = """name: Queue
+          on:
+            push:
+              branches: ['mq/**']
+          jobs:
+            check:
+              runs-on: queue
+              steps:
+                - shell: sh
+                  env:
+                    READ_TOKEN: $""" + "{{ github.token }}" + """
+                  run: |
+                    set -eu
+                    for i in 1 2 3; do
+                      url="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/raw/change-$i?ref=$GITHUB_SHA"
+                      test "$(wget -qO- --header="Authorization: token $READ_TOKEN" "$url")" = "change-$i"
+                    done
+          """
+          def write_file(path, content, branch=None):
+              body = {"branch": "main", "message": "Add " + path,
+                      "content": base64.b64encode(content.encode()).decode()}
+              if branch:
+                  body["new_branch"] = branch
+              req("POST", api + "/contents/" + path, body, token)
+
+          write_file(".forgejo/workflows/queue.yml", workflow)
+          for i in range(1, 4):
+              name = "change-" + str(i)
+              write_file(name, name, name)
+              req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
           env_lines["SHUNT_BATCH_REPO"] = repo
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in env_lines.items():
@@ -219,7 +248,7 @@ jobs:
         run: |
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
             go test ./internal/forge ./internal/engine ./cmd/shunt \
-            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestHoldControlIntegration)$' -count=1 -v
+            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v
       - name: Print Forgejo logs on failure
         if: failure()
         run: |
