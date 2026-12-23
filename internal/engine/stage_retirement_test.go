@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 type retirementForge struct {
@@ -27,6 +29,38 @@ func (f *retirementForge) DeleteBranch(_ context.Context, _, _, branch string) e
 	}
 	delete(f.heads, branch)
 	return nil
+}
+
+func TestRetirementSkipsOtherQueuesAndUnknownNames(t *testing.T) {
+	f := &retirementForge{mock: newMock(-1, 1), heads: map[string]string{"stage-100-1": "sha", "stage-unknown": "sha"}}
+	e, store, other := holdEngine(t, 0, f.mock)
+	e.fc = f
+	other.Base = "release"
+	store.Publish(other, map[string]hold.Batch{"stage-100-1": {SHA: "sha"}})
+	for _, branch := range []string{"stage-100-1", "stage-unknown"} {
+		e.retireStage(t.Context(), retiredStage{branch: branch, sha: "sha"})
+		if f.heads[branch] != "sha" {
+			t.Errorf("unexpected cleanup of %s", branch)
+		}
+	}
+}
+
+func TestCleanupRetriesAfterNormalRetirement(t *testing.T) {
+	f := &retirementForge{mock: newMock(-1, 1), heads: make(map[string]string), fail: true}
+	e := New(Config{Base: "main", StagingBranch: "stage"}, f, f)
+	drive(e, 1)
+	a := e.active[0]
+	f.heads[a.stagingBranch] = a.stagingSHA
+	e.cleanupBatch(t.Context(), a)
+	if len(f.heads) != 1 || len(e.retired) != 1 {
+		t.Fatal("lost interrupted delete")
+	}
+	now := time.Now().Add(time.Minute)
+	e.now = func() time.Time { return now }
+	drive(e, 1)
+	if len(f.heads) != 0 || len(e.retired) != 0 {
+		t.Fatal("did not retry verified branch cleanup")
+	}
 }
 
 func TestInterruptedStageRetirement(t *testing.T) {
