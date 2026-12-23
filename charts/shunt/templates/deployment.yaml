@@ -54,6 +54,16 @@ spec:
                   name: {{ .Values.explainSecret.existingSecret | quote }}
                   key: {{ .Values.explainSecret.key | quote }}
             {{- end }}
+            {{- if .Values.postgres.existingSecret }}
+            {{- if .Values.config.statePath }}
+            {{- fail "set only one of postgres.existingSecret and config.statePath" }}
+            {{- end }}
+            - name: SHUNT_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret | quote }}
+                  key: {{ required "postgres.key is required" .Values.postgres.key | quote }}
+            {{- end }}
             {{- if .Values.holds.enabled }}
             {{- if .Values.postgres.existingSecret }}
             - name: SHUNT_HOLD_POSTGRES
