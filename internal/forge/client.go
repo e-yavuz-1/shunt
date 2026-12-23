@@ -133,7 +133,8 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
-	Mergeable *bool `json:"mergeable,omitempty"`
+	Mergeable      *bool  `json:"mergeable,omitempty"`
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
 
 	Body   string  `json:"body,omitempty"`
 	Labels []label `json:"labels,omitempty"`
@@ -434,27 +435,24 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		return "", err
 	}
 
-	var runNumber int
-	var workflowID string
-	for _, task := range tasks {
-		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
-			if task.RunNumber > runNumber {
-				runNumber = task.RunNumber
-				workflowID = task.WorkflowID
-			}
-		}
+	matches := func(task workflowTask) bool {
+		return task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) && stagingEvent(task.Event)
 	}
-	if runNumber == 0 {
-		return "", nil
+	latest := make(map[string]int)
+	for _, task := range tasks {
+		if matches(task) {
+			if task.RunNumber <= 0 {
+				return "", nil
+			}
+			latest[task.WorkflowID] = max(latest[task.WorkflowID], task.RunNumber)
+		}
 	}
 
 	result := ""
 	pendingStatus := ""
+	missing := false
 	for _, task := range tasks {
-		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
-			continue
-		}
-		if task.RunNumber != runNumber || task.WorkflowID != workflowID {
+		if !matches(task) || task.RunNumber != latest[task.WorkflowID] {
 			continue
 		}
 		switch task.Status {
@@ -464,16 +462,26 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 			result = task.Status
 		case "skipped":
 			continue
+		case "":
+			missing = true
 		default:
 			if pendingStatus == "" {
 				pendingStatus = task.Status
 			}
 		}
 	}
+	if missing {
+		return "", nil
+	}
 	if pendingStatus != "" {
 		return pendingStatus, nil
 	}
 	return result, nil
+}
+
+// Older servers omit the event on the default runs and tasks endpoints.
+func stagingEvent(event string) bool {
+	return event == "" || event == "push"
 }
 
 // RunTargetURL returns a browser/debug URL for the newest matching staging run
@@ -523,7 +531,7 @@ func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
 func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
-		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
+		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) || !stagingEvent(run.Event) {
 			continue
 		}
 		key := run.WorkflowID

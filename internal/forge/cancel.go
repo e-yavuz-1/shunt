@@ -14,6 +14,7 @@ func (c *Client) CancelStaleRuns(ctx context.Context, owner, repo, branch, sha, 
 }
 
 var ErrIneligibleRun = errors.New("not an active Shunt staging run")
+var ErrNoStagingRuns = fmt.Errorf("%w: no matching staging branch", ErrIneligibleRun)
 
 // CancelSelectedRun records the operator decision before sending the one allowed POST.
 func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func() error) error {
@@ -23,13 +24,21 @@ func (c *Client) CancelSelectedRun(ctx context.Context, owner, repo, branch, sha
 	return c.cancelRuns(ctx, owner, repo, branch, sha, bot, workflows, id, func(int64) error { return record() }, nil)
 }
 
+func (c *Client) cancellationRuns(ctx context.Context, owner, repo, sha string, requireCount bool) ([]workflowRun, error) {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?head_sha=" + url.QueryEscape(sha) + "&"
+	return listActions[workflowRun](ctx, c, path, runPageLimit, requireCount)
+}
+
 func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, workflows string, id int64, record func(int64) error, finish func(error) error) error {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, false)
 	if err != nil {
 		return err
 	}
-	observed := false
+	observed, visible := false, false
 	for _, run := range runs {
+		if run.CommitSHA == sha && run.PrettyRef == branch {
+			visible = true
+		}
 		if run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
 			run.Event != "push" || run.TriggerEvent != "push" {
 			continue
@@ -82,6 +91,9 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			break
 		}
 	}
+	if id == 0 && !visible {
+		return ErrNoStagingRuns
+	}
 	if id != 0 || !observed {
 		return ErrIneligibleRun
 	}
@@ -89,8 +101,7 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 }
 
 func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, id int64) error {
-	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?head_sha=" + url.QueryEscape(sha) + "&"
-	runs, err := listActions[workflowRun](ctx, c, path, runPageLimit, true)
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, true)
 	if err != nil {
 		return err
 	}
@@ -106,7 +117,7 @@ func (c *Client) VerifyMissingRun(ctx context.Context, owner, repo, sha string, 
 
 // CancellationResult inspects the selected attempt without repeating a POST.
 func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sha string, id int64) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := c.cancellationRuns(ctx, owner, repo, sha, false)
 	if err != nil {
 		return "", err
 	}

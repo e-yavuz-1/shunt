@@ -13,8 +13,10 @@ A standby can return HTTP 403 for a queue it has not published. If the owner
 changes, check the receipt on the new owner and reuse the same decision ID
 when retrying. HTTP 503 means the operation could not be confirmed.
 
-When a queue is published with a null batch list, authenticated commands
-can be forwarded through one PostgreSQL slot per queue. The slot expires
+After a successful lease check identifies another owner, a PostgreSQL
+standby publishes a null batch list and forwards authenticated commands.
+Removing a managed queue also removes its forwarding entry. Lease errors
+disable forwarding until a successful poll. The per-queue slot expires
 after 25 seconds. Only the queue owner rechecks permissions and applies the
 command on its next poll. The slot never stores the operator token.
 
@@ -277,6 +279,13 @@ replacement commits and waiting batches stay outside until resume. A drain persi
 operator store across restarts and leadership transfers. Upgrade all
 replicas before use. Resume drains before reverting to an older binary
 that ignores the new field.
+
+Shunt saves admitted heads before the first staging push. With no queue
+checkpoint configured, the local hold file records only the admitted groups
+and their exact heads for drain recovery. A restart during drain rechecks
+eligibility and stages the remaining work again. Finish outstanding work
+before switching checkpoint settings, migrating holds or downgrading.
+Earlier local hold files cannot recover groups admitted before the upgrade.
 
 ## Confirmation
 

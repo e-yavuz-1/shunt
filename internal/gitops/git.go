@@ -44,6 +44,13 @@ type MergedRef struct {
 	Ref     string // e.g. refs/pull/12/head
 }
 
+type baseKey struct{}
+
+// WithBaseSHA records the exact commit checked out before any PR merge.
+func WithBaseSHA(ctx context.Context, dst *string) context.Context {
+	return context.WithValue(ctx, baseKey{}, dst)
+}
+
 type gitAuth struct {
 	askpass   string
 	user      string
@@ -106,6 +113,13 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	}
 	if out, err := run("checkout", "-B", stagingBranch, "origin/"+base); err != nil {
 		return "", 0, fmt.Errorf("checkout base %q: %v: %s", base, err, out)
+	}
+	if dst, ok := ctx.Value(baseKey{}).(*string); ok {
+		baseSHA, err := run("rev-parse", "HEAD")
+		if err != nil {
+			return "", 0, fmt.Errorf("read staging base: %w", err)
+		}
+		*dst = baseSHA
 	}
 	for _, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
