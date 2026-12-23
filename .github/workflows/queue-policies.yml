@@ -10,11 +10,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 5a22ce0af0982d19b90f92d7ed2dbd4a8ed5c58d
+          ref: c9dc9a5a21fcad38547db0cf4ca13e391e2ea11c
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
-      - name: Validate gate release and partial batch decisions
+      - name: Check integrated queue behavior and PostgreSQL recovery
         run: |
           gofmt -l .
-          go test ./internal/forge ./internal/engine ./internal/gitops -count=1 -run 'Test(FirstRelease|Landing|DefaultGate|LegacyGate|SpeculativeFailure|LiveRevisions|StagingRecords|RunStatus|Burn)'
+          make test GOTOOLCHAIN=go1.26.12
+      - name: Standby command routing
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -run '^TestHoldImportPostgres$' -count=1 -v
+      - name: Lease takeover and capacity
+        if: ${{ !cancelled() }}
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/hold ./internal/checkpoint ./internal/engine -run 'Test(HoldTakeoverPostgres|TracePostgres)' -count=1 -v
+      - name: Build and lint
+        if: ${{ !cancelled() }}
+        run: make lint build GOTOOLCHAIN=go1.26.12
