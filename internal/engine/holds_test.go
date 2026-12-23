@@ -156,7 +156,7 @@ func TestUnavailableHoldHead(t *testing.T) {
 	until := time.Now().Add(time.Hour)
 	e.now = func() time.Time { return until }
 	for _, n := range []int{1, 2} {
-		m.prs[n].Head.Sha = strings.Repeat("a", 40)
+		m.prs[n].Head.Sha = fmt.Sprintf("%040x", n)
 		c := hold.Command{ID: fmt.Sprint(n), Action: "hold", Scope: "pr", PR: n, SHA: m.prs[n].Head.Sha, OnPush: true, Reason: "review"}
 		if n == 2 {
 			c.Until = until

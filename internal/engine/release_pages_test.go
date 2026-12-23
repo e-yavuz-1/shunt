@@ -34,7 +34,13 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows := view.(preview).Rows
-		if len(rows) == 0 || rows[0].Code != "shared_head" || rows[0].Eligible {
+		found := false
+		for _, row := range rows {
+			if row.PR == 1 {
+				found = row.Code == "shared_head" && !row.Eligible
+			}
+		}
+		if !found {
 			t.Fatalf("preview=%v", rows)
 		}
 		if fmt.Sprint(m.staged) != "[[3]]" {
