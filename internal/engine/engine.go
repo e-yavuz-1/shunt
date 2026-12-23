@@ -410,6 +410,32 @@ func (e *Engine) resetVolatileQueueState() {
 	e.checkpointExists = false
 }
 
+// Forge statuses belong to a commit, not a PR. When holds are enabled,
+// only release a head owned by one open PR across all target branches.
+func openHeads(ctx context.Context, fc ForgeAPI, owner, repo, base string, guard bool) ([]forge.PullRequest, map[string]int, error) {
+	if !guard {
+		prs, err := fc.ListOpenPRs(ctx, owner, repo, base)
+		return prs, nil, err
+	}
+	prs, err := fc.ListOpenPRs(ctx, owner, repo, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	heads := make(map[string]int, len(prs))
+	local := prs[:0]
+	for _, p := range prs {
+		if _, found := heads[p.Head.Sha]; found || p.Base.Ref != base {
+			heads[p.Head.Sha] = 0
+		} else {
+			heads[p.Head.Sha] = p.Number
+		}
+		if p.Base.Ref == base {
+			local = append(local, p)
+		}
+	}
+	return local, heads, nil
+}
+
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
 // The second result reports whether admission consumed a valid run-now request.
@@ -419,7 +445,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, bool, err
 		heads = make(map[int]string)
 		ctx = forge.WithAdmission(ctx)
 	}
-	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	prs, owners, err := openHeads(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, e.cfg.Holds != nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -436,7 +462,7 @@ func (e *Engine) readyNumbers(ctx context.Context, track bool) ([]int, bool, err
 	var nums []int
 	remaining := make(map[string]int)
 	for _, p := range prs {
-		if p.Head.Sha == "" || p.Base.Ref != e.cfg.Base {
+		if p.Head.Sha == "" || p.Base.Ref != e.cfg.Base || owners != nil && owners[p.Head.Sha] != p.Number {
 			continue
 		}
 		if strikes := e.mergeStrikes[p.Head.Sha]; strikes > 0 {
@@ -1413,6 +1439,15 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		var finish func() error
 		if s := e.cfg.Holds; s != nil {
+			_, owners, err := openHeads(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, e.cfg.Base, true)
+			if err != nil {
+				return false, merged, err
+			}
+			if owners[staged.Head.Sha] != staged.Number {
+				e.cleanupBatch(ctx, a)
+				e.enqueueWithState("requeued after shared head", numbersOf(a.prs[1:]))
+				return true, merged, nil
+			}
 			if len(a.prs) == 1 {
 				if err := s.WithContext(ctx).Success(e.holdQueue(), staged.Number, staged.Head.Sha); err != nil {
 					return false, merged, err
