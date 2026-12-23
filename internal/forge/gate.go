@@ -1,0 +1,197 @@
+package forge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+// Gate requires every mandatory check and, if configured, one complete alternative.
+type Gate struct {
+	required checks
+	any      []checks
+	optional map[string]bool
+}
+
+type checks map[string][]string
+
+func ParseGate(workflows, jobs, alternatives string) (*Gate, error) {
+	workflows, jobs, alternatives = strings.TrimSpace(workflows), strings.TrimSpace(jobs), strings.TrimSpace(alternatives)
+	if workflows == "" && jobs == "" && alternatives == "" {
+		return nil, nil
+	}
+	g := &Gate{required: make(checks), optional: make(map[string]bool)}
+	if workflows != "" {
+		for id := range strings.SplitSeq(workflows, ",") {
+			id = strings.TrimSpace(id)
+			if id == "" || strings.ContainsAny(id, ":|") {
+				return nil, errors.New("SHUNT_REQUIRED_WORKFLOWS expects comma-separated workflow IDs")
+			}
+			g.required[id] = nil
+		}
+	}
+	if jobs != "" && !g.required.parse(jobs, true) {
+		return nil, errors.New("SHUNT_REQUIRED_JOBS expects comma-separated workflow:job pairs")
+	}
+	if alternatives != "" {
+		for raw := range strings.SplitSeq(alternatives, "|") {
+			group := make(checks)
+			if !group.parse(raw, false) {
+				return nil, errors.New("SHUNT_GATE_ALTERNATIVES expects groups of workflows or workflow:job pairs")
+			}
+			for id := range group {
+				_, required := g.required[id]
+				g.optional[id] = !required
+			}
+			g.any = append(g.any, group)
+		}
+	}
+	return g, nil
+}
+
+func (c checks) parse(raw string, requireJob bool) bool {
+	for item := range strings.SplitSeq(raw, ",") {
+		id, job, named := strings.Cut(item, ":")
+		id, job = strings.TrimSpace(id), strings.TrimSpace(job)
+		if id == "" || strings.Contains(item, "|") || (requireJob || named) && job == "" {
+			return false
+		}
+		if named && !slices.Contains(c[id], job) {
+			c[id] = append(c[id], job)
+		} else if _, ok := c[id]; !ok {
+			c[id] = nil
+		}
+	}
+	return true
+}
+
+// Task rows appear lazily. Only a complete set of staging pushes can prove a gate.
+func (c *Client) stagingRuns(ctx context.Context, path, sha, branch string) (map[string]workflowRun, error) {
+	if sha == "" || branch == "" {
+		return nil, errors.New("gate needs a staging commit and branch")
+	}
+	runs, err := listActions[workflowRun](ctx, c, path+"?head_sha="+url.QueryEscape(sha)+"&", runPageLimit, true)
+	if err != nil {
+		return nil, err
+	}
+	latest := make(map[string]workflowRun)
+	seen := make(map[int64]bool)
+	indices := make(map[int]bool)
+	for _, run := range runs {
+		if run.ID <= 0 || seen[run.ID] || run.CommitSHA == "" || run.PrettyRef == "" || run.Event == "" {
+			return nil, errors.New("incomplete or duplicate workflow run")
+		}
+		seen[run.ID] = true
+		if run.CommitSHA != sha || run.PrettyRef != branch || run.Event != "push" {
+			continue
+		}
+		if run.Attempt < 0 || run.WorkflowID == "" || run.IndexInRepo <= 0 || indices[run.IndexInRepo] {
+			return nil, errors.New("ambiguous staging run")
+		}
+		indices[run.IndexInRepo] = true
+		if run.IndexInRepo > latest[run.WorkflowID].IndexInRepo {
+			latest[run.WorkflowID] = run
+		}
+	}
+	return latest, nil
+}
+
+type gateJob struct {
+	RunID   int64 `json:"run_id"`
+	Attempt int   `json:"attempt"`
+	Name    string
+	Status  string
+}
+
+func (c *Client) gateStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
+	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
+	latest, err := c.stagingRuns(ctx, path, sha, branch)
+	if err != nil {
+		return "", err
+	}
+	g := c.cfg.Gate
+	independent := make(map[string]workflowRun)
+	for id, run := range latest {
+		if !g.optional[id] {
+			independent[id] = run
+		}
+	}
+	if status := aggregateStatus(independent); len(independent) != 0 && status != "success" {
+		return status, nil
+	}
+
+	// Alternatives can share a workflow. Read its jobs at most once per poll.
+	cache := make(map[int64]map[string]bool)
+	evaluate := func(group checks) (string, error) {
+		status := "success"
+		for id := range group {
+			switch latest[id].Status {
+			case "success":
+			case "failure":
+				return "failure", nil
+			default:
+				status = ""
+			}
+		}
+		if status != "success" {
+			return status, nil
+		}
+		for id, names := range group {
+			if len(names) == 0 {
+				continue
+			}
+			run := latest[id]
+			if _, ok := cache[run.ID]; !ok {
+				var jobs []gateJob
+				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
+					return "", err
+				}
+				cache[run.ID] = currentJobs(run, jobs)
+			}
+			for _, name := range names {
+				if !cache[run.ID][name] {
+					return "", nil
+				}
+			}
+		}
+		return "success", nil
+	}
+	if status, err := evaluate(g.required); err != nil || status != "success" || len(g.any) == 0 {
+		return status, err
+	}
+	// A single failed alternative cannot justify bisecting the batch.
+	result := "failure"
+	for _, group := range g.any {
+		status, err := evaluate(group)
+		if err != nil || status == "success" {
+			return status, err
+		}
+		if status != "failure" {
+			result = ""
+		}
+	}
+	return result, nil
+}
+
+func currentJobs(run workflowRun, jobs []gateJob) map[string]bool {
+	// Some servers expose the attempt only on the complete jobs array.
+	attempt := run.Attempt
+	for _, job := range jobs {
+		if job.RunID != run.ID || job.Attempt < 1 || run.Attempt > 0 && job.Attempt > run.Attempt {
+			return nil
+		}
+		attempt = max(attempt, job.Attempt)
+	}
+	statuses := make(map[string]bool)
+	for _, job := range jobs {
+		if job.Attempt == attempt {
+			_, duplicate := statuses[job.Name]
+			statuses[job.Name] = !duplicate && job.Status == "success"
+		}
+	}
+	return statuses
+}

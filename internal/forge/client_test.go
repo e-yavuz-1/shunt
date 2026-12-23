@@ -444,6 +444,35 @@ func TestRunStatusSucceedsWhenNewestMatchingTasksAreTerminalGreen(t *testing.T) 
 	}
 }
 
+func TestRunStatusRequiresSuccess(t *testing.T) {
+	for _, tc := range []struct{ other, want string }{
+		{"skipped", ""},
+		{"success", "success"},
+		{"running", "running"},
+		{"failure", "failure"},
+	} {
+		runs := runsResponse{WorkflowRuns: []workflowRun{
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 1, Status: "success"},
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 2, Status: "skipped"},
+			{CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "lint", IndexInRepo: 3, Status: tc.other},
+		}}
+		tasks := tasksResponse{WorkflowRuns: []workflowTask{
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success"},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: "skipped"},
+			{HeadSHA: "sha", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 2, Status: tc.other},
+		}}
+		for name, c := range map[string]*Client{
+			"runs":  newRunStatusDualEndpointClient(t, runs, tasksResponse{}),
+			"tasks": newRunStatusTestClient(t, tasks),
+		} {
+			got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != tc.want {
+				t.Errorf("%s: skipped + %s = %q, %v, want %q", name, tc.other, got, err, tc.want)
+			}
+		}
+	}
+}
+
 func TestRunStatusFailsWhenAnyLatestMatchingWorkflowFails(t *testing.T) {
 	c := newRunStatusDualEndpointClient(t,
 		runsResponse{WorkflowRuns: []workflowRun{
@@ -705,4 +734,62 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 	}))
 	t.Cleanup(srv.Close)
 	return New(srv.URL, "token")
+}
+
+func TestGateReadsShortPagesWithReportedTotal(t *testing.T) {
+	first := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success"},
+	}}
+	second := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{ID: 2, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 2, WorkflowID: "build", Status: "failure"},
+	}}
+	c := newRunStatusPagedDualEndpointClient(t, []runsResponse{first, second}, tasksResponse{})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
+		t.Errorf("later failure: status=%q err=%v", got, err)
+	}
+	for _, last := range []runsResponse{{}, {TotalCount: 1, WorkflowRuns: second.WorkflowRuns}} {
+		c := newRunStatusPagedDualEndpointClient(t, []runsResponse{first, last}, tasksResponse{})
+		if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err == nil || got == "success" {
+			t.Errorf("incomplete run list: status=%q err=%v", got, err)
+		}
+	}
+}
+
+func TestTaskFallbackReadsReportedTotal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		status := "success"
+		if r.URL.Query().Get("page") == "2" {
+			status = "failure"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 2, "workflow_runs": []workflowTask{
+			{HeadSHA: "sha", HeadBranch: "stage", RunNumber: 1, WorkflowID: "build", Status: status},
+		}})
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != "failure" {
+		t.Errorf("later failed task: status=%q err=%v", got, err)
+	}
+}
+
+func TestMissingLaterRunPageDoesNotFallBackToTasks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.URL.Path != "/api/v1/repos/o/r/actions/runs" {
+			t.Error("unexpected fallback to tasks")
+		}
+		_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+			{ID: 1, CommitSHA: "sha", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "build", Status: "success"},
+		}})
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "sha", "stage"); err == nil || got == "success" {
+		t.Fatalf("missing page: status=%q err=%v", got, err)
+	}
 }
