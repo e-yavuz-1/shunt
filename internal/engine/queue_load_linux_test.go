@@ -42,6 +42,7 @@ type loadForge struct {
 	stage                      []int64
 	applied                    [5]int
 	late, lookups              int
+	seen                       map[int]uint
 }
 
 var catalog = []map[string]any{
@@ -187,6 +188,9 @@ func (f *loadForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if (id == 3 || id == 4) && !p.Merged {
 					f.misses++
 				}
+				if f.seen != nil {
+					f.seen[n] |= 1 << id
+				}
 				f.applied[id]++
 				if id < 3 && p.Merged {
 					f.late++
@@ -233,6 +237,9 @@ func TestQueueLoad(t *testing.T) {
 		size = 8
 	}
 	f := &loadForge{prs: make([]loadPR, 36*size), eligible: 22 * size, profile: profile, gate: "running", tip: "base", faults: map[int]bool{}}
+	if os.Getenv("CHECK_TRANSITIONS") == "1" {
+		f.seen = make(map[int]uint)
+	}
 	if profile == "default" {
 		f.prs = f.prs[:6]
 		f.eligible = 4
@@ -414,6 +421,17 @@ func TestQueueLoad(t *testing.T) {
 				t.Fatalf("wrong=%d late=%d delivered=%d", wrong, f.late, f.applied[3])
 			}
 			return
+		}
+		if f.seen != nil {
+			missed := [5]int{}
+			for n := len(f.prs) - f.eligible + 1; n <= len(f.prs); n++ {
+				for id := 1; id <= 4; id++ {
+					if (id != 1 || n > len(f.prs)-cfg.MaxBatch) && f.seen[n]&(1<<id) == 0 {
+						missed[id]++
+					}
+				}
+			}
+			fmt.Println("COVERAGE", profile, missed, f.late)
 		}
 		fmt.Printf("ROUTES %s %t %v\n", profile, on, f.routes)
 		fmt.Printf("DELIVERY %s %t %d %d %d %d %d %d\n", profile, on, f.applied[1], f.applied[2], f.applied[3], f.lookups, f.late, beforeRestart)

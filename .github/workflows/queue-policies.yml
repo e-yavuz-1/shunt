@@ -4,7 +4,7 @@ on:
     inputs:
       suite:
         type: choice
-        options: [all, endurance, interruptions, comparison, sustained, controls, capacity, contention]
+        options: [all, endurance, interruptions, comparison, sustained, controls, capacity, contention, spacing]
         default: all
 permissions:
   contents: read
@@ -48,6 +48,18 @@ jobs:
             echo "{\"Replace\":{\"internal/hold/reservation_load_test.go\":\"$PWD/internal/hold/reservation_load_test.go\"}}" > "$RUNNER_TEMP/before.json"
             (cd before && go test -overlay="$RUNNER_TEMP/before.json" -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold)
             go test -count=1 -timeout 6m -v -run '^TestReservationLoad$' ./internal/hold
+            ;;
+          spacing)
+            for interval in 2 3 4; do
+              echo "INTERVAL $interval"
+              source="$(git show HEAD:internal/forge/resilience.go)"
+              printf '%s\n' "${source/b.untilLabel = 2/b.untilLabel = $interval}" > "$RUNNER_TEMP/spacing.go"
+              echo "{\"Replace\":{\"internal/forge/resilience.go\":\"$RUNNER_TEMP/spacing.go\"}}" > "$RUNNER_TEMP/spacing.json"
+              go test -overlay="$RUNNER_TEMP/spacing.json" -c -o "$RUNNER_TEMP/queue.test" ./internal/engine
+              for profile in limited busy limited; do
+                POLICIES=on CHECK_TRANSITIONS=1 LOAD_PROFILE="$profile" "$RUNNER_TEMP/queue.test" -test.run '^TestQueueLoad$' -test.timeout 120s
+              done
+            done
             ;;
           contention)
             pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race -timeout 8m -count=1 -v -run '^TestConcurrentReservations$' ./internal/hold
