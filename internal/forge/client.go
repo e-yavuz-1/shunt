@@ -637,7 +637,10 @@ func listActions[T any](ctx context.Context, c *Client, owner, repo, sha, branch
 		var header http.Header
 		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page)
 		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
-		if page == 1 && status == http.StatusNotFound {
+		if status == http.StatusNotFound {
+			if page > 1 {
+				return nil, errors.New("missing Actions page")
+			}
 			return nil, ErrNotFound
 		}
 		if err != nil {
