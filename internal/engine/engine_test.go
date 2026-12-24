@@ -367,6 +367,22 @@ func TestAdmissionAllowsPRWithEnoughApprovals(t *testing.T) {
 	}
 }
 
+func TestDismissedApprovalBlocksRelease(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection = forge.BranchProtection{RequiredApprovals: 1}
+	m.reviews[1] = []forge.Review{{State: "APPROVED", Official: true}}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatal("expected the approved PR to enter staging")
+	}
+	m.reviews[1][0].Dismissed = true
+	drive(e, 2)
+	if len(m.merged) != 0 || m.bounced[1] {
+		t.Fatalf("dismissed approval: merged %v, bounced %v", m.merged, m.bounced)
+	}
+}
+
 func TestAdmissionRechecksRequiredStatus(t *testing.T) {
 	for _, point := range []string{"before staging", "before release"} {
 		t.Run(point, func(t *testing.T) {
