@@ -727,3 +727,25 @@ func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
 		t.Fatalf("did not release a completed reservation: %v", m.staged)
 	}
 }
+
+func TestHeldTimeoutKeepsGlobalSlot(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	e.cfg.GateTimeout = time.Minute
+	m.runStatus = "running"
+	drive(e, 1)
+	if _, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	e.now = func() time.Time { return time.Now().Add(time.Hour) }
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatal("overbooked running slot", m.staged)
+	}
+	m.runStatus = "success"
+	drive(e, 4)
+	if fmt.Sprint(m.merged) != "[2]" {
+		t.Fatal("did not resume unaffected PR", m.merged)
+	}
+}

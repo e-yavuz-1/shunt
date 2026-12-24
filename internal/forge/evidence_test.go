@@ -165,3 +165,31 @@ func TestIncompleteWorkflowRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestIncompleteActionEvidence(t *testing.T) {
+	for _, tasks := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if tasks {
+				if !strings.HasSuffix(r.URL.Path, "/tasks") {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Link", `<?page=2>; rel="next"`)
+				_ = json.NewEncoder(w).Encode(tasksResponse{TotalCount: 1, WorkflowRuns: []workflowTask{
+					{RunNumber: 1, HeadSHA: "sha", HeadBranch: "stage", Status: "success"},
+				}})
+				return
+			}
+			w.Header().Set("X-Total-Count", "2")
+			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{
+				{IndexInRepo: 1, CommitSHA: "sha", PrettyRef: "stage", Status: "success"},
+			}})
+		}))
+		c := New(srv.URL, "test")
+		got, _ := c.RunStatus(t.Context(), "o", "r", "sha", "stage")
+		srv.Close()
+		if got == "success" {
+			t.Errorf("accepted inconsistent action evidence, tasks=%v", tasks)
+		}
+	}
+}
