@@ -203,17 +203,10 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 			}
 			jobs, ok := cache[run.ID]
 			if !ok {
-				var header http.Header
-				data, _, err := c.requestHeaders(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &header)
+				var err error
+				jobs, err = c.runJobs(ctx, fmt.Sprintf("%s/%d", path, run.ID))
 				if err != nil {
 					return "", err
-				}
-				if err := json.Unmarshal(data, &jobs); err != nil {
-					return "", err
-				}
-				counts := header.Values("X-Total-Count")
-				if hasNext(header) || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(len(jobs)) {
-					return "", errors.New("incomplete workflow jobs")
 				}
 				if ctx.Value(evidenceKey{}) != nil {
 					currentJobs(ctx, run, jobs)
@@ -266,4 +259,21 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		outcome = max(outcome, rank)
 	}
 	return priority[outcome], nil
+}
+
+func (c *Client) runJobs(ctx context.Context, path string) ([]gateJob, error) {
+	var header http.Header
+	data, _, err := c.requestHeaders(ctx, http.MethodGet, path+"/jobs", nil, &header)
+	if err != nil {
+		return nil, err
+	}
+	var jobs []gateJob
+	if err := json.Unmarshal(data, &jobs); err != nil {
+		return nil, err
+	}
+	counts := header.Values("X-Total-Count")
+	if hasNext(header) || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(len(jobs)) {
+		return nil, errors.New("incomplete workflow jobs")
+	}
+	return jobs, nil
 }

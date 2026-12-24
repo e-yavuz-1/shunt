@@ -479,7 +479,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 	if commit.SHA == pr.MergeCommitSHA && commit.Commit.Tree.SHA != commit.SHA {
 		pr.MergeTreeSHA = commit.Commit.Tree.SHA
 	}
-	if len(commit.Parents) > 0 {
+	if (commit.SHA == "" || commit.SHA == pr.MergeCommitSHA) && len(commit.Parents) > 0 {
 		pr.MergeParentSHA = commit.Parents[0].SHA
 	}
 	return pr, nil
@@ -935,7 +935,8 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 		return err
 	}
 	for _, run := range runs {
-		if run.ID <= 0 || (id != 0 && run.ID != id) || run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
+		if run.ID <= 0 || (run.Attempt != 0 && run.Attempt != 1) || (id != 0 && run.ID != id) ||
+			run.CommitSHA != sha || run.PrettyRef != branch || run.TriggerUser.Login != bot ||
 			run.Event != "push" || run.TriggerEvent != "push" || (run.Status != "waiting" && run.Status != "running" && run.Status != "queued") {
 			continue
 		}
@@ -944,11 +945,8 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 				continue
 			}
 			path := fmt.Sprintf("/repos/%s/actions/runs/%d", repoPath(owner, repo), run.ID)
-			var jobs []struct {
-				RunID   int64 `json:"run_id"`
-				Attempt int   `json:"attempt"`
-			}
-			if err := c.do(ctx, http.MethodGet, path+"/jobs", nil, &jobs); err != nil {
+			jobs, err := c.runJobs(ctx, path)
+			if err != nil {
 				return err
 			}
 			original := len(jobs) > 0
