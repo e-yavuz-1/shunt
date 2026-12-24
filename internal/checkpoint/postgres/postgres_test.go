@@ -489,3 +489,21 @@ func TestRenewLeaseCannotTakeOver(t *testing.T) {
 		t.Fatalf("unexpected renewal statement: %s", q)
 	}
 }
+
+func TestCheckUnmanagedRejectsManualWindow(t *testing.T) {
+	db := &fakeDB{rows: []fakeRow{
+		{scan: func(dest ...any) error {
+			*dest[0].(*bool) = true
+			return nil
+		}},
+		{scan: func(dest ...any) error {
+			*dest[0].(*[]byte) = []byte(`{"manual":{"1":"head"}}`)
+			return nil
+		}},
+	}}
+	store := &Store{db: db, leaseTbl: "shunt_queue_leases"}
+	key := checkpoint.QueueKey{Owner: "org", Repo: "repo", Base: "main"}
+	if err := store.CheckUnmanaged(t.Context(), key, "worker"); err == nil || len(db.execs) != 1 || db.execs[0].args[3] != "worker" {
+		t.Fatalf("manual queue must reject and expire an unmanaged lease: %v, %+v", err, db.execs)
+	}
+}

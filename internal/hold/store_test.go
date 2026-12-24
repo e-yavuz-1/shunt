@@ -270,3 +270,40 @@ func TestSharedCapacity(t *testing.T) {
 	now = now.Add(time.Hour)
 	check(a, "fourth", true)
 }
+
+func TestFailedRunNowCannotReplayAfterUnhold(t *testing.T) {
+	q := Queue{"org", "repo", "main"}
+	path := filepath.Join(t.TempDir(), "holds.db")
+	s, err := Open(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	members := map[int]string{1: "head"}
+	s.SetWindow(q, members)
+	run, err := s.Apply(q, "operator", Command{ID: "start", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Result = "linger_ended"
+	if err := s.Finish(run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.HoldRunNow(q, "stage", members, "gate failed"); err != nil {
+		t.Fatal(err)
+	}
+	// Restart before CompleteRunNow can run.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Apply(q, "operator", Command{ID: "resume", Action: "unhold", Scope: "batch", Batch: "stage", IfHold: "system:run-now/stage", Reason: "reviewed"}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := s.Read(q); err != nil || len(state.Holds) != 0 || len(state.Manual) != 0 {
+		t.Fatalf("failed manual window survived unhold: %+v, %v", state, err)
+	}
+}
