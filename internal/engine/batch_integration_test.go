@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +15,7 @@ import (
 	"github.com/rbtr/shunt/internal/gitops"
 )
 
-// TestNativeBatchIntegration requires an isolated repository with three
+// TestNativeBatchIntegration requires an isolated repository with
 // independent PRs and a single push workflow matching staging branches.
 func TestNativeBatchIntegration(t *testing.T) {
 	repo := os.Getenv("SHUNT_BATCH_REPO")
@@ -23,10 +25,18 @@ func TestNativeBatchIntegration(t *testing.T) {
 	instance := liveCleanupEnv(t, "SHUNT_FORGE_INSTANCE")
 	token := liveCleanupEnv(t, "SHUNT_FORGE_TOKEN")
 	owner := liveCleanupEnv(t, "SHUNT_FORGE_OWNER")
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	count, width, timeout := 3, 3, 3*time.Minute
+	if os.Getenv("SHUNT_BATCH_LOAD") == "true" {
+		count, width, timeout = 44, 4, 25*time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
-	cfg := Config{Reports: &Reports{TraceAttempts: 8}, Owner: owner, Repo: repo, Base: "main", BotUser: owner, InstanceURL: instance,
+	cfg := Config{Reports: &Reports{TraceAttempts: count / width}, Owner: owner, Repo: repo, Base: "main", BotUser: owner, InstanceURL: instance,
 		MergeStyle: "merge", StagingBranch: "mq/main/staging", StatusCtx: "merge-queue", Policy: Policy{VerifyMergeTrees: true}}
+	if count > width {
+		cfg.MaxBatch = width
+		cfg.Policy.RejectBouncedHeads = true
+	}
 	fc := forge.New(instance, token)
 	st := gitops.NewStager(instance+"/"+owner+"/"+repo+".git", owner, token, owner, "queue@example.org")
 	e := New(cfg, fc, st)
@@ -37,7 +47,10 @@ func TestNativeBatchIntegration(t *testing.T) {
 	if _, err := fc.EnsureBranchProtection(ctx, owner, repo, cfg.Base, cfg.StatusCtx, owner); err != nil {
 		t.Fatal(err)
 	}
-	want := []int{1, 2, 3}
+	want := make([]int, count)
+	for i := range want {
+		want[i] = i + 1
+	}
 	var heads []string
 	for _, n := range want {
 		pr, err := fc.GetPR(ctx, owner, repo, n)
@@ -52,6 +65,54 @@ func TestNativeBatchIntegration(t *testing.T) {
 			t.Fatalf("schedule PR #%d: %v", n, err)
 		}
 	}
+	batch := 0
+	for group := range slices.Chunk(want, width) {
+		batch++
+		verifyBatch(t, ctx, e, group, batch)
+	}
+	for i, n := range want {
+		pr, err := fc.GetPR(ctx, owner, repo, n)
+		if err != nil || !pr.Merged || pr.Head.Sha != heads[i] || pr.Base.Ref != cfg.Base || pr.MergeParentSHA != base {
+			t.Fatalf("unexpected native merge for PR #%d: %v", n, err)
+		}
+		base = pr.MergeCommitSHA
+	}
+	tip, err := fc.BranchHead(ctx, owner, repo, cfg.Base)
+	if err != nil || tip != base {
+		t.Fatalf("unexpected base tip %q: %v", tip, err)
+	}
+	if count > width {
+		open, err := fc.ListOpenPRs(ctx, owner, repo, "")
+		if err != nil || len(open) != 28 {
+			t.Fatalf("unexpected remaining PRs: %d, %v", len(open), err)
+		}
+	}
+}
+
+// Push to a different, unscheduled PR while the staging workflow runs.
+func updateWaitingBranch(t *testing.T, ctx context.Context, cfg Config, n int) {
+	t.Helper()
+	url := cfg.InstanceURL + "/api/v1/repos/" + cfg.Owner + "/" + cfg.Repo + "/contents/update"
+	body := fmt.Sprintf(`{"branch":"change-%d","message":"Update waiting PR","content":"dXBkYXRl"}`, n)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "token "+liveCleanupEnv(t, "SHUNT_FORGE_TOKEN"))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("update PR #%d: %s", n, resp.Status)
+	}
+}
+
+func verifyBatch(t *testing.T, ctx context.Context, e *Engine, want []int, batch int) {
+	t.Helper()
+	cfg := e.cfg
 	var staged, branch string
 	var landed []int
 	gates := 0
@@ -69,6 +130,9 @@ func TestNativeBatchIntegration(t *testing.T) {
 					t.Fatalf("unexpected staging: %+v", tr)
 				}
 				staged, branch = e.active[0].stagingSHA, tr.StagingBranch
+				if cfg.MaxBatch > 0 {
+					updateWaitingBranch(t, ctx, cfg, 44+batch)
+				}
 			case "gate_success":
 				gates++
 				if gates != 1 || branch != tr.StagingBranch || !slices.Equal(tr.PRs, want) {
@@ -92,28 +156,19 @@ func TestNativeBatchIntegration(t *testing.T) {
 			}
 		}
 	}
-	if !slices.Equal(landed, want) || e.stagingSeq != 1 || len(e.pending)+len(e.active) != 0 {
+	if !slices.Equal(landed, want) || e.stagingSeq != batch || len(e.pending)+len(e.active) != 0 {
 		t.Fatalf("landed %v, attempts %d", landed, e.stagingSeq)
 	}
-	if len(e.history.Attempts) != 1 {
+	if len(e.history.Attempts) != batch {
 		t.Fatalf("unexpected attempt count: %d", len(e.history.Attempts))
 	}
-	page, err := cfg.Reports.History(ctx, e.metricLabels(), HistoryFilter{Verify: true, Attempt: e.history.Attempts[0].ID})
+	page, err := cfg.Reports.History(ctx, e.metricLabels(), HistoryFilter{Verify: true, Attempt: e.history.Attempts[batch-1].ID})
 	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].TreeComparison != "equal" || page.Attempts[0].StagingSHA != staged {
 		t.Fatalf("unexpected merge evidence: %v, %v", page, err)
 	}
-	for i, n := range want {
-		pr, err := fc.GetPR(ctx, owner, repo, n)
-		if err != nil || !pr.Merged || pr.Head.Sha != heads[i] || pr.Base.Ref != cfg.Base || pr.MergeParentSHA != base {
-			t.Fatalf("unexpected native merge for PR #%d: %v", n, err)
-		}
-		base = pr.MergeCommitSHA
-	}
-	tip, err := fc.BranchHead(ctx, owner, repo, cfg.Base)
-	if err != nil || tip != base {
-		t.Fatalf("unexpected base tip %q: %v", tip, err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, instance+"/api/v1/repos/"+owner+"/"+repo+"/actions/runs", nil)
+	instance, owner, repo := cfg.InstanceURL, cfg.Owner, cfg.Repo
+	token := liveCleanupEnv(t, "SHUNT_FORGE_TOKEN")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, instance+"/api/v1/repos/"+owner+"/"+repo+"/actions/runs?limit=50", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,10 +194,22 @@ func TestNativeBatchIntegration(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&runs); err != nil {
 		t.Fatal(err)
 	}
-	if runs.Total != 1 || len(runs.Runs) != 1 {
+	if runs.Total != batch || len(runs.Runs) != batch {
 		t.Fatalf("unexpected forge runs: %+v", runs)
 	}
-	run := runs.Runs[0]
+	index := -1
+	for i, r := range runs.Runs {
+		if r.SHA == staged || r.HeadSHA == staged {
+			if index >= 0 {
+				t.Fatal("duplicate staging run")
+			}
+			index = i
+		}
+	}
+	if index < 0 {
+		t.Fatal("missing staging run")
+	}
+	run := runs.Runs[index]
 	ok := run.SHA == staged && run.Branch == branch && run.Status == "success"
 	if os.Getenv("FORGE") == "gitea" {
 		ok = run.HeadSHA == staged && run.HeadBranch == branch && run.Event == "push" &&

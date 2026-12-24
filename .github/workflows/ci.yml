@@ -1,6 +1,11 @@
 name: ci
 on:
   workflow_dispatch:
+    inputs:
+      queue_load:
+        description: Exercise 44 scheduled PRs in a queue of 72 on disposable forges
+        type: boolean
+        default: false
   push:
     branches: [main, develop]
   pull_request:
@@ -141,8 +146,9 @@ jobs:
         forge: [forgejo, gitea]
     env:
       FORGE: ${{ matrix.forge }}
+      SHUNT_BATCH_LOAD: ${{ inputs.queue_load && 'true' || 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -272,15 +278,18 @@ jobs:
                   body["new_branch"] = branch
               req("POST", api + "/contents/" + path, body, token)
 
+          load = os.environ["SHUNT_BATCH_LOAD"] == "true"
+          if load:
+              workflow = workflow.replace("for i in 1 2 3;", "for i in $(seq 1 $((4 * $(wc -l < /tmp/shunt-gate-attempts))));")
           write_file(f".{forge}/workflows/queue.yml", workflow)
-          for i in range(1, 4):
+          for i in range(1, 73 if load else 4):
               name = "change-" + str(i)
               write_file(name, name, name)
               req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
           if forge == "gitea":
               # Mergeability is computed asynchronously after PR creation.
               deadline = time.monotonic() + 60
-              for i in range(1, 4):
+              for i in range(1, 45 if load else 4):
                   while True:
                       _, pr = req("GET", api + "/pulls/" + str(i), token=token)
                       if pr.get("mergeable") is True:
@@ -296,12 +305,15 @@ jobs:
       - name: Run live Forge integration tests
         run: |
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
-            go test ./internal/forge ./internal/engine ./cmd/shunt \
+            go test -timeout=30m ./internal/forge ./internal/engine ./cmd/shunt \
             -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v
-      - name: Verify a single gate execution on the disposable runner
+      - name: Verify exactly one gate execution per batch
         run: |
-          docker exec shunt-gate sh -ec '
-            test "$(wc -l < /tmp/shunt-gate-attempts)" -eq 1
+          expected=1
+          if [[ "$SHUNT_BATCH_LOAD" == true ]]; then expected=11; fi
+          docker exec -e EXPECTED="$expected" shunt-gate sh -ec '
+            test "$(wc -l < /tmp/shunt-gate-attempts)" -eq "$EXPECTED"
+            test "$(sort -u /tmp/shunt-gate-attempts | wc -l)" -eq "$EXPECTED"
             cat /tmp/shunt-gate-attempts
           '
       - name: Inspect disposable containers on failure

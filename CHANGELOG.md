@@ -82,6 +82,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Recognize Gitea Actions run identifiers and distinguish a completed run
+  from a successful one when checking the staging branch.
 - Preserve other staging decisions and withdraw owned successes on retarget.
   Skip shared heads with an external merger or rejected-head protection.
 - Keep manual recovery holds scoped to the attempted heads across restarts.

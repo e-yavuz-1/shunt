@@ -17,8 +17,9 @@ and — only if that run fails — uses binary-search **bisection** to land the 
 PRs and bounce the bad one. You get a self-hosted merge queue with a cheap common
 path and a precise failure path.
 
-There are **no bot commands**: a PR joins the queue when you enable Forgejo's
-built-in *"Merge when checks succeed"*.
+Enable *Merge when checks succeed* to join the queue. No comment is required.
+Operators can optionally enable [signed PR commands](docs/holds.md) to hold,
+resume or cancel work. These commands do not grant merge permission.
 
 ---
 
@@ -450,12 +451,11 @@ kubectl apply -k deploy/kustomize/base
 
 ## Compatibility
 
-- **Forgejo** — validated end to end on v15.x and Codeberg's v16 deployment.
-  Both versions use the same status-triggered scheduled-merge flow.
-- **Gitea** — shunt uses only the Gitea-compatible API surface (timeline
-  comment types, branch protection, commit statuses, the scheduled-merge
-  endpoint), so it is **expected** to work on Gitea ≥ 1.22. Not yet validated
-  there — reports welcome.
+The [integration tests](docs/forge-integration-tests.md) exercise native
+scheduled merges on **Forgejo 17.0.4** and **Gitea 1.25.4**. On each server,
+one successful staging workflow releases three PRs in order with Git tree
+verification enabled. Earlier Forgejo checks covered v15.x and Codeberg's
+v16 deployment. Test other versions before relying on their Actions metadata.
 
 Runs entirely outside the forge via its REST API — Forgejo and Gitea have no
 in-process plugin system, so a sidecar bot like this is the idiomatic way to add
