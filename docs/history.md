@@ -32,7 +32,10 @@ default `http://127.0.0.1:8080`. The CLI refuses redirects.
 Without [checkpoints](state.md), history is in memory. With Bolt or
 PostgreSQL, attempts share the existing queue snapshot. No schema
 migration or backfill is needed. Configure replicas identically and
-query the current leader after reconciliation. Attempts that cannot be
+query the current leader after reconciliation. Keep the poll interval
+below the lease duration. PostgreSQL report reads check live ownership
+without extending the lease. An expired lease or failed ownership check
+makes the report unavailable. Attempts that cannot be
 reattached to restored work are marked `interrupted`. A live sibling may
 temporarily exceed the retention count. Lowering the count can evict old
 records on the next reconciliation. Disable compact titles before setting
@@ -74,6 +77,12 @@ merge matches must belong to that PR.
 
 
 ## Reading the result
+
+Explain reports a completed split child awaiting an ordered decision as
+`finalizing`. Dry runs exclude those heads. When verifying a cumulative
+staging result, Shunt can use earlier successful siblings from the same
+root with the same ordered prefix and base. If that evidence has expired,
+the comparison stays `unknown`.
 
 Follow `previous` for a retry and `parent` for a split. The ordered
 `members` retain the original heads after individual merges. References

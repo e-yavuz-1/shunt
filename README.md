@@ -167,9 +167,11 @@ the existing run and task behavior. With either set, Shunt requires the
 Actions runs API with run counts and push events on the exact staging
 branch and SHA. A task-only server cannot establish this evidence.
 Job checks also require the full job array for a run, as in Forgejo 17.
-Shunt fetches jobs only after the run checks pass. All matching jobs must
-succeed, including duplicate names. Missing or skipped required checks
-follow the missing-gate retry policy. API errors stop that poll. If a gate read fails at the configured
+Shunt fetches jobs only after the run checks pass. Each required name must
+identify exactly one job in the latest attempt. Duplicate names are ambiguous.
+Missing, ambiguous or skipped checks follow the missing-gate retry policy.
+A failed, cancelled or errored required job keeps its outcome even when its
+workflow reports success. API errors stop that poll. If a gate read fails at the configured
 deadline, Shunt requeues the work without rejecting the PRs.
 Changing requirements invalidates cached staging work on restart.
 
@@ -636,8 +638,10 @@ and both trees. A later lookup failure cannot undo an existing merge.
 This safety stop lasts for the engine's lifetime. Repair Git access or
 investigate the changed merge before restarting. With checkpoints enabled,
 Shunt saves the tested prefix before setting success on each PR. A failed
-save blocks release. After a crash Shunt checks delivery and the native
-tree before discarding a stale remainder. It stops again if verification
+save blocks release. After a crash or lost response Shunt checks the status
+target and timestamp against the staging attempt before trusting delivery.
+A merged head without verifiable delivery holds the queue. Shunt checks
+the native tree before discarding a stale remainder. It stops again if verification
 still fails. Without checkpoints a restart loses the in-memory batch.
 
 ## Upgrading with checkpoints
