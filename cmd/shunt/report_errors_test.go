@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/engine"
 )
@@ -52,6 +53,29 @@ func TestReportCLIErrorCodes(t *testing.T) {
 		srv.Close()
 		if err == nil || err.Error() != `{"error":"`+tc.code+`"}` {
 			t.Errorf("%s %d: %v", tc.name, tc.status, err)
+		}
+	}
+}
+
+type slowReportWriter struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *slowReportWriter) SetWriteDeadline(d time.Time) error {
+	w.deadline = d
+	return nil
+}
+
+func TestReportBoundsBlockedWrite(t *testing.T) {
+	handler := explainHandler(&engine.Reports{TraceAttempts: 1}, "test")
+	for _, path := range []string{"/history", "/explain"} {
+		req := httptest.NewRequest("GET", path+"?owner=o&repo=r&base=main", nil)
+		req.Header.Set("Authorization", "Bearer test")
+		w := &slowReportWriter{ResponseRecorder: httptest.NewRecorder()}
+		handler(w, req)
+		if w.deadline.IsZero() || w.deadline.After(time.Now().Add(3*time.Minute)) {
+			t.Errorf("%s: a blocked write can strand the shared reader slot", path)
 		}
 	}
 }

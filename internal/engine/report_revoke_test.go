@@ -57,3 +57,34 @@ func TestForgetRevokesInFlightReports(t *testing.T) {
 		}
 	}
 }
+
+func TestOperatorReportRetirement(t *testing.T) {
+	m := newMock(-1, 1)
+	e, store, key := holdEngine(t, 0, m)
+	for _, dry := range []bool{false, true} {
+		for _, retire := range []bool{false, true} {
+			e.fc = retiringQueue{m, func() {
+				if retire {
+					e.StopLabels()
+				}
+				e.publishBatches()
+			}}
+			e.publishBatches()
+			value, err := store.Report(key)(t.Context(), dry)
+			if retire && (err == nil || value != nil) || !retire && err != nil {
+				t.Errorf("dry=%t retire=%t: %v, %v", dry, retire, value, err)
+			}
+		}
+	}
+}
+
+func TestExplainReplacementHeadPosition(t *testing.T) {
+	m := newMock(-1, 1)
+	e := traceEngine(m, 1)
+	drive(e, 1)
+	m.prs[1].Head.Sha = "replacement"
+	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
+	if err != nil || len(rows) != 1 || rows[0].Code != "head_changed" || rows[0].Position != 0 {
+		t.Fatalf("replacement inherited the old position: %v %v", rows, err)
+	}
+}
