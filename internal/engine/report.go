@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
@@ -55,7 +56,12 @@ type view struct {
 	trace    []byte
 	linkBase string
 	expires  time.Time
+	owned    func(context.Context) bool
 	report   func(context.Context, bool) (any, error)
+}
+
+func (v view) available(ctx context.Context) bool {
+	return (v.expires.IsZero() || time.Now().Before(v.expires)) && (v.owned == nil || v.owned(ctx))
 }
 
 var ErrNoReport = errors.New("queue report unavailable")
@@ -72,12 +78,16 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 		return nil, ErrNoReport
 	}
 	v := raw.(view)
-	if !v.expires.IsZero() && !time.Now().Before(v.expires) {
+	if !v.available(ctx) {
 		return nil, ErrNoReport
 	}
 	rows, err := v.report(ctx, false)
 	if err != nil {
 		return nil, err
+	}
+	// Forge reads can outlive a lease.
+	if !v.available(ctx) {
+		return nil, ErrNoReport
 	}
 	return rows.([]Explanation), nil
 }
@@ -128,7 +138,18 @@ func (e *Engine) publishReport() {
 			v.trace = e.history.encode()
 		}
 		if e.durableLease {
-			v.expires = time.Now().Add(e.cfg.LeaseTTL / 2)
+			ttl := e.cfg.LeaseTTL / 2
+			if lease, ok := e.cfg.Lease.(interface {
+				OwnsLease(context.Context, checkpoint.QueueKey, string) (bool, error)
+			}); ok {
+				key, holder := e.queueKey(), e.cfg.LeaseHolderID
+				ttl = e.cfg.LeaseTTL
+				v.owned = func(ctx context.Context) bool {
+					owned, err := lease.OwnsLease(ctx, key, holder)
+					return err == nil && owned
+				}
+			}
+			v.expires = time.Now().Add(ttl)
 		}
 		r.queues.Store(e.metricLabels(), v)
 	}
