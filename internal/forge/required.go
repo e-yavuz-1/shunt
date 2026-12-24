@@ -2,11 +2,13 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -201,8 +203,17 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 			}
 			jobs, ok := cache[run.ID]
 			if !ok {
-				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
+				var header http.Header
+				data, _, err := c.requestHeaders(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &header)
+				if err != nil {
 					return "", err
+				}
+				if err := json.Unmarshal(data, &jobs); err != nil {
+					return "", err
+				}
+				counts := header.Values("X-Total-Count")
+				if hasNext(header) || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(len(jobs)) {
+					return "", errors.New("incomplete workflow jobs")
 				}
 				if ctx.Value(evidenceKey{}) != nil {
 					currentJobs(ctx, run, jobs)

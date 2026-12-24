@@ -294,6 +294,15 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+func (e *Engine) dispatchControls(ctx context.Context) error {
+	if dispatch := e.cfg.Policy.Holds.Dispatch; dispatch != nil {
+		if err := dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
+			return err
+		}
+	}
+	return e.refreshHolds(ctx)
+}
+
 func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 	// A lost response can hide a native merge. Resolve it before either a
 	// hold or an advanced base can discard the tested prefix.
@@ -318,12 +327,7 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		e.uncertain = nil
 	}
 	if store := e.cfg.Policy.Holds; store != nil {
-		if store.Dispatch != nil {
-			if err := store.Dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
-				return false, err
-			}
-		}
-		if err := e.refreshHolds(ctx); err != nil {
+		if err := e.dispatchControls(ctx); err != nil {
 			return false, err
 		}
 		// Recover a consumed window if the process stopped before its checkpoint.

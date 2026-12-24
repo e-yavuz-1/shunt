@@ -360,13 +360,6 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		e.observeQueue()
 		return err
 	}
-	if e.treeHold != "" {
-		if e.cfg.Reports != nil {
-			e.publishReport()
-		}
-		e.observeQueue()
-		return nil
-	}
 	if len(e.orphanChecks) > 0 {
 		for _, a := range e.active {
 			delete(e.orphanChecks, a.stagingBranch)
@@ -386,6 +379,22 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			delete(e.orphanChecks, branch)
 			e.capacityDirty = true
 		}
+	}
+	if e.treeHold != "" {
+		defer e.observeQueue()
+		if e.cfg.Policy.Holds != nil {
+			defer e.publishBatches()
+			if err := e.dispatchControls(ctx); err != nil {
+				return err
+			}
+			if e.capacityDirty {
+				_, err := e.capacity(ctx, "", nil, nil)
+				return err
+			}
+		} else if e.cfg.Reports != nil {
+			e.publishReport()
+		}
+		return nil
 	}
 	if e.labels != nil {
 		defer e.syncLabels()
@@ -905,17 +914,17 @@ func (e *Engine) stageBusy(ctx context.Context, branch, sha string) (bool, error
 
 func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
 	s := e.cfg.Policy.Holds
+	if replacing != nil && (s != nil || e.cfg.Policy.StaleWorkflows != "") {
+		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
+			return false, err
+		}
+	}
 	if s == nil || s.MaxTests == 0 {
 		e.capacityDirty = false
 		return true, nil
 	}
 	if branch != "" && len(e.orphanChecks) > 0 {
 		return false, nil
-	}
-	if replacing != nil {
-		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
-			return false, err
-		}
 	}
 	live := make(map[string]bool)
 	for name := range e.orphanChecks {
