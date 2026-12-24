@@ -1167,16 +1167,16 @@ func gateOutcomeStatus(status string) string {
 }
 
 func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
-	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num)
-	if err != nil || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+	if pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num); err == nil && pr.State == "open" && !pr.Merged && pr.Base.Ref == e.cfg.Base {
+		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
+			e.enqueueWithState("requeued after PR head changed", []int{num})
+			e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
+			return false
+		}
+		e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
+	} else {
 		return false
 	}
-	if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
-		e.enqueueWithState("requeued after PR head changed", []int{num})
-		e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
-		return false
-	}
-	e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBounce(e.metricLabels())
 	}
