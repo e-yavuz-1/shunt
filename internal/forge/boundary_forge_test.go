@@ -122,6 +122,17 @@ func TestRejectIncompletePagination(t *testing.T) {
 	}
 }
 
+func TestStatusWithoutIDIsNotAbsent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"context":"gate","status":"pending"}]`)
+	}))
+	defer server.Close()
+	status, found, err := New(server.URL, "test").LatestCommitStatus(t.Context(), "o", "r", "tip", "gate")
+	if err != nil || !found || status.Status != "pending" {
+		t.Fatalf("lost existing decision: %+v, %v, %v", status, found, err)
+	}
+}
+
 func TestCommitStatusShortPages(t *testing.T) {
 	for _, mode := range []string{"next", "total"} {
 		t.Run(mode, func(t *testing.T) {

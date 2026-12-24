@@ -2312,6 +2312,12 @@ func (e *Engine) canSkip(ctx context.Context, a *activeBatch, pr forge.PullReque
 	if err != nil || !ok {
 		return !detached || e.cfg.Policy.Holds == nil, err
 	}
+	// Before the first release, a legacy status on the original head may
+	// have neither a timestamp nor a target. Never apply this to a push.
+	if a.releasedPR == 0 && pr.Head.Sha == a.prs[0].Head.Sha && !detached && e.cfg.Policy.Holds == nil &&
+		status.TargetURL == "" && status.CreatedAt.IsZero() && status.ID == 0 {
+		return e.releaseStatus(status, a.stagingSHA, a.phaseSince), nil
+	}
 	return e.ownsSuccess(status, a.stagingSHA, a.phaseSince), nil
 }
 

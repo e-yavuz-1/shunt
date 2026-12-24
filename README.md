@@ -652,6 +652,12 @@ holds the queue. Operator commands and test slot cleanup remain active
 during this hold. Shunt checks the native tree before discarding a stale
 remainder. It stops again if verification still fails. Without checkpoints a restart loses the in-memory batch.
 
+With durable checkpoints, Shunt records release intent before writing a
+success even when tree verification is off. This adds a checkpoint write
+per release. If a timeout reveals a shared head or another staging decision,
+Shunt leaves that status untouched and rechecks the remaining PRs on a fresh
+base. Look for `release_superseded` when investigating the skipped head.
+
 ## Upgrading with checkpoints
 
 Stop all replicas and back up the checkpoint and hold stores together before

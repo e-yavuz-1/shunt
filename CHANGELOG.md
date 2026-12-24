@@ -82,6 +82,10 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Recover withdrawn releases with tree verification off. Preserve unrelated
+  commit statuses and retry the remaining PRs after an ownership change.
+- Wait for sibling workflows during a partial hold and follow paginated
+  commit statuses before evaluating required checks.
 - Refresh approvals, schedules and staging results after the shared-head
   scan. Reject inconsistent listings and older workflow attempts.
 - Recheck operator access before cancellation. Preserve active test slots

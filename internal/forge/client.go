@@ -584,26 +584,14 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 	return state.Scheduled, err
 }
 
-func (c *Client) listCommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
-	path := fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha))
-	return listPages[CommitStatus](ctx, c, path)
-}
-
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
-	statuses, err := c.listCommitStatuses(ctx, owner, repo, sha)
-	if err != nil {
-		return CommitStatus{}, false, err
-	}
-	var latest CommitStatus
+	statuses, err := c.CommitStatuses(ctx, owner, repo, sha)
 	for _, status := range statuses {
-		if status.Context != statusContext {
-			continue
-		}
-		if latest.ID == 0 || later(status.ID, status.CreatedAt, latest.ID, latest.CreatedAt) {
-			latest = status
+		if status.Context == statusContext {
+			return status, true, nil
 		}
 	}
-	return latest, latest.ID != 0, nil
+	return CommitStatus{}, false, err
 }
 
 // CommitStatuses returns the latest commit status per context on sha. It reads
@@ -611,7 +599,8 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // client-side: the combined status endpoint slices to a default page of 30
 // without a defined order, which can hide a required check on busy commits.
 func (c *Client) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
-	statuses, err := c.listCommitStatuses(ctx, owner, repo, sha)
+	path := fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha))
+	statuses, err := listPages[CommitStatus](ctx, c, path)
 	if err != nil {
 		return nil, err
 	}
