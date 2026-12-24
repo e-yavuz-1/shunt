@@ -172,6 +172,58 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 	}
 }
 
+func TestLargeGreenQueuePages(t *testing.T) {
+	for _, tc := range []struct {
+		cap   int
+		total bool
+		want  int32
+	}{
+		{300, true, 167}, // Three initial pages, then 164 fresh reads.
+		{300, false, 332},
+		{100, true, 385},
+		{50, false, 825},
+	} {
+		t.Run(fmt.Sprint(tc), func(t *testing.T) {
+			m := newMock(-1)
+			for n := 1; n <= 250; n++ {
+				m.addPR(n)
+				m.automerge[n], m.scheduleLive[n] = n <= 150, n <= 150
+			}
+			var pages atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pages.Add(1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+				size := min(tc.cap, limit)
+				items, _ := m.ListOpenPRs(r.Context(), "", "", "")
+				if tc.total {
+					w.Header().Set("X-Total-Count", strconv.Itoa(len(items)))
+				}
+				start := min((page-1)*size, len(items))
+				_ = json.NewEncoder(w).Encode(items[start:min(start+size, len(items))])
+			}))
+			defer srv.Close()
+			cfg := forge.DefaultConfig()
+			cfg.RatePerSecond = 10000
+			client, err := forge.NewWithConfig(srv.URL, "", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _, _ := holdEngine(t, 0, m)
+			e.fc, e.cfg.MaxBatch = releasePages{m, client}, 10
+			for i := 0; i < 200 && len(m.merged) < 150; i++ {
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				m.advanceNative()
+			}
+			if len(m.merged) != 150 || pages.Load() != tc.want {
+				t.Fatalf("merged=%d pages=%d, want 150 and %d", len(m.merged), pages.Load(), tc.want)
+			}
+		})
+	}
+}
+
 func TestLargeBatchScanBudget(t *testing.T) {
 	for _, tc := range []struct {
 		status string
