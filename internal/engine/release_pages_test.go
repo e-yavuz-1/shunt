@@ -172,6 +172,52 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 	}
 }
 
+func TestLargeBatchScanBudget(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		shared bool
+		pages  int32
+	}{
+		{"running", false, 1},
+		{"success", false, 5},
+		{"success", true, 5},
+	} {
+		t.Run(fmt.Sprint(tc), func(t *testing.T) {
+			m := newMock(-1)
+			for n := 1; n <= 250; n++ {
+				m.addPR(n)
+			}
+			e, _, _ := holdEngine(t, 0, m)
+			e.cfg.MaxBatch = 25
+			drive(e, 1)
+			m.runStatus = tc.status
+			if tc.shared {
+				m.prs[250].Base.Ref, m.prs[250].Head.Sha = "other", m.prs[1].Head.Sha
+			}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				items := []forge.PullRequest{}
+				for n := (page-1)*50 + 1; n <= min(page*50, 250); n++ {
+					items = append(items, *m.prs[n])
+				}
+				w.Header().Set("X-Total-Count", "250")
+				_ = json.NewEncoder(w).Encode(items)
+			}))
+			defer srv.Close()
+			e.fc = releasePages{m, forge.New(srv.URL, "")}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := tc.status == "success" && !tc.shared
+			if (m.nativePending[1] != "") != want || calls.Load() != tc.pages {
+				t.Fatalf("release=%v pages=%d, want release=%t pages=%d", m.nativePending, calls.Load(), want, tc.pages)
+			}
+		})
+	}
+}
+
 func TestReleasePageCount(t *testing.T) {
 	for _, tc := range []struct {
 		name, first, second string
