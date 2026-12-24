@@ -658,8 +658,8 @@ remainder. It stops again if verification still fails. Without checkpoints a res
 
 With tree verification off, Shunt can recover an interrupted release from
 the saved staging batch and its commit status. If a timeout reveals a
-shared head or another staging decision, Shunt leaves that status untouched and rechecks the remaining PRs on a fresh
-base. Look for `release_superseded` when investigating the skipped head.
+shared head or another staging decision, Shunt leaves that status untouched
+and rechecks the remaining PRs on a fresh base. Look for `release_superseded` when investigating the skipped head.
 Closing an unmerged PR or withdrawing its schedule revokes Shunt's own
 success on an unshared head. A failed write keeps the release pending.
 

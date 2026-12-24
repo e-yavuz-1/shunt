@@ -575,12 +575,12 @@ func (e *Engine) retryRejections(ctx context.Context) {
 			delete(e.pendingRejections, sha)
 			continue
 		}
-		_, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx)
+		status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx)
 		if err != nil {
 			continue
 		}
-		// The checkpoint pins only the SHA, not a right to replace a decision.
-		if ok {
+		// A prior admission annotation is not a terminal decision.
+		if ok && !(status.Status == "pending" && status.Description == queueBlockedDescription && status.TargetURL == "") {
 			delete(e.pendingRejections, sha)
 			continue
 		}
@@ -1133,12 +1133,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	// A manual root may have waited for capacity. Retire its saved retry
 	// before pushing so a crash leaves the durable Run now guard in charge.
 	manual := len(e.holds.Manual) > 0 && len(e.trees) == 0
-	if manual && !fresh && e.checkpointExists {
-		pending := e.pending
-		e.pending = nil
-		err := e.saveCheckpoint(ctx)
-		e.pending = pending
-		if err != nil {
+	if manual && !fresh {
+		if err := e.prepareManualRetry(ctx); err != nil {
 			return false, err
 		}
 	}
@@ -1146,7 +1142,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	sha, conflictPR, err, id := e.buildAttempt(ctx, anchor, stagingBranch, refs, e.history.Pending[cand[0]])
 	delete(e.history.Pending, cand[0])
 	if err != nil && conflictPR == 0 {
-		if manual {
+		if manual && errors.Is(err, gitops.ErrPush) {
 			e.dequeueCandidate()
 			delete(e.rootAnchor, runID)
 			return false, errors.Join(err, e.holdUnknownPush(ctx, stagingBranch))
@@ -1464,9 +1460,16 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if ok, err := e.reserveProbe(ctx, branch, refs, a); err != nil || !ok {
 					return false, err
 				}
+				manual := len(e.holds.Manual) > 0 && len(e.trees) == 0
+				if manual {
+					if err := e.prepareManualRetry(ctx); err != nil {
+						return false, err
+					}
+				}
 				sha, conflictPR, err, id := e.buildAttempt(ctx, e.rootAnchor[a.runID], branch, refs, origin{From: a.traceID, Reason: "gate_timeout"})
 				if err != nil && conflictPR == 0 {
-					if len(e.holds.Manual) > 0 && len(e.trees) == 0 {
+					if manual && errors.Is(err, gitops.ErrPush) {
+						e.cleanupBatch(ctx, a)
 						err = errors.Join(err, e.holdUnknownPush(ctx, branch))
 					}
 					return false, err

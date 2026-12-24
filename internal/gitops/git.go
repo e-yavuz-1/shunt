@@ -5,6 +5,7 @@ package gitops
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +19,9 @@ case "$1" in
 *) exit 1 ;;
 esac
 `
+
+// ErrPush marks a failed push whose remote outcome may be unknown.
+var ErrPush = errors.New("push staging")
 
 type Stager struct {
 	remoteURL   string // credential-free HTTPS clone URL
@@ -142,7 +146,7 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 		}
 	}
 	if out, err := run("push", "--quiet", "origin", stagingBranch); err != nil {
-		return "", 0, fmt.Errorf("push staging: %v: %s", err, out)
+		return "", 0, fmt.Errorf("%w: %v: %s", ErrPush, err, out)
 	}
 	return sha, 0, nil
 }

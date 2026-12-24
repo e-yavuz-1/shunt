@@ -90,7 +90,7 @@ func (s lostStageResponse) BuildStaging(ctx context.Context, base, anchor, branc
 	if _, _, err := s.mock.BuildStaging(ctx, base, anchor, branch, refs); err != nil {
 		return "", 0, err
 	}
-	return "", 0, errors.New("lost push response")
+	return "", 0, gitops.ErrPush
 }
 
 func TestRunNowLostPushResponse(t *testing.T) {

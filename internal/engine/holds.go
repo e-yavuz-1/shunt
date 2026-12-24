@@ -373,6 +373,16 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 	return e.checkActive(ctx)
 }
 
+// A manual root runs alone. Until the next push is checkpointed, restore
+// must see the durable Run now guard rather than retry the previous attempt.
+func (e *Engine) prepareManualRetry(ctx context.Context) error {
+	pending, active := e.pending, e.active
+	e.pending, e.active = nil, nil
+	err := e.saveCheckpoint(ctx)
+	e.pending, e.active = pending, active
+	return err
+}
+
 func (e *Engine) holdUnknownPush(ctx context.Context, branch string) error {
 	h, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), branch, e.holds.Manual,
 		"Manual staging state unavailable; confirm the previous run stopped before unholding")
