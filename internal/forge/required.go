@@ -127,7 +127,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		return "", errors.New("required checks need a staging commit and branch")
 	}
 	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
-	next := pages[runsResponse](ctx, c, path+"?head_sha="+url.QueryEscape(sha), runPageLimit)
+	next := c.runPages(ctx, path+"?head_sha="+url.QueryEscape(sha))
 	var runs []workflowRun
 	seen := make(map[int64]bool)
 	indices := make(map[int]bool)

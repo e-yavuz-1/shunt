@@ -775,9 +775,19 @@ func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 		if key == "" {
 			key = fmt.Sprintf("run-%d", run.IndexInRepo)
 		}
-		if previous, ok := latest[key]; !ok || later(int64(run.IndexInRepo), time.Time{}, int64(previous.IndexInRepo), time.Time{}) {
-			latest[key] = run
+		if previous, ok := latest[key]; ok {
+			if run.IndexInRepo == previous.IndexInRepo {
+				if run.ID != previous.ID || run.Attempt < 1 || previous.Attempt < 1 || run.Attempt == previous.Attempt {
+					return nil
+				}
+				if run.Attempt < previous.Attempt {
+					continue
+				}
+			} else if run.IndexInRepo < previous.IndexInRepo {
+				continue
+			}
 		}
+		latest[key] = run
 	}
 	return latest
 }
@@ -831,13 +841,28 @@ func gateStatus(statuses []string) string {
 	return "success"
 }
 
+// The run count cannot prove completeness if the forge advertises another page.
+func (c *Client) runPages(ctx context.Context, path string) func() (runsResponse, error) {
+	var header http.Header
+	next := pagesWithHeaders[runsResponse](ctx, c, path, runPageLimit, &header)
+	read := 0
+	return func() (runsResponse, error) {
+		page, err := next()
+		read += len(page.WorkflowRuns)
+		if err == nil && read >= page.TotalCount && hasNext(header) {
+			return page, errors.New("incomplete workflow run listing")
+		}
+		return page, err
+	}
+}
+
 func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([]workflowRun, error) {
 	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
 	filter := ""
 	if sha != "" {
 		filter = "?head_sha=" + url.QueryEscape(sha)
 	}
-	next := pages[runsResponse](ctx, c, path+filter, runPageLimit)
+	next := c.runPages(ctx, path+filter)
 	return listActions(c, runPageLimit, func() (runsResponse, error) {
 		page, err := next()
 		if err == nil && filter != "" && !c.cfg.StrictPagination {
@@ -845,7 +870,7 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 			for _, run := range page.WorkflowRuns {
 				if run.CommitSHA != sha {
 					// Restart unfiltered before collecting any pages.
-					next = pages[runsResponse](ctx, c, path, runPageLimit)
+					next = c.runPages(ctx, path)
 					return next()
 				}
 			}
@@ -1280,7 +1305,7 @@ func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string)
 
 func (c *Client) checkRuns(ctx context.Context, owner, repo, filter string, accept func(workflowRun) bool) error {
 	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?" + filter
-	next := pages[runsResponse](ctx, c, path, runPageLimit)
+	next := c.runPages(ctx, path)
 	seen := make(map[int64]bool)
 	total := -1
 	for {
