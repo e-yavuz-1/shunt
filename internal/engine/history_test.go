@@ -393,6 +393,7 @@ func TestTraceRecoveredSplitMerge(t *testing.T) {
 	first := TraceMember{PR: 1, SHA: strings.Repeat("a", 40)}
 	last := TraceMember{PR: 2, SHA: strings.Repeat("b", 40)}
 	left := Attempt{ID: "left", Stage: "stage-100-0-2-r0", Decision: "merged", Gate: "success", BaseSHA: strings.Repeat("3", 40), Members: []TraceMember{first}}
+	left.Ended = now
 	left.Members[0].ReleasedAt, left.Members[0].MergedAt, left.Members[0].MergedSHA = now, now, strings.Repeat("1", 40)
 	right := Attempt{ID: "right", Stage: "stage-100-0-3-r1", Decision: "testing", Gate: "success", BaseSHA: left.BaseSHA,
 		TreeSHA: tree, StagingSHA: strings.Repeat("4", 40), Members: []TraceMember{first, last}}

@@ -170,7 +170,7 @@ func (s lostSplitPush) BuildStaging(ctx context.Context, base, anchor, branch st
 }
 
 func TestRunNowLostSplitPush(t *testing.T) {
-	for _, mode := range []string{"initial", "retry", "crash", "retry-crash", "retry-crash-changed"} {
+	for _, mode := range []string{"initial", "retry", "crash", "retry-crash", "retry-crash-changed", "retry-crash-parallel"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(1, 1, 2)
 			e, s, q := holdEngine(t, 0, m)
@@ -187,12 +187,16 @@ func TestRunNowLostSplitPush(t *testing.T) {
 			if len(e.pending) != 2 || len(e.trees) != 1 {
 				t.Fatal("expected two split children")
 			}
-			if mode == "retry" || mode == "retry-crash" || mode == "retry-crash-changed" {
+			parallel := mode == "retry-crash-parallel"
+			if parallel {
+				e.cfg.BisectFanout = 2
+			}
+			if mode == "retry" || mode == "retry-crash" || mode == "retry-crash-changed" || parallel {
 				drive(e, 1)
 				m.runStatusSet = true
 				e.now = func() time.Time { return time.Now().Add(time.Hour) }
 			}
-			crash := mode == "crash" || mode == "retry-crash" || mode == "retry-crash-changed"
+			crash := mode != "initial" && mode != "retry"
 			e.st = lostSplitPush{m, crash}
 			before := len(m.staged)
 			func() {
@@ -211,7 +215,7 @@ func TestRunNowLostSplitPush(t *testing.T) {
 				t.Fatal("missing push")
 			}
 			m.runStatusSet = false
-			if mode == "retry-crash-changed" {
+			if mode == "retry-crash-changed" || parallel {
 				m.prs[1].Head.Sha = "changed"
 				m.automerge[1] = false
 				e.cfg.BatchLinger = 0
@@ -219,6 +223,13 @@ func TestRunNowLostSplitPush(t *testing.T) {
 			e = New(e.cfg, m, m)
 			drive(e, 8)
 			state, err := s.Read(q)
+			if parallel {
+				if err != nil || before != 3 || len(m.staged) != before+1 || len(state.Holds) != 2 ||
+					!state.Match(1, "head-1").Held || !state.Match(2, "head-2").Held || state.Match(1, "changed").Held {
+					t.Fatalf("lost independent recovery holds: %v, %v, %v", state.Holds, m.staged, err)
+				}
+				return
+			}
 			if err != nil || !state.Match(1, "head-1").Held || state.Match(1, "changed").Held || state.Match(2, "head-2").Held {
 				t.Fatalf("expected only the uncertain child held: %v, %v", state.Holds, err)
 			}
