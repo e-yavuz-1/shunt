@@ -93,6 +93,46 @@ jobs:
       - name: Check the packaged chart image
         run: make helm-package IMAGE_NAME=ghcr.io/example/shunt VERSION="$(<REVISION)"
 
+  upgrade:
+    if: github.event.repository.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8b26b64fa77f657b951762f7c27e821e91452c8d # v0.13.0-r2
+          path: previous
+      - name: Rehearse checkpoint and hold upgrade and rollback
+        run: |
+          set -euo pipefail
+          cp internal/engine/upgrade_test.go previous/internal/engine/
+          go test -c ./internal/engine -o "$RUNNER_TEMP/current"
+          (cd previous && go test -c ./internal/engine -o "$RUNNER_TEMP/previous")
+          cd "$RUNNER_TEMP"
+          mkdir local
+          export SHUNT_TEST_DIR="$PWD/local"
+          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
+          cp -a local backup
+          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
+          cp -a backup restored
+          SHUNT_TEST_DIR="$PWD/restored" SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
+          unset SHUNT_TEST_DIR
+          pg_virtualenv bash -euo pipefail <<'SCRIPT'
+          export SHUNT_TEST_POSTGRES=1
+          createdb original
+          export PGDATABASE=original
+          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
+          pg_dump -Fc -f backup.dump
+          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
+          createdb restored
+          pg_restore -d restored backup.dump
+          PGDATABASE=restored SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
+          SCRIPT
+
   forge-integration:
     needs: build
     runs-on: ubuntu-24.04
