@@ -107,7 +107,7 @@ type Client struct {
 	background   bool
 	outage       outageCircuit
 	catalog      atomic.Pointer[labelCatalog]
-	smallPages   atomic.Bool
+	prPageSize   atomic.Int32
 }
 
 func New(instanceURL, token string) *Client {
@@ -340,11 +340,13 @@ func hasNext(header http.Header) bool {
 func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
 	path := "/repos/" + repoPath(owner, repo) + "/pulls?state=open"
 	target, guard := ctx.Value(headCheck{}).(headCheck)
-	if !guard && !c.cfg.StrictPagination {
+	// Remember only the supported page size. Each check still reads fresh PRs.
+	size := c.prPageSize.Load()
+	if !guard && !c.cfg.StrictPagination && size != 100 {
 		return listPages[T](ctx, c, path)
 	}
 	limit := issuePageLimit
-	if guard && !c.smallPages.Load() {
+	if size == 100 || guard && size == 0 {
 		limit = 100
 	}
 	var header http.Header
@@ -367,14 +369,17 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		if batch == nil {
 			return nil, errors.New("missing pull request page")
 		}
-		if guard && limit == issuePageLimit && len(seen) == 0 {
-			c.smallPages.Store(true)
-		}
 		// Only a consistent total can replace the final empty page.
 		count, parseErr := strconv.Atoi(header.Get("X-Total-Count"))
 		valid := parseErr == nil && count >= 0 && len(header.Values("X-Total-Count")) == 1
+		if len(seen) == 0 && limit == issuePageLimit && (guard || size == 100) {
+			c.prPageSize.Store(issuePageLimit)
+		}
 		if len(seen) == 0 && valid {
 			total = count
+			if limit == 100 && count >= len(batch) && len(batch) > issuePageLimit {
+				c.prPageSize.Store(100)
+			}
 		}
 		read := len(seen) + len(batch)
 		if total >= 0 && (!valid || count != total || read > total || len(batch) == 0 && read < total) {
