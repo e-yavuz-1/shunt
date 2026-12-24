@@ -446,3 +446,33 @@ func TestTracePendingRetryRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestTraceSpeculativeRetry(t *testing.T) {
+	for _, mode := range []string{"conflict", "superseded"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(1, 1, 2)
+			if mode == "conflict" {
+				m.conflictPR = 2
+			}
+			e := traceEngine(m, 8)
+			e.cfg.BisectFanout = 2
+			e.trees["run"] = &bisectionTree{results: map[string]string{}, gateSHAs: map[string]string{}}
+			e.enqueue([]int{1}, []int{2})
+			e.markLineage("run", "r", e.pending...)
+			e.history.plan("root", "split", 2, e.pending[1])
+			drive(e, 1)
+			if len(e.history.Attempts) != 2 {
+				t.Fatal(e.history.Attempts)
+			}
+			first := e.history.Attempts[1]
+			drive(e, 12)
+			if len(e.history.Attempts) != 3 || !m.prs[2].Merged || !m.bounced[1] {
+				t.Fatal(m.staged, e.history.Attempts)
+			}
+			retry := e.history.Attempts[2]
+			if retry.Previous != first.ID || retry.Reason == "admitted" || retry.Batch == first.Batch {
+				t.Fatalf("lost speculative ancestry after changing prefix: %+v", retry)
+			}
+		})
+	}
+}
