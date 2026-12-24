@@ -250,6 +250,8 @@ func (b *burnInForge) advanceNative() {
 		git(b.t, b.repoDir, "merge", "--no-ff", "-m", fmt.Sprintf("merge PR %d", n), fmt.Sprintf("refs/pull/%d/head", n))
 		pr.State = "closed"
 		pr.Merged = true
+		pr.MergeCommitSHA = gitOutput(b.t, b.repoDir, "rev-parse", "HEAD")
+		pr.MergeParentSHA = gitOutput(b.t, b.repoDir, "rev-parse", "HEAD^1")
 		b.automerge[n] = false
 		b.merged = append(b.merged, n)
 	}

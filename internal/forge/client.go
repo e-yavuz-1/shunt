@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -135,6 +136,9 @@ type PullRequest struct {
 	Base struct {
 		Ref string `json:"ref"`
 	} `json:"base"`
+
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	MergeParentSHA string `json:"-"`
 }
 
 type IssueComment struct {
@@ -241,26 +245,63 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
 	var prs []PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?state=open&limit=50", repoPath(owner, repo)), nil, &prs); err != nil {
-		return nil, err
-	}
-	if base == "" {
-		return prs, nil
-	}
-	var out []PullRequest
-	for _, p := range prs {
-		if p.Base.Ref == base {
-			out = append(out, p)
+	seen := make(map[int]bool)
+	total := -1
+	for page := 1; ; page++ {
+		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), issuePageLimit, page)
+		var header http.Header
+		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
+		if err != nil {
+			return nil, err
+		}
+		var batch []PullRequest
+		if err := json.Unmarshal(data, &batch); err != nil || batch == nil {
+			return nil, errors.New("invalid open PR page")
+		}
+		for _, p := range batch {
+			if p.Number <= 0 || seen[p.Number] || p.Head.Sha == "" {
+				return nil, errors.New("incomplete or duplicate open PR")
+			}
+			seen[p.Number] = true
+			if base == "" || p.Base.Ref == base {
+				prs = append(prs, p)
+			}
+		}
+		// A short page alone is inconclusive on servers that cap the limit.
+		if count := header.Get("X-Total-Count"); count != "" || total >= 0 {
+			n, err := strconv.Atoi(count)
+			if err != nil || n < len(seen) || total >= 0 && n != total || len(batch) == 0 && n != len(seen) {
+				return nil, errors.New("inconsistent open PR count")
+			}
+			total = n
+		}
+		if len(batch) == 0 || len(seen) == total && header.Get("Link") == "" {
+			return prs, nil
 		}
 	}
-	return out, nil
 }
 
 // GetPR fetches a single pull request.
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil, &pr)
-	return pr, err
+	if err != nil || !pr.Merged || pr.MergeCommitSHA == "" {
+		return pr, err
+	}
+	var commit struct {
+		SHA     string `json:"sha"`
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+	}
+	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(pr.MergeCommitSHA))
+	if err := c.do(ctx, http.MethodGet, path, nil, &commit); err != nil {
+		return pr, err
+	}
+	if commit.SHA == pr.MergeCommitSHA && len(commit.Parents) > 0 {
+		pr.MergeParentSHA = commit.Parents[0].SHA
+	}
+	return pr, nil
 }
 
 func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error) {

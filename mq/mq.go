@@ -358,10 +358,11 @@ type stagerAdapter struct {
 	st Stager
 }
 
-func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	refs2 := make([]MergedRef, len(refs))
 	for i, r := range refs {
 		refs2[i] = MergedRef{PR: r.PR, Ref: r.Ref}
 	}
-	return s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	sha, conflict, err := s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	return gitops.Staging{SHA: sha}, conflict, err
 }

@@ -51,6 +51,7 @@ type activeBatch struct {
 	prs           []forge.PullRequest
 	stagingBranch string
 	stagingSHA    string
+	baseSHA       string
 	debugURL      string
 	baseGen       int
 	outcome       string
@@ -102,7 +103,7 @@ var (
 
 // Stager builds an integration ("staging") branch from a base + PR head refs.
 type Stager interface {
-	BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (sha string, conflictPR int, err error)
+	BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error)
 }
 
 type Engine struct {
@@ -300,7 +301,7 @@ func (e *Engine) resetVolatileQueueState() {
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
 func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
-	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
 	if err != nil {
 		return nil, err
 	}
@@ -314,8 +315,16 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 		return nil, err
 	}
 	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
+	// Statuses are commit-scoped, including PRs aimed at other branches.
+	heads := make(map[string]int)
+	for _, p := range prs {
+		heads[p.Head.Sha]++
+	}
 	var nums []int
 	for _, p := range prs {
+		if p.Base.Ref != e.cfg.Base || p.Head.Sha == "" || heads[p.Head.Sha] != 1 {
+			continue
+		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
 		// or cancelled PR — skip without the admission gate.
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
@@ -434,7 +443,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || pr.Head.Sha == "" {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -514,10 +523,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 
 	refs := make([]gitops.MergedRef, len(prs))
 	for i, p := range prs {
-		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+		refs[i] = gitops.MergedRef{PR: p.Number, Head: p.Head.Sha, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
 	}
 	stagingBranch := e.stagingBranch()
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
+	stage, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 {
 			if e.cfg.Metrics != nil {
@@ -535,7 +544,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	a := &activeBatch{
 		prs:           prs,
 		stagingBranch: stagingBranch,
-		stagingSHA:    sha,
+		stagingSHA:    stage.SHA,
+		baseSHA:       stage.Base,
 		baseGen:       e.baseGen,
 		phase:         phase,
 		phaseSince:    e.now(),
@@ -544,7 +554,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBatchesStarted(e.metricLabels())
 	}
-	e.logger.Info("testing batch", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
+	e.logger.Info("testing batch", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(stage.SHA))
 	return true, nil
 }
 
@@ -685,20 +695,17 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if current.Merged {
-			released, err := e.releasedByShunt(ctx, a, staged)
-			if err != nil {
-				return false, merged, err
-			}
-			if released {
-				e.recordLanded(ctx, a, staged)
-			} else {
-				e.observeQueueExit(staged.Number, "dropped")
-			}
-			a.prs = a.prs[1:]
-			a.releasedPR = 0
-			a.releasedAt = time.Time{}
 			merged++
+			if !e.confirmMerge(ctx, a, current) {
+				return true, merged, nil
+			}
 			continue
+		}
+		if current.Base.Ref != e.cfg.Base {
+			e.observeQueueExit(staged.Number, "dropped")
+			e.requeueActiveRemainder("requeued after PR retargeted", a.prs[1:])
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
 		}
 		if current.State != "open" {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
@@ -740,7 +747,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		if ok && status.Status == "success" && status.Description == landingSuccessDescription {
-			if !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
+			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
 				return false, merged, nil
 			}
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -750,7 +757,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if current.Merged {
 				continue
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				continue
 			}
 			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -860,8 +867,18 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.Merged {
 			continue
 		}
-		if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 			continue
+		}
+		// A second PR can start sharing this commit while the gate runs.
+		open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+		if err != nil {
+			return false, merged, err
+		}
+		if !uniqueHead(open, staged) {
+			e.requeueActiveRemainder("requeued after ambiguous PR head", a.prs[1:])
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
 		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -905,18 +922,13 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, nil
 			}
 			if current.Merged {
-				released, _ := e.releasedByShunt(ctx, a, staged)
-				if released {
-					e.recordLanded(ctx, a, staged)
-				}
-				a.prs = a.prs[1:]
-				a.releasedPR = 0
-				a.releasedAt = time.Time{}
 				merged++
-				// Merged — continue to the next PR in the batch.
+				if !e.confirmMerge(ctx, a, current) {
+					return true, merged, nil
+				}
 				break
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				// PR left the mergeable state while we waited; the
 				// next tick's preflight will requeue it.
 				return false, merged, nil
@@ -952,13 +964,12 @@ func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) er
 	return nil
 }
 
-func (e *Engine) nativeMergeTimedOut(a *activeBatch, pr int, statusCreatedAt time.Time) bool {
+func (e *Engine) nativeMergeTimedOut(a *activeBatch, statusCreatedAt time.Time) bool {
 	releasedAt := statusCreatedAt
-	if a.releasedPR == pr && !a.releasedAt.IsZero() {
+	if !a.releasedAt.IsZero() {
 		releasedAt = a.releasedAt
 	}
 	if releasedAt.IsZero() {
-		a.releasedPR = pr
 		a.releasedAt = e.now()
 		return false
 	}
@@ -1005,15 +1016,42 @@ func (e *Engine) recordLanded(ctx context.Context, a *activeBatch, staged forge.
 	e.logger.Info("PR merged", "pr", staged.Number)
 }
 
-func (e *Engine) releasedByShunt(ctx context.Context, a *activeBatch, staged forge.PullRequest) (bool, error) {
-	if a.releasedPR == staged.Number {
-		return true, nil
+func uniqueHead(open []forge.PullRequest, staged forge.PullRequest) bool {
+	found := false
+	for _, pr := range open {
+		if pr.Head.Sha == "" {
+			return false
+		}
+		if pr.Head.Sha == staged.Head.Sha {
+			if found || pr.Number != staged.Number || pr.Base.Ref != staged.Base.Ref {
+				return false
+			}
+			found = true
+		}
 	}
-	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
-	if err != nil {
-		return false, err
+	return found
+}
+
+// Only this batch's release can advance the tested prefix. A success status
+// from another attempt can trigger timeout recovery but cannot prove a merge.
+func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge.PullRequest) bool {
+	staged := a.prs[0]
+	if a.releasedPR != staged.Number || current.Number != staged.Number ||
+		current.Head.Sha != staged.Head.Sha || current.Base.Ref != e.cfg.Base ||
+		a.baseSHA != "" && (current.MergeCommitSHA == "" || current.MergeParentSHA != a.baseSHA) {
+		e.observeQueueExit(staged.Number, "dropped")
+		e.requeueActiveRemainder("requeued after unexpected merge", a.prs[1:])
+		e.cleanupBatch(ctx, a)
+		return false
 	}
-	return ok && status.Status == "success" && status.Description == landingSuccessDescription, nil
+	e.recordLanded(ctx, a, staged)
+	if a.baseSHA != "" {
+		a.baseSHA = current.MergeCommitSHA
+	}
+	a.prs = a.prs[1:]
+	a.releasedPR = 0
+	a.releasedAt = time.Time{}
+	return true
 }
 
 func (e *Engine) requeueActiveRemainder(state string, prs []forge.PullRequest) {

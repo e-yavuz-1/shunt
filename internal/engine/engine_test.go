@@ -275,7 +275,7 @@ func (m *mock) advanceNative() {
 	}
 }
 
-func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	var nums []int
 	for _, r := range refs {
 		nums = append(nums, r.PR)
@@ -284,11 +284,11 @@ func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []g
 	m.stagingBranches = append(m.stagingBranches, stagingBranch)
 	baseMerged := m.conflictBasePR > 0 && m.prs[m.conflictBasePR].Merged
 	if idx := indexOfNum(nums, m.conflictPR); idx > 0 || (idx == 0 && (m.conflictFirst || baseMerged)) {
-		return "", m.conflictPR, fmt.Errorf("staging conflict")
+		return gitops.Staging{}, m.conflictPR, fmt.Errorf("staging conflict")
 	}
 	sha := fmt.Sprintf("stage-%v", nums)
 	m.batchOf[sha] = nums
-	return sha, 0, nil
+	return gitops.Staging{SHA: sha}, 0, nil
 }
 
 func drive(e *Engine, n int) {
@@ -2684,10 +2684,10 @@ type contextBlockingStager struct {
 	hasDeadline bool
 }
 
-func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (string, int, error) {
+func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (gitops.Staging, int, error) {
 	s.deadline, s.hasDeadline = ctx.Deadline()
 	<-ctx.Done()
-	return "", 0, ctx.Err()
+	return gitops.Staging{}, 0, ctx.Err()
 }
 
 type deadlineSaveCheckpointStore struct{}
