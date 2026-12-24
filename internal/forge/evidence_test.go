@@ -127,3 +127,41 @@ func TestRequiredJobOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestConflictingWorkflowAttempts(t *testing.T) {
+	a := workflowRun{ID: 1, WorkflowID: "build", CommitSHA: "tip", PrettyRef: "stage", Event: "push", Status: "success", IndexInRepo: 1, Attempt: 1}
+	b := a
+	b.Attempt, b.Status = 2, "failure"
+	for _, runs := range [][]workflowRun{{a, b}, {b, a}} {
+		if aggregateMatchingRuns(runs, "tip", "stage") == "success" {
+			t.Error("accepted a failed retry")
+		}
+	}
+}
+
+func TestIncompleteWorkflowRuns(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") != "1" {
+			http.Error(w, "inconsistent count", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Link", `<?page=2>; rel="next"`)
+		_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{
+			{ID: 5, IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
+		}})
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "test")
+	for _, required := range []bool{false, true} {
+		if required {
+			var err error
+			c.cfg.Required, err = ParseRequiredChecks("build", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, _ := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); got == "success" {
+			t.Errorf("accepted incomplete run listing, required=%v", required)
+		}
+	}
+}

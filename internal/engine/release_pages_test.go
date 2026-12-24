@@ -215,3 +215,24 @@ func TestScheduleWithdrawnDuringReleaseScan(t *testing.T) {
 		t.Fatal("released after withdrawal", m.statuses)
 	}
 }
+
+type changedGate struct{ *mock }
+
+func (f changedGate) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	f.runStatus = "failure"
+	return f.mock.ListOpenPRs(ctx, owner, repo, base)
+}
+
+func TestGateFailsDuringReleaseScan(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	e.fc = changedGate{m}
+	drive(e, 1)
+	if m.runStatus != "failure" {
+		t.Fatal("scan not reached")
+	}
+	if m.latestStatus[1].Status == "success" || m.nativePending[1] != "" {
+		t.Fatal("released after staging failed during scan")
+	}
+}
