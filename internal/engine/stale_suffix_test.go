@@ -6,7 +6,7 @@ import (
 )
 
 func TestRecoverStaleSuffix(t *testing.T) {
-	for _, mode := range []string{"unsent", "replaced", "shared", "merged", "wrong parent"} {
+	for _, mode := range []string{"withdrawn", "unsent", "replaced", "shared", "merged", "wrong parent"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1, 2)
 			cfg := traceEngine(m, 4).cfg
@@ -19,8 +19,13 @@ func TestRecoverStaleSuffix(t *testing.T) {
 			if f.at == nil || m.nativePending[1] == "" {
 				t.Fatal("missing release")
 			}
-			m.prs[2].Head.Sha = "changed"
+			if mode == "withdrawn" {
+				m.automerge[1], m.scheduleLive[1] = false, false
+			} else {
+				m.prs[2].Head.Sha = "changed"
+			}
 			switch mode {
+			case "withdrawn":
 			case "unsent":
 				store.saved = f.at
 				delete(m.latestStatus, 1)
@@ -46,6 +51,12 @@ func TestRecoverStaleSuffix(t *testing.T) {
 			if err := e.loadCheckpoint(t.Context()); err != nil && mode != "shared" {
 				t.Fatal(err)
 			}
+			if mode == "withdrawn" {
+				if m.latestStatus[1].Status != "error" {
+					t.Fatal("success survived withdrawal", m.statuses)
+				}
+				return
+			}
 			if len(m.statuses) != writes {
 				t.Fatal("overwrote unowned status", m.statuses)
 			}
@@ -61,6 +72,58 @@ func TestRecoverStaleSuffix(t *testing.T) {
 			}
 			if mode == "wrong parent" && members[0].MergedSHA != "" || members[1].MergedSHA != "" {
 				t.Fatal("unverified merge", members)
+			}
+		})
+	}
+}
+
+func TestTimeoutResumesAfterRevocation(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	e.fc = treeForge{m}
+	drive(e, 2)
+	if len(e.active) != 1 || m.nativePending[1] == "" {
+		t.Fatal("missing release")
+	}
+	// The forge accepted the revocation, but its response was lost.
+	status := m.latestStatus[1]
+	status.Status, status.Description = "error", statusDescription("Merge did not complete")
+	m.latestStatus[1] = status
+	e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
+	if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 0 || len(e.pending) != 1 {
+		t.Fatalf("recovery did not finish: %v, %v", err, m.statuses)
+	}
+}
+
+func TestTimeoutPreservesUnownedStatus(t *testing.T) {
+	for _, mode := range []string{"shared", "replaced", "missing URL"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			cfg := traceEngine(m, 4).cfg
+			_, cfg.Policy.Holds, _ = holdEngine(t, 0, m)
+			cfg.Policy.VerifyMergeTrees = mode != "missing URL"
+			e := New(cfg, treeForge{m}, &treeStager{mock: m})
+			drive(e, 2)
+			if m.nativePending[1] == "" {
+				t.Fatal("missing release")
+			}
+			if mode == "shared" {
+				m.addPR(3)
+				m.prs[3].Base.Ref = "other"
+				m.prs[3].Head.Sha = m.prs[1].Head.Sha
+			} else {
+				status := m.latestStatus[1]
+				status.TargetURL += "/other"
+				if mode == "missing URL" {
+					status.TargetURL = ""
+				}
+				m.latestStatus[1] = status
+			}
+			e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
+			writes := len(m.statuses)
+			_ = e.Reconcile(t.Context())
+			if len(m.statuses) != writes {
+				t.Fatal("overwrote status", m.statuses)
 			}
 		})
 	}

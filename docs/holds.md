@@ -233,6 +233,11 @@ The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
 does not guarantee that staging succeeded. A crash or takeover can discard
 the acceleration. Read a fresh window before requesting another start.
 
+If a manual request was consumed but no checkpoint identifies the attempt
+after restart, Shunt holds the selected heads instead of starting a duplicate
+run. This applies to both failure policies. Confirm the previous run has
+stopped before releasing the recovery hold with the batch command below.
+
 The status response includes `run_now_failure`. The default `hold` records
 a failed manual batch against its exact PR heads instead of splitting it.
 Inspect the failure and the current hold before releasing it. For example,

@@ -455,9 +455,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		if err != nil {
 			return err
 		}
-		if pr.Head.Sha == first.HeadSHA && pr.Base.Ref == e.cfg.Base && (state.Scheduled || pr.Merged) {
+		if pr.Head.Sha == first.HeadSHA && pr.Base.Ref == e.cfg.Base {
 			since := orNow(b.ReleasedAt, b.PhaseSince)
-			if pr.Merged || since.IsZero() || e.now().Before(since.Add(nativeMergeTimeout)) {
+			if pr.Merged || state.Scheduled && (since.IsZero() || e.now().Before(since.Add(nativeMergeTimeout))) {
 				if err := e.dispatchControls(ctx); err != nil {
 					return err
 				}
@@ -465,23 +465,8 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			}
 			// A saved intent may never have been sent, or a newer decision
 			// may own the status now. Revoke only this staging attempt.
-			if e.cfg.Policy.Holds != nil {
-				unique, err := e.uniqueHead(ctx, pr)
-				if err != nil {
-					return err
-				}
-				if !unique {
-					return fmt.Errorf("cannot revoke shared head of PR #%d", first.Number)
-				}
-			}
-			status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.HeadSHA, e.cfg.StatusCtx)
-			if err != nil {
+			if _, err := e.revokeRelease(ctx, pr, b.StagingSHA, b.PhaseSince); err != nil {
 				return err
-			}
-			if ok && e.releaseStatus(status, b.StagingSHA, b.PhaseSince) {
-				if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.HeadSHA, e.cfg.StatusCtx, "error", statusDescription("Merge did not complete"), b.DebugURL); err != nil {
-					return err
-				}
 			}
 			pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
 			if err != nil || pr.Merged {

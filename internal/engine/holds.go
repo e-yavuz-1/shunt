@@ -2,8 +2,7 @@ package engine
 
 import (
 	"context"
-	"maps"
-	"slices"
+	"crypto/rand"
 	"strings"
 	"time"
 
@@ -144,9 +143,7 @@ func (e *Engine) runNow(ctx context.Context, prs []forge.PullRequest) ([]forge.P
 		}
 		s.SetWindow(q, nil)
 		if len(selected) > 0 {
-			if s.RunNowFailure != "bisect" {
-				e.holds.Manual = request.Members
-			}
+			e.holds.Manual = request.Members
 			return selected, true, nil
 		}
 	}
@@ -346,9 +343,16 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		if err := e.refreshHolds(ctx); err != nil {
 			return false, err
 		}
-		// Recover a consumed window if the process stopped before its checkpoint.
-		if len(e.holds.Manual) > 0 && len(e.pending) == 0 && len(e.active) == 0 {
-			e.enqueue(slices.Sorted(maps.Keys(e.holds.Manual)))
+		// The last push may have succeeded before its checkpoint. With no
+		// attempt to reconcile, hold only the captured heads for inspection.
+		if len(e.holds.Manual) > 0 && len(e.pending) == 0 && len(e.active) == 0 && len(e.trees) == 0 {
+			h, err := store.WithContext(ctx).HoldRunNow(e.holdQueue(), "recovery-"+rand.Text(), e.holds.Manual,
+				"Manual staging state unavailable; confirm the previous run stopped before unholding")
+			if err != nil {
+				return false, err
+			}
+			e.holds.Manual = nil
+			e.holds.Holds = append(e.holds.Holds, h)
 		}
 		if len(e.holds.Holds) > 0 {
 			if paused, err := e.reconcileHolds(ctx); paused || err != nil {
@@ -363,7 +367,7 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) holdManualFailure(ctx context.Context, branch string, prs []forge.PullRequest, reason string) (bool, error) {
-	if len(e.holds.Manual) == 0 {
+	if len(e.holds.Manual) == 0 || e.cfg.Policy.Holds.RunNowFailure == "bisect" {
 		return false, nil
 	}
 	members := make(map[int]string, len(prs))

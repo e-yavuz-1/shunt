@@ -257,7 +257,8 @@ type runsResponse = actionPage[workflowRun]
 
 type actionPage[T any] struct {
 	WorkflowRuns []T `json:"workflow_runs"`
-	TotalCount   int `json:"total_count"`
+	TotalCount   int `json:"total_count,omitempty"`
+	more         bool
 }
 
 const taskPageLimit = 100
@@ -513,6 +514,7 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 	var lastAt time.Time
 	var header http.Header
 	read, total := 0, -1
+	var continuation bool
 	next := pagesWithHeaders[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit, &header)
 	for {
 		comments, err := next()
@@ -550,10 +552,11 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 			return AutomergeState{}, errors.New("inconsistent timeline count")
 		}
 		more := hasNext(header)
-		if len(comments) == 0 && (more || read < total) || read == total && more {
+		if len(comments) == 0 && (continuation || more || read < total) || read == total && more {
 			return AutomergeState{}, errors.New("incomplete timeline")
 		}
-		if len(comments) == 0 || read == total {
+		continuation = more
+		if len(comments) == 0 || !c.cfg.StrictPagination && read == total {
 			break
 		}
 	}
@@ -848,16 +851,35 @@ func gateStatus(statuses []string) string {
 // The run count cannot prove completeness if the forge advertises another page.
 func actionPages[T any](ctx context.Context, c *Client, path string, limit int) func() (actionPage[T], error) {
 	var header http.Header
-	next := pagesWithHeaders[actionPage[T]](ctx, c, path, limit, &header)
+	// Older servers may supply the count only in the response header.
+	type response struct {
+		WorkflowRuns []T  `json:"workflow_runs"`
+		TotalCount   *int `json:"total_count"`
+	}
+	next := pagesWithHeaders[response](ctx, c, path, limit, &header)
 	read := 0
+	var continuation bool
 	return func() (actionPage[T], error) {
-		page, err := next()
+		body, err := next()
+		if err != nil {
+			return actionPage[T]{}, err
+		}
+		page := actionPage[T]{WorkflowRuns: body.WorkflowRuns, more: hasNext(header)}
 		read += len(page.WorkflowRuns)
 		counts := header.Values("X-Total-Count")
-		if err == nil && (read >= page.TotalCount && hasNext(header) || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(page.TotalCount)) {
+		if body.TotalCount != nil {
+			page.TotalCount = *body.TotalCount
+		} else if len(counts) == 1 {
+			page.TotalCount, err = strconv.Atoi(counts[0])
+		}
+		counted := body.TotalCount != nil || len(counts) != 0
+		if err != nil || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(page.TotalCount) ||
+			len(page.WorkflowRuns) == 0 && (continuation || page.more) ||
+			counted && (read > page.TotalCount || page.more && read == page.TotalCount) {
 			return page, errors.New("inconsistent action pagination")
 		}
-		return page, err
+		continuation = page.more
+		return page, nil
 	}
 }
 
@@ -908,7 +930,7 @@ func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)
 		if total != page.TotalCount || total < 0 || total > 0 && (len(out) > total || size == 0 && len(out) < total) {
 			return nil, errors.New("inconsistent action count")
 		}
-		done := c.lastPage(size, limit)
+		done := !page.more && c.lastPage(size, limit)
 		if total > 0 && !c.cfg.StrictPagination {
 			done = len(out) == total
 		}
@@ -1054,14 +1076,34 @@ func (c *Client) lastPage(size, limit int) bool {
 }
 
 func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) {
-	next := pages[[]T](ctx, c, path, issuePageLimit)
+	var header http.Header
+	next := pagesWithHeaders[[]T](ctx, c, path, issuePageLimit, &header)
 	var all []T
+	total := -1
+	var more bool
 	for {
 		batch, err := next()
 		if err != nil {
 			return nil, err
 		}
+		if len(batch) == 0 && (more || hasNext(header)) {
+			return nil, errors.New("empty page with continuation")
+		}
 		all = append(all, batch...)
+		more = hasNext(header)
+		if counts := header.Values("X-Total-Count"); len(counts) != 0 {
+			count, err := strconv.Atoi(counts[0])
+			if len(counts) != 1 || err != nil || count < 0 || total >= 0 && count != total {
+				return nil, errors.New("inconsistent listing count")
+			}
+			total = count
+		}
+		if total >= 0 && (len(all) > total || len(all) == total && more || len(batch) == 0 && len(all) < total) {
+			return nil, errors.New("incomplete listing")
+		}
+		if more || len(all) < total {
+			continue
+		}
 		if c.lastPage(len(batch), issuePageLimit) {
 			return all, nil
 		}

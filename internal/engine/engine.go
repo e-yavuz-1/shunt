@@ -443,7 +443,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			err = checkpointErr
 		}
 	} else {
-		if len(e.holds.Manual) > 0 && len(e.active) == 0 && len(e.pending) == 0 {
+		if err == nil && len(e.holds.Manual) > 0 && len(e.active) == 0 && len(e.pending) == 0 && len(e.trees) == 0 {
 			err = errors.Join(err, e.cfg.Policy.Holds.WithContext(ctx).CompleteRunNow(e.holdQueue()))
 		}
 		if e.capacityDirty {
@@ -1261,6 +1261,10 @@ func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string)
 	return nil
 }
 
+func (e *Engine) requeueCancelled() bool {
+	return e.cfg.Policy.RequeueCancelled || e.cfg.Policy.StaleWorkflows != "" || e.cfg.Policy.Holds != nil
+}
+
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	if resolved, err := e.invalidateAdvancedRoots(ctx); resolved || err != nil {
 		return resolved, err
@@ -1306,6 +1310,16 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					e.requeue(e.batchLogger(a), reason, nums)
 				}
 				return false, err
+			}
+			// One cancelled workflow does not mean its siblings have stopped.
+			if status == "cancelled" && e.requeueCancelled() {
+				busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
+				if err != nil {
+					return false, err
+				}
+				if busy {
+					continue
+				}
 			}
 			if status == "infrastructure_error" || status == "success" && e.holds.Outage != nil {
 				s := e.cfg.Policy.Holds
@@ -1517,7 +1531,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				return merged > 0, nil
 			}
 		case "failure", "cancelled", "error":
-			if a.outcome == "cancelled" && (e.cfg.Policy.RequeueCancelled || e.cfg.Policy.StaleWorkflows != "" || e.cfg.Policy.Holds != nil) {
+			if a.outcome == "cancelled" && e.requeueCancelled() {
 				nums := numbersOf(a.prs)
 				if tree := e.trees[a.runID]; tree != nil {
 					delete(tree.results, a.exactKey)
@@ -1903,18 +1917,13 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			failed := func(operation string, err error) {
 				recovery.Error("native merge recovery failed", "event", "merge_recovery_failed", "operation", operation, "error", logging.Error(err))
 			}
-			if err := e.fc.SetCommitStatus(
-				ctx,
-				e.cfg.Owner,
-				e.cfg.Repo,
-				staged.Head.Sha,
-				e.cfg.StatusCtx,
-				"error",
-				statusDescription("Merge did not complete"),
-				a.debugURL,
-			); err != nil {
+			revoked, err := e.revokeRelease(ctx, current, a.stagingSHA, a.phaseSince)
+			if err != nil {
 				failed("block", err)
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
+			}
+			if !revoked {
+				return false, merged, fmt.Errorf("cannot confirm release ownership of PR #%d", staged.Number)
 			}
 			state, err := e.schedule(ctx, staged.Number)
 			if err != nil {
@@ -2245,6 +2254,35 @@ func (e *Engine) releasedByShunt(ctx context.Context, a *activeBatch, staged for
 		return false, err
 	}
 	return ok && e.releaseStatus(status, a.stagingSHA, a.phaseSince), nil
+}
+
+// Recheck ownership after any repository scan before revoking a success.
+func (e *Engine) revokeRelease(ctx context.Context, pr forge.PullRequest, stage string, since time.Time) (bool, error) {
+	if e.cfg.Policy.Holds != nil {
+		unique, err := e.uniqueHead(ctx, pr)
+		if err != nil {
+			return false, err
+		}
+		if !unique {
+			return false, fmt.Errorf("cannot revoke shared head of PR #%d", pr.Number)
+		}
+	}
+	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx)
+	if err != nil || !ok {
+		return false, err
+	}
+	target := e.commitURL(stage)
+	description := statusDescription("Merge did not complete")
+	if status.Status == "error" && status.TargetURL == target && status.Description == description {
+		return true, nil // The previous write succeeded but its response may have been lost.
+	}
+	// Legacy successes without a link must predate this staging attempt.
+	legacy := status.TargetURL == "" && !status.CreatedAt.IsZero() && status.CreatedAt.Before(since) && e.cfg.Policy.Holds == nil
+	if !e.releaseStatus(status, stage, since) || status.TargetURL != target && !legacy {
+		return false, nil
+	}
+	err = e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "error", description, target)
+	return err == nil, err
 }
 
 func (e *Engine) releaseStatus(s forge.CommitStatus, stage string, since time.Time) bool {
@@ -2822,10 +2860,8 @@ func (e *Engine) markBatchSuperseded(a *activeBatch, reason string) {
 // A matching exact-key result already in tree.results is reused by startNext.
 func (e *Engine) supersedeSpeculative(ctx context.Context, a *activeBatch) {
 	first := a.prs[0].Number
-	e.recordTransition(Transition{
-		Kind: "node_superseded", StagingBranch: a.stagingBranch, PRs: numbersOf(a.prs),
-		RunID: a.runID, LineagePath: a.lineagePath,
-	})
+	e.history.finish(a.traceID, "superseded", e.now())
+	e.markBatchSuperseded(a, "speculative prefix changed")
 	e.cleanupBatch(ctx, a)
 	if e.lineage == nil {
 		e.lineage = map[int]string{}
