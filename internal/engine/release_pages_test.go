@@ -176,11 +176,13 @@ func TestLargeBatchScanBudget(t *testing.T) {
 	for _, tc := range []struct {
 		status string
 		shared bool
+		strict bool
 		pages  int32
 	}{
-		{"running", false, 1},
-		{"success", false, 5},
-		{"success", true, 5},
+		{"running", false, false, 1},
+		{"running", false, true, 6},
+		{"success", false, false, 5},
+		{"success", true, false, 5},
 	} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			m := newMock(-1)
@@ -206,7 +208,13 @@ func TestLargeBatchScanBudget(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(items)
 			}))
 			defer srv.Close()
-			e.fc = releasePages{m, forge.New(srv.URL, "")}
+			cfg := forge.DefaultConfig()
+			cfg.RatePerSecond, cfg.StrictPagination = 10000, tc.strict
+			client, err := forge.NewWithConfig(srv.URL, "", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.fc = releasePages{m, client}
 			if err := e.Reconcile(t.Context()); err != nil {
 				t.Fatal(err)
 			}

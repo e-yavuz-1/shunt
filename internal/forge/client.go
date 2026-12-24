@@ -302,6 +302,14 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	return out, nil
 }
 
+type batchLookup struct{}
+
+// WithBatchLookup limits a read-only refresh to known PR numbers.
+// A head ownership check always takes precedence over this hint.
+func WithBatchLookup(ctx context.Context, numbers []int) context.Context {
+	return context.WithValue(ctx, batchLookup{}, numbers)
+}
+
 type headCheck struct {
 	number int
 	sha    string
@@ -342,8 +350,12 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 	target, guard := ctx.Value(headCheck{}).(headCheck)
 	// Remember only the supported page size. Each check still reads fresh PRs.
 	size := c.prPageSize.Load()
-	if !guard && !c.cfg.StrictPagination && size != 100 {
-		return listPages[T](ctx, c, path)
+	var wanted []int
+	if !guard && !c.cfg.StrictPagination {
+		wanted, _ = ctx.Value(batchLookup{}).([]int)
+		if size != 100 && len(wanted) == 0 {
+			return listPages[T](ctx, c, path)
+		}
 	}
 	limit := issuePageLimit
 	if size == 100 || guard && size == 0 {
@@ -410,6 +422,12 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		}
 		if target.sha == "" {
 			prs = append(prs, batch...)
+		}
+		for len(wanted) > 0 && seen[wanted[0]] {
+			wanted = wanted[1:]
+			if len(wanted) == 0 {
+				return prs, nil
+			}
 		}
 		if !c.cfg.StrictPagination && len(seen) == total && !continuation {
 			return prs, nil

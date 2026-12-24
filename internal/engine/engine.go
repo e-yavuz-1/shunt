@@ -1549,10 +1549,10 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			case "success", "failure", "cancelled", "error":
 				// A push can race either lookup. Check the batch once after both.
 				debugURL := e.debugURL(ctx, a)
-				var first *bool
+				var first *releaseChecks
 				if status == "success" && len(a.prs) > 1 && e.cfg.Policy.guardHeads() &&
 					!e.cfg.Policy.VerifyMergeTrees && e.trees[a.runID] == nil {
-					first = &checks.firstUnique
+					first = &checks
 				}
 				changed, err := e.checkBatchHeads(ctx, a, first)
 				if err != nil {
@@ -1681,31 +1681,33 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 
 // For an immediate guarded release, use the required all-base scan to
 // validate the batch too. Otherwise only list dense batches.
-func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first *bool) (func(int) (forge.PullRequest, error), error) {
+func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first *releaseChecks) (func(int) (forge.PullRequest, error), error) {
 	var open map[int]forge.PullRequest
 	if first != nil || len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
 		base := e.cfg.Base
 		if first != nil {
 			ctx = forge.WithHeadCheck(ctx, 0, "")
 			base = ""
+		} else {
+			ctx = forge.WithBatchLookup(ctx, numbersOf(prs))
 		}
 		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 		if err != nil {
 			return nil, err
 		}
-		e.lastOpen = len(list)
+		if first != nil {
+			e.lastOpen = len(list)
+			first.checked = true
+		}
 		open = make(map[int]forge.PullRequest, len(list))
 		for _, pr := range list {
 			if _, duplicate := open[pr.Number]; duplicate {
 				return nil, fmt.Errorf("duplicate PR #%d in open list", pr.Number)
 			}
 			if first != nil && pr.Head.Sha == prs[0].Head.Sha && pr.Number != prs[0].Number {
-				first = nil // Another PR owns this SHA. Let land resolve the conflict.
+				first.shared = true
 			}
 			open[pr.Number] = pr
-		}
-		if first != nil {
-			*first = true
 		}
 	}
 	return func(n int) (forge.PullRequest, error) {
@@ -1714,7 +1716,7 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 		}
 		// A fallback read can outlive the scan.
 		if first != nil {
-			*first = false
+			first.checked = false
 		}
 		return e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
 	}, nil
@@ -1785,7 +1787,7 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 	return e.checkBatchHeads(ctx, a, nil)
 }
 
-func (e *Engine) checkBatchHeads(ctx context.Context, a *activeBatch, first *bool) (bool, error) {
+func (e *Engine) checkBatchHeads(ctx context.Context, a *activeBatch, first *releaseChecks) (bool, error) {
 	get, err := e.batchReader(ctx, a.prs, first)
 	if err != nil {
 		return false, err
@@ -1870,8 +1872,9 @@ func (e *Engine) uniqueHead(ctx context.Context, staged forge.PullRequest, detac
 
 // Evidence is local to one gate poll. Never carry ownership across merges.
 type releaseChecks struct {
-	freshGate   bool
-	firstUnique bool
+	freshGate bool
+	checked   bool
+	shared    bool
 }
 
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
@@ -1920,15 +1923,15 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		}
 		// A full ownership scan can outlive a green attempt or an approval.
 		scan := e.cfg.Policy.guardHeads() && a.releasedPR == 0
-		shared := false
-		if scan && (merged > 0 || !checks.firstUnique) {
+		shared := checks.shared
+		if scan && !checks.checked {
 			unique, err := e.uniqueHead(ctx, staged, false)
 			if err != nil {
 				return false, merged, err
 			}
 			shared = !unique
 		}
-		checks.firstUnique = false
+		checks.checked, checks.shared = false, false
 		// Confirm a completed handoff without rereading its admission rules.
 		// If still open, reread after the checks in case it merged meanwhile.
 		if a.releasedPR == staged.Number {

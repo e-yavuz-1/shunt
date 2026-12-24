@@ -676,7 +676,9 @@ or `SHUNT_REJECT_BOUNCED_HEADS` enabled, Shunt checks all open PRs in the
 repository for shared heads. It skips a shared commit until only one open
 PR uses it. The final batch check can also verify ownership for the first
 release. Each subsequent release needs a fresh scan, which can require
-extra pages on large repositories.
+extra pages on large repositories. While tests are running, a batch refresh
+can stop once all its PRs are found unless strict pagination is enabled.
+This shortcut never establishes exclusive ownership of a commit.
 
 ## Upgrading with checkpoints
 
