@@ -344,3 +344,54 @@ func TestExplainPendingRunNowAfterPush(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+type historyTreeReader struct {
+	*mock
+	tree string
+}
+
+func (s historyTreeReader) CommitTrees(context.Context, string, []string) ([]string, error) {
+	return []string{s.tree}, nil
+}
+
+func TestTraceCumulativeVerification(t *testing.T) {
+	e := traceEngine(newMock(-1), 8)
+	tree := strings.Repeat("f", 40)
+	e.st = historyTreeReader{newMock(-1), tree}
+	now := time.Now()
+	prefix := TraceMember{PR: 1, SHA: strings.Repeat("a", 40), ReleasedAt: now, MergedAt: now, MergedSHA: strings.Repeat("1", 40)}
+	last := TraceMember{PR: 2, SHA: strings.Repeat("b", 40), ReleasedAt: now, MergedAt: now, MergedSHA: strings.Repeat("2", 40)}
+	left := Attempt{ID: "left", Stage: "stage-100-0-2-r0", Decision: "merged", Gate: "success", BaseSHA: strings.Repeat("3", 40), Members: []TraceMember{prefix}}
+	right := Attempt{ID: "right", Stage: "stage-100-0-3-r1", Decision: "merged", Gate: "success", BaseSHA: left.BaseSHA,
+		TreeSHA: tree, StagingSHA: strings.Repeat("4", 40), Members: []TraceMember{{PR: prefix.PR, SHA: prefix.SHA}, last}}
+	check := func(want string) {
+		t.Helper()
+		e.history = journal{Attempts: []Attempt{left, right}, dirty: true}
+		e.publishReport()
+		page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{Attempt: right.ID, Verify: true})
+		if err != nil || len(page.Attempts) != 1 || page.Attempts[0].TreeComparison != want {
+			t.Fatalf("want %s, got %+v %v", want, page, err)
+		}
+		if !right.Members[0].MergedAt.IsZero() {
+			t.Fatal("verification mutated queue evidence")
+		}
+	}
+	check("equal")
+	left.Stage = "stage-101-0-2-r0"
+	check("unknown")
+	left.Stage = "stage-100-0-2-r0"
+	left.Members[0].SHA = last.SHA
+	check("unknown")
+}
+
+func TestTraceSingleAttemptSkipsOtherEvidence(t *testing.T) {
+	e := traceEngine(newMock(-1), 8)
+	// A later attempt uses an incompatible job schema. Its evidence is
+	// unrelated to the requested attempt and must not be decoded.
+	raw := []byte(`{"Attempts":[{"id":"wanted"},{"id":"other","runs":[{"id":"wanted","jobs":false}]}]}`)
+	e.cfg.Reports.queues.Store(e.metricLabels(), view{trace: raw})
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{Attempt: "wanted"})
+	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].ID != "wanted" {
+		t.Fatal(page, err)
+	}
+}
