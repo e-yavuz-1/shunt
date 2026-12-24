@@ -65,6 +65,7 @@ func TestReleasePageCount(t *testing.T) {
 		{"missing count", "", "", 3, true},
 		{"malformed count", "bad", "2", 3, true},
 		{"next link", "1", "1", 2, false},
+		{"empty middle", "", "", 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMock(-1, 1)
@@ -88,6 +89,11 @@ func TestReleasePageCount(t *testing.T) {
 				}
 				if count != "" {
 					w.Header().Set("X-Total-Count", count)
+				}
+				if tc.name == "empty middle" && page == 2 {
+					w.Header().Set("Link", `<?page=3>; rel="next"`)
+					fmt.Fprint(w, "[]")
+					return
 				}
 				items := []forge.PullRequest{}
 				if page == 1 || page == 2 && tc.name != "single page" {
@@ -189,5 +195,23 @@ func TestBaseChangesDuringReleaseScan(t *testing.T) {
 	}
 	if m.branchHead != "advanced" || m.nativePending[1] != "" {
 		t.Fatalf("base=%s release=%v", m.branchHead, m.nativePending)
+	}
+}
+
+type withdrawnSchedule struct{ *mock }
+
+func (m withdrawnSchedule) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	m.automerge[1], m.scheduleLive[1] = false, false
+	return m.mock.ListOpenPRs(ctx, owner, repo, base)
+}
+
+func TestScheduleWithdrawnDuringReleaseScan(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	e.fc = withdrawnSchedule{m}
+	drive(e, 1)
+	if m.automerge[1] || m.latestStatus[1].Status == "success" {
+		t.Fatal("released after withdrawal", m.statuses)
 	}
 }

@@ -119,3 +119,47 @@ func TestReleaseFaultSequence(t *testing.T) {
 		}
 	}
 }
+
+type delayedDelivery struct {
+	lostResponse
+	hide bool
+}
+
+func (f *delayedDelivery) LatestCommitStatus(ctx context.Context, owner, repo, sha, name string) (forge.CommitStatus, bool, error) {
+	if f.hide {
+		f.hide = false
+		return forge.CommitStatus{}, false, nil
+	}
+	return f.mock.LatestCommitStatus(ctx, owner, repo, sha, name)
+}
+
+func (f *delayedDelivery) GetPR(ctx context.Context, owner, repo string, n int) (forge.PullRequest, error) {
+	pr, err := f.mock.GetPR(ctx, owner, repo, n)
+	if !f.hide && f.nativePending[n] != "" {
+		f.advanceNative()
+	}
+	return pr, err
+}
+
+func TestDelayedDeliveryBeforeBaseRead(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		cfg := traceEngine(m, 4).cfg
+		cfg.Policy.VerifyMergeTrees = true
+		f := &delayedDelivery{lostResponse{m}, false}
+		st := &treeStager{mock: m, mode: "different"}
+		e := New(cfg, f, st)
+		drive(e, 2)
+		if len(m.nativePending) != 1 {
+			t.Fatal("expected lost response")
+		}
+		f.hide = true
+		if restart {
+			e = New(cfg, f, st)
+		}
+		drive(e, 4)
+		if !strings.Contains(e.treeHold, "merge_tree_mismatch") || len(m.staged) != 1 {
+			t.Errorf("restart=%t hold=%q stages=%v", restart, e.treeHold, m.staged)
+		}
+	}
+}
