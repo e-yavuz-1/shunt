@@ -1,9 +1,11 @@
 package forge
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -119,6 +121,40 @@ func TestRejectIncompletePagination(t *testing.T) {
 				t.Errorf("accepted incomplete action listing: %q, %v", status, err)
 			}
 		})
+	}
+}
+
+func TestOpenListingReusesSupportedPageSize(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-Total-Count", "51")
+		first, last := 1, 51
+		if r.URL.Query().Get("limit") == "50" {
+			if r.URL.Query().Get("page") == "1" {
+				last = 50
+			} else {
+				first = 51
+			}
+		}
+		fmt.Fprint(w, "[")
+		for n := first; n <= last; n++ {
+			if n > first {
+				fmt.Fprint(w, ",")
+			}
+			fmt.Fprintf(w, `{"number":%d,"head":{"sha":"head-%d"}}`, n, n)
+		}
+		fmt.Fprint(w, "]")
+	}))
+	defer server.Close()
+	c := New(server.URL, "test")
+	for _, ctx := range []context.Context{WithHeadCheck(t.Context(), 0, ""), t.Context()} {
+		if rows, err := c.ListOpenPRs(ctx, "o", "r", ""); err != nil || len(rows) != 51 {
+			t.Fatalf("listing: %d, %v", len(rows), err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("two fresh lists took %d requests", calls.Load())
 	}
 }
 
