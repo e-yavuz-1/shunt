@@ -12,9 +12,9 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 )
 
-type changedGate struct{ *mock }
+type acceptanceGateChange struct{ *mock }
 
-func (f changedGate) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+func (f acceptanceGateChange) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
 	f.runStatus = "failure"
 	return f.mock.ListOpenPRs(ctx, owner, repo, base)
 }
@@ -23,7 +23,7 @@ func TestAcceptanceScan(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
 	drive(e, 1)
-	e.fc = changedGate{m}
+	e.fc = acceptanceGateChange{m}
 	drive(e, 1)
 	if m.runStatus != "failure" {
 		t.Fatal("scan not reached")
