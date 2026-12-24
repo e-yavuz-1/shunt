@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 7ad0279c2e8cb01eab7793606f6e41c622d08aec
+          ref: 3f05a670b1bd7bb366f611467b398deeb41486b4
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 7ad0279c2e8cb01eab7793606f6e41c622d08aec
+          ref: 3f05a670b1bd7bb366f611467b398deeb41486b4
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -122,7 +122,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 7ad0279c2e8cb01eab7793606f6e41c622d08aec
+          ref: 3f05a670b1bd7bb366f611467b398deeb41486b4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Build and run the native ARM64 image
         run: |
@@ -140,7 +140,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 7ad0279c2e8cb01eab7793606f6e41c622d08aec
+          ref: 3f05a670b1bd7bb366f611467b398deeb41486b4
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -152,7 +152,7 @@ jobs:
   compare:
     if: inputs.compare
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -161,12 +161,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 28ac9aed53b40a915d4e9c9cd55c9dbb05b7fd6a
+          ref: 7ad0279c2e8cb01eab7793606f6e41c622d08aec
           path: before
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 7ad0279c2e8cb01eab7793606f6e41c622d08aec
+          ref: 3f05a670b1bd7bb366f611467b398deeb41486b4
           path: after
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
@@ -176,10 +176,26 @@ jobs:
         run: |
           for src in before after; do
             git -C "$src" rev-parse HEAD
-            cp fixtures/acceptance_engine_test.go "$src"/internal/engine/
+            cp fixtures/acceptance_engine_test.go fixtures/queue_pages_test.go "$src"/internal/engine/
             (cd "$src" && go test -c ./internal/engine -o engine.test)
           done
           for src in before after after before before after; do
             echo "run=$src"
             (cd "$src" && /usr/bin/time -f 'cpu=%U+%S rss=%M' ./engine.test -test.run '^TestFixedQueue$' -test.v)
+          done
+      - name: Compare shared head checks with holds disabled
+        run: |
+          for src in before after after before before after; do
+            echo "policy_revision=$src"
+            for GUARD_POLICY in external reject; do
+              export GUARD_POLICY
+              for PAGE_CAP in 50 100; do
+                export PAGE_CAP
+                for REPORT_TOTAL in false true; do
+                  export REPORT_TOTAL
+                  (cd "$src" && ./engine.test -test.run '^TestQueuePages$/.*_false$' -test.v)
+                done
+              done
+              (cd "$src" && ./engine.test -test.run '^TestSharedHeadProgress$' -test.v)
+            done
           done
