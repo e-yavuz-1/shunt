@@ -165,7 +165,7 @@ type backend struct {
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
 	windows   map[Queue]Window
-	reports   map[Queue]Report
+	reports   map[Queue]*Report
 	Allowed   func(context.Context, Queue, string) bool
 	// Notify runs after commit. Configure it once before serving requests.
 	Notify   func(Event)
@@ -182,7 +182,7 @@ type backend struct {
 }
 
 func newStore(b *backend) *Store {
-	b.reports = make(map[Queue]Report)
+	b.reports = make(map[Queue]*Report)
 	b.windows = make(map[Queue]Window)
 	b.batches = make(map[Queue]map[string]Batch)
 	return &Store{backend: b, ctx: context.Background()}
@@ -234,13 +234,37 @@ type Report func(context.Context, bool) (any, error)
 func (s *Store) Report(q Queue) Report {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.reports[q]
+	// A new snapshot keeps the slot. Retirement removes it, even if a
+	// replacement queue publishes under the same key during a forge read.
+	slot := s.reports[q]
+	if slot == nil || *slot == nil {
+		return nil
+	}
+	read := *slot
+	return func(ctx context.Context, dry bool) (any, error) {
+		value, err := read(ctx, dry)
+		if err == nil && s.Shared() {
+			_, err = s.WithContext(ctx).ReadOwned(q)
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if s.reports[q] != slot {
+			return nil, errors.New("queue retired during report")
+		}
+		return value, nil
+	}
 }
 
 func (s *Store) SetReport(q Queue, report Report) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.reports[q] = report
+	if s.reports[q] == nil {
+		s.reports[q] = new(Report)
+	}
+	*s.reports[q] = report
 }
 
 // Publish replaces an immutable snapshot of currently addressable batches.

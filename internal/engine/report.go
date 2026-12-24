@@ -219,7 +219,9 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 		case sha == "":
 		case e.treeHold != "":
 			row.Code, row.Reason, row.Next = "held", e.treeHold, "Resolve merge tree verification"
-		case head.sha == sha && head.outcome != "":
+		case head.sha != "" && head.sha != sha:
+			row.Code, row.Next = "head_changed", "Wait for the new head to be evaluated"
+		case head.outcome != "":
 			row.Code, row.Status, row.Next = "finalizing", head.outcome, "Wait for ordered bisection results"
 		case state.Match(n, sha).Held:
 			row.Code, row.Next = "held", "Wait for release of the hold"

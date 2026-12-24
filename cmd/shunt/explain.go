@@ -125,6 +125,8 @@ func explainHandler(reports *engine.Reports, token string) http.HandlerFunc {
 			fail(http.StatusTooManyRequests)
 			return
 		}
+		// A request context deadline cannot interrupt a blocked response write.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2*time.Minute + 10*time.Second))
 		q, queryErr := url.ParseQuery(r.URL.RawQuery)
 		key := metrics.Labels{Owner: q.Get("owner"), Repo: q.Get("repo"), Base: q.Get("base")}
 		filter, ok := historyFilter(q)
