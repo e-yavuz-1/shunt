@@ -175,6 +175,54 @@ func TestWithdrawnReleaseBeforeEndOfTick(t *testing.T) {
 	}
 }
 
+func TestWithdrawnReleaseRetriesStatus(t *testing.T) {
+	for _, mode := range []string{"cancel", "protection", "close", "restart", "restart verified", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			cfg := traceEngine(m, 4).cfg
+			cfg.Policy.VerifyMergeTrees = mode == "restart verified"
+			st := &treeStager{mock: m}
+			e := New(cfg, treeForge{m}, st)
+			drive(e, 2)
+			if m.nativePending[1] == "" {
+				t.Fatal("missing release")
+			}
+			if mode == "protection" {
+				m.protection.RequiredApprovals = 1
+			} else {
+				m.automerge[1], m.scheduleLive[1] = false, false
+			}
+			switch mode {
+			case "cancel", "protection":
+				m.failStatusState, m.failStatusCount = "error", 1
+				if err := e.Reconcile(t.Context()); err == nil || m.failStatusCount != 0 {
+					t.Errorf("missing revocation failure: %v", err)
+				}
+			default:
+				m.prs[1].State = "closed"
+				if mode == "shared" {
+					m.addPR(2)
+					m.prs[2].Head.Sha = m.prs[1].Head.Sha
+					m.prs[2].Base.Ref = "other"
+				}
+				if mode == "restart" || mode == "restart verified" {
+					e = New(cfg, treeForge{m}, st)
+				}
+			}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := "error"
+			if mode == "shared" {
+				want = "success"
+			}
+			if m.latestStatus[1].Status != want {
+				t.Fatalf("want %s, got %v", want, m.statuses)
+			}
+		})
+	}
+}
+
 func TestWithdrawnReleasePreservesOtherDecisions(t *testing.T) {
 	for _, mode := range []string{"cancel", "push", "shared"} {
 		t.Run(mode, func(t *testing.T) {

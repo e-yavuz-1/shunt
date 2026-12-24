@@ -2,9 +2,11 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/hold"
 )
 
@@ -73,5 +75,37 @@ func TestRunNowCapacityAndRestart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type lostStageResponse struct{ *mock }
+
+func (s lostStageResponse) BuildStaging(ctx context.Context, base, anchor, branch string, refs []gitops.MergedRef) (string, int, error) {
+	_, _, _ = s.mock.BuildStaging(ctx, base, anchor, branch, refs)
+	return "", 0, errors.New("lost push response")
+}
+
+func TestRunNowLostPushResponse(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger = time.Hour
+	e.cfg.Checkpoint = &memoryCheckpointStore{}
+	e.st = lostStageResponse{m}
+	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+	drive(e, 1)
+	cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
+	if _, err := s.Apply(q, "operator", cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != 1 {
+		t.Fatalf("expected one ambiguous staging push: %v, %v", m.staged, err)
+	}
+	e = New(e.cfg, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Read(q)
+	if err != nil || len(m.staged) != 1 || !state.Match(1, m.prs[1].Head.Sha).Held {
+		t.Fatalf("manual push repeated or unguarded: stages=%v holds=%v err=%v", m.staged, state.Holds, err)
 	}
 }

@@ -50,7 +50,13 @@ func TestCancelledGateWaitsForSibling(t *testing.T) {
 	}
 }
 
-func TestPartialHoldWaitsForCancelledGateSibling(t *testing.T) {
+func TestPartialHoldWaitsForGateSibling(t *testing.T) {
+	for _, outcome := range []string{"cancelled", "failure", "error"} {
+		t.Run(outcome, func(t *testing.T) { checkHeldSibling(t, outcome) })
+	}
+}
+
+func checkHeldSibling(t *testing.T, outcome string) {
 	m := newMock(-1, 1, 2)
 	e, store, q := holdEngine(t, 0, m)
 	store.MaxTests = 1
@@ -66,7 +72,7 @@ func TestPartialHoldWaitsForCancelledGateSibling(t *testing.T) {
 	if _, err := store.Apply(q, "operator", c); err != nil {
 		t.Fatal(err)
 	}
-	m.runStatus = "cancelled"
+	m.runStatus = outcome
 	drive(e, 2)
 	if len(m.staged) != 1 {
 		t.Fatalf("retested the unheld PR while a sibling was running: %v", m.staged)

@@ -249,6 +249,44 @@ func TestReleaseReadsQueueStatusOnce(t *testing.T) {
 	}
 }
 
+func TestManualMergeWithAnotherStageSuccess(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+	drive(e, 1)
+	a := e.active[0]
+	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other"), CreatedAt: e.now()}
+	pr := *m.prs[1]
+	pr.Merged, pr.MergeCommitSHA, pr.MergeParentSHA = true, "manual", e.rootAnchor[a.runID]
+	ok, err := e.confirmMerge(t.Context(), a.runID, a, pr)
+	if err != nil || ok || len(e.pending) != 1 || e.pending[0][0] != 2 {
+		t.Fatalf("unexpected merge should restage the suffix: ok=%v pending=%v err=%v", ok, e.pending, err)
+	}
+}
+
+func TestRejectionRetryPreservesNewDecision(t *testing.T) {
+	m := newMock(1, 1)
+	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}
+	e := New(cfg, m, m)
+	m.failStatusState, m.failStatusCount = "failure", 1
+	drive(e, 2)
+	if len(e.pendingRejections) != 1 {
+		t.Fatal("missing rejection retry")
+	}
+	snapshot := e.snapshot()
+	e = New(cfg, m, m)
+	if err := e.applySnapshot(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	m.prs[1].Head.Sha = "replacement"
+	m.addPR(2)
+	m.prs[2].Base.Ref, m.prs[2].Head.Sha = "other", "head-1"
+	m.latestStatus[2] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other")}
+	e.retryRejections(t.Context())
+	if m.latestStatus[2].Status != "success" || len(e.pendingRejections) != 0 {
+		t.Fatalf("obsolete rejection: %v, pending=%v", m.latestStatus, e.pendingRejections)
+	}
+}
+
 func TestRetryRejectedHead(t *testing.T) {
 	m := newMock(1, 1)
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}

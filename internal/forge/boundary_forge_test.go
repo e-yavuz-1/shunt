@@ -201,3 +201,80 @@ func TestCommitStatusShortPages(t *testing.T) {
 		})
 	}
 }
+
+func TestGateMissingOrder(t *testing.T) {
+	runs := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 8, Status: "success"},
+		{CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci", Status: "failure"},
+	}}
+	tasks := tasksResponse{TotalCount: 2, WorkflowRuns: []workflowTask{
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 8, Status: "success"},
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", Status: "failure"},
+	}}
+	for name, c := range map[string]*Client{
+		"runs":  newRunStatusDualEndpointClient(t, runs, tasksResponse{}),
+		"tasks": newRunStatusTestClient(t, tasks),
+	} {
+		if got, _ := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); got == "success" {
+			t.Errorf("%s ignored an unordered failure", name)
+		}
+	}
+}
+
+func TestStrictRunCount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		status := "success"
+		if page != "1" {
+			status = "running"
+		}
+		fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[{"id":%s,"index_in_repo":%s,"workflow_id":"ci","event":"push","commit_sha":"tip","prettyref":"stage","status":"%s"}]}`, page, page, status)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	c.cfg.StrictPagination = true
+	c.cfg.Required, _ = ParseRequiredChecks("ci", "")
+	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
+		t.Errorf("trusted incomplete gate: %q, %v", got, err)
+	}
+	if busy, err := c.StageBusy(t.Context(), "o", "r", "stage", "tip"); err == nil && !busy {
+		t.Error("missed running sibling")
+	}
+}
+
+func TestStageBusyWithoutCount(t *testing.T) {
+	for _, tasks := range []bool{false, true} {
+		for _, active := range []bool{false, true} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tasks && r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
+					http.NotFound(w, r)
+					return
+				}
+				page := r.URL.Query().Get("page")
+				status := "cancelled"
+				switch page {
+				case "1":
+				case "2":
+					if active {
+						status = "running"
+					}
+				default:
+					fmt.Fprint(w, `{"workflow_runs":[]}`)
+					return
+				}
+				if tasks {
+					fmt.Fprintf(w, `{"workflow_runs":[{"head_sha":"tip","head_branch":"stage","run_number":%s,"status":"%s"}]}`, page, status)
+				} else {
+					fmt.Fprintf(w, `{"workflow_runs":[{"id":%s,"commit_sha":"tip","prettyref":"stage","status":"%s"}]}`, page, status)
+				}
+			}))
+			c := New(srv.URL, "")
+			c.cfg.StrictPagination = true
+			busy, err := c.StageBusy(t.Context(), "o", "r", "stage", "tip")
+			srv.Close()
+			if err != nil || busy != active {
+				t.Errorf("tasks=%t active=%t: busy=%t, %v", tasks, active, busy, err)
+			}
+		}
+	}
+}

@@ -545,7 +545,17 @@ func TestInfrastructureProbe(t *testing.T) {
 		fmt.Sprint(m.staged) != "[[1 2] [1 2]]" || len(m.bounced) != 0 {
 		t.Fatalf("budget: %+v %v staged=%v bounced=%v", state, err, m.staged, m.bounced)
 	}
-	now = now.Add(time.Minute)
+	for _, batch := range []string{"[]", "[1 2]"} {
+		value, err := s.Report(q)(t.Context(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := value.(preview)
+		if fmt.Sprint(p.Batch) != batch || len(p.Rows) != 2 || (p.Rows[0].Code == "outage") != (batch == "[]") {
+			t.Fatalf("expected probe candidates %s, got %+v", batch, p)
+		}
+		now = state.Outage.Until
+	}
 	m.runStatus = "running"
 	drive(e, 3)
 	if len(m.staged) != 3 {
