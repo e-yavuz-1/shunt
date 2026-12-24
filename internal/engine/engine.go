@@ -1686,6 +1686,29 @@ func (e *Engine) holdTrees(a *activeBatch, event, reason string, fields ...any) 
 	return errors.New(e.treeHold)
 }
 
+// uniqueHead checks all targets because commit statuses apply to the SHA.
+func (e *Engine) uniqueHead(ctx context.Context, staged forge.PullRequest) (bool, error) {
+	scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
+	open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
+	if errors.Is(err, forge.ErrSharedHead) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	found := false
+	for _, pr := range open {
+		if pr.Head.Sha != staged.Head.Sha {
+			continue
+		}
+		if found || pr.Number != staged.Number || pr.Base.Ref != e.cfg.Base || pr.Merged || pr.State != "open" {
+			return false, nil
+		}
+		found = true
+	}
+	return found, nil
+}
+
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
 // The next PR is not released until the previous one is observed merged.
 // After each release it waits within a bounded grace window for the forge to
@@ -1711,13 +1734,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 	}
 	var gate admissionGate
-	if len(a.prs) > 0 {
-		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
-		if err != nil {
-			return false, merged, err
-		}
-		gate = e.admissionGate(protection, e.logger.With("phase", "release"))
-	}
 	if q := e.labels; q != nil {
 		defer q.landing.Store(false)
 	}
@@ -1737,36 +1753,32 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			}
 			q.mu.Unlock()
 		}
-		// A fresh pass already checked the staged heads. Check protection
-		// and any rerun before the final live read, not on both sides of it.
+		// A full ownership scan can outlive a green attempt or an approval.
+		scan := e.cfg.Policy.Holds != nil && a.releasedPR == 0
+		shared := false
+		if scan {
+			unique, err := e.uniqueHead(ctx, staged)
+			if err != nil {
+				return false, merged, err
+			}
+			shared = !unique
+		}
+		if merged == 0 || scan {
+			protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+			if err != nil {
+				return false, merged, err
+			}
+			gate = e.admissionGate(protection, e.logger.With("phase", "release"))
+		}
 		var status forge.CommitStatus
 		gate.release = &status
 		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged)
-		released := e.releaseStatus(status, a.stagingSHA, a.phaseSince)
-		rerun := !blocked && gateErr == nil && !released && (!freshGate || merged > 0)
+		released := a.releasedPR == staged.Number || e.releaseStatus(status, a.stagingSHA, a.phaseSince)
+		rerun := !blocked && gateErr == nil && !released && (scan || !freshGate || merged > 0)
 		var result string
 		var runErr error
 		if rerun {
 			result, runErr = e.runStatus(ctx, a)
-		}
-		shared := false
-		if !released && e.cfg.Policy.Holds != nil {
-			scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
-			open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
-			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
-				return false, merged, err
-			}
-			unique := false
-			for _, p := range open {
-				if p.Head.Sha == staged.Head.Sha {
-					if unique || p.Number != staged.Number || p.Base.Ref != e.cfg.Base || p.Merged || p.State != "open" {
-						unique = false
-						break
-					}
-					unique = true
-				}
-			}
-			shared = err != nil || !unique
 		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1780,7 +1792,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			merged++
 			continue
 		}
-		if shared {
+		if shared && !released {
 			e.requeue(e.batchLogger(a), "requeued after shared head", numbersOf(a.prs))
 			e.markBatchSuperseded(a, "head ownership changed before release")
 			e.cleanupBatch(ctx, a)
