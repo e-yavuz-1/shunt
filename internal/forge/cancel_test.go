@@ -48,3 +48,41 @@ func TestCancelSelectedRun(t *testing.T) {
 		t.Fatalf("sent %d requests", posts.Load())
 	}
 }
+
+func TestCancelRequiresOriginalRunAndCompleteJobs(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+		attempt          int
+	}{
+		{"rerun", "", "", 2},
+		{"more jobs", "Link", `<?page=2>; rel="next"`, 1},
+		{"short page", "X-Total-Count", "2", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/repos/o/r/actions/runs":
+					fmt.Fprintf(w, `{"workflow_runs":[{"id":1,"run_attempt":%d,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"running"}]}`, tc.attempt)
+				case "/api/v1/repos/o/r/actions/runs/1/jobs":
+					if tc.key != "" {
+						w.Header().Set(tc.key, tc.value)
+					}
+					fmt.Fprint(w, `[{"run_id":1,"attempt":1}]`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "")
+			c.limiter = newTokenBucket(100, 100)
+			record := func() error {
+				t.Error("recorded cancellation without proof")
+				return nil
+			}
+			if err := c.CancelSelectedRun(t.Context(), "o", "r", "stage", "tip", "bot", "test", 1, record); err == nil {
+				t.Error("accepted operator cancellation")
+			}
+			_ = c.CancelStaleRuns(t.Context(), "o", "r", "stage", "tip", "bot", "test", func(int64) error { return record() })
+		})
+	}
+}

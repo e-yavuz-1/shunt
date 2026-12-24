@@ -190,6 +190,21 @@ func TestCancellationDoesNotMaskFailure(t *testing.T) {
 	}
 }
 
+func TestGetPRRejectsParentFromAnotherCommit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pulls/1") {
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"tip"}`)
+			return
+		}
+		fmt.Fprint(w, `{"sha":"other","parents":[{"sha":"base"}]}`)
+	}))
+	defer srv.Close()
+	pr, err := New(srv.URL, "").GetPR(t.Context(), "o", "r", 1)
+	if err == nil && pr.MergeParentSHA != "" {
+		t.Fatalf("trusted another commit's parent %q", pr.MergeParentSHA)
+	}
+}
+
 func TestCommitIDIsNotTreeEvidence(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/pulls/1") {
