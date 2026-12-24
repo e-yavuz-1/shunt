@@ -1775,6 +1775,46 @@ func TestLandSkipsClosedOrMergedPR(t *testing.T) {
 	}
 }
 
+func TestGateChangesBetweenReleases(t *testing.T) {
+	for _, status := range []string{"running", "failure"} {
+		t.Run(status, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+			drive(e, 2)
+			if fmt.Sprint(m.merged) != "[1]" {
+				t.Fatalf("expected one native merge, got %v", m.merged)
+			}
+			m.runStatus = status
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.nativePending) != 0 || m.bounced[2] {
+				t.Fatalf("stale gate released or rejected PR 2: %v %v", m.nativePending, m.bounced)
+			}
+			m.runStatus = "success"
+			drive(e, 4)
+			if fmt.Sprint(m.merged) != "[1 2]" {
+				t.Fatalf("queue did not recover: %v", m.merged)
+			}
+		})
+	}
+}
+
+func TestBounceNeedsCurrentTarget(t *testing.T) {
+	for _, mode := range []string{"retarget", "unavailable"} {
+		m := newMock(-1, 1)
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+		if mode == "retarget" {
+			m.prs[1].Base.Ref = "stable"
+		} else {
+			m.getPRErrors[1] = 1
+		}
+		if e.bounce(t.Context(), 1, "head-1", "failure", "error", "") || m.bounced[1] || len(m.statuses) != 0 {
+			t.Errorf("rejected an unverified PR after %s", mode)
+		}
+	}
+}
+
 func TestUnexpectedMergeRestagesRemainder(t *testing.T) {
 	for _, scenario := range []string{"external", "old success", "different head", "different base"} {
 		t.Run(scenario, func(t *testing.T) {

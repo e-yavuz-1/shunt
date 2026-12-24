@@ -32,6 +32,21 @@ func TestListOpenPRsFindsSharedHeadBeyondServerPageCap(t *testing.T) {
 	}
 }
 
+func TestMissingMergeCommitIsNotAMissingPR(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/pulls/1" {
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"gone"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 1)
+	if err != nil || !pr.Merged || pr.MergeParentSHA != "" {
+		t.Fatalf("missing merge evidence: %+v, %v", pr, err)
+	}
+}
+
 func TestGetPRUsesFirstParentOfReportedMerge(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
