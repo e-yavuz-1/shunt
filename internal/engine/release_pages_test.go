@@ -22,6 +22,64 @@ func (p releasePages) ListOpenPRs(ctx context.Context, owner, repo, base string)
 	return p.client.ListOpenPRs(ctx, owner, repo, base)
 }
 
+type countedRules struct {
+	*mock
+	reads int
+}
+
+func (c *countedRules) ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error) {
+	if branch == "main" {
+		c.reads++
+	}
+	return c.mock.ProtectedBranch(ctx, owner, repo, branch)
+}
+
+func TestGuardedReleaseReadBudget(t *testing.T) {
+	for _, mode := range []string{"holds", "external", "reject"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1)
+			for n := 1; n <= 20; n++ {
+				m.addPR(n)
+			}
+			e, _, _ := holdEngine(t, 0, m)
+			if mode != "holds" {
+				e.cfg.Policy = Policy{ExternalMerger: mode == "external", RejectBouncedHeads: mode == "reject"}
+			}
+			c := &countedRules{mock: m}
+			e.fc, e.cfg.MaxBatch = c, 10
+			for range 12 {
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				m.advanceNative()
+			}
+			// One admission and a fresh ownership and rules check per release.
+			statuses := 10
+			if mode != "holds" {
+				statuses += 10 // Rejection checks at admission.
+			}
+			if len(m.merged) != 10 || m.listCalls != 11 || c.reads != 11 || m.statusReads != statuses {
+				t.Fatalf("merged=%v lists=%d rules=%d statuses=%d", m.merged, m.listCalls, c.reads, m.statusReads)
+			}
+		})
+	}
+}
+
+func TestSharedHeadAppearsBetweenReleases(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 2)
+	if !m.prs[1].Merged || m.prs[2].Merged {
+		t.Fatal("expected only the first release")
+	}
+	m.addPR(3)
+	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[2].Head.Sha
+	drive(e, 2)
+	if m.prs[2].Merged || m.latestStatus[2].Status == "success" {
+		t.Fatal("reused ownership evidence across a merge")
+	}
+}
+
 func TestReleaseUsesOneStatusList(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
