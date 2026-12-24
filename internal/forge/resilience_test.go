@@ -444,14 +444,16 @@ func resetProcessLimiter(t *testing.T) {
 
 func TestLargeGreenQueuePages(t *testing.T) {
 	for _, tc := range []struct {
-		cap   int
-		total bool
-		want  int32
+		cap    int
+		total  bool
+		reject int
+		want   int32
 	}{
-		{300, true, 167}, // Three initial pages, then 164 fresh reads.
-		{300, false, 332},
-		{100, true, 385},
-		{50, false, 825},
+		{300, true, 0, 167}, // Three initial pages, then 164 fresh reads.
+		{300, false, 0, 332},
+		{100, true, 0, 385},
+		{100, true, 422, 386},
+		{50, false, 0, 825},
 	} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			resetProcessLimiter(t)
@@ -464,8 +466,17 @@ func TestLargeGreenQueuePages(t *testing.T) {
 				pages.Add(1)
 				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+				if limit > tc.cap && tc.reject != 0 {
+					w.WriteHeader(tc.reject)
+					return
+				}
 				size := min(tc.cap, limit)
 				open := items[merged.Load():]
+				if len(open) == 100 {
+					// A new owner can appear without an extra PR.
+					open = append([]PullRequest(nil), open...)
+					open[99].Head.Sha = open[0].Head.Sha
+				}
 				if tc.total {
 					w.Header().Set("X-Total-Count", strconv.Itoa(len(open)))
 				}
@@ -489,6 +500,10 @@ func TestLargeGreenQueuePages(t *testing.T) {
 			}
 			if pages.Load() != tc.want {
 				t.Fatalf("pages=%d, want %d", pages.Load(), tc.want)
+			}
+			ctx := WithHeadCheck(t.Context(), 151, items[150].Head.Sha)
+			if _, err := c.ListOpenPRs(ctx, "o", "r", ""); !errors.Is(err, ErrSharedHead) {
+				t.Fatalf("missed shared head after merge: %v", err)
 			}
 		})
 	}

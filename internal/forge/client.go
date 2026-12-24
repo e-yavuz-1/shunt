@@ -108,6 +108,7 @@ type Client struct {
 	outage       outageCircuit
 	catalog      atomic.Pointer[labelCatalog]
 	prPageSize   atomic.Int32
+	largePRProbe atomic.Bool
 }
 
 func New(instanceURL, token string) *Client {
@@ -345,6 +346,8 @@ func hasNext(header http.Header) bool {
 	return false
 }
 
+const largePRPage = 500
+
 func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
 	path := "/repos/" + repoPath(owner, repo) + "/pulls?state=open"
 	target, guard := ctx.Value(headCheck{}).(headCheck)
@@ -353,12 +356,14 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 	var wanted []int
 	if !guard && !c.cfg.StrictPagination {
 		wanted, _ = ctx.Value(batchLookup{}).([]int)
-		if size != 100 && len(wanted) == 0 {
+		if size < 100 && len(wanted) == 0 {
 			return listPages[T](ctx, c, path)
 		}
 	}
 	limit := issuePageLimit
-	if size == 100 || guard && size == 0 {
+	if guard && size == largePRPage {
+		limit = largePRPage
+	} else if size >= 100 || guard && size == 0 {
 		limit = 100
 	}
 	var header http.Header
@@ -370,8 +375,13 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 	for {
 		batch, err := next()
 		var status *httpStatusError
-		if limit == 100 && len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
-			limit = issuePageLimit
+		if limit > issuePageLimit && len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+			if limit == largePRPage {
+				limit = 100
+			} else {
+				limit = issuePageLimit
+			}
+			c.prPageSize.Store(int32(limit))
 			next = pagesWithHeaders[[]T](ctx, c, path, limit, &header)
 			continue
 		}
@@ -384,13 +394,10 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		// Only a consistent total can replace the final empty page.
 		count, parseErr := strconv.Atoi(header.Get("X-Total-Count"))
 		valid := parseErr == nil && count >= 0 && len(header.Values("X-Total-Count")) == 1
-		if len(seen) == 0 && limit == issuePageLimit && (guard || size == 100) {
-			c.prPageSize.Store(issuePageLimit)
-		}
 		if len(seen) == 0 && valid {
 			total = count
 			if limit == 100 && count >= len(batch) && len(batch) > issuePageLimit {
-				c.prPageSize.Store(100)
+				c.prPageSize.CompareAndSwap(0, 100)
 			}
 		}
 		read := len(seen) + len(batch)
@@ -402,6 +409,16 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 				return nil, errors.New("empty pull request page with continuation")
 			}
 			return prs, nil
+		}
+		// Change size only between scans. A rejection or silent cap
+		// on the first page puts subsequent scans back on the known size.
+		if guard && limit == 100 && len(seen) == 0 && len(batch) == 100 && total != 100 &&
+			c.largePRProbe.CompareAndSwap(false, true) {
+			c.prPageSize.Store(largePRPage)
+		}
+		if limit == largePRPage && (len(seen) == 0 && len(batch) <= 100 && total > len(batch) ||
+			len(seen) > 0 && len(seen) <= 100) {
+			c.prPageSize.Store(100)
 		}
 		continuation = hasNext(header)
 		for _, pr := range batch {

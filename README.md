@@ -680,6 +680,11 @@ extra pages on large repositories. While tests are running, a batch refresh
 can stop once all its PRs are found unless strict pagination is enabled.
 This shortcut never establishes exclusive ownership of a commit.
 
+When a 100-entry page fills and more PRs may exist, Shunt tries up to 500
+entries per page on the next ownership scan. Servers that reject the larger
+limit with HTTP 400 or 422 incur one extra request before Shunt falls back.
+A server cap still applies. Only the page size is remembered across scans.
+
 ## Upgrading with checkpoints
 
 Stop all replicas and back up the checkpoint and hold stores together before
