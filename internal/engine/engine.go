@@ -309,11 +309,10 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	// it (approval-blocked, changes-requested) must not enter the queue at
 	// all — it would otherwise waste a full staging/CI run before the
 	// native-merge timeout bounce catches it.
-	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	gate, err := e.admissionGate(ctx)
 	if err != nil {
 		return nil, err
 	}
-	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
 	var nums []int
 	for _, p := range prs {
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -377,6 +376,11 @@ type admissionGate struct {
 	statusCtx  string
 }
 
+func (e *Engine) admissionGate(ctx context.Context) (admissionGate, error) {
+	p, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	return admissionGate{protection: p, statusCtx: e.cfg.StatusCtx}, err
+}
+
 // blocks reports whether the PR is barred from the queue by base-branch
 // protection. Required statuses other than shunt's own must be successful.
 // Review semantics mirror HasEnoughApprovals, MergeBlockedByRejectedReview,
@@ -425,9 +429,12 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 	return false, "", nil
 }
 
-// resolve drops PRs from a candidate that are no longer open or no longer have
-// auto-merge scheduled (e.g. merged in a prior sub-batch, or bounced).
+// resolve rechecks the current heads, including retries that bypass readyNumbers.
 func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, error) {
+	gate, err := e.admissionGate(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var out []forge.PullRequest
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
@@ -449,15 +456,14 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		ok, err := e.queued(ctx, pr)
-		if err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
 			return nil, err
+		} else if blocked {
+			e.logger.Info("PR blocked before staging", "pr", n, "reason", reason)
+			e.observeQueueExit(n, "ineligible")
+			continue
 		}
-		if ok {
-			out = append(out, pr)
-		} else {
-			e.observeQueueExit(n, "dropped")
-		}
+		out = append(out, pr)
 	}
 	return out, nil
 }
@@ -502,12 +508,11 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		e.lingerSince = time.Time{}
 	}
 	cand := e.pending[0]
-	e.pending = e.pending[1:]
-
 	prs, err := e.resolve(ctx, cand)
 	if err != nil {
 		return false, err
 	}
+	e.pending = e.pending[1:]
 	if len(prs) == 0 {
 		return false, nil
 	}
@@ -870,6 +875,18 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if !state.Scheduled {
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
 			e.requeueActiveRemainder("requeued after auto-merge was cancelled", a.prs)
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
+		gate, err := e.admissionGate(ctx)
+		if err != nil {
+			return false, merged, err
+		}
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, staged.Head.Sha); err != nil {
+			return false, merged, err
+		} else if blocked {
+			e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
+			e.requeueActiveRemainder("requeued after an earlier PR was blocked", a.prs[1:])
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}

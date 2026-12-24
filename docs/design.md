@@ -161,12 +161,15 @@ holds even for approval-blocked PRs), so shunt cannot reject a never-mergeable
 PR at admission via that field alone. Instead, shunt consults the base-branch
 protection rule directly: `readyNumbers` reads the protection config once per
 admission pass and, when the rule requires approvals or blocks on reviews, the
-PR's review list. A PR barred by the rule — insufficient official approvals, a
-live official changes-requested review, or an outstanding official review
-request — is refused entry to the queue entirely (no staging, no CI run). The
-rule is only consulted when it actually gates on something: a repo with no
-protection rule, or a rule without approval/review requirements, admits PRs
-unchanged. Approval semantics mirror Forgejo's merge gate: approvals must be
+PR's review list. Insufficient approvals, live official changes requested or
+outstanding official review requests can block admission under these rules.
+Every required status except shunt's own must succeed on the current head.
+Shunt rechecks statuses and reviews before staging (including retries) and
+before releasing each PR to native auto-merge. A blocked PR stays scheduled
+and can re-enter on a later poll. If a check blocks release, shunt retests
+the remaining PRs without it.
+
+Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
 
 Separately, a PR whose scheduled native merge still does not complete within
