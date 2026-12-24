@@ -1740,6 +1740,29 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		if rerun {
 			result, runErr = e.runStatus(ctx, a)
 		}
+		if !released && a.releasedPR == 0 && e.cfg.Policy.Holds != nil {
+			scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
+			open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
+			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
+				return false, merged, err
+			}
+			unique := false
+			for _, p := range open {
+				if p.Head.Sha == staged.Head.Sha {
+					if unique || p.Number != staged.Number || p.Base.Ref != e.cfg.Base || p.Merged || p.State != "open" {
+						unique = false
+						break
+					}
+					unique = true
+				}
+			}
+			if err != nil || !unique {
+				e.requeue(e.batchLogger(a), "requeued after shared head", numbersOf(a.prs))
+				e.markBatchSuperseded(a, "head ownership changed before release")
+				e.cleanupBatch(ctx, a)
+				return true, merged, nil
+			}
+		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, merged, err
@@ -1943,29 +1966,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			)
 			recovery.Info("queue entry restored for a fresh test", "event", "merge_restored")
 			return true, merged, nil
-		}
-		if e.cfg.Policy.Holds != nil {
-			scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
-			open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
-			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
-				return false, merged, err
-			}
-			unique := false
-			for _, p := range open {
-				if p.Head.Sha == staged.Head.Sha {
-					if unique || p.Number != staged.Number || p.Base.Ref != e.cfg.Base || p.Merged || p.State != "open" {
-						unique = false
-						break
-					}
-					unique = true
-				}
-			}
-			if err != nil || !unique {
-				e.requeue(e.batchLogger(a), "requeued after shared head", numbersOf(a.prs))
-				e.markBatchSuperseded(a, "head ownership changed before release")
-				e.cleanupBatch(ctx, a)
-				return true, merged, nil
-			}
 		}
 		// Recheck the base before each release, even within a single tick.
 		if expected := e.rootAnchor[rootID]; expected != "" {

@@ -316,6 +316,26 @@ var ErrSharedHead = errors.New("forge: another open pull request shares the head
 
 func (pr PullRequest) head() (int, string) { return pr.Number, pr.Head.Sha }
 
+func hasNext(header http.Header) bool {
+	for _, link := range strings.Split(strings.Join(header.Values("Link"), ","), ",") {
+		_, params, ok := strings.Cut(link, ">")
+		if !ok {
+			continue
+		}
+		for _, param := range strings.Split(params, ";") {
+			key, value, _ := strings.Cut(param, "=")
+			if strings.EqualFold(strings.TrimSpace(key), "rel") {
+				for _, rel := range strings.Fields(strings.Trim(strings.TrimSpace(value), `"`)) {
+					if strings.EqualFold(rel, "next") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
 	path := "/repos/" + repoPath(owner, repo) + "/pulls?state=open"
 	target, guard := ctx.Value(headCheck{}).(headCheck)
@@ -359,6 +379,9 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 			return nil, errors.New("inconsistent open pull request count")
 		}
 		if len(batch) == 0 {
+			if hasNext(header) {
+				return nil, errors.New("empty pull request page with continuation")
+			}
 			return prs, nil
 		}
 		for _, pr := range batch {
@@ -380,7 +403,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		if target.sha == "" {
 			prs = append(prs, batch...)
 		}
-		if !c.cfg.StrictPagination && len(seen) == total && !strings.Contains(strings.ToLower(strings.Join(header.Values("Link"), ",")), "next") {
+		if !c.cfg.StrictPagination && len(seen) == total && !hasNext(header) {
 			return prs, nil
 		}
 	}
@@ -526,7 +549,7 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 		if total >= 0 && (err != nil || len(header.Values("X-Total-Count")) != 1 || count != total || read > total) {
 			return AutomergeState{}, errors.New("inconsistent timeline count")
 		}
-		more := strings.Contains(strings.ToLower(strings.Join(header.Values("Link"), ",")), "next")
+		more := hasNext(header)
 		if len(comments) == 0 && (more || read < total) || read == total && more {
 			return AutomergeState{}, errors.New("incomplete timeline")
 		}
