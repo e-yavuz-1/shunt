@@ -140,6 +140,8 @@ type burnInForge struct {
 	merged    []int
 	bounced   map[int]bool
 	staged    [][]int
+
+	lastBranch string
 }
 
 func newBurnInForge(t *testing.T, repoDir string, nums ...int) *burnInForge {
@@ -214,9 +216,15 @@ func (b *burnInForge) LatestCommitStatus(_ context.Context, _, _, _, _ string) (
 	return forge.CommitStatus{}, false, nil
 }
 
-func (b *burnInForge) RunStatus(_ context.Context, _, _, sha, _ string) (string, error) {
-	prs := b.stagedPRs(sha)
-	if len(prs) > 0 {
+func (b *burnInForge) BranchHead(_ context.Context, _, _, branch string) (string, error) {
+	return gitOutputErr(b.repoDir, "rev-parse", branch)
+}
+
+func (b *burnInForge) RunStatus(_ context.Context, _, _, sha, branch string) (string, error) {
+	// A pre-release status read is not another staging attempt.
+	if branch != b.lastBranch {
+		b.lastBranch = branch
+		prs := b.stagedPRs(sha)
 		b.staged = append(b.staged, prs)
 	}
 	gate, err := gitOutputErr(b.repoDir, "show", sha+":gate.txt")

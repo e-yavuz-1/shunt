@@ -1775,6 +1775,22 @@ func TestLandSkipsClosedOrMergedPR(t *testing.T) {
 	}
 }
 
+func TestRetargetDuringGateRefresh(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	reads := 0
+	m.beforeRunStatus = func(string) {
+		reads++
+		if reads == 2 {
+			m.prs[1].Base.Ref = "stable"
+		}
+	}
+	drive(e, 2)
+	if reads != 2 || len(m.merged) != 0 {
+		t.Fatalf("gate reads %d, merged %v", reads, m.merged)
+	}
+}
+
 func TestGateChangesBetweenReleases(t *testing.T) {
 	for _, status := range []string{"running", "failure"} {
 		t.Run(status, func(t *testing.T) {

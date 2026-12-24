@@ -281,6 +281,23 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	}
 }
 
+// BranchHead reads the live base just before native release.
+func (c *Client) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	var b struct {
+		Commit struct {
+			ID string `json:"id"`
+		} `json:"commit"`
+	}
+	path := fmt.Sprintf("/repos/%s/branches/%s", repoPath(owner, repo), url.PathEscape(branch))
+	if err := c.do(ctx, http.MethodGet, path, nil, &b); err != nil {
+		return "", err
+	}
+	if b.Commit.ID == "" {
+		return "", errors.New("missing branch tip")
+	}
+	return b.Commit.ID, nil
+}
+
 // GetPR fetches a single pull request.
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
@@ -295,7 +312,9 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 		} `json:"parents"`
 	}
 	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(pr.MergeCommitSHA))
-	if err := c.do(ctx, http.MethodGet, path, nil, &commit); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, nil, &commit); errors.Is(err, ErrNotFound) {
+		return pr, nil
+	} else if err != nil {
 		return pr, err
 	}
 	if commit.SHA == pr.MergeCommitSHA && len(commit.Parents) > 0 {

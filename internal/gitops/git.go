@@ -109,13 +109,17 @@ func (s *Stager) BuildStaging(ctx context.Context, base, stagingBranch string, r
 	}
 	for _, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
-			return Staging{}, r.PR, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
+			return Staging{}, 0, fmt.Errorf("fetch pr %d (%s): %v: %s", r.PR, r.Ref, err, out)
 		}
 		head, err := run("rev-parse", "FETCH_HEAD")
 		if err != nil || head != r.Head {
 			return Staging{}, 0, fmt.Errorf("cannot verify staged head for PR #%d", r.PR)
 		}
 		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
+			unmerged, checkErr := run("ls-files", "-u")
+			if checkErr != nil || unmerged == "" {
+				return Staging{}, 0, fmt.Errorf("merge pr %d: %w", r.PR, err)
+			}
 			_, _ = run("merge", "--abort")
 			return Staging{}, r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
 		}

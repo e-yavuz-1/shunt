@@ -849,6 +849,21 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.logger.Error("native auto-merge timed out", "pr", staged.Number)
 			return true, merged, nil
 		}
+		// A green batch may wait behind another batch or a native merge.
+		// A rerun on the same ref supersedes the cached verdict.
+		verdict, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+		if err != nil {
+			return false, merged, err
+		}
+		switch verdict {
+		case "success":
+		case "failure", "cancelled", "error":
+			e.requeueActiveRemainder("requeued after staging result changed", a.prs)
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		default:
+			return false, merged, nil
+		}
 		if err := e.fc.SetCommitStatus(
 			ctx,
 			e.cfg.Owner,
@@ -880,6 +895,22 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.requeueActiveRemainder("requeued after ambiguous PR head", a.prs[1:])
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
+		}
+		if a.baseSHA != "" {
+			reader, ok := e.fc.(interface {
+				BranchHead(context.Context, string, string, string) (string, error)
+			})
+			if !ok {
+				return false, merged, errors.New("cannot verify staging base")
+			}
+			tip, err := reader.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+			if err != nil {
+				return false, merged, err
+			}
+			if tip != a.baseSHA {
+				e.requeueStaleActive(ctx, a)
+				return true, merged, nil
+			}
 		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1136,14 +1167,16 @@ func gateOutcomeStatus(status string) string {
 }
 
 func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
-	if pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num); err == nil && pr.State == "open" && !pr.Merged {
-		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
-			e.enqueueWithState("requeued after PR head changed", []int{num})
-			e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
-			return false
-		}
-		e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
+	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num)
+	if err != nil || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+		return false
 	}
+	if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
+		e.enqueueWithState("requeued after PR head changed", []int{num})
+		e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
+		return false
+	}
+	e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBounce(e.metricLabels())
 	}
