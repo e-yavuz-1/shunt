@@ -180,6 +180,13 @@ func TestUnavailableHoldHead(t *testing.T) {
 	}
 }
 
+// An aggregate gate can remain unreadable or stale after the runner stops.
+type stoppedStage struct{ *mock }
+
+func (stoppedStage) StageBusy(context.Context, string, string, string, string) (bool, error) {
+	return false, nil
+}
+
 func TestHeldGateDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name, status string
@@ -214,12 +221,14 @@ func TestHeldGateDeadline(t *testing.T) {
 				t.Fatal("retired the held attempt too early")
 			}
 			now = now.Add(time.Second)
+			e.fc = stoppedStage{m}
 			if err := e.Reconcile(t.Context()); err != nil {
 				t.Fatalf("held timeout: %v", err)
 			}
 			if len(e.active) != 1 || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
 				t.Fatalf("held timeout: staged=%v", m.staged)
 			}
+			e.fc = m
 			m.runStatusErr, m.runStatus = nil, "success"
 			drive(e, 4)
 			if fmt.Sprint(m.staged) != "[[1 2] [2]]" || fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || len(e.trees) != 0 {

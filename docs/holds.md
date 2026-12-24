@@ -104,10 +104,10 @@ Group failures and cancellations do not count.
 
 By default in-flight checks may finish. Head changes, missing checks and
 `SHUNT_GATE_TIMEOUT` still retire stale attempts. A zero timeout leaves
-running checks unbounded. With a shared test limit, a timed-out held
-attempt keeps its slot while the run is active or unreadable. Only
-eligible members are retested. Held work
-is excluded from retries and new groups. Set `cancel` to true on a hold to request
+running checks unbounded. Before replacing a timed-out held attempt,
+Shunt waits for confirmation that the run has stopped, even without a
+shared test limit. Only eligible members are retested. Held work is
+excluded from retries and new groups. Set `cancel` to true on a hold to request
 best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the

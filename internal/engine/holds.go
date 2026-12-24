@@ -245,7 +245,7 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			case status == "" && elapsed >= missingGateGrace(a.missingGateRetries):
 				timedOut = true
 			}
-			if !d.Cancel && a.outcome == "" && timedOut && e.cfg.Policy.Holds.MaxTests > 0 {
+			if !d.Cancel && a.outcome == "" && timedOut {
 				busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
 				if err != nil {
 					return false, err
