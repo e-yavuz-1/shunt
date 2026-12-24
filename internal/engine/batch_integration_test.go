@@ -126,18 +126,30 @@ func TestNativeBatchIntegration(t *testing.T) {
 	var runs struct {
 		Total int `json:"total_count"`
 		Runs  []struct {
-			SHA     string `json:"commit_sha"`
-			Branch  string `json:"prettyref"`
-			Status  string `json:"status"`
-			Attempt int    `json:"run_attempt"`
+			SHA        string `json:"commit_sha"`
+			Branch     string `json:"prettyref"`
+			Status     string `json:"status"`
+			Attempt    int    `json:"run_attempt"`
+			HeadSHA    string `json:"head_sha"`
+			HeadBranch string `json:"head_branch"`
+			Conclusion string `json:"conclusion"`
+			Event      string `json:"event"`
 		} `json:"workflow_runs"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&runs); err != nil {
 		t.Fatal(err)
 	}
-	if runs.Total != 1 || len(runs.Runs) != 1 || runs.Runs[0].SHA != staged || runs.Runs[0].Branch != branch ||
-		runs.Runs[0].Status != "success" || runs.Runs[0].Attempt > 1 {
+	if runs.Total != 1 || len(runs.Runs) != 1 {
 		t.Fatalf("unexpected forge runs: %+v", runs)
+	}
+	run := runs.Runs[0]
+	ok := run.SHA == staged && run.Branch == branch && run.Status == "success"
+	if os.Getenv("FORGE") == "gitea" {
+		ok = run.HeadSHA == staged && run.HeadBranch == branch && run.Event == "push" &&
+			run.Status == "completed" && run.Conclusion == "success"
+	}
+	if !ok || run.Attempt > 1 {
+		t.Fatalf("unexpected gate evidence: %+v", run)
 	}
 	t.Logf("verified staging %s at %s, one green gate and native merges %v", branch, staged, landed)
 }

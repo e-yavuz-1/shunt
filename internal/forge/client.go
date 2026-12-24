@@ -254,6 +254,47 @@ type workflowRun struct {
 	HTMLURL     string `json:"html_url"`
 }
 
+// Gitea reports run progress separately from the terminal conclusion.
+// Never combine identities from different response formats.
+func (r *workflowRun) UnmarshalJSON(data []byte) error {
+	type native workflowRun
+	var v struct {
+		native
+		HeadSHA    string          `json:"head_sha"`
+		HeadBranch string          `json:"head_branch"`
+		Number     int             `json:"run_number"`
+		Path       string          `json:"path"`
+		Conclusion string          `json:"conclusion"`
+		Completed  json.RawMessage `json:"completed_at"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*r = workflowRun(v.native)
+	if v.HeadSHA == "" && v.HeadBranch == "" && v.Number == 0 {
+		return nil
+	}
+	if r.CommitSHA != "" || r.PrettyRef != "" || r.IndexInRepo != 0 || r.WorkflowID != "" ||
+		v.HeadSHA == "" || v.HeadBranch == "" || v.Number <= 0 || v.Path == "" || r.ID <= 0 || r.Event == "" {
+		return errors.New("incomplete or mixed workflow run identity")
+	}
+	r.CommitSHA, r.PrettyRef, r.IndexInRepo = v.HeadSHA, v.HeadBranch, v.Number
+	r.WorkflowID = strings.TrimPrefix(v.Path, ".gitea/workflows/")
+	r.Stopped = v.Completed
+	switch r.Status {
+	case "completed":
+		r.Status = v.Conclusion
+		if r.Status == "canceled" {
+			r.Status = "cancelled"
+		}
+	case "queued", "waiting", "in_progress", "pending", "running":
+		r.Status = "running"
+	default:
+		r.Status = ""
+	}
+	return nil
+}
+
 type runsResponse = actionPage[workflowRun]
 
 type actionPage[T any] struct {

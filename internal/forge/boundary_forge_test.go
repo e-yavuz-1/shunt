@@ -2,12 +2,42 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 )
+
+func TestGiteaGateEvidence(t *testing.T) {
+	const identity = `"id":7,"path":".gitea/workflows/check.yml","run_number":3,"head_branch":"stage","head_sha":"tip"`
+	for _, tc := range []struct {
+		fields string
+		want   string
+	}{
+		{`"event":"push","status":"completed","conclusion":"success"`, "success"},
+		{`"event":"push","status":"completed","conclusion":"failure"`, "failure"},
+		{`"event":"push","status":"completed","conclusion":"skipped"`, ""},
+		{`"event":"push","status":"completed"`, ""},
+		{`"event":"push","status":"in_progress","conclusion":"success"`, "running"},
+		{`"event":"workflow_dispatch","status":"completed","conclusion":"success"`, ""},
+	} {
+		var run workflowRun
+		if err := json.Unmarshal([]byte("{"+identity+","+tc.fields+"}"), &run); err != nil {
+			t.Fatal(err)
+		}
+		if got := aggregateMatchingRuns([]workflowRun{run}, "tip", "stage"); got != tc.want || run.WorkflowID != "check.yml" {
+			t.Fatalf("%s: got %q for %q, want %q", tc.fields, got, run.WorkflowID, tc.want)
+		}
+	}
+	for _, extra := range []string{"", `,"event":"push","commit_sha":"other"`} {
+		var run workflowRun
+		if json.Unmarshal([]byte("{"+identity+extra+"}"), &run) == nil {
+			t.Fatalf("accepted ambiguous run: %s", extra)
+		}
+	}
+}
 
 func TestBoundaryPages(t *testing.T) {
 	for _, mode := range []string{"timeline", "reviews", "review-count", "legacy", "links"} {
