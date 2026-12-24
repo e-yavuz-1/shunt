@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 45fc3bc1a03918e6673920e52692d0b570adf2af
+          ref: 740c7acf1ed537f3451c0a5e4919374935c8031e
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 45fc3bc1a03918e6673920e52692d0b570adf2af
+          ref: 740c7acf1ed537f3451c0a5e4919374935c8031e
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Verify cross-built image
         run: |
