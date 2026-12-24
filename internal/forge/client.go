@@ -777,8 +777,12 @@ func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 		}
 		if previous, ok := latest[key]; ok {
 			if run.IndexInRepo == previous.IndexInRepo {
-				if run.ID != previous.ID || run.Attempt < 1 || previous.Attempt < 1 || run.Attempt == previous.Attempt {
+				if run.ID != previous.ID || run.Attempt < 1 || previous.Attempt < 1 {
 					return nil
+				}
+				if run.Attempt == previous.Attempt {
+					// An ambiguous attempt cannot pass, but a later one can supersede it.
+					run.Status = ""
 				}
 				if run.Attempt < previous.Attempt {
 					continue
@@ -842,15 +846,16 @@ func gateStatus(statuses []string) string {
 }
 
 // The run count cannot prove completeness if the forge advertises another page.
-func (c *Client) runPages(ctx context.Context, path string) func() (runsResponse, error) {
+func actionPages[T any](ctx context.Context, c *Client, path string, limit int) func() (actionPage[T], error) {
 	var header http.Header
-	next := pagesWithHeaders[runsResponse](ctx, c, path, runPageLimit, &header)
+	next := pagesWithHeaders[actionPage[T]](ctx, c, path, limit, &header)
 	read := 0
-	return func() (runsResponse, error) {
+	return func() (actionPage[T], error) {
 		page, err := next()
 		read += len(page.WorkflowRuns)
-		if err == nil && read >= page.TotalCount && hasNext(header) {
-			return page, errors.New("incomplete workflow run listing")
+		counts := header.Values("X-Total-Count")
+		if err == nil && (read >= page.TotalCount && hasNext(header) || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(page.TotalCount)) {
+			return page, errors.New("inconsistent action pagination")
 		}
 		return page, err
 	}
@@ -862,7 +867,7 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 	if sha != "" {
 		filter = "?head_sha=" + url.QueryEscape(sha)
 	}
-	next := c.runPages(ctx, path+filter)
+	next := actionPages[workflowRun](ctx, c, path+filter, runPageLimit)
 	return listActions(c, runPageLimit, func() (runsResponse, error) {
 		page, err := next()
 		if err == nil && filter != "" && !c.cfg.StrictPagination {
@@ -870,7 +875,7 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 			for _, run := range page.WorkflowRuns {
 				if run.CommitSHA != sha {
 					// Restart unfiltered before collecting any pages.
-					next = c.runPages(ctx, path)
+					next = actionPages[workflowRun](ctx, c, path, runPageLimit)
 					return next()
 				}
 			}
@@ -973,7 +978,7 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 }
 
 func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
-	next := pages[tasksResponse](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks", taskPageLimit)
+	next := actionPages[workflowTask](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks", taskPageLimit)
 	return listActions(c, taskPageLimit, next)
 }
 
@@ -1303,7 +1308,7 @@ func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string)
 
 func (c *Client) checkRuns(ctx context.Context, owner, repo, filter string, accept func(workflowRun) bool) error {
 	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?" + filter
-	next := c.runPages(ctx, path)
+	next := actionPages[workflowRun](ctx, c, path, runPageLimit)
 	seen := make(map[int64]bool)
 	total := -1
 	for {

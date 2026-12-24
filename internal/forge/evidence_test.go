@@ -137,6 +137,12 @@ func TestConflictingWorkflowAttempts(t *testing.T) {
 			t.Error("accepted a failed retry")
 		}
 	}
+	b.Status = "success"
+	for _, runs := range [][]workflowRun{{a, a, b}, {b, a, a}} {
+		if aggregateMatchingRuns(runs, "tip", "stage") != "success" {
+			t.Error("older duplicate masked the latest attempt")
+		}
+	}
 }
 
 func TestIncompleteWorkflowRuns(t *testing.T) {
