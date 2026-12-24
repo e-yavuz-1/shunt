@@ -2,6 +2,9 @@ name: Queue policy comparison
 on:
   workflow_dispatch:
     inputs:
+      compare:
+        type: boolean
+        default: false
       native:
         type: boolean
         default: false
@@ -15,7 +18,7 @@ permissions:
   contents: read
 jobs:
   endurance:
-    if: inputs.endurance && !inputs.native
+    if: inputs.endurance && !inputs.compare && !inputs.native
     runs-on: ubuntu-24.04
     timeout-minutes: 16
     steps:
@@ -53,7 +56,7 @@ jobs:
         if: ${{ !cancelled() && !inputs.boundaries }}
         run: /usr/bin/time -v go test ./internal/engine -run '^TestContinuousQueue$' -timeout=12m -count=1 -v
   verify:
-    if: ${{ !inputs.endurance && !inputs.native }}
+    if: ${{ !inputs.endurance && !inputs.native && !inputs.compare }}
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -112,7 +115,7 @@ jobs:
             done
           done
   arm64:
-    if: ${{ !inputs.endurance && !inputs.native }}
+    if: ${{ !inputs.endurance && !inputs.native && !inputs.compare }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -130,7 +133,7 @@ jobs:
           test "$(docker run --network none shunt:arm64 --version)" = "shunt $(<REVISION)"
           docker run --network none --entrypoint git shunt:arm64 --version
   native:
-    if: inputs.native
+    if: inputs.native && !inputs.compare
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -146,3 +149,37 @@ jobs:
           git rev-parse HEAD
           test "$(go env GOARCH)" = arm64
           go test -race -count=1 ./...
+  compare:
+    if: inputs.compare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: fixtures
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 30966f97816b76360c7dbb6f2d20bbebb1af3813
+          path: before
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 2b209dc494cfbcc3e6bc2ca474e7543723706cc0
+          path: after
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: after/go.sum
+      - name: Compare alternating fixed workloads
+        run: |
+          for src in before after; do
+            git -C "$src" rev-parse HEAD
+            cp fixtures/acceptance_engine_test.go "$src"/internal/engine/
+            (cd "$src" && go test -c ./internal/engine -o engine.test)
+          done
+          for src in before after after before before after; do
+            echo "run=$src"
+            (cd "$src" && /usr/bin/time -f 'cpu=%U+%S rss=%M' ./engine.test -test.run '^TestFixedQueue$' -test.v)
+          done

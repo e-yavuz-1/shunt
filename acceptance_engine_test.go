@@ -89,7 +89,10 @@ func TestAcceptanceDeadline(t *testing.T) {
 	}
 }
 
-func TestContinuousQueue(t *testing.T) {
+func TestContinuousQueue(t *testing.T) { continuousQueue(t, 0) }
+func TestFixedQueue(t *testing.T) { continuousQueue(t, 1000) }
+
+func continuousQueue(t *testing.T, batches int) {
 	m := newMock(-1)
 	e, _, _ := holdEngine(t, 0, m)
 	e.cfg.Checkpoint = &memoryCheckpointStore{}
@@ -132,6 +135,10 @@ func TestContinuousQueue(t *testing.T) {
 			if n != 10*(b-1)+i+1 {
 				t.Fatal("merge order", b, n)
 			}
+		}
+		if b == batches {
+			t.Logf("fixed elapsed_ms=%d batches=%d saves=%d", time.Since(start).Milliseconds(), b, e.cfg.Checkpoint.(*memoryCheckpointStore).saves)
+			return
 		}
 		if time.Since(start) >= next {
 			runtime.GC()
