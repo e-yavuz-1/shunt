@@ -105,7 +105,7 @@ func TestOperatorControls(t *testing.T) {
 	c.PR = 5
 	send("writer", 200)
 	c = hold.Command{ID: "two", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "investigate"}
-	delete(h.acl, "o/r")
+	h.acl["o/r"] = access{Users: []string{"operator"}}
 	send("revoked", 409)
 	if got, err := s.Lookup(q, "revoked", c.ID); err != nil || got.ID != "" || posts.Load() != 0 {
 		t.Fatalf("revoked operator created cancellation: %+v %v", got, err)
