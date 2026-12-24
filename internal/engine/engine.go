@@ -1740,7 +1740,8 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		if rerun {
 			result, runErr = e.runStatus(ctx, a)
 		}
-		if !released && a.releasedPR == 0 && e.cfg.Policy.Holds != nil {
+		shared := false
+		if !released && e.cfg.Policy.Holds != nil {
 			scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
 			open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
 			if err != nil && !errors.Is(err, forge.ErrSharedHead) {
@@ -1756,12 +1757,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 					unique = true
 				}
 			}
-			if err != nil || !unique {
-				e.requeue(e.batchLogger(a), "requeued after shared head", numbersOf(a.prs))
-				e.markBatchSuperseded(a, "head ownership changed before release")
-				e.cleanupBatch(ctx, a)
-				return true, merged, nil
-			}
+			shared = err != nil || !unique
 		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1774,6 +1770,12 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			}
 			merged++
 			continue
+		}
+		if shared {
+			e.requeue(e.batchLogger(a), "requeued after shared head", numbersOf(a.prs))
+			e.markBatchSuperseded(a, "head ownership changed before release")
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
 		}
 		if current.State != "open" || current.Base.Ref != e.cfg.Base {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
@@ -1984,7 +1986,8 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		// Persist the green prefix before the forge can merge it. Do this
 		// outside the hold reservation so a failed save never reserves a PR.
-		if e.cfg.Policy.VerifyMergeTrees && e.cfg.Checkpoint != nil {
+		if e.cfg.Policy.VerifyMergeTrees {
+			a.releasedAt = e.now()
 			a.releaseTree = a.testedTrees[staged.Number]
 			if err := e.saveCheckpoint(ctx); err != nil {
 				return false, merged, err

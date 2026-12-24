@@ -303,7 +303,15 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if status != nil {
+		if status == nil {
+			if a.releasedAt.IsZero() {
+				a.releasedAt = e.now()
+			}
+			if e.now().Before(a.releasedAt.Add(nativeMergeTimeout)) {
+				return true, nil
+			}
+			a.releaseTree = ""
+		} else {
 			a.releasedPR, a.releasedAt = first.Number, status.CreatedAt
 			e.history.mark(a.traceID, first, false, a.releasedAt)
 		}

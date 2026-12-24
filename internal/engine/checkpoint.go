@@ -352,7 +352,7 @@ func (e *Engine) delivery(ctx context.Context, a *activeBatch, first forge.PullR
 // Check a possibly completed release before discarding a stale suffix. The
 // tested tree records intent. Only a successful status proves delivery after
 // a crash between the forge write and the end-of-tick checkpoint.
-func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBatchSnapshot, anchor string, pending *int) error {
+func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBatchSnapshot, anchor string, pending **checkpoint.ActiveBatchSnapshot) error {
 	if len(b.PRs) == 0 || b.ReleaseTree == "" && b.ReleasedPR == 0 {
 		return nil
 	}
@@ -361,8 +361,12 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 		staged := forge.PullRequest{Number: first.Number}
 		staged.Head.Sha = first.HeadSHA
 		status, err := e.delivery(ctx, e.restoreBatch(*b, []forge.PullRequest{staged}), staged)
-		if err != nil || status == nil {
+		if err != nil {
 			return err
+		}
+		if status == nil {
+			*pending = b
+			return nil
 		}
 		b.ReleasedPR, b.ReleasedAt = first.Number, status.CreatedAt
 	}
@@ -375,7 +379,7 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 	}
 	if !pr.Merged {
 		if pr.State == "open" {
-			*pending = first.Number
+			*pending = b
 		}
 		return nil
 	}
@@ -399,7 +403,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
-	var pendingRelease int
+	var pendingRelease *checkpoint.ActiveBatchSnapshot
 	if e.cfg.Policy.VerifyMergeTrees {
 		for i := range snapshot.Active {
 			b := &snapshot.Active[i]
@@ -426,17 +430,27 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			return err
 		}
 	}
-	if current == nil && pendingRelease != 0 {
-		state, err := e.schedule(ctx, pendingRelease)
+	if b := pendingRelease; current == nil && b != nil {
+		first := b.PRs[0]
+		state, err := e.schedule(ctx, first.Number)
 		if err != nil {
 			return err
 		}
-		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pendingRelease)
+		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
 		if err != nil {
 			return err
 		}
-		if state.Scheduled || pr.Merged {
-			return fmt.Errorf("waiting for native merge of PR #%d before discarding stale work", pendingRelease)
+		if pr.Head.Sha == first.HeadSHA && pr.Base.Ref == e.cfg.Base && (state.Scheduled || pr.Merged) {
+			if pr.Merged || b.ReleasedAt.IsZero() || e.now().Before(b.ReleasedAt.Add(nativeMergeTimeout)) {
+				return fmt.Errorf("waiting for native merge of PR #%d before discarding stale work", first.Number)
+			}
+			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.HeadSHA, e.cfg.StatusCtx, "error", "Merge did not complete", ""); err != nil {
+				return err
+			}
+			pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
+			if err != nil || pr.Merged {
+				return fmt.Errorf("cannot confirm stopped release of PR #%d", first.Number)
+			}
 		}
 	}
 	if e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads {
@@ -476,6 +490,13 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	e.baseGen = snapshot.BaseGeneration
 	e.stagingSeq = snapshot.StagingSequence
 
+	restore := func(snap checkpoint.ActiveBatchSnapshot, prs []forge.PullRequest) *activeBatch {
+		a := e.restoreBatch(snap, prs)
+		if e.cfg.Policy.VerifyMergeTrees && a.releaseTree != "" && a.releasedPR == 0 {
+			e.uncertain = a
+		}
+		return a
+	}
 	active := make([]*activeBatch, 0, len(snapshot.Active))
 	for _, snap := range snapshot.Active {
 		prs := current.batch(snap.PRs)
@@ -483,7 +504,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			e.deleteStagingBranch(ctx, snap.StagingBranch)
 			continue
 		}
-		active = append(active, e.restoreBatch(snap, prs))
+		active = append(active, restore(snap, prs))
 		if snap.RunID != "" && snap.BaseAnchor != "" {
 			e.rootAnchor[snap.RunID] = snap.BaseAnchor
 		}
@@ -498,7 +519,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		tree.accepted = current.batch(ts.Accepted)
 		for _, held := range ts.Held {
 			prs := current.batch(held.Batch.PRs)
-			tree.held = append(tree.held, heldLeaf{batch: e.restoreBatch(held.Batch, prs), outcome: held.Outcome})
+			tree.held = append(tree.held, heldLeaf{batch: restore(held.Batch, prs), outcome: held.Outcome})
 		}
 		e.trees[ts.RunID] = tree
 		if ts.Anchor != "" {
