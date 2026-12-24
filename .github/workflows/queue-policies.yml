@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ec131105a116b797fdd797ded6efa0bb9fc85898
+          ref: e0279a318b6419377a68647b41ce9aad42ac4e6a
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ec131105a116b797fdd797ded6efa0bb9fc85898
+          ref: e0279a318b6419377a68647b41ce9aad42ac4e6a
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -122,7 +122,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ec131105a116b797fdd797ded6efa0bb9fc85898
+          ref: e0279a318b6419377a68647b41ce9aad42ac4e6a
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Build and run the native ARM64 image
         run: |
@@ -140,7 +140,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ec131105a116b797fdd797ded6efa0bb9fc85898
+          ref: e0279a318b6419377a68647b41ce9aad42ac4e6a
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -161,12 +161,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 47e0bbb2890827df9b014c81e24096a24664a311
+          ref: c9b482d8672bdcfa7326f94cbaccfa5c6b27cef0
           path: before
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: ec131105a116b797fdd797ded6efa0bb9fc85898
+          ref: e0279a318b6419377a68647b41ce9aad42ac4e6a
           path: after
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
