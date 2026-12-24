@@ -82,6 +82,10 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 	return rows.([]Explanation), nil
 }
 
+type reportHead struct {
+	sha, outcome string
+}
+
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
 	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
@@ -89,11 +93,20 @@ func (e *Engine) publishReport() {
 	snapshot.staleRuns = maps.Clone(e.staleRuns)
 	e.staleMu.Unlock()
 	order := make(map[int]int)
-	active := make(map[int]string)
+	active := make(map[int]reportHead)
 	for _, a := range e.active {
 		for _, p := range a.prs {
 			order[p.Number] = len(order) + 1
-			active[p.Number] = p.Head.Sha
+			active[p.Number] = reportHead{sha: p.Head.Sha}
+		}
+	}
+	// A terminal leaf still belongs to its tree until ordered finalization.
+	for _, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			for _, p := range leaf.batch.prs {
+				order[p.Number] = len(order) + 1
+				active[p.Number] = reportHead{sha: p.Head.Sha, outcome: leaf.outcome}
+			}
 		}
 	}
 	first := make(map[int]bool)
@@ -121,7 +134,7 @@ func (e *Engine) publishReport() {
 	}
 }
 
-func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string, first map[int]bool, dry bool) (any, error) {
+func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, dry bool) (any, error) {
 	q := e.holdQueue()
 	var state hold.State
 	base := q.Base
@@ -163,11 +176,14 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			continue
 		}
 		n, sha := p.Number, p.Head.Sha
+		head := active[n]
 		row := explanation{Mergeable: p.Mergeable, PR: n, SHA: sha, Code: "unknown", Next: "Retry after refreshing forge evidence"}
 		switch {
 		case sha == "":
 		case e.treeHold != "":
 			row.Code, row.Reason, row.Next = "held", e.treeHold, "Resolve merge tree verification"
+		case head.sha == sha && head.outcome != "":
+			row.Code, row.Status, row.Next = "finalizing", head.outcome, "Wait for ordered bisection results"
 		case state.Match(n, sha).Held:
 			row.Code, row.Next = "held", "Wait for release of the hold"
 		case state.Manual[n] != "" && state.Manual[n] != sha:
@@ -199,7 +215,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			position++
 			row.Eligible, row.Position = true, position
 			switch {
-			case active[n] == sha:
+			case head.sha == sha:
 				row.Code, row.Next = "active", "Wait for testing and merge checks"
 			case state.Outage != nil && !state.Outage.Until.IsZero():
 				row.Code, row.Next = "outage", "Wait for a recovery probe"
