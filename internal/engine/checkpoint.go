@@ -34,6 +34,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
 	e.applySnapshot(snapshot)
+	e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "restaging", len(snapshot.Active), "pending", len(snapshot.Pending))
 	e.checkpointLoaded = true
 	e.checkpointExists = true
 	return nil

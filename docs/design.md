@@ -61,6 +61,11 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    pollable commit *status*; shunt reads the newest matching workflow run from
    `GET /repos/{o}/{r}/actions/runs`, matched on `(commit_sha, prettyref)`, and
    uses that run's aggregate `status` (`success` / `failure` / `running` / …).
+   Gitea identifies the same push by `(head_sha, head_branch)` and reports its
+   `conclusion` once `status` is `completed`. Only the latest attempt of each
+   matching push workflow counts. Skipped work can accompany a success, but
+   a gate containing only skipped work cannot release a batch. Older servers
+   that omit events on all matching rows still rely on branch and SHA.
    This is intentionally run-level instead of task-level: Forgejo creates
    dependent job rows lazily, so a multi-job workflow can briefly show every
    materialized task as green while later jobs are not even present yet. shunt
@@ -144,10 +149,22 @@ of `1` preserves serial bisection. Every staging attempt uses a fresh immutable
 branch such as `mq/main/staging-<timestamp>-<sequence>`, so the gate workflow must
 keep matching `mq/**`.
 
-`land` releases only the first remaining PR. Once the forge reports it merged,
-shunt advances to the next PR. A later PR never receives a successful queue
-status while an earlier one is unresolved. Terminal outcomes are also written
-back to source PRs:
+`land` releases only the first remaining PR. A commit status applies to every
+PR sharing that head, even across target branches. Shunt skips shared heads
+at admission and checks all open PRs again before publishing success.
+The built-in client checks every branch. Embedded `mq.ForgeClient` hosts
+continue to list PRs for the configured base only.
+
+A merge advances the batch only when Shunt released that PR in this attempt
+and the forge reports the tested head and target branch. The built-in Git
+stager also pins the fetched heads and records the starting commit. Each
+native merge must have that commit (or the preceding native merge) as its
+first parent. An unexpected merge or missing parent evidence sends the rest
+back for a fresh test. This can happen with multi-commit rebases. Hosts
+using the public `mq.Stager` interface supply only the staging tip, so the
+first-parent check does not apply there.
+
+Terminal outcomes are also written back to source PRs:
 
 - landed PRs get a durable outcome comment with the staging commit/run link;
 - bounced PRs get auto-merge cancelled, a source-head `failure` status for gate
@@ -161,12 +178,15 @@ holds even for approval-blocked PRs), so shunt cannot reject a never-mergeable
 PR at admission via that field alone. Instead, shunt consults the base-branch
 protection rule directly: `readyNumbers` reads the protection config once per
 admission pass and, when the rule requires approvals or blocks on reviews, the
-PR's review list. A PR barred by the rule — insufficient official approvals, a
-live official changes-requested review, or an outstanding official review
-request — is refused entry to the queue entirely (no staging, no CI run). The
-rule is only consulted when it actually gates on something: a repo with no
-protection rule, or a rule without approval/review requirements, admits PRs
-unchanged. Approval semantics mirror Forgejo's merge gate: approvals must be
+PR's review list. Insufficient approvals, live official changes requested or
+outstanding official review requests can block admission under these rules.
+Every required status except shunt's own must succeed on the current head.
+Shunt rechecks statuses and reviews before staging (including retries) and
+before releasing each PR to native auto-merge. A blocked PR stays scheduled
+and can re-enter on a later poll. If a check blocks release, shunt retests
+the remaining PRs without it.
+
+Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
 
 Separately, a PR whose scheduled native merge still does not complete within
