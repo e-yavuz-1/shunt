@@ -13,6 +13,25 @@ import (
 	"time"
 )
 
+func TestListOpenPRsFindsSharedHeadBeyondServerPageCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "", "1":
+			fmt.Fprint(w, `[{"number":1,"head":{"sha":"same"},"base":{"ref":"main"}}]`)
+		case "2":
+			fmt.Fprint(w, `[{"number":2,"head":{"sha":"same"},"base":{"ref":"other"}}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+
+	prs, err := New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "")
+	if err != nil || len(prs) != 2 || prs[1].Number != 2 {
+		t.Fatalf("open PRs = %v, %v", prs, err)
+	}
+}
+
 func TestScheduleAutomergeSendsQueuedMergeRequest(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

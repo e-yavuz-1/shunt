@@ -63,6 +63,37 @@ func TestBurnInBisectionWithRealGitStaging(t *testing.T) {
 	}
 }
 
+func TestNativeMergeOnUnexpectedParentRestagesRemainder(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	b := newBurnInForge(t, dir, 1, 2)
+	b.addPRRef(t, 1, map[string]string{"first.txt": "first\n"})
+	b.addPRRef(t, 2, map[string]string{"second.txt": "second\n"})
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"},
+		b, gitops.NewStager(dir, "bot", "unused-token", "bot", "bot@example.invalid"))
+	tick := func() {
+		t.Helper()
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick()
+	tick()
+	// The base advances after the first release but before native merge.
+	git(t, dir, "commit", "--allow-empty", "-m", "advance base")
+	b.advanceNative()
+	tick()
+	if !equalInts(b.merged, []int{1}) || len(b.native) != 0 {
+		t.Fatalf("merged %v, pending %v, want only PR 1 released", b.merged, b.native)
+	}
+	tick()
+	tick()
+	b.advanceNative()
+	if !equalInts(b.merged, []int{1, 2}) || len(b.staged) != 2 {
+		t.Fatalf("merged %v, staged %v, want a fresh gate before PR 2", b.merged, b.staged)
+	}
+}
+
 type burnInForge struct {
 	t         *testing.T
 	repoDir   string
