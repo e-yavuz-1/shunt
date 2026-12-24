@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Webhook wake logs now use `event=webhook_received`. Update filters such as
+  `event=push` to `webhook_event=push` before upgrading. Ignored webhooks no
+  longer log the incoming event name.
+- Forge HTTP errors report the method, path and status without the response
+  body. Shunt logs HTTP 422 during queue admission as `pr_rejected` instead
+  of an operational failure.
+
 ## [0.13.0] - 2026-08-12
 
 ### Fixed

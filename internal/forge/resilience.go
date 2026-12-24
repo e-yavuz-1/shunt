@@ -330,9 +330,10 @@ type httpStatusError struct {
 }
 
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("%s %s: http %d: %s", e.method, e.path, e.status, strings.TrimSpace(string(e.body)))
+	return fmt.Sprintf("%s %s: http %d", e.method, e.path, e.status)
 }
 
 func (e *httpStatusError) Is(target error) bool {
-	return target == ErrRateLimited && e.status == http.StatusTooManyRequests
+	return target == ErrRateLimited && e.status == http.StatusTooManyRequests ||
+		target == ErrNotFound && e.status == http.StatusNotFound
 }

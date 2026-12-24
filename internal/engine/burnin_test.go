@@ -63,6 +63,43 @@ func TestBurnInBisectionWithRealGitStaging(t *testing.T) {
 	}
 }
 
+func TestBaseAdvancesBeforeRelease(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	b := newBurnInForge(t, dir, 1)
+	b.addPRRef(t, 1, map[string]string{"first.txt": "first\n"})
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"},
+		b, gitops.NewStager(dir, "bot", "unused-token", "bot", "bot@example.invalid"))
+	tick := func() {
+		t.Helper()
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick()
+	git(t, dir, "commit", "--allow-empty", "-m", "advance base")
+	tick()
+	if len(b.native) != 0 {
+		t.Fatal("released onto an untested base")
+	}
+	tick()
+	tick()
+	b.advanceNative()
+	if !equalInts(b.merged, []int{1}) || len(b.staged) != 2 {
+		t.Fatalf("merged %v, staged %v, want fresh staging", b.merged, b.staged)
+	}
+}
+
+func TestFetchFailureIsNotAConflict(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	st := gitops.NewStager(dir, "bot", "unused-token", "bot", "bot@example.invalid")
+	_, conflict, err := st.BuildStaging(t.Context(), "main", "stage", []gitops.MergedRef{{PR: 1, Ref: "refs/pull/1/head"}})
+	if err == nil || conflict != 0 {
+		t.Fatalf("missing ref: conflict %d, err %v", conflict, err)
+	}
+}
+
 func TestNativeMergeOnUnexpectedParentRestagesRemainder(t *testing.T) {
 	configureBurnInGitEnv(t)
 	dir := initBurnInRepo(t)
@@ -103,6 +140,8 @@ type burnInForge struct {
 	merged    []int
 	bounced   map[int]bool
 	staged    [][]int
+
+	lastBranch string
 }
 
 func newBurnInForge(t *testing.T, repoDir string, nums ...int) *burnInForge {
@@ -177,9 +216,15 @@ func (b *burnInForge) LatestCommitStatus(_ context.Context, _, _, _, _ string) (
 	return forge.CommitStatus{}, false, nil
 }
 
-func (b *burnInForge) RunStatus(_ context.Context, _, _, sha, _ string) (string, error) {
-	prs := b.stagedPRs(sha)
-	if len(prs) > 0 {
+func (b *burnInForge) BranchHead(_ context.Context, _, _, branch string) (string, error) {
+	return gitOutputErr(b.repoDir, "rev-parse", branch)
+}
+
+func (b *burnInForge) RunStatus(_ context.Context, _, _, sha, branch string) (string, error) {
+	// A pre-release status read is not another staging attempt.
+	if branch != b.lastBranch {
+		b.lastBranch = branch
+		prs := b.stagedPRs(sha)
 		b.staged = append(b.staged, prs)
 	}
 	gate, err := gitOutputErr(b.repoDir, "show", sha+":gate.txt")

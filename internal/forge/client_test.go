@@ -32,6 +32,45 @@ func TestListOpenPRsFindsSharedHeadBeyondServerPageCap(t *testing.T) {
 	}
 }
 
+func TestBranchHeadReturnsTipCommit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/branches/main" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"name":"main","commit":{"id":"abc123def456","message":"x"}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token")
+	sha, err := c.BranchHead(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("BranchHead: %v", err)
+	}
+	if sha != "abc123def456" {
+		t.Fatalf("BranchHead = %q, want abc123def456", sha)
+	}
+	if _, err := c.BranchHead(context.Background(), "o", "r", "gone"); err == nil {
+		t.Fatal("BranchHead on a missing branch returned no error")
+	}
+}
+
+func TestMissingMergeCommitIsNotAMissingPR(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/pulls/1" {
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"gone"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 1)
+	if err != nil || !pr.Merged || pr.MergeParentSHA != "" {
+		t.Fatalf("missing merge evidence: %+v, %v", pr, err)
+	}
+}
+
 func TestGetPRUsesFirstParentOfReportedMerge(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -90,6 +129,25 @@ func TestScheduleAutomergeTreatsAlreadyScheduledAsSuccess(t *testing.T) {
 	}
 	if !result.Eligible {
 		t.Fatalf("expected eligible result for already-scheduled PR")
+	}
+}
+
+func TestScheduleAutomergeRejectsWithoutExposingResponse(t *testing.T) {
+	for _, status := range []int{http.StatusUnprocessableEntity, http.StatusForbidden, http.StatusConflict} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "private-response", status)
+			}))
+			defer srv.Close()
+
+			result, err := New(srv.URL, "token").ScheduleAutomerge(t.Context(), "o", "r", 7, "merge", "tip")
+			if result.Eligible || (err == nil) != (status == http.StatusUnprocessableEntity) {
+				t.Fatalf("unexpected eligibility or error for HTTP %d", status)
+			}
+			if err != nil && (strings.Contains(err.Error(), "private-response") || !strings.Contains(err.Error(), strconv.Itoa(status))) {
+				t.Error("expected HTTP status without response body")
+			}
+		})
 	}
 }
 
@@ -648,6 +706,8 @@ func TestRunTargetURLFallsBackToTargetURL(t *testing.T) {
 
 func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 	t.Helper()
+	total := len(payload.WorkflowRuns)
+	payload.TotalCount = &total
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
 			w.WriteHeader(http.StatusNotFound)
@@ -666,6 +726,8 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 
 func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasksResponse) *Client {
 	t.Helper()
+	runCount, taskCount := len(runs.WorkflowRuns), len(tasks.WorkflowRuns)
+	runs.TotalCount, tasks.TotalCount = &runCount, &taskCount
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
@@ -699,7 +761,7 @@ func newRunStatusPagedDualEndpointClient(t *testing.T, runs []runsResponse, task
 			}
 			idx := pageNum - 1
 			if idx < 0 || idx >= len(runs) {
-				if err := json.NewEncoder(w).Encode(runsResponse{}); err != nil {
+				if err := json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{}}); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -729,15 +791,17 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		page := r.URL.Query().Get("page")
-		index := 0
-		if page == "2" {
-			index = 1
+		page, err := strconv.Atoi(r.URL.Query().Get("page"))
+		if err != nil || page < 1 || page > len(pages)+1 {
+			t.Errorf("unexpected page %d", page)
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+			return
 		}
-		if index >= len(pages) {
-			t.Fatalf("unexpected page %s", page)
+		if page > len(pages) {
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+			return
 		}
-		if err := json.NewEncoder(w).Encode(pages[index]); err != nil {
+		if err := json.NewEncoder(w).Encode(pages[page-1]); err != nil {
 			t.Fatal(err)
 		}
 	}))

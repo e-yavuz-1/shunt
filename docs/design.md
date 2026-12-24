@@ -66,6 +66,9 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    matching push workflow counts. Skipped work can accompany a success, but
    a gate containing only skipped work cannot release a batch. Older servers
    that omit events on all matching rows still rely on branch and SHA.
+   Shunt checks advertised totals and follows pagination to an empty page
+   when counts are absent. A short page can reflect a server-side limit.
+   A malformed run blocks release unless it belongs to another head or ref.
    This is intentionally run-level instead of task-level: Forgejo creates
    dependent job rows lazily, so a multi-job workflow can briefly show every
    materialized task as green while later jobs are not even present yet. shunt
@@ -159,8 +162,15 @@ A merge advances the batch only when Shunt released that PR in this attempt
 and the forge reports the tested head and target branch. The built-in Git
 stager also pins the fetched heads and records the starting commit. Each
 native merge must have that commit (or the preceding native merge) as its
-first parent. An unexpected merge or missing parent evidence sends the rest
-back for a fresh test. This can happen with multi-commit rebases. Hosts
+first parent. Before granting success, shunt rechecks the staging result and
+the built-in client reads the current base tip. A pending rerun waits. A
+superseded success or changed base sends the remaining PRs through staging
+again. These reads and the forge's merge are not atomic. Protect the target
+branch against out-of-band changes.
+
+An unexpected merge or missing parent evidence sends the rest
+back for a fresh test. This can happen with multi-commit rebases.
+A failed fetch is retried without treating the PR as a merge conflict. Hosts
 using the public `mq.Stager` interface supply only the staging tip, so the
 first-parent check does not apply there.
 
@@ -184,7 +194,9 @@ Every required status except shunt's own must succeed on the current head.
 Shunt rechecks statuses and reviews before staging (including retries) and
 before releasing each PR to native auto-merge. A blocked PR stays scheduled
 and can re-enter on a later poll. If a check blocks release, shunt retests
-the remaining PRs without it.
+the remaining PRs without it. On retry, a missing PR (HTTP 404) is dropped
+only when the open PR list also omits it. A failed lookup otherwise keeps
+the candidate pending.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.

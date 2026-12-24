@@ -1,0 +1,61 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/rbtr/shunt/internal/forge"
+)
+
+type missingPRForge struct {
+	*mock
+	client *forge.Client
+}
+
+func (m missingPRForge) GetPR(ctx context.Context, owner, repo string, n int) (forge.PullRequest, error) {
+	if n == 1 {
+		return m.client.GetPR(ctx, owner, repo, n)
+	}
+	return m.mock.GetPR(ctx, owner, repo, n)
+}
+
+func TestRetryConfirmsMissingPR(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	m := newMock(-1, 1, 2)
+	fc := missingPRForge{m, forge.New(srv.URL, "token")}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main"}, fc, m)
+	e.enqueue([]int{1, 2})
+	m.listErr = forge.ErrUnavailable
+	if _, err := e.startNext(t.Context()); !errors.Is(err, forge.ErrUnavailable) {
+		t.Errorf("failed confirmation: %v", err)
+	}
+	m.listErr = nil
+	if _, err := e.startNext(t.Context()); err == nil || fmt.Sprint(e.pending) != "[[1 2]]" {
+		t.Fatalf("dropped a listed PR: pending %v, err %v", e.pending, err)
+	}
+	m.prs[1].State = "closed"
+	if _, err := e.startNext(t.Context()); err != nil || fmt.Sprint(m.staged) != "[[2]]" {
+		t.Fatalf("missing PR blocked retry: staged %v, err %v", m.staged, err)
+	}
+}
+
+func TestBlockedRetryLog(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection.RequiredApprovals = 1
+	var logs strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", Logger: logger}, m, m)
+	if _, err := e.resolve(t.Context(), []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `"event":"pr_blocked"`) || !strings.Contains(logs.String(), `"head_sha":"head-1"`) {
+		t.Errorf("incomplete retry log: %s", logs.String())
+	}
+}

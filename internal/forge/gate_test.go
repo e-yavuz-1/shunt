@@ -3,6 +3,7 @@ package forge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -118,5 +119,77 @@ func TestTasksIgnoreOlderAttempts(t *testing.T) {
 	c := newRunStatusTestClient(t, payload)
 	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "" {
 		t.Fatalf("gate = %q, %v, want no verdict", got, err)
+	}
+}
+
+func TestGateShortPages(t *testing.T) {
+	const first = `{"workflow_runs":[{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"workflow_id":"ci","status":"success"}]}`
+	for _, mode := range []string{"no count", "header", "repeat", "missing next", "missing page"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "header" {
+					w.Header().Set("X-Total-Count", "2")
+				}
+				switch r.URL.Query().Get("page") {
+				case "1":
+					if mode == "missing next" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					}
+					fmt.Fprint(w, first)
+				case "2":
+					switch mode {
+					case "missing page":
+						http.NotFound(w, r)
+					case "repeat":
+						fmt.Fprint(w, first)
+					case "missing next":
+						fmt.Fprint(w, `{"workflow_runs":[]}`)
+					default:
+						fmt.Fprint(w, `{"workflow_runs":[{"commit_sha":"tip","prettyref":"stage","index_in_repo":2,"workflow_id":"build","status":"failure"}]}`)
+					}
+				default:
+					if mode != "no count" || r.URL.Query().Get("page") != "3" {
+						t.Error("unexpected page")
+					}
+					fmt.Fprint(w, `{"workflow_runs":[]}`)
+				}
+			}))
+			defer srv.Close()
+			got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage")
+			if mode == "repeat" || mode == "missing next" || mode == "missing page" {
+				if err == nil || errors.Is(err, ErrNotFound) {
+					t.Errorf("accepted invalid page: %q", got)
+				}
+			} else if err != nil || got != "failure" {
+				t.Errorf("gate = %q, %v, want failure", got, err)
+			}
+		})
+	}
+}
+
+func TestIncompleteRunOnAnotherHead(t *testing.T) {
+	for _, head := range []string{"other", "tip"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"total_count":2,"workflow_runs":[
+				{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"workflow_id":"ci","status":"success"},
+				{"id":2,"head_sha":%q,"head_branch":"stage","run_number":2,"event":"push"}
+			]}`, head)
+		}))
+		got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage")
+		srv.Close()
+		if head == "other" && (err != nil || got != "success") || head == "tip" && got == "success" {
+			t.Errorf("incomplete run on %s: gate = %q, %v", head, got, err)
+		}
+	}
+}
+
+func TestTaskURLFollowsLatestPushAttempt(t *testing.T) {
+	c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", Event: "push", RunNumber: 2, Attempt: 1, Status: "success", HTMLURL: "old"},
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", Event: "push", RunNumber: 2, Attempt: 2, Status: "failure", TargetURL: "latest"},
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", Event: "schedule", RunNumber: 3, Status: "success", HTMLURL: "scheduled"},
+	}})
+	if got, err := c.RunTargetURL(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "latest" {
+		t.Errorf("URL = %q, %v, want latest push attempt", got, err)
 	}
 }
