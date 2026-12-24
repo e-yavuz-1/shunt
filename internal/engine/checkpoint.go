@@ -425,13 +425,17 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 
 // Without tree verification the saved batch already pins all staging inputs.
 // A crash can leave several merged PRs ahead of the last status write.
-func (e *Engine) pendingRelease(ctx context.Context, batches []checkpoint.ActiveBatchSnapshot) (*checkpoint.ActiveBatchSnapshot, error) {
+func (e *Engine) pendingRelease(ctx context.Context, batches []checkpoint.ActiveBatchSnapshot, current restoredPRs) (*checkpoint.ActiveBatchSnapshot, error) {
 	for j := range batches {
 		b := &batches[j]
 		for i, p := range b.PRs {
-			pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
-			if err != nil {
-				return nil, err
+			pr, ok := current[p.Number]
+			if !ok {
+				var err error
+				pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if pr.Merged {
 				continue
@@ -472,12 +476,6 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 				return err
 			}
 		}
-	} else {
-		var err error
-		recovery.pending, err = e.pendingRelease(ctx, snapshot.Active)
-		if err != nil {
-			return err
-		}
 	}
 	for _, tree := range snapshot.Trees {
 		for i := tree.Cursor; i < len(tree.Held); i++ {
@@ -493,6 +491,13 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	if snapshot.FormatVersion == checkpoint.CurrentFormatVersion && snapshot.GatePolicy == e.gatePolicy() {
 		var err error
 		current, err = e.checkpointPRs(ctx, snapshot)
+		if err != nil {
+			return err
+		}
+	}
+	if !e.cfg.Policy.VerifyMergeTrees && recovery.pending == nil {
+		var err error
+		recovery.pending, err = e.pendingRelease(ctx, snapshot.Active, current)
 		if err != nil {
 			return err
 		}
