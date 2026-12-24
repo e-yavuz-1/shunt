@@ -96,6 +96,8 @@ func TestBoundarySibling(t *testing.T) {
 	e.fc = siblingBusy{m}
 	m.runStatus = "cancelled"
 	drive(e, 2)
+	m.runStatus = "running"
+	drive(e, 1)
 	if len(m.staged) != 1 { t.Fatalf("started replacement with live sibling: %v",m.staged) }
 }
 
