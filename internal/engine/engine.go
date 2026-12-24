@@ -1110,6 +1110,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			if speculative {
 				// The conflicting prefix may fail its own gate.
 				e.trees[runID].waitFor = cand[0]
+				e.history.plan(id, "speculative_conflict", 0, cand)
 				return false, nil
 			}
 			if indexOfNum(numbersOf(prs), conflictPR) < 0 {
@@ -2834,7 +2835,9 @@ func (e *Engine) supersedeSpeculative(ctx context.Context, a *activeBatch) {
 	}
 	e.lineage[first] = a.lineagePath
 	e.lineageRunID[first] = a.runID
-	e.requeue(e.batchLogger(a), "re-staged on the resolved frontier baseline", numbersOf(a.prs))
+	nums := numbersOf(a.prs)
+	e.history.plan(e.splitSource(a), "speculative_superseded", 0, nums)
+	e.requeue(e.batchLogger(a), "re-staged on the resolved frontier baseline", nums)
 	e.batchLogger(a).Info("speculative batch superseded; re-staging on resolved baseline", "event", "node_superseded",
 		"prs", numbersOf(a.prs), "path", a.lineagePath)
 	if e.cfg.Metrics != nil {
