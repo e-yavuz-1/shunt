@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
@@ -75,5 +76,46 @@ func TestOldSuccessCannotProveDelivery(t *testing.T) {
 	m.latestStatus[1] = forge.CommitStatus{Context: e.cfg.StatusCtx, Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-time.Hour)}
 	if err := e.applySnapshot(t.Context(), snap); err != nil || len(e.active) != 1 || e.active[0].releasedPR != 0 {
 		t.Fatal("old status treated as delivery", err)
+	}
+}
+
+// Vary the fault boundary while keeping the sequence reproducible.
+func TestReleaseFaultSequence(t *testing.T) {
+	rng := rand.New(rand.NewPCG(17, 42))
+	for trial := range 100 {
+		m := newMock(-1, 1, 2)
+		store := &retryCheckpoint{}
+		cfg := traceEngine(m, 4).cfg
+		cfg.Checkpoint, cfg.Policy.VerifyMergeTrees = store, true
+		st := &treeStager{mock: m}
+		if trial%2 == 0 {
+			st.mode = "different"
+		}
+		f := lostResponse{m}
+		e := New(cfg, f, st)
+		drive(e, 1)
+		for tick := range 20 {
+			if tick < 10 {
+				switch rng.IntN(5) {
+				case 0:
+					m.runStatusErr = forge.ErrUnavailable
+				case 1:
+					m.getPRErrors[1+rng.IntN(2)]++
+				case 2:
+					store.fail = true
+				case 3:
+					e = New(cfg, f, st)
+				}
+			}
+			drive(e, 1)
+			m.runStatusErr, store.fail = nil, false
+			if tick >= 10 || rng.IntN(2) == 0 {
+				m.advanceNative()
+			}
+		}
+		mismatch := strings.Contains(e.treeHold, "merge_tree_mismatch")
+		if len(m.staged) != 1 || mismatch != (trial%2 == 0) || len(m.merged) != 1+trial%2 || m.merged[0] != 1 {
+			t.Fatalf("trial %d: hold=%q stages=%v merged=%v", trial, e.treeHold, m.staged, m.merged)
+		}
 	}
 }
