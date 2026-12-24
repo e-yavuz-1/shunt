@@ -277,6 +277,17 @@ jobs:
               name = "change-" + str(i)
               write_file(name, name, name)
               req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
+          if forge == "gitea":
+              # Mergeability is computed asynchronously after PR creation.
+              deadline = time.monotonic() + 60
+              for i in range(1, 4):
+                  while True:
+                      _, pr = req("GET", api + "/pulls/" + str(i), token=token)
+                      if pr.get("mergeable") is True:
+                          break
+                      if time.monotonic() >= deadline:
+                          raise SystemExit(f"PR {i} not ready: {pr.get('mergeable')}")
+                      time.sleep(1)
           env_lines["SHUNT_BATCH_REPO"] = repo
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in env_lines.items():
@@ -314,6 +325,8 @@ jobs:
                   print(path, exc.code)
                   continue
               print(path, list(data.keys()), data.get("total_count"))
+              if data.get("workflow_runs"):
+                  print("run fields", sorted(data["workflow_runs"][0]))
               for item in (data.get("workflow_runs") or data.get("runners") or [])[:5]:
                   print({key: item[key] for key in fields if key in item})
           PY
