@@ -3,6 +3,9 @@ package forge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -67,5 +70,53 @@ func TestSkippedGateDoesNotPass(t *testing.T) {
 	c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{task}})
 	if got, err := c.RunStatus(context.Background(), "o", "r", "tip", "stage"); err != nil || got != "" {
 		t.Errorf("skipped tasks = %q, %v, want no verdict", got, err)
+	}
+}
+
+func TestGateRejectsAmbiguousEvidence(t *testing.T) {
+	for _, rows := range []string{
+		`{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"status":"success"},
+		 {"commit_sha":"tip","prettyref":"stage","index_in_repo":2,"status":"skipped"}`,
+		`{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"workflow_id":"ci","status":"success","event":"push"},
+		 {"commit_sha":"tip","prettyref":"stage","index_in_repo":2,"workflow_id":"ci","status":"success"}`,
+	} {
+		var runs []workflowRun
+		if err := json.Unmarshal([]byte("["+rows+"]"), &runs); err != nil {
+			t.Fatal(err)
+		}
+		if aggregateMatchingRuns(runs, "tip", "stage") != "" {
+			t.Errorf("accepted ambiguous runs %s", rows)
+		}
+	}
+}
+
+func TestGateReadsAdvertisedPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"workflow_id":"ci","status":"success"}]}`)
+		case "2":
+			fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"commit_sha":"tip","prettyref":"stage","index_in_repo":2,"workflow_id":"ci","status":"failure"}]}`)
+		default:
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "failure" {
+		t.Fatalf("gate = %q, %v, want failure", got, err)
+	}
+}
+
+func TestTasksIgnoreOlderAttempts(t *testing.T) {
+	var payload tasksResponse
+	if err := json.Unmarshal([]byte(`{"workflow_runs":[
+		{"head_sha":"tip","head_branch":"stage","workflow_id":"ci","run_number":2,"run_attempt":1,"status":"success"},
+		{"head_sha":"tip","head_branch":"stage","workflow_id":"ci","run_number":2,"run_attempt":2,"status":"skipped"}
+	]}`), &payload); err != nil {
+		t.Fatal(err)
+	}
+	c := newRunStatusTestClient(t, payload)
+	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "" {
+		t.Fatalf("gate = %q, %v, want no verdict", got, err)
 	}
 }
