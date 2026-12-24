@@ -35,6 +35,7 @@ type mock struct {
 	reviews              map[int][]forge.Review
 	protection           forge.BranchProtection
 	latestStatus         map[int]forge.CommitStatus
+	ciBySHA              map[string]string
 	nativePending        map[int]string
 	batchOf              map[string][]int // staging sha -> PR numbers
 	badPR                int
@@ -133,6 +134,10 @@ func (m *mock) ProtectedBranch(_ context.Context, _, _, _ string) (forge.BranchP
 	return m.protection, nil
 }
 func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext string) (forge.CommitStatus, bool, error) {
+	if statusContext == "ci" && m.ciBySHA != nil {
+		state, ok := m.ciBySHA[sha]
+		return forge.CommitStatus{Context: statusContext, Status: state}, ok, nil
+	}
 	for n, pr := range m.prs {
 		if pr.Head.Sha == sha {
 			status, ok := m.latestStatus[n]
@@ -359,6 +364,42 @@ func TestAdmissionAllowsPRWithEnoughApprovals(t *testing.T) {
 	}
 	if got := fmt.Sprint(e.pending); got != "[]" {
 		t.Fatalf("pending = %s, want []", got)
+	}
+}
+
+func TestAdmissionRechecksRequiredStatus(t *testing.T) {
+	for _, point := range []string{"before staging", "before release"} {
+		t.Run(point, func(t *testing.T) {
+			m := newMock(-1, 1)
+			m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue", "ci"}}
+			m.ciBySHA = map[string]string{"head-1": "success"}
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+			if point == "before staging" {
+				e.enqueue([]int{1})
+				m.prs[1].Head.Sha = "new-head"
+				m.ciBySHA["new-head"] = "pending"
+			} else {
+				drive(e, 1)
+				if len(m.staged) != 1 {
+					t.Fatal("expected initial staging")
+				}
+				m.ciBySHA["head-1"] = "failure"
+			}
+
+			drive(e, 2)
+			if point == "before staging" && len(m.staged) != 0 {
+				t.Fatalf("staged with pending CI: %v", m.staged)
+			}
+			if len(m.merged) != 0 || m.bounced[1] {
+				t.Fatalf("required CI blocked: merged %v, bounced %v", m.merged, m.bounced)
+			}
+
+			m.ciBySHA[m.prs[1].Head.Sha] = "success"
+			drive(e, 3)
+			if got := fmt.Sprint(m.merged); got != "[1]" {
+				t.Fatalf("merged after CI recovered = %s, want [1]", got)
+			}
+		})
 	}
 }
 
