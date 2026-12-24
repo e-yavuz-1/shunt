@@ -94,6 +94,35 @@ func TestWithdrawnReleaseWithoutTreeVerification(t *testing.T) {
 	}
 }
 
+func TestReuseStagedCheckpoint(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	cfg := traceEngine(m, 4).cfg
+	store := cfg.Checkpoint.(*memoryCheckpointStore)
+	f := &releaseForge{treeForge: treeForge{m}, store: store}
+	e := New(cfg, f, m)
+	drive(e, 1)
+	writes := store.saves
+	drive(e, 1)
+	if m.nativePending[1] == "" || store.saves != writes+1 {
+		t.Fatalf("expected only the end-of-tick save, writes=%d", store.saves-writes)
+	}
+	m.advanceNative()
+	f.at = nil
+	writes = store.saves
+	drive(e, 1)
+	if m.nativePending[2] == "" || f.at == nil || store.saves != writes+1 {
+		t.Fatalf("second release: writes=%d", store.saves-writes)
+	}
+	store.saved = f.at
+	m.automerge[2], m.scheduleLive[2] = false, false
+	if err := New(cfg, f, m).loadCheckpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if m.latestStatus[2].Status != "error" || m.latestStatus[1].Status != "success" {
+		t.Fatal("wrong release revoked", m.statuses)
+	}
+}
+
 func TestWithdrawnReleaseBeforeEndOfTick(t *testing.T) {
 	m := newMock(-1, 1)
 	cfg := traceEngine(m, 4).cfg
