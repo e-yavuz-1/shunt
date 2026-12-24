@@ -92,3 +92,32 @@ func TestTraceStablePendingState(t *testing.T) {
 		}
 	}
 }
+
+func TestRequiredJobOutcome(t *testing.T) {
+	for _, tc := range []struct{ job, want string }{
+		{"failure", "failure"}, {"cancelled", "cancelled"}, {"error", "error"},
+		{"skipped", ""}, {"success", "success"}, {"duplicate", ""},
+	} {
+		t.Run(tc.job, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/jobs") {
+					jobs := []gateJob{{5, 1, "unit", tc.job}}
+					if tc.job == "duplicate" {
+						jobs = []gateJob{{5, 1, "unit", "success"}, {5, 1, "unit", "success"}}
+					}
+					_ = json.NewEncoder(w).Encode(jobs)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{
+					{ID: 5, IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
+				}})
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "test")
+			c.cfg.Required, _ = ParseRequiredChecks("", "build:unit")
+			if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != tc.want {
+				t.Fatalf("status %q, want %q, err %v", got, tc.want, err)
+			}
+		})
+	}
+}

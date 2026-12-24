@@ -1,0 +1,79 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/hold"
+)
+
+type lostResponse struct{ *mock }
+
+func (f lostResponse) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
+	if err := f.mock.SetCommitStatus(ctx, owner, repo, sha, name, state, desc, target); err != nil {
+		return err
+	}
+	if state == "success" {
+		return errors.New("response lost")
+	}
+	return nil
+}
+
+func TestLostMergeResponse(t *testing.T) {
+	for _, durable := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e := traceEngine(m, 4)
+		e.cfg.Policy.VerifyMergeTrees = true
+		if !durable {
+			e.cfg.Checkpoint = nil
+		}
+		e.fc, e.st = lostResponse{m}, &treeStager{mock: m, mode: "different"}
+		drive(e, 1)
+		if err := e.Reconcile(t.Context()); err == nil || m.nativePending[1] == "" {
+			t.Fatal("expected ambiguous delivery", err)
+		}
+		m.advanceNative()
+		drive(e, 3)
+		if !strings.Contains(e.treeHold, "merge_tree_mismatch") || len(m.staged) != 1 || len(m.merged) != 1 {
+			t.Fatalf("durable=%t hold=%q staged=%v merged=%v", durable, e.treeHold, m.staged, m.merged)
+		}
+	}
+}
+
+func TestHoldLaterLeafDuringNativeMerge(t *testing.T) {
+	e, m := readyPrefix()
+	m.beforeGetPR = nil
+	_, s, q := holdEngine(t, 0, m)
+	e.cfg.Policy.Holds, e.cfg.Policy.VerifyMergeTrees = s, true
+	e.st = &treeStager{mock: m, mode: "different"}
+	a := e.trees["run"].held[0].batch
+	a.stagingSHA = "stage"
+	drive(e, 1)
+	if a.releasedPR != 1 || !m.prs[1].Merged {
+		t.Fatal("expected an unconfirmed native merge")
+	}
+	if _, err := s.Apply(q, "operator", hold.Command{Action: "hold", ID: "pause", Scope: "pr", PR: 3, Reason: "inspect"}); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 2)
+	if !strings.Contains(e.treeHold, "merge_tree_mismatch") || len(m.staged) != 0 {
+		t.Fatalf("hold=%q staged=%v", e.treeHold, m.staged)
+	}
+}
+
+func TestOldSuccessCannotProveDelivery(t *testing.T) {
+	m := newMock(-1, 1)
+	e := traceEngine(m, 4)
+	e.cfg.Policy.VerifyMergeTrees = true
+	drive(e, 1)
+	snap := e.snapshot()
+	snap.Active[0].ReleaseTree = "expected"
+	m.latestStatus[1] = forge.CommitStatus{Context: e.cfg.StatusCtx, Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-time.Hour)}
+	if err := e.applySnapshot(t.Context(), snap); err != nil || len(e.active) != 1 || e.active[0].releasedPR != 0 {
+		t.Fatal("old status treated as delivery", err)
+	}
+}
