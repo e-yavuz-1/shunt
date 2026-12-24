@@ -36,8 +36,8 @@ query the current leader after reconciliation. Keep the poll interval
 below the lease duration. PostgreSQL report reads check live ownership
 without extending the lease. An expired lease or failed ownership check
 makes the report unavailable. Attempts that cannot be
-reattached to restored work are marked `interrupted`. A live sibling may
-temporarily exceed the retention count. Lowering the count can evict old
+reattached to restored work are marked `interrupted`. A live sibling or the source of a queued retry
+may temporarily exceed the retention count. Lowering the count can evict old
 records on the next reconciliation. Disable compact titles before setting
 the count to zero. This stops collection and hides the route but can
 leave stored records intact. Back up checkpoints before a downgrade.
@@ -65,6 +65,10 @@ maximum 50. An empty array indicates no retained match. Filters are
 exact and intersect. A commit can match the base, staging revision,
 member head or observed merge revision. With a PR filter, head and
 merge matches must belong to that PR.
+
+The read-only CLI and HTTP endpoints return errors such as
+`{"error":"invalid_filter"}`. Explain uses `explain_unavailable` for 404 and
+503. Retiring a queue also invalidates reads still waiting for forge data.
 
 | HTTP | Code | Recovery |
 | --- | --- | --- |

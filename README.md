@@ -550,6 +550,9 @@ queue state nor grants permission to merge. No migration is required.
 
 ## Explain admission
 
+Upgrading with older Helm values leaves history disabled and keeps legacy
+titles. To opt in, set `explainSecret.existingSecret` and `config.traceAttempts`.
+
 For [read-only access and queue history](docs/history.md), configure a
 dedicated `SHUNT_EXPLAIN_TOKEN`. Run `shunt explain org app main` with the
 reader token. This works independently of operator controls.
@@ -640,7 +643,10 @@ investigate the changed merge before restarting. With checkpoints enabled,
 Shunt saves the tested prefix before setting success on each PR. A failed
 save blocks release. After a crash or lost response Shunt checks the status
 target and timestamp against the staging attempt before trusting delivery.
-A merged head without verifiable delivery holds the queue. Shunt checks
+If delivery is uncertain, Shunt waits up to five minutes for evidence
+before retrying an open PR. A merged head without verifiable delivery
+holds the queue. Operator commands and test slot cleanup remain active
+during this hold. Shunt checks
 the native tree before discarding a stale remainder. It stops again if verification
 still fails. Without checkpoints a restart loses the in-memory batch.
 

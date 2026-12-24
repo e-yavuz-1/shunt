@@ -82,6 +82,13 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Recheck scheduling after the shared-head scan and reject incomplete PR
+  and workflow job listings. Preserve uncertain native merges on restart.
+- Keep operator commands and slot cleanup available during verification
+  holds. Prevent failed manual runs from replaying after unhold.
+- Preserve retry and split history, invalidate reads on queue retirement
+  and support Helm upgrades with older report settings.
+
 - Verify staging and native merge trees with Git when enabled. Hold the
   queue on missing evidence or a mismatch instead of retesting the suffix.
 - Keep tracking accepted cancellation requests until the run stops.
