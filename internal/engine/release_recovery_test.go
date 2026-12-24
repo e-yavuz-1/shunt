@@ -175,10 +175,11 @@ func TestStaleSuffixDoesNotDisableMergeTimeout(t *testing.T) {
 		t.Fatal("expected first release")
 	}
 	m.prs[2].Head.Sha = "changed"
+	m.runStatus = "running" // A fresh test must not authorize the old release.
 	e = New(cfg, treeForge{m}, st)
 	e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
 	drive(e, 2)
-	if !e.checkpointLoaded || m.latestStatus[1].Status == "success" || m.nativePending[2] != "" {
+	if !e.checkpointLoaded || len(m.staged) != 2 || m.latestStatus[1].Status == "success" || m.nativePending[2] != "" {
 		t.Fatal("stale suffix blocked timeout recovery", m.statuses)
 	}
 }

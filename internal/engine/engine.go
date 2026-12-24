@@ -1999,6 +1999,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			a.releasedAt = e.now()
 			a.releaseTree = a.testedTrees[staged.Number]
 			if err := e.saveCheckpoint(ctx); err != nil {
+				a.releaseTree, a.releasedAt = "", time.Time{}
 				return false, merged, err
 			}
 		}
@@ -2006,6 +2007,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		if s := e.cfg.Policy.Holds; s != nil {
 			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
 			if finish == nil {
+				a.releaseTree, a.releasedAt = "", time.Time{}
 				return false, merged, err
 			}
 		}

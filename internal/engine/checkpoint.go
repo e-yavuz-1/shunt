@@ -441,10 +441,11 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			return err
 		}
 		if pr.Head.Sha == first.HeadSHA && pr.Base.Ref == e.cfg.Base && (state.Scheduled || pr.Merged) {
-			if pr.Merged || b.ReleasedAt.IsZero() || e.now().Before(b.ReleasedAt.Add(nativeMergeTimeout)) {
+			since := orNow(b.ReleasedAt, b.PhaseSince)
+			if pr.Merged || since.IsZero() || e.now().Before(since.Add(nativeMergeTimeout)) {
 				return fmt.Errorf("waiting for native merge of PR #%d before discarding stale work", first.Number)
 			}
-			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.HeadSHA, e.cfg.StatusCtx, "error", "Merge did not complete", ""); err != nil {
+			if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.HeadSHA, e.cfg.StatusCtx, "error", statusDescription("Merge did not complete"), b.DebugURL); err != nil {
 				return err
 			}
 			pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
