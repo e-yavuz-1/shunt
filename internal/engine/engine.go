@@ -1293,6 +1293,11 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						return false, headErr
 					}
 				}
+				if timedOut && ctx.Err() == nil && (e.cfg.Policy.Holds != nil || e.cfg.Policy.StaleWorkflows != "") {
+					if busy, lookupErr := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA); busy || lookupErr != nil {
+						return false, errors.Join(err, lookupErr)
+					}
+				}
 				const reason = "gate unreadable at staging deadline"
 				if timedOut && ctx.Err() == nil && !e.requeuedTreeNode(ctx, a, reason, reason) {
 					e.markBatchSuperseded(a, reason)
