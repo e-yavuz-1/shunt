@@ -395,3 +395,54 @@ func TestTraceSingleAttemptSkipsOtherEvidence(t *testing.T) {
 		t.Fatal(page, err)
 	}
 }
+
+func TestTraceCachedSplitSource(t *testing.T) {
+	m := newMock(4, 1, 2, 3, 4)
+	e := traceEngine(m, 8)
+	drive(e, 5)
+	if len(m.staged) != 2 || len(e.active) != 1 || e.active[0].outcome != "failure" {
+		t.Fatal("expected a cached failure after accepting the first half", m.staged)
+	}
+	root := e.history.Attempts[0].ID
+	e = New(e.cfg, m, m)
+	drive(e, 2)
+	if len(m.staged) != 3 || len(e.history.Attempts) != 3 {
+		t.Fatal("cached split must not invent a staging attempt", m.staged, e.history.Attempts)
+	}
+	child := e.history.Attempts[2]
+	if child.Parent != root || child.Split != 1 || child.Reason != "split" {
+		t.Fatal("lost source of the cached gate", child)
+	}
+}
+
+func TestTracePendingRetryRetention(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e := traceEngine(m, 1)
+		e.enqueue([]int{1}, []int{2})
+		m.runStatus = "running"
+		drive(e, 1)
+		m.stageErr = errors.New("offline")
+		if _, err := e.startNext(t.Context()); err == nil || len(e.history.Attempts) != 2 {
+			t.Fatal("expected a failed push alongside the live sibling", err)
+		}
+		failed := e.history.Attempts[1]
+		e.trimHistory()
+		if restart {
+			if err := e.saveCheckpoint(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			e = New(e.cfg, m, m)
+		}
+		e.cfg.BisectFanout = 2
+		m.stageErr = nil
+		drive(e, 1)
+		if len(e.history.Attempts) != 2 {
+			t.Fatal("expected only the two live attempts", e.history.Attempts)
+		}
+		retry := e.history.Attempts[1]
+		if retry.Previous != failed.ID || retry.Batch != failed.Batch || retry.Number != 2 {
+			t.Fatalf("lost retry identity (restart=%v): %+v", restart, retry)
+		}
+	}
+}
