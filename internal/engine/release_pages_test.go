@@ -70,7 +70,7 @@ func TestGuardedReleaseReadBudget(t *testing.T) {
 }
 
 func TestNextGuardedReleaseReads(t *testing.T) {
-	for _, change := range []string{"none", "withdraw", "push"} {
+	for _, change := range []string{"none", "withdraw", "push", "retarget", "late withdrawal"} {
 		t.Run(change, func(t *testing.T) {
 			m := newMock(-1, 1, 2)
 			e, _, _ := holdEngine(t, 0, m)
@@ -89,7 +89,10 @@ func TestNextGuardedReleaseReads(t *testing.T) {
 			m.beforeAutomergeState = func(n int) {
 				if n == 2 {
 					schedules++
-					if change == "withdraw" {
+					if change == "retarget" {
+						m.prs[n].Base.Ref = "other"
+					}
+					if change == "withdraw" || change == "late withdrawal" && schedules == 2 {
 						m.automerge[n] = false
 					}
 				}
@@ -99,7 +102,7 @@ func TestNextGuardedReleaseReads(t *testing.T) {
 			}
 			if change == "none" {
 				// One preflight and one native merge poll after release.
-				if gets != 2 || schedules != 1 || m.nativePending[2] == "" {
+				if gets != 2 || schedules != 2 || m.nativePending[2] == "" {
 					t.Fatalf("gets=%d schedules=%d pending=%v", gets, schedules, m.nativePending)
 				}
 			} else if m.nativePending[2] != "" || m.latestStatus[2].Status == "success" {
