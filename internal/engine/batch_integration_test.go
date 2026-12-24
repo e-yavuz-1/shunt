@@ -47,6 +47,10 @@ func TestNativeBatchIntegration(t *testing.T) {
 	if _, err := fc.EnsureBranchProtection(ctx, owner, repo, cfg.Base, cfg.StatusCtx, owner); err != nil {
 		t.Fatal(err)
 	}
+	rule, err := fc.ProtectedBranch(ctx, owner, repo, cfg.Base)
+	if err != nil || !rule.EnableStatusCheck || !slices.Contains(rule.StatusCheckContexts, cfg.StatusCtx) {
+		t.Fatalf("missing queue protection: %v", err)
+	}
 	want := make([]int, count)
 	for i := range want {
 		want[i] = i + 1
@@ -61,7 +65,14 @@ func TestNativeBatchIntegration(t *testing.T) {
 		if err := fc.SetCommitStatus(ctx, owner, repo, pr.Head.Sha, cfg.StatusCtx, "pending", "Waiting for the queue", ""); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, cfg.MergeStyle, pr.Head.Sha); err != nil {
+	}
+	// Confirm the forge can read its own pending statuses before scheduling.
+	for i, n := range want {
+		status, found, err := fc.LatestCommitStatus(ctx, owner, repo, heads[i], cfg.StatusCtx)
+		if err != nil || !found || status.Status != "pending" {
+			t.Fatalf("PR #%d missing pending status: %v", n, err)
+		}
+		if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, cfg.MergeStyle, heads[i]); err != nil {
 			t.Fatalf("schedule PR #%d: %v", n, err)
 		}
 	}
