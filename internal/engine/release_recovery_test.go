@@ -259,7 +259,7 @@ func TestReleaseTimestampPrecision(t *testing.T) {
 	e, s, q := holdEngine(t, 0, m)
 	drive(e, 1)
 	a := e.active[0]
-	if _, err := s.BeginRelease(q, 1, m.prs[1].Head.Sha); err != nil {
+	if _, err := s.BeginRelease(q, 1, m.prs[1].Head.Sha, a.stagingSHA); err != nil {
 		t.Fatal(err)
 	}
 	state, err := s.ReadOwned(q)

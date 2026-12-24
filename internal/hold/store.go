@@ -141,9 +141,10 @@ type Batch struct {
 }
 
 type Release struct {
-	PR  int
-	SHA string
-	At  time.Time
+	PR         int
+	SHA        string
+	StagingSHA string `json:"StagingSHA,omitempty"`
+	At         time.Time
 }
 
 type Store struct {
@@ -422,8 +423,8 @@ func (s *Store) Finish(e Event) error {
 
 // Persist the handoff before sending success. A replacement owner must
 // reconcile an interrupted handoff with the forge before allowing holds.
-func (s *Store) BeginRelease(q Queue, pr int, sha string) (func() error, error) {
-	r := Release{pr, sha, time.Now().UTC()}
+func (s *Store) BeginRelease(q Queue, pr int, sha, stage string) (func() error, error) {
+	r := Release{pr, sha, stage, time.Now().UTC()}
 	var finish func() error
 	err := s.access(q, true, func(b bucket) error {
 		state, err := readState(b)

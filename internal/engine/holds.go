@@ -78,7 +78,13 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		confirmed := ok && status.Status == "success" && status.Description == landingSuccessDescription && !status.CreatedAt.Before(r.At)
+		since := r.At
+		if r.StagingSHA != "" {
+			// Only relax timestamp precision when the target identifies our attempt.
+			ok = ok && status.TargetURL == e.commitURL(r.StagingSHA)
+			since = since.Truncate(time.Second)
+		}
+		confirmed := ok && status.Status == "success" && status.Description == landingSuccessDescription && !status.CreatedAt.Before(since)
 		if !confirmed && e.now().Before(r.At.Add(nativeMergeTimeout)) {
 			return hold.ErrConflict
 		}
@@ -295,15 +301,16 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) dispatchControls(ctx context.Context) error {
-	if dispatch := e.cfg.Policy.Holds.Dispatch; dispatch != nil {
-		if err := dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
-			return err
-		}
+	if store := e.cfg.Policy.Holds; store != nil && store.Dispatch != nil {
+		return store.Dispatch(ctx, e.holdQueue(), e.publishBatches)
 	}
-	return e.refreshHolds(ctx)
+	return nil
 }
 
 func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
+	if err := e.dispatchControls(ctx); err != nil {
+		return false, err
+	}
 	// A lost response can hide a native merge. Resolve it before either a
 	// hold or an advanced base can discard the tested prefix.
 	if a := e.uncertain; a != nil {
@@ -327,7 +334,7 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		e.uncertain = nil
 	}
 	if store := e.cfg.Policy.Holds; store != nil {
-		if err := e.dispatchControls(ctx); err != nil {
+		if err := e.refreshHolds(ctx); err != nil {
 			return false, err
 		}
 		// Recover a consumed window if the process stopped before its checkpoint.

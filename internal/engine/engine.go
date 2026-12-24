@@ -387,6 +387,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			if err := e.dispatchControls(ctx); err != nil {
 				return err
 			}
+			if err := e.refreshHolds(ctx); err != nil {
+				return err
+			}
 			if e.capacityDirty {
 				_, err := e.capacity(ctx, "", nil, nil)
 				return err
@@ -2022,7 +2025,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		var finish func() error
 		if s := e.cfg.Policy.Holds; s != nil {
-			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha)
+			finish, err = s.WithContext(ctx).BeginRelease(e.holdQueue(), staged.Number, staged.Head.Sha, a.stagingSHA)
 			if finish == nil {
 				a.releaseTree, a.releasedAt = "", time.Time{}
 				return false, merged, err

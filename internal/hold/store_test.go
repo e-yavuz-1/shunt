@@ -109,7 +109,7 @@ func TestHoldDuringRelease(t *testing.T) {
 	}
 	defer s.Close()
 	q := Queue{"org", "repo", "main"}
-	finish, err := s.BeginRelease(q, 1, "head")
+	finish, err := s.BeginRelease(q, 1, "head", "stage")
 	if err != nil || finish == nil {
 		t.Fatalf("begin release: %v", err)
 	}
