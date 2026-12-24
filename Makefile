@@ -47,6 +47,7 @@ helm-package: ## Package the chart for IMAGE_NAME and VERSION
 	helm template shunt "dist/shunt-$(VERSION).tgz" | grep -F 'image: "$(IMAGE_NAME):$(VERSION)"'
 	helm template shunt "dist/shunt-$(VERSION).tgz" --set holds.enabled=true,persistence.enabled=true,config.maxActiveTests=4,config.retryBudget=2 | grep -A1 'name: SHUNT_RUN_NOW_FAILURE' | grep -F 'value: "hold"'
 	helm template shunt "dist/shunt-$(VERSION).tgz" --set holds.enabled=true,postgres.existingSecret=db,replicaCount=2,holds.runNowFailure=bisect | grep -A1 'name: SHUNT_RUN_NOW_FAILURE' | grep -F 'value: "bisect"'
+	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.traceAttempts=null,config.traceTitles=null,explainSecret=null | grep -A1 'name: SHUNT_TRACE_ATTEMPTS' | grep -F 'value: "0"'
 	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.traceAttempts=32,config.traceTitles=compact,explainSecret.existingSecret=reader | grep -F 'name: SHUNT_EXPLAIN_TOKEN'
 	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.traceAttempts=1 2>&1 | grep -F 'requires explainSecret.existingSecret'
 	helm template shunt "dist/shunt-$(VERSION).tgz" --set config.traceAttempts=257 2>&1 | grep -F 'must be between 0 and 256'
