@@ -2,11 +2,13 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -125,7 +127,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		return "", errors.New("required checks need a staging commit and branch")
 	}
 	path := "/repos/" + repoPath(owner, repo) + "/actions/runs"
-	next := pages[runsResponse](ctx, c, path+"?head_sha="+url.QueryEscape(sha), runPageLimit)
+	next := actionPages[workflowRun](ctx, c, path+"?head_sha="+url.QueryEscape(sha), runPageLimit)
 	var runs []workflowRun
 	seen := make(map[int64]bool)
 	indices := make(map[int]bool)
@@ -146,17 +148,23 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 				return "", errors.New("incomplete or duplicate workflow run")
 			}
 			seen[run.ID] = true
-			if run.Event == "push" {
-				if run.CommitSHA == sha && run.PrettyRef == branch {
+			if run.CommitSHA == sha && run.PrettyRef == branch {
+				switch stagingEvent(run.Event, run.TriggerEvent) {
+				case "":
+					return "", errors.New("conflicting staging events")
+				case "push":
 					if indices[run.IndexInRepo] {
 						return "", errors.New("ambiguous staging run index")
 					}
 					indices[run.IndexInRepo] = true
+					runs = append(runs, run)
 				}
-				runs = append(runs, run)
 			}
 		}
-		if len(seen) == page.TotalCount {
+		if c.cfg.StrictPagination && page.WorkflowRuns == nil {
+			return "", errors.New("missing workflow run page")
+		}
+		if len(seen) == page.TotalCount && (!c.cfg.StrictPagination || len(page.WorkflowRuns) == 0) {
 			break
 		}
 		if len(page.WorkflowRuns) == 0 || len(seen) > page.TotalCount {
@@ -178,13 +186,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		}
 		return status, nil
 	}
-	type jobResult struct {
-		RunID   int64  `json:"run_id"`
-		Name    string `json:"name"`
-		Status  string `json:"status"`
-		Attempt int    `json:"attempt"`
-	}
-	cache := make(map[int64][]jobResult)
+	cache := make(map[int64][]gateJob)
 	evaluate := func(group map[string][]string) (string, error) {
 		statuses := []string{"success"}
 		add := func(status string) {
@@ -204,8 +206,13 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 			}
 			jobs, ok := cache[run.ID]
 			if !ok {
-				if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/%d/jobs", path, run.ID), nil, &jobs); err != nil {
+				var err error
+				jobs, err = c.runJobs(ctx, fmt.Sprintf("%s/%d", path, run.ID))
+				if err != nil {
 					return "", err
+				}
+				if ctx.Value(evidenceKey{}) != nil {
+					currentJobs(ctx, run, jobs)
 				}
 				cache[run.ID] = jobs
 			}
@@ -235,7 +242,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		return gateStatus(statuses), nil
 	}
 	if status, err := evaluate(required.jobs); err != nil || status != "success" {
-		return "", err
+		return status, err
 	}
 	if len(required.groups) == 0 {
 		return "success", nil
@@ -255,4 +262,21 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		outcome = max(outcome, rank)
 	}
 	return priority[outcome], nil
+}
+
+func (c *Client) runJobs(ctx context.Context, path string) ([]gateJob, error) {
+	var header http.Header
+	data, _, err := c.requestHeaders(ctx, http.MethodGet, path+"/jobs", nil, &header)
+	if err != nil {
+		return nil, err
+	}
+	var jobs []gateJob
+	if err := json.Unmarshal(data, &jobs); err != nil {
+		return nil, err
+	}
+	counts := header.Values("X-Total-Count")
+	if hasNext(header) || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(len(jobs)) {
+		return nil, errors.New("incomplete workflow jobs")
+	}
+	return jobs, nil
 }

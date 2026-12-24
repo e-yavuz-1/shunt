@@ -17,6 +17,7 @@ import (
 
 func TestOperatorControls(t *testing.T) {
 	var posts atomic.Int32
+	var jobsRead atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v1"); {
 		case path == "/user":
@@ -25,6 +26,8 @@ func TestOperatorControls(t *testing.T) {
 			fmt.Fprint(w, `{"permission":"owner"}`)
 		case path == "/repos/o/r/collaborators/admin/permission":
 			fmt.Fprint(w, `{"permission":"admin"}`)
+		case path == "/repos/o/r/collaborators/revoked/permission" && !jobsRead.Load():
+			fmt.Fprint(w, `{"permission":"admin"}`)
 		case path == "/teams/42/members/member":
 			w.WriteHeader(204)
 		case strings.Contains(path, "/collaborators/"):
@@ -32,6 +35,7 @@ func TestOperatorControls(t *testing.T) {
 		case path == "/repos/o/r/actions/runs":
 			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
 		case path == "/repos/o/r/actions/runs/42/jobs":
+			jobsRead.Store(true)
 			fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
 		case path == "/repos/o/r/actions/runs/42/cancel":
 			posts.Add(1)
@@ -101,6 +105,11 @@ func TestOperatorControls(t *testing.T) {
 	c.PR = 5
 	send("writer", 200)
 	c = hold.Command{ID: "two", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "investigate"}
+	h.acl["o/r"] = access{Users: []string{"operator"}}
+	send("revoked", 409)
+	if got, err := s.Lookup(q, "revoked", c.ID); err != nil || got.ID != "" || posts.Load() != 0 {
+		t.Fatalf("revoked operator created cancellation: %+v %v", got, err)
+	}
 	send("admin", 200)
 	send("admin", 200)
 	state, err := s.Read(q)
@@ -160,6 +169,7 @@ func TestHoldSettingsRequireStorage(t *testing.T) {
 		"SHUNT_MAX_ACTIVE_TESTS":            "2",
 		"SHUNT_RETRY_BUDGET":                "1",
 		"SHUNT_QUARANTINE_FAILURES":         "2",
+		"SHUNT_RUN_NOW_FAILURE":             "bisect",
 		"SHUNT_QUARANTINE_RESET_ON_SUCCESS": "true",
 	} {
 		t.Run(key, func(t *testing.T) {
@@ -278,5 +288,37 @@ func TestCancellationViews(t *testing.T) {
 	state, err = s.Read(q)
 	if err != nil || len(state.Pending) != 0 || len(state.Holds) != 1 || state.Holds[0].Result != "resolved" {
 		t.Fatal(state, err)
+	}
+}
+
+func TestRunNowFailureConfig(t *testing.T) {
+	t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
+	t.Setenv("SHUNT_RUN_NOW_FAILURE", "ignore")
+	if h, err := openControls(forge.New("https://example.org", ""), "", "", nil, nil, ""); err == nil {
+		h.store.Close()
+		t.Fatal("accepted unknown manual failure policy")
+	}
+}
+
+func TestRunNowPolicyStatus(t *testing.T) {
+	q := hold.Queue{Owner: "o", Repo: "r", Base: "main"}
+	t.Setenv("SHUNT_HOLD_ACL", `{"o/r":{"users":["operator"]}}`)
+	for value, want := range map[string]string{"": "hold", "bisect": "bisect"} {
+		t.Setenv("SHUNT_HOLD_DB", filepath.Join(t.TempDir(), "holds.db"))
+		t.Setenv("SHUNT_RUN_NOW_FAILURE", value)
+		h, err := openControls(forge.New("https://example.org", ""), "", "", nil, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.store.Publish(q, map[string]hold.Batch{})
+		w := httptest.NewRecorder()
+		h.execute(t.Context(), w, "operator", operation{Queue: q, Command: hold.Command{Action: "status"}})
+		h.store.Close()
+		var status struct {
+			Policy string `json:"run_now_failure"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &status) != nil || status.Policy != want {
+			t.Fatalf("policy %q: %d %s", value, w.Code, w.Body)
+		}
 	}
 }

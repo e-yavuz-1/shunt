@@ -17,6 +17,7 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
+	"github.com/rbtr/shunt/internal/repoconfig"
 )
 
 func TestTickLogsStatusWithoutPrivateDetails(t *testing.T) {
@@ -620,4 +621,30 @@ func TestTickEngineReplacementCancelsReconcile(t *testing.T) {
 	}
 	<-drainDone
 	<-tickDone
+}
+
+func TestDrainForgetsReports(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pulls") || strings.HasSuffix(r.URL.Path, "/branch_protections") {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	reports := &engine.Reports{}
+	m := New(forge.New(srv.URL, "test"), Config{Reports: reports})
+	cfg := m.engineConfig(forge.RepoRef{Owner: "org", Name: "app"}, repoconfig.Settings{Base: "main"}, "default")
+	e := engine.New(cfg, m.fc, nil)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	key := metrics.Labels{Owner: "org", Repo: "app", Base: "main"}
+	if _, err := reports.Explain(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	newManagedEngine(e, cfg).drain()
+	if _, err := reports.Explain(t.Context(), key); err != engine.ErrNoReport {
+		t.Errorf("explain after drain: %v", err)
+	}
 }

@@ -4,6 +4,8 @@ package gitops
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,6 +19,9 @@ case "$1" in
 *) exit 1 ;;
 esac
 `
+
+// ErrPush marks a failed push whose remote outcome may be unknown.
+var ErrPush = errors.New("push staging")
 
 type Stager struct {
 	remoteURL   string // credential-free HTTPS clone URL
@@ -61,19 +66,9 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 	defer os.RemoveAll(parent)
 
 	dir := parent + "/repo"
-	askpass := parent + "/askpass.sh"
-	tokenFile := parent + "/token"
-	if err := os.WriteFile(tokenFile, []byte(s.gitToken), 0600); err != nil {
+	auth, err := s.auth(parent)
+	if err != nil {
 		return "", 0, err
-	}
-	if err := os.WriteFile(askpass, []byte(askpassScript), 0700); err != nil {
-		return "", 0, err
-	}
-
-	auth := gitAuth{
-		askpass:   askpass,
-		user:      s.gitUser,
-		tokenFile: tokenFile,
 	}
 	run := func(args ...string) (string, error) {
 		workDir := dir
@@ -101,7 +96,19 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 	if out, err := run("checkout", "-B", stagingBranch, startPoint); err != nil {
 		return "", 0, fmt.Errorf("checkout base %q: %v: %s", startPoint, err, out)
 	}
-	for _, r := range refs {
+	trace, _ := ctx.Value(traceKey{}).(*Trace)
+	var subject string
+	if trace != nil {
+		trace.BaseSHA, err = run("rev-parse", "HEAD")
+		if err != nil {
+			return "", 0, err
+		}
+		trace.TreeSHA = ""
+		if trace.Compact {
+			subject = trace.subject(refs)
+		}
+	}
+	for i, r := range refs {
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
 			return "", 0, fmt.Errorf("fetch pr %d (%s): %w: %s", r.PR, r.Ref, err, out)
 		}
@@ -114,7 +121,14 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 				return "", 0, fmt.Errorf("PR #%d changed during staging", r.PR)
 			}
 		}
-		if out, err := run("merge", "--no-ff", "-m", fmt.Sprintf("mq: merge PR #%d", r.PR), "FETCH_HEAD"); err != nil {
+		message := fmt.Sprintf("mq: merge PR #%d", r.PR)
+		if subject != "" {
+			message = subject
+			if i+1 < len(refs) {
+				message = fmt.Sprintf("MQ-%.10s part %d/%d", trace.Batch, i+1, len(refs))
+			}
+		}
+		if out, err := run("merge", "--no-ff", "-m", message, "FETCH_HEAD"); err != nil {
 			files, checkErr := run("ls-files", "--unmerged")
 			if checkErr == nil && files != "" {
 				return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
@@ -126,10 +140,87 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 	if err != nil {
 		return "", 0, err
 	}
+	if trace != nil {
+		if id, err := run("rev-parse", "HEAD^{tree}"); err == nil && id != sha {
+			trace.TreeSHA = id
+		}
+	}
 	if out, err := run("push", "--quiet", "origin", stagingBranch); err != nil {
-		return "", 0, fmt.Errorf("push staging: %v: %s", err, out)
+		return "", 0, fmt.Errorf("%w: %v: %s", ErrPush, err, out)
 	}
 	return sha, 0, nil
+}
+
+func (s *Stager) auth(parent string) (gitAuth, error) {
+	askpass := parent + "/askpass.sh"
+	tokenFile := parent + "/token"
+	if err := os.WriteFile(tokenFile, []byte(s.gitToken), 0600); err != nil {
+		return gitAuth{}, err
+	}
+	if err := os.WriteFile(askpass, []byte(askpassScript), 0700); err != nil {
+		return gitAuth{}, err
+	}
+
+	return gitAuth{
+		askpass:   askpass,
+		user:      s.gitUser,
+		tokenFile: tokenFile,
+	}, nil
+}
+
+// CommitTrees reads a native commit or a staging chain, oldest first.
+// The first tree precedes the supplied heads. %T reads the tree ID directly from the Git commit object.
+func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
+	if _, err := hex.DecodeString(sha); err != nil || len(sha) != 40 && len(sha) != 64 {
+		return nil, fmt.Errorf("invalid commit ID")
+	}
+	dir, err := os.MkdirTemp("", "shunt-trees-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	auth, err := s.auth(dir)
+	if err != nil {
+		return nil, err
+	}
+	run := func(args ...string) ([]byte, error) {
+		return gitCommand(ctx, dir, auth, args...).Output()
+	}
+	format := "sha1"
+	if len(sha) == 64 {
+		format = "sha256"
+	}
+	if _, err := run("init", "--bare", "-q", "--object-format="+format); err != nil {
+		return nil, err
+	}
+	// Include one extra generation to retain the oldest merge's parents.
+	if _, err := run("fetch", "--quiet", "--no-tags", "--filter=tree:0", fmt.Sprintf("--depth=%d", len(heads)+1), s.remoteURL, sha); err != nil {
+		return nil, err
+	}
+	n := len(heads) + 1
+	out, err := run("log", "--first-parent", "--format=%H %T %P", fmt.Sprintf("-%d", n), sha)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != n {
+		return nil, fmt.Errorf("incomplete staging history")
+	}
+	trees := make([]string, n)
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != sha || fields[1] == sha {
+			return nil, fmt.Errorf("missing commit tree")
+		}
+		if i < len(heads) {
+			if len(fields) != 4 || fields[3] != heads[len(heads)-1-i] {
+				return nil, fmt.Errorf("unexpected staging parents")
+			}
+			sha = fields[2]
+		}
+		trees[n-1-i] = fields[1]
+	}
+	return trees, nil
 }
 
 func gitCommand(ctx context.Context, dir string, auth gitAuth, args ...string) *exec.Cmd {
@@ -152,7 +243,8 @@ func gitCommand(ctx context.Context, dir string, auth gitAuth, args ...string) *
 func filteredEnv() []string {
 	var out []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "SHUNT_TOKEN=") ||
+		if strings.HasPrefix(kv, "SHUNT_EXPLAIN_TOKEN=") ||
+			strings.HasPrefix(kv, "SHUNT_TOKEN=") ||
 			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN=") ||
 			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN_FILE=") {
 			continue

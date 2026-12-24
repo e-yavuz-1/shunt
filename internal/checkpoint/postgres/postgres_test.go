@@ -33,31 +33,46 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 	snap := checkpoint.QueueSnapshot{Key: key, Pending: [][]int{{1}}, FormatVersion: checkpoint.CurrentFormatVersion}
 	snap.LingerSince = time.Unix(1700000000, 123456789).UTC()
 	snap.PendingMergeLabels = map[int]string{5: "head-5"}
+	snap.Trace = json.RawMessage(`{"Attempts":[{"id":"initial"}]}`)
 	first := checkpoint.WithLeaseHolder(ctx, "first")
 	second := checkpoint.WithLeaseHolder(ctx, "second")
 	if ok, err := store.AcquireLease(ctx, key, "first", time.Minute); err != nil || !ok {
 		t.Fatalf("first lease: %v, %v", ok, err)
 	}
+	check := func(holder string, want bool) {
+		t.Helper()
+		if got, err := store.OwnsLease(ctx, key, holder); err != nil || got != want {
+			t.Fatalf("report lease for %q: %v, %v", holder, got, err)
+		}
+	}
+	check("first", true)
+	check("second", false)
 	if err := store.SaveQueue(first, snap); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_test SET expires_at = now() WHERE holder_id = 'first'"); err != nil {
 		t.Fatal(err)
 	}
+	check("first", false)
 	if ok, err := store.AcquireLease(ctx, key, "second", time.Minute); err != nil || !ok {
 		t.Fatalf("takeover: %v, %v", ok, err)
 	}
+	check("first", false)
+	check("second", true)
 	if ok, err := store.RenewLease(ctx, key, "first", time.Minute); err != nil || ok {
 		t.Fatalf("stale renewal: %v, %v", ok, err)
 	}
 	snap.Pending = [][]int{{2}}
+	snap.Trace = nil
 	if err := store.SaveQueue(first, snap); err == nil {
 		t.Fatal("stale owner overwrote the checkpoint")
 	}
 	if err := store.DeleteQueue(first, key); err == nil {
 		t.Fatal("stale owner removed the checkpoint")
 	}
+	var history map[string][]map[string]string
 	if got, ok, err := store.LoadQueue(ctx, key); err != nil || !ok ||
+		json.Unmarshal(got.Trace, &history) != nil || len(history["Attempts"]) != 1 || history["Attempts"][0]["id"] != "initial" ||
 		!got.LingerSince.Equal(snap.LingerSince) || !reflect.DeepEqual(got.Pending, [][]int{{1}}) || got.PendingMergeLabels[5] != "head-5" {
 		t.Fatalf("checkpoint after takeover: %v, %v", got, err)
 	}
@@ -472,5 +487,23 @@ func TestRenewLeaseCannotTakeOver(t *testing.T) {
 	q := db.queries[0].query
 	if !strings.HasPrefix(q, "UPDATE leases") || !strings.Contains(q, "holder_id = $4 AND expires_at > clock_timestamp()") {
 		t.Fatalf("unexpected renewal statement: %s", q)
+	}
+}
+
+func TestCheckUnmanagedRejectsManualWindow(t *testing.T) {
+	db := &fakeDB{rows: []fakeRow{
+		{scan: func(dest ...any) error {
+			*dest[0].(*bool) = true
+			return nil
+		}},
+		{scan: func(dest ...any) error {
+			*dest[0].(*[]byte) = []byte(`{"manual":{"1":"head"}}`)
+			return nil
+		}},
+	}}
+	store := &Store{db: db, leaseTbl: "shunt_queue_leases"}
+	key := checkpoint.QueueKey{Owner: "org", Repo: "repo", Base: "main"}
+	if err := store.CheckUnmanaged(t.Context(), key, "worker"); err == nil || len(db.execs) != 1 || db.execs[0].args[3] != "worker" {
+		t.Fatalf("manual queue must reject and expire an unmanaged lease: %v, %+v", err, db.execs)
 	}
 }

@@ -17,8 +17,9 @@ and — only if that run fails — uses binary-search **bisection** to land the 
 PRs and bounce the bad one. You get a self-hosted merge queue with a cheap common
 path and a precise failure path.
 
-There are **no bot commands**: a PR joins the queue when you enable Forgejo's
-built-in *"Merge when checks succeed"*.
+Enable *Merge when checks succeed* to join the queue. No comment is required.
+Operators can optionally enable [signed PR commands](docs/holds.md) to hold,
+resume or cancel work. These commands do not grant merge permission.
 
 ---
 
@@ -105,6 +106,9 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_LOG_LEVEL` | `info` | Minimum log level for all daemon components. Accepts `debug`, `info`, `warn`, or `error` (case-insensitive). Invalid levels stop startup. |
+| `SHUNT_EXPLAIN_TOKEN` | unset | Dedicated bearer token for read-only reports across **all** managed queues. |
+| `SHUNT_TRACE_ATTEMPTS` | `0` | Retained attempts per queue (1–256 with the reader token). Zero disables history. |
+| `SHUNT_TRACE_TITLES` | `legacy` | Set to `compact` with history enabled for shorter staging subjects. |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
 | `SHUNT_BASE` | `main` | Protected base branch (single-repo mode) |
@@ -120,13 +124,13 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_HOLD_POSTGRES` | `false` | Share holds through the checkpoint database. Enable on every replica with `SHUNT_POSTGRES_DSN`. See [migration instructions](docs/holds.md). |
 | `SHUNT_REQUIRE_IF_HOLD` | `false` | Require the observed hold identity on manual unhold commands. |
 | `SHUNT_HOLD_EVENTS_DURABLE` | `false` | Persist signed operator events until acknowledged. Requires a configured [event receiver](docs/holds.md). |
-| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. Failed rejection writes are retried on the next poll in either rejection mode. Configure durable checkpoints to preserve pending writes across restarts. |
+| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. Failed rejection writes are retried only for an unshared head on this base with no intervening status. Configure durable checkpoints to preserve pending writes across restarts. |
 | `SHUNT_EXTERNAL_MERGER` | `false` | Leave schedule creation and cancellation to the external merger. Shunt still sets queue statuses and ignores rejected heads until the commit changes. |
 | `SHUNT_REQUIRE_SCHEDULE_HEAD` | `false` | Require the last Forgejo pull_push event to precede scheduling and end at the current head. Missing or unreadable commit evidence blocks admission. Reschedule after a push. |
 | `SHUNT_REQUEUE_CANCELLED` | `false` | Requeue cancelled staging checks without splitting or rejecting PRs. Automatic with holds or stale workflow cancellation. Otherwise the default retains legacy gate handling. Does not request any workflow cancellations. |
 | `SHUNT_CANCEL_STALE_WORKFLOWS` | — | Comma-separated IDs of dedicated staging workflows. On retirement of unfinished attempts, try to cancel original bot push runs matching the exact branch and SHA. Background requests are limited to the queue fanout with up to 64 more pending per queue. Requires run/job read and cancellation permissions. Leave empty to disable. |
 | `SHUNT_STRICT_PAGINATION` | `false` | Read paginated collections through an empty page when servers cap page size. Reject missing or duplicate open PR numbers and review IDs. Requires servers that honor page numbers and can add one read per list. |
-| `SHUNT_VERIFY_MERGE_TREES` | `false` | Read the staging merge chain before release and compare each native merge tree with its tested prefix. Missing staging commits or invalid parent chains trigger a fresh test. A native tree mismatch logs merge_tree_mismatch and requeues the remaining PRs. This cannot undo an existing merge. |
+| `SHUNT_VERIFY_MERGE_TREES` | `false` | [Verify merge trees](#merge-tree-verification) with Git. Hold the queue on missing evidence or a real mismatch. |
 | `SHUNT_QUEUE_COMMENTS` | `false` | When true, maintain one sticky queue-status comment on each queued PR. Disabled by default to avoid extra write traffic. |
 | `SHUNT_QUEUED_LABELS` | — | Comma-separated label names for queued PRs. |
 | `SHUNT_TESTING_LABELS` | — | Comma-separated label names for PRs under test. |
@@ -164,17 +168,26 @@ the existing run and task behavior. With either set, Shunt requires the
 Actions runs API with run counts and push events on the exact staging
 branch and SHA. A task-only server cannot establish this evidence.
 Job checks also require the full job array for a run, as in Forgejo 17.
-Shunt fetches jobs only after the run checks pass. All matching jobs must
-succeed, including duplicate names. Missing or skipped required checks
-follow the missing-gate retry policy. API errors stop that poll. If a gate read fails at the configured
-deadline, Shunt requeues the work without rejecting the PRs.
+Shunt fetches jobs only after the run checks pass. Each required name must
+identify exactly one job in the latest attempt. Duplicate names are ambiguous.
+Missing, ambiguous or skipped checks follow the missing-gate retry policy.
+A failed, cancelled or errored required job keeps its outcome even when its
+workflow reports success. API errors stop that poll. A read failure at the
+deadline can requeue work without rejecting the PRs. With operator controls
+or stale-run cancellation enabled, Shunt first checks that the previous
+run is no longer active. An unavailable run lookup delays the retry.
 Changing requirements invalidates cached staging work on restart.
 
 When the runs or tasks API reports a positive `total_count`, Shunt reads
 through short pages until it has that many entries. An incomplete or
-changing count stops the check. If the server silently caps pages and
+changing count stops the check. A conflicting `X-Total-Count` or a next
+link beyond the reported total also blocks release. If the server silently caps pages and
 omits the count, enable `SHUNT_STRICT_PAGINATION=true` so Shunt reads
 until an empty page. Verify that the server honors page numbers first.
+Shunt cannot order matching staging runs or tasks without their run numbers.
+It waits for clear evidence before accepting a pass. On task-only servers,
+the check for running siblings can see only tasks the server has listed.
+Required workflows still need the runs API.
 
 The three PR label lists are optional and independent. For example,
 `SHUNT_MERGED_LABELS="merged,ready for release"` configures two names.
@@ -438,12 +451,11 @@ kubectl apply -k deploy/kustomize/base
 
 ## Compatibility
 
-- **Forgejo** — validated end to end on v15.x and Codeberg's v16 deployment.
-  Both versions use the same status-triggered scheduled-merge flow.
-- **Gitea** — shunt uses only the Gitea-compatible API surface (timeline
-  comment types, branch protection, commit statuses, the scheduled-merge
-  endpoint), so it is **expected** to work on Gitea ≥ 1.22. Not yet validated
-  there — reports welcome.
+The [integration tests](docs/forge-integration-tests.md) exercise native
+scheduled merges on **Forgejo 17.0.4** and **Gitea 1.25.4**. On each server,
+one successful staging workflow releases three PRs in order with Git tree
+verification enabled. Earlier Forgejo checks covered v15.x and Codeberg's
+v16 deployment. Test other versions before relying on their Actions metadata.
 
 Runs entirely outside the forge via its REST API — Forgejo and Gitea have no
 in-process plugin system, so a sidecar bot like this is the idiomatic way to add
@@ -545,6 +557,13 @@ queue state nor grants permission to merge. No migration is required.
 
 ## Explain admission
 
+Upgrading with older Helm values leaves history disabled and keeps legacy
+titles. To opt in, set `explainSecret.existingSecret` and `config.traceAttempts`.
+
+For [read-only access and queue history](docs/history.md), configure a
+dedicated `SHUNT_EXPLAIN_TOKEN`. Run `shunt explain org app main` with the
+reader token. This works independently of operator controls.
+
 With operator controls enabled (Helm `holds.enabled`), run
 `shunt explain '{"owner":"org","repo":"app","base":"main"}'` or POST
 the same object with `"action":"explain"` to `/api/v1/holds` on the queue
@@ -609,6 +628,62 @@ active work while keeping new arrivals out of the queue.
 With [operator controls](docs/holds.md#run-now) enabled, use `shunt holds` to read
 the current window and `shunt run-now` to end its wait once. Existing tests,
 holds, admission rules and batch limits still apply.
+By default a failed manual batch is held for review. To keep automatic
+splitting for these batches, set `SHUNT_RUN_NOW_FAILURE=bisect` (Helm
+`holds.runNowFailure`). Automatic batches retain their usual behavior.
+
+## Merge tree verification
+
+Set `SHUNT_VERIFY_MERGE_TREES=true` to compare each native merge with its
+tested prefix. Before release Shunt fetches the staging history and base
+commit by ID, checks the staged heads and reads tree IDs directly from Git.
+Shunt fetches the native commit only if its first parent matches the
+expected base. A different parent invalidates the tested prefix, so the
+remaining PRs return to the queue. This can happen with a multi-commit
+rebase. Git fetch access by object ID is required because the forge API
+can return a commit ID in the tree field.
+
+A failed lookup (`merge_tree_unavailable`) or a different native tree
+(`merge_tree_mismatch`) holds the queue without splitting or retesting.
+Inspect `tree_hold` in `/status` or `/status.html`. A mismatch includes the PR
+and both trees. A later lookup failure cannot undo an existing merge.
+
+This safety stop lasts for the engine's lifetime. Repair Git access or
+investigate the changed merge before restarting. With checkpoints enabled,
+Shunt saves the tested prefix before setting success on each PR. A failed
+save blocks release. After a crash or lost response Shunt checks the status
+target and timestamp against the staging attempt before trusting delivery.
+If delivery is uncertain, Shunt waits up to five minutes for evidence
+before retrying an open PR. A merged head without verifiable delivery
+holds the queue. Operator commands and test slot cleanup remain active
+during this hold. Shunt checks the native tree before discarding a stale
+remainder. It stops again if verification still fails. Without checkpoints a restart loses the in-memory batch.
+
+With tree verification off, Shunt can recover an interrupted release from
+the saved staging batch and its commit status. After a lost response,
+Shunt checks the status target and time before treating a base change as
+unrelated to the release. If a timeout reveals a
+shared head or another staging decision, Shunt leaves that status untouched
+and rechecks the remaining PRs on a fresh base. Look for `release_superseded` when investigating the skipped head.
+While another staging success remains on that head, Shunt skips it at
+admission. This hint is in memory, so restarting can cause one extra test.
+Closing an unmerged PR, changing its target branch or withdrawing its
+schedule revokes Shunt's own success on an unshared head. A failed write
+keeps the release pending.
+
+Commit statuses apply across branches. With holds, `SHUNT_EXTERNAL_MERGER`
+or `SHUNT_REJECT_BOUNCED_HEADS` enabled, Shunt checks all open PRs in the
+repository for shared heads. It skips a shared commit until only one open
+PR uses it. The final batch check can also verify ownership for the first
+release. Each subsequent release needs a fresh scan, which can require
+extra pages on large repositories. While tests are running, a batch refresh
+can stop once all its PRs are found unless strict pagination is enabled.
+This shortcut never establishes exclusive ownership of a commit.
+
+When a 100-entry page fills and more PRs may exist, Shunt tries up to 500
+entries per page on the next ownership scan. Servers that reject the larger
+limit with HTTP 400 or 422 incur one extra request before Shunt falls back.
+A server cap still applies. Only the page size is remembered across scans.
 
 ## Upgrading with checkpoints
 

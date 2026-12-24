@@ -144,7 +144,7 @@ func TestHoldDuringFinalBaseRead(t *testing.T) {
 			t.Fatal(err)
 		}
 	}}
-	_, _, err := e.land(t.Context(), a.runID, a, true)
+	_, _, err := e.land(t.Context(), a.runID, a, releaseChecks{freshGate: true})
 	if err != nil || a.releasedPR != 0 || len(m.merged) != 0 {
 		t.Fatalf("release after hold: released=%d merged=%v err=%v", a.releasedPR, m.merged, err)
 	}
@@ -156,7 +156,7 @@ func TestUnavailableHoldHead(t *testing.T) {
 	until := time.Now().Add(time.Hour)
 	e.now = func() time.Time { return until }
 	for _, n := range []int{1, 2} {
-		m.prs[n].Head.Sha = strings.Repeat("a", 40)
+		m.prs[n].Head.Sha = fmt.Sprintf("%040x", n)
 		c := hold.Command{ID: fmt.Sprint(n), Action: "hold", Scope: "pr", PR: n, SHA: m.prs[n].Head.Sha, OnPush: true, Reason: "review"}
 		if n == 2 {
 			c.Until = until
@@ -178,6 +178,13 @@ func TestUnavailableHoldHead(t *testing.T) {
 	if err := e.refreshHolds(t.Context()); err != nil || e.holds.Match(1, "").Held {
 		t.Fatalf("hold did not recover on push: %v", err)
 	}
+}
+
+// An aggregate gate can remain unreadable or stale after the runner stops.
+type stoppedStage struct{ *mock }
+
+func (stoppedStage) StageBusy(context.Context, string, string, string, string) (bool, error) {
+	return false, nil
 }
 
 func TestHeldGateDeadline(t *testing.T) {
@@ -214,12 +221,14 @@ func TestHeldGateDeadline(t *testing.T) {
 				t.Fatal("retired the held attempt too early")
 			}
 			now = now.Add(time.Second)
+			e.fc = stoppedStage{m}
 			if err := e.Reconcile(t.Context()); err != nil {
 				t.Fatalf("held timeout: %v", err)
 			}
 			if len(e.active) != 1 || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
 				t.Fatalf("held timeout: staged=%v", m.staged)
 			}
+			e.fc = m
 			m.runStatusErr, m.runStatus = nil, "success"
 			drive(e, 4)
 			if fmt.Sprint(m.staged) != "[[1 2] [2]]" || fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || len(e.trees) != 0 {
@@ -462,8 +471,13 @@ func TestRunNowWindow(t *testing.T) {
 				m.prs = map[int]*forge.PullRequest{}
 			}
 			drive(e, 1)
-			if _, err := s.Apply(q, "alice", c); err != nil {
+			event, err := s.Apply(q, "alice", c)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "ready" && (len(event.Members) != 1 || event.Members[2] != "head-2") ||
+				mode != "ready" && len(event.Members) != 0 {
+				t.Fatalf("receipt includes unselected heads: %v", event.Members)
 			}
 			m.addPR(4)
 			drive(e, 1)
@@ -517,6 +531,41 @@ type infraForge struct{ *mock }
 
 func (infraForge) GatePolicy() string { return "signal" }
 
+type infraSibling struct{ *siblingStage }
+
+func (infraSibling) GatePolicy() string { return "signal" }
+
+func TestInfrastructureRetryWaitsForSibling(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	s.InfraThreshold, s.Cooldown, s.MaxTests = 3, time.Minute, 1
+	f := &siblingStage{mock: m, busy: true}
+	e.fc = infraSibling{f}
+	m.runStatus = "infrastructure_error"
+	drive(e, 3)
+	if len(m.staged) != 1 || len(e.active) != 1 {
+		t.Fatalf("retried with a live sibling: %v", m.staged)
+	}
+	branch := m.stagingBranches[0]
+	f.busy, f.err = false, hold.ErrConflict
+	if err := e.Reconcile(t.Context()); err != f.err {
+		t.Fatalf("missing sibling lookup error: %v", err)
+	}
+	slots, err := s.Reservations(q)
+	if _, ok := slots[branch]; err != nil || !ok {
+		t.Fatalf("lost the sibling reservation: %v, %v", slots, err)
+	}
+	f.err = nil
+	drive(e, 1)
+	m.runStatus = "running"
+	drive(e, 1)
+	state, err := s.Read(q)
+	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 1 || !state.Outage.Attempts[branch] ||
+		len(m.staged) != 2 || m.stagingBranches[1] == branch || len(m.bounced) != 0 {
+		t.Fatalf("expected a single retry: %+v, %v, %v", state, m.staged, err)
+	}
+}
+
 func TestInfrastructureProbe(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
@@ -531,7 +580,17 @@ func TestInfrastructureProbe(t *testing.T) {
 		fmt.Sprint(m.staged) != "[[1 2] [1 2]]" || len(m.bounced) != 0 {
 		t.Fatalf("budget: %+v %v staged=%v bounced=%v", state, err, m.staged, m.bounced)
 	}
-	now = now.Add(time.Minute)
+	for _, batch := range []string{"[]", "[1 2]"} {
+		value, err := s.Report(q)(t.Context(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := value.(preview)
+		if fmt.Sprint(p.Batch) != batch || len(p.Rows) != 2 || (p.Rows[0].Code == "outage") != (batch == "[]") {
+			t.Fatalf("expected probe candidates %s, got %+v", batch, p)
+		}
+		now = state.Outage.Until
+	}
 	m.runStatus = "running"
 	drive(e, 3)
 	if len(m.staged) != 3 {
@@ -720,5 +779,55 @@ func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
 	drive(e, 2)
 	if len(m.staged) != 1 {
 		t.Fatalf("did not release a completed reservation: %v", m.staged)
+	}
+}
+
+func TestHeldTimeoutKeepsRunningAttempt(t *testing.T) {
+	for _, limit := range []int{0, 1} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			checkHeldTimeout(t, limit)
+		})
+	}
+}
+
+func checkHeldTimeout(t *testing.T, limit int) {
+	t.Helper()
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = limit
+	e.cfg.GateTimeout = time.Minute
+	m.runStatus = "running"
+	drive(e, 1)
+	if _, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	e.now = func() time.Time { return time.Now().Add(time.Hour) }
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatal("overbooked running slot", m.staged)
+	}
+	m.runStatus = "success"
+	drive(e, 4)
+	if fmt.Sprint(m.merged) != "[2]" {
+		t.Fatal("did not resume unaffected PR", m.merged)
+	}
+}
+
+func TestLastRetryStillRunning(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.GateTimeout = time.Minute
+	m.runStatus = "running"
+	drive(e, 1)
+	e.active[0].missingGateRetries = missingGateMaxRetries
+	e.now = func() time.Time { return time.Now().Add(time.Hour) }
+	drive(e, 1)
+	if len(e.active) != 1 || len(m.staged) != 1 || m.bounced[1] {
+		t.Fatal("retired a running final attempt", m.staged, m.bounced)
+	}
+	m.runStatus = "success"
+	drive(e, 3)
+	if fmt.Sprint(m.merged) != "[1]" {
+		t.Fatal("lost final result", m.merged)
 	}
 }

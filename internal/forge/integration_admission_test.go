@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/gitops"
 )
 
 // TestForgeAdmissionIntegration exercises the admission-gate client calls
@@ -98,6 +100,18 @@ func TestForgeAdmissionIntegration(t *testing.T) {
 		if !merged.Merged || merged.Head.Sha != pr.Head.Sha || merged.MergeCommitSHA != tip || merged.MergeParentSHA != anchor {
 			t.Fatalf("merge = %q on %q, want %q on %q", merged.MergeCommitSHA, merged.MergeParentSHA, tip, anchor)
 		}
+		// The topic starts at the unchanged base, so its tree must match the merge.
+		remote := strings.TrimRight(cfg.instance, "/") + "/" + repoPath(cfg.owner, cfg.repo) + ".git"
+		st := gitops.NewStager(remote, os.Getenv("SHUNT_FORGE_BOT_USER"), cfg.token, "", "")
+		trees, err := st.CommitTrees(ctx, tip, []string{pr.Head.Sha})
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := st.CommitTrees(ctx, pr.Head.Sha, nil)
+		if err != nil || trees[1] != head[0] || trees[1] == tip {
+			t.Fatalf("native trees %v, topic %v: %v", trees, head, err)
+		}
+		t.Logf("verified native Git tree, usable API tree: %t", merged.MergeTreeSHA != "")
 		syncLabels(true, names[1])
 	})
 

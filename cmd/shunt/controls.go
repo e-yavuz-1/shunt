@@ -67,6 +67,10 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 			}
 		}
 	}
+	failure := env("SHUNT_RUN_NOW_FAILURE", "hold")
+	if failure != "hold" && failure != "bisect" {
+		return nil, errors.New("SHUNT_RUN_NOW_FAILURE must be hold or bisect")
+	}
 	n, err := strconv.Atoi(env("SHUNT_QUARANTINE_FAILURES", "0"))
 	if err != nil || n < 0 {
 		return nil, errors.New("invalid SHUNT_QUARANTINE_FAILURES")
@@ -93,7 +97,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	}
 	if path == "" && !shared {
 		durable, err := envBool("SHUNT_HOLD_EVENTS_DURABLE", false)
-		if err != nil || limit > 0 || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
+		if err != nil || failure != "hold" || limit > 0 || durable || h.strict || retention > 0 || len(h.acl) != 0 || n != 0 || os.Getenv("SHUNT_HOLD_EVENTS_URL") != "" || os.Getenv("SHUNT_HOLD_EVENTS_SECRET") != "" {
 			return nil, errors.New("hold settings require SHUNT_HOLD_DB or SHUNT_HOLD_POSTGRES")
 		}
 		return nil, nil
@@ -112,6 +116,7 @@ func openControls(client *forge.Client, bot, workflows string, wake func(), chec
 	}
 	if err == nil {
 		h.store.MaxTests, h.store.RetryBudget = limit, retries
+		h.store.RunNowFailure = failure
 		h.store.Allowed = h.allowed
 		h.store.ResetOnSuccess = reset
 		h.store.Retention = retention
@@ -246,7 +251,11 @@ func (h *controls) execute(ctx context.Context, w http.ResponseWriter, actor str
 			respond(w, 503, "state_unavailable")
 			return
 		}
-		respond(w, 200, map[string]any{"pending": showResults(state.Pending...), "holds": showResults(state.Holds...), "batches": batches, "window": h.store.Window(q), "drain": state.Drain, "outage": state.Outage})
+		respond(w, 200, map[string]any{
+			"pending": showResults(state.Pending...), "holds": showResults(state.Holds...),
+			"batches": batches, "window": h.store.Window(q), "run_now_failure": h.store.RunNowFailure,
+			"drain": state.Drain, "outage": state.Outage,
+		})
 		return
 	}
 	if !c.Valid() || c.Cancel && h.workflows == "" {
@@ -328,6 +337,9 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 		return e, hold.ErrBatch
 	}
 	err = h.client.CancelSelectedRun(ctx, q.Owner, q.Repo, c.Stage, b.SHA, h.bot, h.workflows, c.Run, func() error {
+		if !h.allowed(ctx, q, actor) {
+			return hold.ErrConflict
+		}
 		e, err = h.store.WithContext(ctx).ApplySelected(q, actor, c, b.SHA)
 		return err
 	})

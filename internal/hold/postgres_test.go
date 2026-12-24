@@ -71,7 +71,7 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if ok, err := leases.AcquireLease(ctx, releaseKey, "first", time.Minute); err != nil || !ok {
 		t.Fatal("missing release lease")
 	}
-	finish, err := first.BeginRelease(other, 7, "head")
+	finish, err := first.BeginRelease(other, 7, "head", "stage")
 	if err != nil || finish == nil {
 		t.Fatalf("begin release: %v", err)
 	}
@@ -116,10 +116,10 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if state, err := first.Read(q); err != nil || !state.Match(1, "head").Held {
 		t.Fatalf("standby cannot see shared hold: %v %v", state, err)
 	}
-	if _, err := first.BeginRelease(q, 2, "head"); err == nil {
+	if _, err := first.BeginRelease(q, 2, "head", "stage"); err == nil {
 		t.Fatal("stale owner allowed to start release")
 	}
-	if finish, err := second.BeginRelease(q, 1, "head"); err != nil || finish != nil {
+	if finish, err := second.BeginRelease(q, 1, "head", "stage"); err != nil || finish != nil {
 		t.Fatalf("lost hold on takeover: %v", err)
 	}
 	if e, err := second.Receipt(q, "alice", c); err != nil || e.ID != c.ID {
@@ -156,7 +156,7 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if err := standby.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.BeginRelease(q, 2, "head"); err == nil {
+	if _, err := second.BeginRelease(q, 2, "head", "stage"); err == nil {
 		t.Fatal("released without storage")
 	}
 	c.ID, c.Action = "resume-again", "unhold"

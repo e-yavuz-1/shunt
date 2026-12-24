@@ -63,7 +63,7 @@ func TestBatchSplitAndRequeueLogs(t *testing.T) {
 	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", Logger: logger}, m, m)
 	drive(e, 2)
 	prs := []forge.PullRequest{*m.prs[1], *m.prs[2]}
-	if err := e.handleStagingConflict(t.Context(), "conflict", "r", prs, 2); err != nil {
+	if err := e.handleStagingConflict(t.Context(), "conflict", "r", prs, 2, ""); err != nil {
 		t.Fatal(err)
 	}
 	m.prs[1].Head.Sha = "new-head"
@@ -164,6 +164,7 @@ type mock struct {
 	beforeRunStatus      func(string)
 	beforeRunURL         func(string)
 	statusReads          int
+	statusLists          int
 	failStatusState      string
 	failStatusCount      int
 	getPRErrors          map[int]int
@@ -257,6 +258,7 @@ func (m *mock) ProtectedBranch(_ context.Context, _, _, _ string) (forge.BranchP
 	return m.protection, nil
 }
 func (m *mock) CommitStatuses(_ context.Context, _, _, sha string) ([]forge.CommitStatus, error) {
+	m.statusLists++
 	for n, pr := range m.prs {
 		if pr.Head.Sha == sha {
 			return m.prStatuses[n], nil
@@ -276,7 +278,7 @@ func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext st
 	}
 	return forge.CommitStatus{}, false, nil
 }
-func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, _ string) error {
+func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, target string) error {
 	if state == m.failStatusState && m.failStatusCount > 0 {
 		m.failStatusCount--
 		return fmt.Errorf("set %s status", state)
@@ -289,6 +291,7 @@ func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, stat
 				m.automerge[n] = false
 			}
 			m.latestStatus[n] = forge.CommitStatus{
+				TargetURL:   target,
 				ID:          m.eventSeq,
 				Status:      state,
 				Description: desc,
@@ -2806,7 +2809,7 @@ func TestCancellationRequeuesEntireBatch(t *testing.T) {
 				}
 			}
 			a := e.active[0]
-			done, merged, err := e.land(t.Context(), a.runID, a, false)
+			done, merged, err := e.land(t.Context(), a.runID, a, releaseChecks{})
 			if err != nil || !done || merged != 0 || fmt.Sprint(e.pending) != "[[1 2]]" || fmt.Sprint(m.statuses) != "[head-1:error]" {
 				t.Fatalf("done=%t merged=%d pending=%v statuses=%v err=%v", done, merged, e.pending, m.statuses, err)
 			}
@@ -4796,7 +4799,7 @@ func TestFreshReleaseChecksScheduleOnceAfterGate(t *testing.T) {
 			}
 		}
 		a := e.active[0]
-		_, _, err := e.land(t.Context(), a.runID, a, true)
+		_, _, err := e.land(t.Context(), a.runID, a, releaseChecks{freshGate: true})
 		if err != nil || checks != 1 || (len(m.nativePending) != 0) == cancel {
 			t.Fatalf("cancel=%v checks=%d pending=%v err=%v", cancel, checks, m.nativePending, err)
 		}

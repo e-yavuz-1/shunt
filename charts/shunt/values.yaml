@@ -10,6 +10,8 @@ nameOverride: ""
 fullnameOverride: ""
 
 config:
+  traceAttempts: 0
+  traceTitles: legacy
   instance: "https://forge.example.com"
   publicUrl: ""
   topic: "merge-queue"
@@ -34,6 +36,7 @@ config:
   infraWorkflow: ""
   infraThreshold: 3
   infraCooldown: 10m
+  # Positive limits require holds.enabled. A retry budget also needs a positive limit.
   maxActiveTests: 0
   retryBudget: 0
   prDependencies: false
@@ -59,6 +62,8 @@ holds:
   acl: {}
   comments: false
   retention: "0"
+  # Set to bisect to isolate failed manual batches automatically.
+  runNowFailure: hold
   quarantineFailures: 0
   resetOnSuccess: false
   requireIfHold: false
@@ -70,6 +75,11 @@ holds:
 
 token:
   existingSecret: shunt-bot
+  key: token
+
+# A dedicated reader can see all queues served by this deployment.
+explainSecret:
+  existingSecret: ""
   key: token
 
 webhookSecret:

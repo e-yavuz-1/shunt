@@ -59,7 +59,9 @@ Use a fresh ID per decision. Reusing an ID with different input for the
 same user and queue returns HTTP 409. Errors have a stable `error` field.
 Shunt checks holds again just before releasing a native merge. A new hold
 covering a release in flight returns HTTP 409. If delivery or leadership
-is interrupted, the next owner checks the forge for the release. It waits
+is interrupted, the next owner checks the forge for the release. New
+reservations include the staging SHA to match second-precision responses.
+Older reservations retain the original timestamp check. Shunt waits
 up to the native merge timeout for evidence before retrying. An unreadable
 forge keeps the queue paused. Already released native merges
 cannot be recalled. A paused queue still tracks releases in progress through
@@ -102,12 +104,17 @@ Group failures and cancellations do not count.
 
 By default in-flight checks may finish. Head changes, missing checks and
 `SHUNT_GATE_TIMEOUT` still retire stale attempts. A zero timeout leaves
-running checks unbounded. Only eligible members are retested. Held work
-is excluded from retries and new groups. Set `cancel` to true on a hold to request
+running checks unbounded. Before replacing a timed-out held attempt,
+Shunt waits for confirmation that the run has stopped, even without a
+shared test limit. When a partial hold requires a new batch, Shunt also
+waits for sibling workflows after an alternative gate succeeds.
+Only eligible members are retested. Held work is
+excluded from retries and new groups. Set `cancel` to true on a hold to request
 best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the
-original bot push, branch, SHA and job attempts. Up to 64 additional
+original bot push, branch, SHA and job attempts. Reruns and incomplete job
+lists block cancellation. Up to 64 additional
 requests can wait for a free cancellation slot per queue. Overflow is
 logged. Pending cleanup stops on shutdown or loss of queue ownership. With durable
 checkpoints, outstanding attempts from the last save are checked again on
@@ -115,7 +122,8 @@ restore using the current workflow policy.
 
 For a single run use `shunt cancel` or `shunt cancel-hold`. Supply
 `scope: "sha"`, `pr`, `sha`, the active branch in `stage` and numeric
-Forgejo run ID in `run`, plus queue, ID and reason. Cancellation alone
+Forgejo run ID in `run`, plus queue, ID and reason. Shunt rechecks the
+operator's permission after fetching the run and jobs. Cancellation alone
 permits a fresh attempt. The combined operation records the hold before
 sending the cancellation. A sent request does not prove the runner has
 stopped. If delivery is uncertain, inspect the run before trying a new ID.
@@ -226,6 +234,28 @@ heads from the observed window can start early. New arrivals wait their turn.
 The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait
 does not guarantee that staging succeeded. A crash or takeover can discard
 the acceleration. Read a fresh window before requesting another start.
+
+If a manual request was consumed but no checkpoint identifies the attempt
+after restart, Shunt holds the selected heads instead of starting a duplicate
+run. A staging error that leaves the push outcome unknown also puts the
+manual batch on hold. Both failure policies use this safeguard.
+After a split, only the uncertain child's heads need a recovery hold.
+Confirm the previous run has stopped before releasing the hold.
+
+The status response includes `run_now_failure`. The default `hold` records
+a failed manual batch against its exact PR heads instead of splitting it.
+Inspect the failure and the current hold before releasing it. For example,
+substitute the observed batch and hold IDs in this conditional request.
+
+```sh
+shunt unhold '{"owner":"org","repo":"app","base":"main","scope":"batch","batch":"<batch>","id":"review-1","reason":"Failure investigated","if_hold":"system:run-now/<id>"}'
+```
+
+Set `SHUNT_RUN_NOW_FAILURE=bisect` or Helm `holds.runNowFailure=bisect`
+to keep the earlier automatic isolation policy. Use the same policy on all
+replicas. Finish manual runs before downgrade. Older binaries do not honor
+the manual marker in the existing hold store.
+
 Let outstanding requests settle before rolling back to a version without
 this command. Back up both stores before changing versions.
 
@@ -256,7 +286,9 @@ With operator storage enabled, pending manual and automatic cancellations
 block replacement staging of overlapping heads. A recovered attempt without
 membership data conservatively blocks the queue. The existing reconcile
 loop checks after 30 seconds and backs off to eight minutes. No second
-cancellation is sent by the confirmation check.
+cancellation is sent by the confirmation check. A running rerun keeps the
+guard active. When the forge returns multiple attempts, only the original
+attempt can confirm cancellation. Ambiguous records return `unknown`.
 
 `sent` records acceptance, `active` means still running, `failed` means
 still running after ten minutes and `unknown` means missing or unreadable

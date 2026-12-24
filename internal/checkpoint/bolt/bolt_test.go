@@ -20,6 +20,7 @@ func TestStoreSavesLoadsAndDeletesQueue(t *testing.T) {
 
 	snapshot := checkpoint.QueueSnapshot{
 		FormatVersion: checkpoint.CurrentFormatVersion,
+		Trace:         json.RawMessage(`{"Attempts":[{"id":"original"}]}`),
 		Key:           checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"},
 		Pending: [][]int{
 			{1, 2},
@@ -64,6 +65,11 @@ func TestStoreSavesLoadsAndDeletesQueue(t *testing.T) {
 		PendingMergeLabels: map[int]string{5: "head-5"},
 	}
 
+	clone := snapshot.Clone()
+	clone.Trace[0] = '!'
+	if !json.Valid(snapshot.Trace) {
+		t.Fatal("clone shares history with original snapshot")
+	}
 	if err := store.SaveQueue(context.Background(), snapshot); err != nil {
 		t.Fatalf("save: %v", err)
 	}

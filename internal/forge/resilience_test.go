@@ -2,10 +2,12 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -438,6 +440,73 @@ func resetProcessLimiter(t *testing.T) {
 		processLimiter = previous
 		processLimiterMu.Unlock()
 	})
+}
+
+func TestLargeGreenQueuePages(t *testing.T) {
+	for _, tc := range []struct {
+		cap    int
+		total  bool
+		reject int
+		want   int32
+	}{
+		{300, true, 0, 167}, // Three initial pages, then 164 fresh reads.
+		{300, false, 0, 332},
+		{100, true, 0, 385},
+		{100, true, 422, 386},
+		{50, false, 0, 825},
+	} {
+		t.Run(fmt.Sprint(tc), func(t *testing.T) {
+			resetProcessLimiter(t)
+			items := make([]PullRequest, 250)
+			for i := range items {
+				items[i].Number, items[i].Head.Sha = i+1, strconv.Itoa(i+1)
+			}
+			var pages, merged atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pages.Add(1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+				if limit > tc.cap && tc.reject != 0 {
+					w.WriteHeader(tc.reject)
+					return
+				}
+				size := min(tc.cap, limit)
+				open := items[merged.Load():]
+				if len(open) == 100 {
+					// A new owner can appear without an extra PR.
+					open = append([]PullRequest(nil), open...)
+					open[99].Head.Sha = open[0].Head.Sha
+				}
+				if tc.total {
+					w.Header().Set("X-Total-Count", strconv.Itoa(len(open)))
+				}
+				start := min((page-1)*size, len(open))
+				_ = json.NewEncoder(w).Encode(open[start:min(start+size, len(open))])
+			}))
+			defer srv.Close()
+			c := newTestClient(t, srv.URL, testResilienceConfig())
+			for n := 1; n <= 150; n++ {
+				if n%10 == 1 {
+					rows, err := c.ListOpenPRs(WithHeadCheck(t.Context(), 0, ""), "o", "r", "")
+					if err != nil || len(rows) != 251-n {
+						t.Fatalf("admission %d: %d rows, %v", n, len(rows), err)
+					}
+				}
+				rows, err := c.ListOpenPRs(WithHeadCheck(t.Context(), n, strconv.Itoa(n)), "o", "r", "")
+				if err != nil || len(rows) != 1 || rows[0].Number != n {
+					t.Fatalf("release %d: %v, %v", n, rows, err)
+				}
+				merged.Add(1)
+			}
+			if pages.Load() != tc.want {
+				t.Fatalf("pages=%d, want %d", pages.Load(), tc.want)
+			}
+			ctx := WithHeadCheck(t.Context(), 151, items[150].Head.Sha)
+			if _, err := c.ListOpenPRs(ctx, "o", "r", ""); !errors.Is(err, ErrSharedHead) {
+				t.Fatalf("missed shared head after merge: %v", err)
+			}
+		})
+	}
 }
 
 func TestListOpenPRsReadsEveryPage(t *testing.T) {

@@ -2,12 +2,19 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/hold"
+	"github.com/rbtr/shunt/internal/metrics"
 )
 
 type preview struct {
@@ -19,7 +26,13 @@ type preview struct {
 	Combined  string        `json:"combined_mergeability"`
 }
 
-type explanation struct {
+type explanation = Explanation
+
+type Explanation struct {
+	Required []string `json:"required,omitempty"`
+	Check    string   `json:"check,omitempty"`
+	Status   string   `json:"status,omitempty"`
+
 	Mergeable *bool `json:"forge_mergeable"`
 
 	PR       int    `json:"pr"`
@@ -31,18 +44,91 @@ type explanation struct {
 	Next     string `json:"next"`
 }
 
+// Reports shares immutable views between the engine and read-only clients.
+type Reports struct {
+	TraceAttempts int
+	CompactTitles bool
+	queues        sync.Map
+}
+
+type view struct {
+	fc       ForgeAPI
+	st       Stager
+	trace    []byte
+	linkBase string
+	expires  time.Time
+	revoked  *atomic.Bool
+	owned    func(context.Context) bool
+	report   func(context.Context, bool) (any, error)
+}
+
+func (v view) available(ctx context.Context) bool {
+	return (v.expires.IsZero() || time.Now().Before(v.expires)) && (v.owned == nil || v.owned(ctx)) &&
+		(v.revoked == nil || !v.revoked.Load())
+}
+
+var ErrNoReport = errors.New("queue report unavailable")
+
+func (r *Reports) Forget(key metrics.Labels) {
+	if r != nil {
+		if raw, ok := r.queues.LoadAndDelete(key); ok {
+			if revoked := raw.(view).revoked; revoked != nil {
+				revoked.Store(true)
+			}
+		}
+	}
+}
+
+func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanation, error) {
+	raw, ok := r.queues.Load(key)
+	if !ok {
+		return nil, ErrNoReport
+	}
+	v := raw.(view)
+	if !v.available(ctx) {
+		return nil, ErrNoReport
+	}
+	rows, err := v.report(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	// Forge reads can outlive a lease.
+	if !v.available(ctx) {
+		return nil, ErrNoReport
+	}
+	return rows.([]Explanation), nil
+}
+
+type reportHead struct {
+	sha, outcome string
+	sibling      bool
+}
+
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
-	view := &Engine{cfg: e.cfg, fc: e.fc, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
+	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), supersededHeads: maps.Clone(e.supersededHeads), lingerSince: e.lingerSince}
 	e.staleMu.Lock()
-	view.staleRuns = maps.Clone(e.staleRuns)
+	snapshot.staleRuns = maps.Clone(e.staleRuns)
 	e.staleMu.Unlock()
 	order := make(map[int]int)
-	active := make(map[int]string)
+	active := make(map[int]reportHead)
+	var root string
+	if len(e.pending) > 0 && len(e.pending[0]) > 0 {
+		root = e.lineageRunID[e.pending[0][0]]
+	}
 	for _, a := range e.active {
 		for _, p := range a.prs {
 			order[p.Number] = len(order) + 1
-			active[p.Number] = p.Head.Sha
+			active[p.Number] = reportHead{sha: p.Head.Sha, sibling: e.trees[root] != nil && a.runID == root}
+		}
+	}
+	// A terminal leaf still belongs to its tree until ordered finalization.
+	for id, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			for _, p := range leaf.batch.prs {
+				order[p.Number] = len(order) + 1
+				active[p.Number] = reportHead{sha: p.Head.Sha, outcome: leaf.outcome, sibling: id == root}
+			}
 		}
 	}
 	first := make(map[int]bool)
@@ -52,20 +138,67 @@ func (e *Engine) publishReport() {
 			first[n] = i == 0
 		}
 	}
-	e.cfg.Policy.Holds.SetReport(e.holdQueue(), func(ctx context.Context, dry bool) (any, error) {
-		return view.explain(ctx, order, active, first, dry)
-	})
+	running := len(e.active) != 0
+	report := func(ctx context.Context, dry bool) (any, error) {
+		return snapshot.explain(ctx, order, active, first, running, dry)
+	}
+	if store := e.cfg.Policy.Holds; store != nil {
+		store.SetReport(e.holdQueue(), report)
+	}
+	if r := e.cfg.Reports; r != nil {
+		v := view{fc: e.fc, st: e.st, linkBase: e.cfg.PublicURL, report: report}
+		if e.traceLimit() > 0 {
+			v.trace = e.history.encode()
+		}
+		if e.durableLease {
+			ttl := e.cfg.LeaseTTL / 2
+			if lease, ok := e.cfg.Lease.(interface {
+				OwnsLease(context.Context, checkpoint.QueueKey, string) (bool, error)
+			}); ok {
+				key, holder := e.queueKey(), e.cfg.LeaseHolderID
+				ttl = e.cfg.LeaseTTL
+				v.owned = func(ctx context.Context) bool {
+					owned, err := lease.OwnsLease(ctx, key, holder)
+					return err == nil && owned
+				}
+			}
+			v.expires = time.Now().Add(ttl)
+		}
+		// Reconciles replace snapshots, but only retiring the queue revokes
+		// readers of earlier snapshots. A replacement gets a new lifetime.
+		key := e.metricLabels()
+		if previous, ok := r.queues.Load(key); ok {
+			v.revoked = previous.(view).revoked
+		}
+		if v.revoked == nil {
+			v.revoked = new(atomic.Bool)
+		}
+		r.queues.Store(key, v)
+	}
 }
 
-func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]string, first map[int]bool, dry bool) (any, error) {
+func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, running, dry bool) (any, error) {
 	q := e.holdQueue()
-	state, err := e.cfg.Policy.Holds.WithContext(ctx).ReadOwned(q)
+	var state hold.State
+	base := q.Base
+	if e.cfg.Policy.guardHeads() {
+		base = ""
+		ctx = forge.WithHeadCheck(ctx, 0, "")
+	}
+	if store := e.cfg.Policy.Holds; store != nil {
+		var err error
+		state, err = store.WithContext(ctx).ReadOwned(q)
+		if err != nil {
+			return nil, err
+		}
+	}
+	prs, err := e.fc.ListOpenPRs(ctx, q.Owner, q.Repo, base)
 	if err != nil {
 		return nil, err
 	}
-	prs, err := e.fc.ListOpenPRs(ctx, q.Owner, q.Repo, q.Base)
-	if err != nil {
-		return nil, err
+	var owners map[string]int
+	if e.cfg.Policy.guardHeads() {
+		owners = headOwners(prs)
 	}
 	protection, err := e.fc.ProtectedBranch(ctx, q.Owner, q.Repo, q.Base)
 	if err != nil {
@@ -82,17 +215,31 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	rows := make([]explanation, 0, len(prs))
 	var candidates []forge.PullRequest
 	uncertain := false
+	o := state.Outage
+	// An idle queue can probe at the deadline without reserving a slot here.
+	waiting := o != nil && !o.Until.IsZero() && (running || e.now().Before(o.Until) || o.Signal != e.gatePolicy())
 	position := 0
 	for _, p := range prs {
 		if p.Base.Ref != q.Base || p.Merged || p.State != "open" {
 			continue
 		}
 		n, sha := p.Number, p.Head.Sha
+		head := active[n]
 		row := explanation{Mergeable: p.Mergeable, PR: n, SHA: sha, Code: "unknown", Next: "Retry after refreshing forge evidence"}
 		switch {
 		case sha == "":
+		case e.treeHold != "":
+			row.Code, row.Reason, row.Next = "held", e.treeHold, "Resolve merge tree verification"
+		case head.sha != "" && head.sha != sha:
+			row.Code, row.Next = "head_changed", "Wait for the new head to be evaluated"
 		case state.Match(n, sha).Held:
-			row.Code, row.Next = "held", "Wait for release of the hold"
+			row.Code, row.Status, row.Next = "held", head.outcome, "Wait for release of the hold"
+		case head.outcome != "":
+			row.Code, row.Status, row.Next = "finalizing", head.outcome, "Wait for ordered bisection results"
+		case state.Manual[n] != "" && state.Manual[n] != sha:
+			row.Code, row.Next = "head_changed", "Wait for the next window after the manual run"
+		case owners != nil && owners[sha] != n:
+			row.Code, row.Next = "shared_head", "Use a unique head commit or close the other pull request"
 		default:
 			status, err := e.schedule(ctx, n)
 			if err != nil {
@@ -102,6 +249,8 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Next = "unscheduled", "Schedule the current head with an authorized account"
 				break
 			}
+			row.Required = gate.requiredContexts()
+			gate.row = &row
 			blocked, reason, err := gate.blocks(ctx, e.fc, q.Owner, q.Repo, p)
 			if err != nil {
 				break
@@ -116,9 +265,9 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			position++
 			row.Eligible, row.Position = true, position
 			switch {
-			case active[n] == sha:
+			case head.sha == sha:
 				row.Code, row.Next = "active", "Wait for testing and merge checks"
-			case state.Outage != nil && !state.Outage.Until.IsZero():
+			case waiting:
 				row.Code, row.Next = "outage", "Wait for a recovery probe"
 			case order[n] != 0:
 				row.Code, row.Next = "pending", "Wait for staging"
@@ -148,6 +297,12 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	if uncertain {
 		out.Batch = nil
 		return out, ctx.Err()
+	}
+	// Like startNext, wait for holds on siblings of the first pending child.
+	for n, head := range active {
+		if head.sibling && state.Match(n, head.sha).Held {
+			return out, ctx.Err()
+		}
 	}
 	if len(order) == 0 {
 		for _, p := range state.Pending {

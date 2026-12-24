@@ -75,10 +75,30 @@ GOTOOLCHAIN=go1.26.12 go test ./internal/forge ./internal/engine \
   -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration)$' -count=1 -v
 ```
 
-The GitHub Actions `forge-integration` job runs this exact command automatically
-on every pull request against an ephemeral Forgejo container started on the
-runner, so no external forge credentials are needed in CI.
+The GitHub Actions `forge-integration` job runs these suites against an
+ephemeral Forgejo or Gitea container. Use only disposable repos for write-enabled
+tests.
 
-Use a disposable repo for write-enabled subtests. The harness intentionally does
-not schedule, cancel, or release auto-merge because those flows mutate PR state;
-their request payloads are covered by unit tests.
+## Native batch test
+
+CI creates a second private repository for `TestNativeBatchIntegration`.
+Only set `SHUNT_BATCH_REPO` for this fixture. The test changes branch
+protection, schedules three PRs and lets the forge merge them. The normal
+live write flags are also required.
+
+The repository runner executes `internal/engine/testdata/batch.yml` on
+staging pushes. It reads all three changes at the exact staging SHA. With
+tree verification enabled, Shunt must land all PRs in order, with each
+merge based on the previous one. The test checks the run count and
+staging SHA against the provider's Actions API. CI also counts executions inside the runner
+in case the API omits attempt numbers. No external forge account is needed.
+
+## Sustained queue test
+
+Run the CI workflow manually with `queue_load=true` to create 72 open PRs
+on each disposable forge. The first 44 are scheduled in groups of four.
+Each staging push is followed by a commit on a different unscheduled PR.
+The runner checks the cumulative changes at each staging SHA. The test
+requires 11 distinct green staging runs, the original 44 heads merged in
+order, matching Git trees and 28 remaining open PRs. Normal PR checks use
+the three-PR fixture.

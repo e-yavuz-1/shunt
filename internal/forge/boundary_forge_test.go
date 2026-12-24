@@ -1,0 +1,310 @@
+package forge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+)
+
+func TestGiteaGateEvidence(t *testing.T) {
+	const identity = `"id":7,"path":".gitea/workflows/check.yml","run_number":3,"head_branch":"stage","head_sha":"tip"`
+	for _, tc := range []struct {
+		fields string
+		want   string
+	}{
+		{`"event":"push","status":"completed","conclusion":"success"`, "success"},
+		{`"event":"push","status":"completed","conclusion":"failure"`, "failure"},
+		{`"event":"push","status":"completed","conclusion":"skipped"`, ""},
+		{`"event":"push","status":"completed"`, ""},
+		{`"event":"push","status":"in_progress","conclusion":"success"`, "running"},
+		{`"event":"workflow_dispatch","status":"completed","conclusion":"success"`, ""},
+	} {
+		var run workflowRun
+		if err := json.Unmarshal([]byte("{"+identity+","+tc.fields+"}"), &run); err != nil {
+			t.Fatal(err)
+		}
+		if got := aggregateMatchingRuns([]workflowRun{run}, "tip", "stage"); got != tc.want || run.WorkflowID != "check.yml" {
+			t.Fatalf("%s: got %q for %q, want %q", tc.fields, got, run.WorkflowID, tc.want)
+		}
+	}
+	for _, extra := range []string{"", `,"event":"push","commit_sha":"other"`} {
+		var run workflowRun
+		if json.Unmarshal([]byte("{"+identity+extra+"}"), &run) == nil {
+			t.Fatalf("accepted ambiguous run: %s", extra)
+		}
+	}
+}
+
+func TestBoundaryPages(t *testing.T) {
+	for _, mode := range []string{"timeline", "reviews", "review-count", "legacy", "links"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := r.URL.Query().Get("page")
+				switch mode {
+				case "timeline":
+					w.Header().Set("X-Total-Count", "1")
+					switch page {
+					case "1":
+						fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+					case "2":
+						fmt.Fprint(w, `[{"id":2,"type":"pull_cancel_scheduled_merge"}]`)
+					default:
+						fmt.Fprint(w, "[]")
+					}
+				case "reviews", "review-count":
+					if mode == "review-count" {
+						w.Header().Set("X-Total-Count", "2")
+					} else if page == "1" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					}
+					switch page {
+					case "1":
+						fmt.Fprint(w, `[{"id":1,"official":true,"state":"APPROVED"}]`)
+					case "2":
+						fmt.Fprint(w, `[{"id":2,"official":true,"state":"REQUEST_CHANGES"}]`)
+					default:
+						fmt.Fprint(w, "[]")
+					}
+				case "legacy", "links":
+					if mode == "legacy" {
+						w.Header().Set("X-Total-Count", "1")
+					} else if page == "1" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					}
+					switch {
+					case page == "1":
+						fmt.Fprint(w, `{"workflow_runs":[{"id":1,"workflow_id":"unit","commit_sha":"tip","prettyref":"stage","event":"push","index_in_repo":1,"status":"success"}]}`)
+					case mode == "links" && page == "2":
+						fmt.Fprint(w, `{"workflow_runs":[{"id":2,"workflow_id":"unit","commit_sha":"tip","prettyref":"stage","event":"push","index_in_repo":2,"status":"failure"}]}`)
+					default:
+						fmt.Fprint(w, `{"workflow_runs":[]}`)
+					}
+				}
+			}))
+			defer server.Close()
+			c := New(server.URL, "test")
+			c.cfg.StrictPagination = mode == "timeline" || mode == "legacy"
+			switch mode {
+			case "timeline":
+				state, err := c.AutomergeState(t.Context(), "o", "r", 1)
+				if err == nil && state.Scheduled {
+					t.Error("missed withdrawal under strict pagination")
+				}
+			case "reviews", "review-count":
+				rows, err := c.ListReviews(t.Context(), "o", "r", 1)
+				if err != nil || len(rows) != 2 || rows[1].State != "REQUEST_CHANGES" {
+					t.Errorf("missed rejection: %v, %v", rows, err)
+				}
+			case "legacy", "links":
+				want := "success"
+				if mode == "links" {
+					want = "failure"
+				}
+				status, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage")
+				if err != nil || status != want {
+					t.Errorf("header-only pagination: got %q, %v, want %q", status, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectIncompletePagination(t *testing.T) {
+	for _, mode := range []string{"timeline", "runs", "zero-count", "shared-head"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				first := r.URL.Query().Get("page") == "1"
+				if first && mode != "zero-count" {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+				}
+				switch {
+				case mode == "timeline" && first:
+					fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+				case mode == "shared-head" && first:
+					fmt.Fprint(w, `[{"number":1,"head":{"sha":"tip"}}]`)
+				case mode == "timeline" || mode == "shared-head":
+					fmt.Fprint(w, "[]")
+				case !first:
+					fmt.Fprint(w, `{"workflow_runs":[]}`)
+				case mode == "zero-count":
+					fmt.Fprint(w, `{"total_count":0,"workflow_runs":[{"id":1,"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"status":"success"}]}`)
+				default:
+					fmt.Fprint(w, `{"workflow_runs":[{"id":1,"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"status":"success"}]}`)
+				}
+			}))
+			defer server.Close()
+			c := New(server.URL, "test")
+			if mode == "timeline" {
+				if state, err := c.AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
+					t.Errorf("accepted incomplete timeline: %v, %v", state, err)
+				}
+			} else if mode == "shared-head" {
+				ctx := WithHeadCheck(t.Context(), 1, "tip")
+				if rows, err := c.ListOpenPRs(ctx, "o", "r", ""); err == nil || len(rows) != 0 {
+					t.Errorf("accepted incomplete head listing: %v, %v", rows, err)
+				}
+			} else if status, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || status != "" {
+				t.Errorf("accepted incomplete action listing: %q, %v", status, err)
+			}
+		})
+	}
+}
+
+func TestOpenListingReusesSupportedPageSize(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-Total-Count", "51")
+		first, last := 1, 51
+		if r.URL.Query().Get("limit") == "50" {
+			if r.URL.Query().Get("page") == "1" {
+				last = 50
+			} else {
+				first = 51
+			}
+		}
+		fmt.Fprint(w, "[")
+		for n := first; n <= last; n++ {
+			if n > first {
+				fmt.Fprint(w, ",")
+			}
+			fmt.Fprintf(w, `{"number":%d,"head":{"sha":"head-%d"}}`, n, n)
+		}
+		fmt.Fprint(w, "]")
+	}))
+	defer server.Close()
+	c := New(server.URL, "test")
+	for _, ctx := range []context.Context{WithHeadCheck(t.Context(), 0, ""), t.Context()} {
+		if rows, err := c.ListOpenPRs(ctx, "o", "r", ""); err != nil || len(rows) != 51 {
+			t.Fatalf("listing: %d, %v", len(rows), err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("two fresh lists took %d requests", calls.Load())
+	}
+}
+
+func TestStatusWithoutIDIsNotAbsent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"context":"gate","status":"pending"}]`)
+	}))
+	defer server.Close()
+	status, found, err := New(server.URL, "test").LatestCommitStatus(t.Context(), "o", "r", "tip", "gate")
+	if err != nil || !found || status.Status != "pending" {
+		t.Fatalf("lost existing decision: %+v, %v, %v", status, found, err)
+	}
+}
+
+func TestCommitStatusShortPages(t *testing.T) {
+	for _, mode := range []string{"next", "total"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := r.URL.Query().Get("page")
+				if mode == "total" {
+					w.Header().Set("X-Total-Count", "2")
+				} else if page == "1" {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+				}
+				switch page {
+				case "1":
+					fmt.Fprint(w, `[{"id":1,"context":"gate","status":"success"}]`)
+				case "2":
+					fmt.Fprint(w, `[{"id":2,"context":"gate","status":"failure"}]`)
+				default:
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer server.Close()
+			c := New(server.URL, "test")
+			rows, err := c.CommitStatuses(t.Context(), "o", "r", "tip")
+			if err != nil || len(rows) != 1 || rows[0].Status != "failure" {
+				t.Errorf("missed newer failure: %v, %v", rows, err)
+			}
+			row, ok, err := c.LatestCommitStatus(t.Context(), "o", "r", "tip", "gate")
+			if err != nil || !ok || row.Status != "failure" {
+				t.Errorf("wrong latest status: %v, %v, %v", row, ok, err)
+			}
+		})
+	}
+}
+
+func TestGateMissingOrder(t *testing.T) {
+	runs := runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
+		{CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 8, Status: "success"},
+		{CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci", Status: "failure"},
+	}}
+	tasks := tasksResponse{TotalCount: 2, WorkflowRuns: []workflowTask{
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 8, Status: "success"},
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", Status: "failure"},
+	}}
+	for name, c := range map[string]*Client{
+		"runs":  newRunStatusDualEndpointClient(t, runs, tasksResponse{}),
+		"tasks": newRunStatusTestClient(t, tasks),
+	} {
+		if got, _ := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); got == "success" {
+			t.Errorf("%s ignored an unordered failure", name)
+		}
+	}
+}
+
+func TestStrictRunCount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		status := "success"
+		if page != "1" {
+			status = "running"
+		}
+		fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[{"id":%s,"index_in_repo":%s,"workflow_id":"ci","event":"push","commit_sha":"tip","prettyref":"stage","status":"%s"}]}`, page, page, status)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	c.cfg.StrictPagination = true
+	c.cfg.Required, _ = ParseRequiredChecks("ci", "")
+	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
+		t.Errorf("trusted incomplete gate: %q, %v", got, err)
+	}
+	if busy, err := c.StageBusy(t.Context(), "o", "r", "stage", "tip"); err == nil && !busy {
+		t.Error("missed running sibling")
+	}
+}
+
+func TestStageBusyWithoutCount(t *testing.T) {
+	for _, tasks := range []bool{false, true} {
+		for _, active := range []bool{false, true} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tasks && r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
+					http.NotFound(w, r)
+					return
+				}
+				page := r.URL.Query().Get("page")
+				status := "cancelled"
+				switch page {
+				case "1":
+				case "2":
+					if active {
+						status = "running"
+					}
+				default:
+					fmt.Fprint(w, `{"workflow_runs":[]}`)
+					return
+				}
+				if tasks {
+					fmt.Fprintf(w, `{"workflow_runs":[{"head_sha":"tip","head_branch":"stage","run_number":%s,"status":"%s"}]}`, page, status)
+				} else {
+					fmt.Fprintf(w, `{"workflow_runs":[{"id":%s,"commit_sha":"tip","prettyref":"stage","status":"%s"}]}`, page, status)
+				}
+			}))
+			c := New(srv.URL, "")
+			c.cfg.StrictPagination = true
+			busy, err := c.StageBusy(t.Context(), "o", "r", "stage", "tip")
+			srv.Close()
+			if err != nil || busy != active {
+				t.Errorf("tasks=%t active=%t: busy=%t, %v", tasks, active, busy, err)
+			}
+		}
+	}
+}

@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Failed Run now batches default to a hold for review. Set
+  `SHUNT_RUN_NOW_FAILURE=bisect` to keep automatic splitting.
+- With operator controls enabled, check for shared heads across branches
+  before release. This can require an extra paginated scan per release.
+- Reject conflicting staging event metadata and keep manual workflow runs
+  from satisfying staging push checks.
+
 - Queue comments reuse admission results while the queue is idle or
   waiting for a batch. Monitor `queue_comment_sync_failed` for acknowledgement
   errors previously logged as `queue_ack_failed`.
@@ -26,6 +33,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- Add optional read-only Explain and attempt history with bounded retention,
+  native merge evidence and compact staging titles.
 - Share staging slots, bound retries and report queue resource timings.
 
 - Preview the next candidate batch and known mergeability without staging.
@@ -73,6 +82,37 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Recognize Gitea Actions run identifiers and distinguish a completed run
+  from a successful one when checking the staging branch.
+- Preserve other staging decisions and withdraw owned successes on retarget.
+  Skip shared heads with an external merger or rejected-head protection.
+- Keep manual recovery holds scoped to the attempted heads across restarts.
+  Keep unrelated automatic batches separate from withdrawn manual requests.
+- Track distinct workflow attempts and wait for running siblings before
+  replacing a partially held batch, including after an alternative gate passes.
+- Align previews and queued labels with admission. Recover gate outcomes and
+  cumulative merge evidence in history. Recheck ownership on history reads.
+- Retry failed withdrawals and rejections without replacing newer decisions.
+  Restore confirmed merge events and labels when later heads change.
+- Show probe candidates when the outage cooldown expires.
+- Reject ambiguous run ordering and incomplete strict workflow listings.
+- Recover withdrawn releases with tree verification off. Preserve unrelated
+  commit statuses and retry the remaining PRs after an ownership change.
+- Wait for sibling workflows during a partial hold and follow paginated
+  commit statuses before evaluating required checks.
+- Refresh approvals, schedules and staging results after the shared-head
+  scan. Reject inconsistent listings and older workflow attempts.
+- Recheck operator access before cancellation. Preserve active test slots
+  at timeout and accept long generated batch IDs during Hold import.
+- Keep verified merge evidence after a restart with a changed batch.
+  Preserve speculative retry links and reject stale operator reports.
+- Keep operator commands and slot cleanup available during verification
+  holds. Prevent failed manual runs from replaying after unhold.
+- Preserve retry and split history, invalidate reads on queue retirement
+  and support Helm upgrades with older report settings.
+
+- Verify staging and native merge trees with Git when enabled. Hold the
+  queue on missing evidence or a mismatch instead of retesting the suffix.
 - Keep tracking accepted cancellation requests until the run stops.
 
 - Preserve pending cancellations, merge retry budgets and deferred conflicts

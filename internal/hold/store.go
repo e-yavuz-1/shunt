@@ -57,11 +57,12 @@ type Event struct {
 type Decision struct{ Held, Cancel bool }
 
 type State struct {
-	Outage  *Outage  `json:"outage,omitempty"`
-	Drain   *Event   `json:"drain,omitempty"`
-	Holds   []Event  `json:"holds"`
-	Release *Release `json:"release,omitempty"`
-	Pending []Event  `json:"pending,omitempty"`
+	Outage  *Outage        `json:"outage,omitempty"`
+	Drain   *Event         `json:"drain,omitempty"`
+	Holds   []Event        `json:"holds"`
+	Release *Release       `json:"release,omitempty"`
+	Pending []Event        `json:"pending,omitempty"`
+	Manual  map[int]string `json:"manual,omitempty"`
 }
 
 func (s State) Match(pr int, sha string) Decision {
@@ -140,9 +141,10 @@ type Batch struct {
 }
 
 type Release struct {
-	PR  int
-	SHA string
-	At  time.Time
+	PR         int
+	SHA        string
+	StagingSHA string `json:"StagingSHA,omitempty"`
+	At         time.Time
 }
 
 type Store struct {
@@ -163,13 +165,14 @@ type backend struct {
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
 	windows   map[Queue]Window
-	reports   map[Queue]Report
+	reports   map[Queue]*Report
 	Allowed   func(context.Context, Queue, string) bool
 	// Notify runs after commit. Configure it once before serving requests.
 	Notify   func(Event)
 	Replay   func(Queue)
 	Dispatch func(context.Context, Queue, func()) error
 
+	RunNowFailure  string
 	MaxTests       int
 	RetryBudget    int
 	InfraThreshold int
@@ -179,7 +182,7 @@ type backend struct {
 }
 
 func newStore(b *backend) *Store {
-	b.reports = make(map[Queue]Report)
+	b.reports = make(map[Queue]*Report)
 	b.windows = make(map[Queue]Window)
 	b.batches = make(map[Queue]map[string]Batch)
 	return &Store{backend: b, ctx: context.Background()}
@@ -231,13 +234,37 @@ type Report func(context.Context, bool) (any, error)
 func (s *Store) Report(q Queue) Report {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.reports[q]
+	// A new snapshot keeps the slot. Retirement removes it, even if a
+	// replacement queue publishes under the same key during a forge read.
+	slot := s.reports[q]
+	if slot == nil || *slot == nil {
+		return nil
+	}
+	read := *slot
+	return func(ctx context.Context, dry bool) (any, error) {
+		value, err := read(ctx, dry)
+		if err == nil && s.Shared() {
+			_, err = s.WithContext(ctx).ReadOwned(q)
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if s.reports[q] != slot {
+			return nil, errors.New("queue retired during report")
+		}
+		return value, nil
+	}
 }
 
 func (s *Store) SetReport(q Queue, report Report) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.reports[q] = report
+	if s.reports[q] == nil {
+		s.reports[q] = new(Report)
+	}
+	*s.reports[q] = report
 }
 
 // Publish replaces an immutable snapshot of currently addressable batches.
@@ -371,6 +398,10 @@ func (s *Store) Finish(e Event) error {
 			saved.Action == "run_now" && saved.Result != "" {
 			return ErrConflict
 		}
+		saved.Result = e.Result
+		if e.Action == "run_now" {
+			saved.Members = e.Members
+		}
 		if e.Run != 0 || e.Action == "run_now" {
 			state, err := readState(b)
 			if err != nil {
@@ -378,17 +409,23 @@ func (s *Store) Finish(e Event) error {
 			}
 			for i, pending := range state.Pending {
 				if pending.Actor == e.Actor && pending.ID == e.ID {
+					if e.Action == "run_now" && e.Result == "linger_ended" {
+						if state.Drain != nil || state.Match(0, "").Held {
+							return ErrConflict
+						}
+						// Pin the window across capacity waits regardless of failure policy.
+						state.Manual = e.Members
+					}
 					if e.Run == 0 || e.Result == "cancelled" || e.Result == "completed" {
 						state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
 					} else {
 						saved.Checks++
 						saved.CheckAfter = time.Now().UTC().Add(30 * time.Second << min(saved.Checks-1, 4))
-						saved.Result = e.Result
 						state.Pending[i] = saved
 					}
 					for j, h := range state.Holds {
 						if h.Actor == e.Actor && h.ID == e.ID {
-							state.Holds[j].Result = e.Result
+							state.Holds[j] = saved
 						}
 					}
 					if err := put(b, "state", state); err != nil {
@@ -398,7 +435,7 @@ func (s *Store) Finish(e Event) error {
 				}
 			}
 		}
-		saved.Result = e.Result
+		e = saved
 		return s.saveEvent(b, key, saved)
 	})
 	if err == nil && s.Notify != nil {
@@ -409,8 +446,8 @@ func (s *Store) Finish(e Event) error {
 
 // Persist the handoff before sending success. A replacement owner must
 // reconcile an interrupted handoff with the forge before allowing holds.
-func (s *Store) BeginRelease(q Queue, pr int, sha string) (func() error, error) {
-	r := Release{pr, sha, time.Now().UTC()}
+func (s *Store) BeginRelease(q Queue, pr int, sha, stage string) (func() error, error) {
+	r := Release{pr, sha, stage, time.Now().UTC()}
 	var finish func() error
 	err := s.access(q, true, func(b bucket) error {
 		state, err := readState(b)
@@ -464,6 +501,32 @@ func (c Command) canRelease(h Event) bool {
 	return ok && err == nil && oldErr == nil && a > b
 }
 
+// HoldRunNow records the exact failed heads even before a branch was pushed.
+func (s *Store) HoldRunNow(q Queue, batch string, members map[int]string, reason string) (Event, error) {
+	return s.apply(Event{
+		Queue: q, Actor: "system:run-now", At: time.Now().UTC(), Members: members,
+		Command: Command{ID: batch, Action: "hold", Scope: "batch", Batch: batch, Reason: reason},
+	}, nil, "")
+}
+
+// NarrowRunNow pins a reduced retry before retiring its checkpoint.
+// A nil set completes the window. Never admit a new or replacement head.
+func (s *Store) NarrowRunNow(q Queue, members map[int]string) error {
+	return s.access(q, true, func(b bucket) error {
+		state, err := readState(b)
+		if err != nil {
+			return err
+		}
+		for n, sha := range members {
+			if sha == "" || state.Manual[n] != sha {
+				return ErrConflict
+			}
+		}
+		state.Manual = members
+		return put(b, "state", state)
+	})
+}
+
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
 	changed := false
 	err := s.access(e.Queue, true, func(b bucket) error {
@@ -509,7 +572,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			if !e.Until.IsZero() && !e.Until.After(e.At) {
 				return ErrInvalid
 			}
-			if e.Scope == "batch" {
+			if e.Scope == "batch" && e.Members == nil {
 				batches, _ := s.Batches(e.Queue)
 				e.Members = batches[e.Batch].Members
 				if len(e.Members) == 0 {
@@ -544,7 +607,7 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 				state.Pending = append(state.Pending[:i], state.Pending[i+1:]...)
 				for j, h := range state.Holds {
 					if h.Actor == p.Actor && h.ID == p.ID {
-						state.Holds[j].Result = p.Result
+						state.Holds[j] = p
 					}
 				}
 				if err := s.saveEvent(b, receiptKey(p.Actor, p.ID), p); err != nil {
@@ -614,6 +677,10 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		if e.Action == "hold" || e.Action == "cancel_hold" {
 			state.Holds = append(state.Holds, e)
+			if e.Actor == "system:run-now" && maps.Equal(state.Manual, e.Members) {
+				// Keep all heads pinned until the remaining split work finishes.
+				state.Manual = nil
+			}
 			changed = true
 		}
 		if !changed && e.IfHold != "" {

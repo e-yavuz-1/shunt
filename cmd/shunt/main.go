@@ -203,6 +203,14 @@ var version = "dev"
 
 func main() {
 	if len(os.Args) > 1 {
+		// The single JSON argument form of explain still uses operator controls.
+		if os.Args[1] == "history" || os.Args[1] == "explain" && len(os.Args) != 3 {
+			if err := readReport(context.Background(), os.Args[1], os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
 		switch os.Args[1] {
 		case "import-holds":
 			if len(os.Args) != 3 || strings.TrimSpace(os.Getenv("SHUNT_POSTGRES_DSN")) == "" {
@@ -361,11 +369,17 @@ func main() {
 			fatal(logger, "invalid hold event configuration")
 		}
 	}
+	mux := newHTTPMux(metricsCollector, webhook)
+	reports, err := reportsFromEnv(mux)
+	if err != nil {
+		fatal(logger, "report configuration failed", "error", err)
+	}
 	queueLabels := queueLabelsFromEnv()
 	if topic := os.Getenv("SHUNT_TOPIC"); topic != "" {
 		mgr := manager.New(fc, manager.Config{
 			Topic: topic, StatusCtx: statusCtx, MergeStyle: mergeStyle, MaxBatch: maxBatch, BatchLinger: batchLinger, BatchTarget: batchTarget, BisectFanout: bisectFanout, QueueComments: queueComments,
 			Policy:      policy,
+			Reports:     reports,
 			QueueLabels: &queueLabels,
 			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
@@ -375,7 +389,7 @@ func main() {
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		})
 		logger.Info("multi-repo mode", "event", "startup", "topic", topic, "interval", interval)
-		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
+		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
 			if err := mgr.Refresh(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 				logger.Error("discovery failed", "event", "discovery_failed", "error", logging.Error(err))
 			}
@@ -423,6 +437,7 @@ func main() {
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
 		Policy:        policy,
+		Reports:       reports,
 		QueueLabels:   &queueLabels,
 		GateTimeout:   gateTimeout,
 		ConfigSource:  configSource,
@@ -431,7 +446,7 @@ func main() {
 	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
 	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
 	defer eng.StopLabels()
-	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), metricsCollector, webhook, interval, wake, func(ctx context.Context) {
+	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 			queueLogger.Error("reconcile failed", "event", "reconcile_failed", "error", logging.Error(err))
 		}
@@ -519,10 +534,10 @@ func configurePostgresDB(db *sql.DB) {
 	db.SetConnMaxIdleTime(5 * time.Minute)
 }
 
-func runDaemon(ctx context.Context, logger *slog.Logger, addr string, metricsCollector *metrics.Collector, webhook webhookConfig, interval time.Duration, wake <-chan struct{}, reconcile func(context.Context)) error {
+func runDaemon(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler, interval time.Duration, wake <-chan struct{}, reconcile func(context.Context)) error {
 	errc := make(chan error, 2)
 	go func() {
-		errc <- serveHealth(ctx, logger.With("component", "http"), addr, metricsCollector, webhook)
+		errc <- serveHealth(ctx, logger.With("component", "http"), addr, handler)
 	}()
 	go func() {
 		errc <- runReconcileLoop(ctx, interval, wake, reconcile)
@@ -535,10 +550,10 @@ func runDaemon(ctx context.Context, logger *slog.Logger, addr string, metricsCol
 	return err
 }
 
-func serveHealth(ctx context.Context, logger *slog.Logger, addr string, metricsCollector *metrics.Collector, webhook webhookConfig) error {
+func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler) error {
 	server := &http.Server{
 		Addr:    addr,
-		Handler: newHTTPMux(metricsCollector, webhook),
+		Handler: handler,
 	}
 	go func() {
 		<-ctx.Done()

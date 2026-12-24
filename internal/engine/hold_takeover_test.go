@@ -119,4 +119,14 @@ func TestHeldBatchTakeoverPostgres(t *testing.T) {
 	if fmt.Sprint(m.merged) != "[2 1]" {
 		t.Fatalf("resume after restart: %v", m.merged)
 	}
+
+	restarted.fc = retiringQueue{m, func() {
+		if _, err := standby.ExecContext(ctx, "UPDATE shunt_queue_leases SET expires_at=now() WHERE holder_id='restarted'"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	restarted.publishBatches()
+	if value, err := current.Report(q)(ctx, false); err == nil || value != nil {
+		t.Fatal("operator report survived lease expiry during forge lookup")
+	}
 }

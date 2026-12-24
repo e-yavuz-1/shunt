@@ -109,7 +109,7 @@ func TestHoldDuringRelease(t *testing.T) {
 	}
 	defer s.Close()
 	q := Queue{"org", "repo", "main"}
-	finish, err := s.BeginRelease(q, 1, "head")
+	finish, err := s.BeginRelease(q, 1, "head", "stage")
 	if err != nil || finish == nil {
 		t.Fatalf("begin release: %v", err)
 	}
@@ -269,4 +269,59 @@ func TestSharedCapacity(t *testing.T) {
 	check(a, "fourth", false)
 	now = now.Add(time.Hour)
 	check(a, "fourth", true)
+}
+
+func TestFailedRunNowCannotReplayAfterUnhold(t *testing.T) {
+	q := Queue{"org", "repo", "main"}
+	path := filepath.Join(t.TempDir(), "holds.db")
+	s, err := Open(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	members := map[int]string{1: "head"}
+	s.SetWindow(q, members)
+	run, err := s.Apply(q, "operator", Command{ID: "start", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Result = "linger_ended"
+	if err := s.Finish(run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.HoldRunNow(q, "stage", members, "gate failed"); err != nil {
+		t.Fatal(err)
+	}
+	// Restart before the manual window is cleared.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Apply(q, "operator", Command{ID: "resume", Action: "unhold", Scope: "batch", Batch: "stage", IfHold: "system:run-now/stage", Reason: "reviewed"}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := s.Read(q); err != nil || len(state.Holds) != 0 || len(state.Manual) != 0 {
+		t.Fatalf("failed manual window survived unhold: %+v, %v", state, err)
+	}
+}
+
+func TestImportLongRunNowID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", strings.Repeat("a", 180)}
+	branch := "mq/" + q.Base + "/staging-1234567890123456789-0-1-r"
+	e, err := s.HoldRunNow(q, branch, map[int]string{1: strings.Repeat("b", 40)}, "failed")
+	if err != nil || !validEvent(q, e) {
+		t.Fatalf("cannot import generated hold: %v", err)
+	}
+	e.Actor = "operator"
+	if validEvent(q, e) {
+		t.Fatal("accepted oversized operator ID")
+	}
 }

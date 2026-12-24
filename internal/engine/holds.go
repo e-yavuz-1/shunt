@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"strings"
 	"time"
 
@@ -76,7 +77,13 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		confirmed := ok && status.Status == "success" && status.Description == landingSuccessDescription && !status.CreatedAt.Before(r.At)
+		since := r.At
+		if r.StagingSHA != "" {
+			// Only relax timestamp precision when the target identifies our attempt.
+			ok = ok && status.TargetURL == e.commitURL(r.StagingSHA)
+			since = since.Truncate(time.Second)
+		}
+		confirmed := ok && status.Status == "success" && status.Description == landingSuccessDescription && !status.CreatedAt.Before(since)
 		if !confirmed && e.now().Before(r.At.Add(nativeMergeTimeout)) {
 			return hold.ErrConflict
 		}
@@ -127,11 +134,16 @@ func (e *Engine) runNow(ctx context.Context, prs []forge.PullRequest) ([]forge.P
 		s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
 		selected, result := e.windowSelection(ctx, request, prs)
 		request.Result = result
+		request.Members = make(map[int]string, len(selected))
+		for _, pr := range selected {
+			request.Members[pr.Number] = pr.Head.Sha
+		}
 		if err := s.Finish(request); err != nil {
 			return nil, false, err
 		}
 		s.SetWindow(q, nil)
 		if len(selected) > 0 {
+			e.holds.Manual = request.Members
 			return selected, true, nil
 		}
 	}
@@ -213,8 +225,9 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 		if !d.Held || a.releasedPR != 0 {
 			continue
 		}
+		terminal := a.outcome
 		if a.outcome == "" {
-			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			status, err := e.runStatus(ctx, a)
 			if ctx.Err() != nil {
 				return false, ctx.Err()
 			}
@@ -224,13 +237,11 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			case err != nil:
 				e.batchLogger(a).Warn("could not read held gate", "event", "held_gate_unavailable", "error", logging.Error(err))
 			case status == "failure", status == "error", status == "cancelled", status == "success":
-				if err := e.observeGate(ctx, a, status); err != nil {
-					return false, err
-				}
+				terminal = status
 			case status == "" && elapsed >= missingGateGrace(a.missingGateRetries):
 				timedOut = true
 			}
-			if !d.Cancel && a.outcome == "" && !timedOut {
+			if !d.Cancel && terminal == "" && !timedOut {
 				// Tree candidates are checked together by checkActive.
 				if e.trees[a.runID] == nil {
 					if _, err := e.invalidateStaleActive(ctx, a); err != nil {
@@ -238,6 +249,22 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 					}
 				}
 				continue
+			}
+		}
+		// A successful alternative, even one recorded before the hold,
+		// can leave a sibling running. Keep the slot until it stops.
+		if terminal != "" || !d.Cancel {
+			busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
+			if err != nil {
+				return false, err
+			}
+			if busy {
+				continue
+			}
+		}
+		if a.outcome == "" && terminal != "" {
+			if err := e.observeGate(ctx, a, terminal); err != nil {
+				return false, err
 			}
 		}
 		if tree := e.trees[a.runID]; tree != nil {
@@ -262,6 +289,10 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	for id, tree := range e.trees {
+		// Confirm the in-flight prefix before a hold can retire its siblings.
+		if tree.cursor < len(tree.held) && tree.held[tree.cursor].batch.releasedPR != 0 {
+			continue
+		}
 		for _, leaf := range tree.held[tree.cursor:] {
 			if e.heldBatch(leaf.batch).Held && leaf.batch.releasedPR == 0 {
 				if e.treeHasUnresolvedNode(id) {
@@ -281,15 +312,54 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+func (e *Engine) dispatchControls(ctx context.Context) error {
+	if store := e.cfg.Policy.Holds; store != nil && store.Dispatch != nil {
+		return store.Dispatch(ctx, e.holdQueue(), e.publishBatches)
+	}
+	return nil
+}
+
 func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
-	if store := e.cfg.Policy.Holds; store != nil {
-		if store.Dispatch != nil {
-			if err := store.Dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {
-				return false, err
-			}
+	if err := e.dispatchControls(ctx); err != nil {
+		return false, err
+	}
+	// A lost response can hide a native merge. Resolve it before either a
+	// hold or an advanced base can discard the tested prefix.
+	if a := e.uncertain; a != nil {
+		first := a.prs[0]
+		status, err := e.delivery(ctx, a, first)
+		if err != nil {
+			return false, err
 		}
+		if status == nil {
+			if a.releasedAt.IsZero() {
+				a.releasedAt = e.now()
+			}
+			if e.now().Before(a.releasedAt.Add(nativeMergeTimeout)) {
+				return true, nil
+			}
+			a.releaseTree = ""
+		} else {
+			a.releasedPR, a.releasedAt = first.Number, status.CreatedAt
+			e.history.mark(a.traceID, first, false, a.releasedAt)
+		}
+		e.uncertain = nil
+	}
+	if e.manualStage != "" {
+		if err := e.holdManualChild(ctx); err != nil {
+			return false, err
+		}
+	}
+	if store := e.cfg.Policy.Holds; store != nil {
 		if err := e.refreshHolds(ctx); err != nil {
 			return false, err
+		}
+		// The last push may have succeeded before its checkpoint. With no
+		// attempt to reconcile, hold only the captured heads for inspection.
+		if len(e.holds.Manual) > 0 && len(e.pending) == 0 && len(e.active) == 0 && len(e.trees) == 0 {
+			if err := e.holdUnknownPush(ctx, "recovery-"+rand.Text()); err != nil {
+				return false, err
+			}
 		}
 		if len(e.holds.Holds) > 0 {
 			if paused, err := e.reconcileHolds(ctx); paused || err != nil {
@@ -301,6 +371,88 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		}
 	}
 	return e.checkActive(ctx)
+}
+
+const manualRecoveryReason = "Manual staging state unavailable; confirm the previous run stopped before unholding"
+
+func (e *Engine) holdManualChild(ctx context.Context) error {
+	store := e.cfg.Policy.Holds
+	if store == nil {
+		return hold.ErrConflict
+	}
+	s := store.WithContext(ctx)
+	_, err := s.HoldRunNow(e.holdQueue(), e.manualStage, e.manualHeads, manualRecoveryReason)
+	if err == nil && len(e.pending) == 0 && len(e.active) == 0 && len(e.trees) == 0 {
+		// A stale checkpoint discarded the frontier. The child intent already
+		// identifies the uncertain push. Do not hold unstarted siblings.
+		err = s.NarrowRunNow(e.holdQueue(), nil)
+	}
+	if err == nil {
+		e.manualStage, e.manualHeads = "", nil
+	}
+	return err
+}
+
+// Keep a split's frontier intact while recording exactly which child may
+// reach the forge. The next checkpoint replaces this intent with the result.
+func (e *Engine) prepareManualRetry(ctx context.Context, branch string, prs []forge.PullRequest) error {
+	if len(e.trees) != 0 || len(e.pending)+len(e.active) > 1 {
+		e.manualStage = branch
+		e.manualHeads = make(map[int]string, len(prs))
+		for _, pr := range prs {
+			e.manualHeads[pr.Number] = pr.Head.Sha
+		}
+		err := e.saveCheckpoint(ctx)
+		if err != nil {
+			e.manualStage, e.manualHeads = "", nil
+		}
+		return err
+	}
+	// A hold or withdrawal may have reduced the last candidate. The
+	// durable guard must identify only the heads about to be pushed.
+	if len(prs) < len(e.holds.Manual) {
+		members := make(map[int]string, len(prs))
+		for _, pr := range prs {
+			members[pr.Number] = pr.Head.Sha
+		}
+		if err := e.cfg.Policy.Holds.WithContext(ctx).NarrowRunNow(e.holdQueue(), members); err != nil {
+			return err
+		}
+		e.holds.Manual = members
+	}
+	pending, active := e.pending, e.active
+	e.pending, e.active = nil, nil
+	err := e.saveCheckpoint(ctx)
+	e.pending, e.active = pending, active
+	return err
+}
+
+func (e *Engine) holdUnknownPush(ctx context.Context, branch string) error {
+	h, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), branch, e.holds.Manual, manualRecoveryReason)
+	if err == nil {
+		e.holds.Manual = nil
+		e.holds.Holds = append(e.holds.Holds, h)
+	}
+	return err
+}
+
+func (e *Engine) holdManualFailure(ctx context.Context, branch string, prs []forge.PullRequest, reason string) (bool, error) {
+	if len(e.holds.Manual) == 0 || e.cfg.Policy.Holds.RunNowFailure == "bisect" {
+		return false, nil
+	}
+	members := make(map[int]string, len(prs))
+	for _, pr := range prs {
+		if e.holds.Manual[pr.Number] != pr.Head.Sha {
+			return false, nil
+		}
+		members[pr.Number] = pr.Head.Sha
+	}
+	h, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), branch, members, reason)
+	if err != nil {
+		return false, err
+	}
+	e.holds.Holds = append(e.holds.Holds, h)
+	return true, nil
 }
 
 func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string) (bool, error) {
@@ -315,7 +467,8 @@ func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []
 	s, q := e.cfg.Policy.Holds, e.holdQueue()
 	result := "expired"
 	var selected []forge.PullRequest
-	if request.Window == s.Window(q).ID && !e.lingerSince.IsZero() && len(prs) > 0 {
+	lingering := !e.lingerSince.IsZero() && e.now().Before(e.lingerSince.Add(e.cfg.BatchLinger))
+	if request.Window == s.Window(q).ID && lingering && len(prs) > 0 {
 		result = "forbidden"
 		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
 			result = "expired"

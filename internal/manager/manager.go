@@ -39,6 +39,7 @@ type Config struct {
 	Policy        engine.Policy
 	QueueComments bool
 	QueueLabels   *engine.QueueLabels
+	Reports       *engine.Reports
 	WebhookURL    string
 	WebhookSecret string
 	InstanceURL   string
@@ -97,6 +98,9 @@ func (me *managedEngine) drain() {
 	me.mu.Lock() // block until any in-flight Reconcile has returned
 	if eng, ok := me.engine.(*engine.Engine); ok {
 		eng.StopLabels()
+	}
+	if me.cfg.Reports != nil {
+		me.cfg.Reports.Forget(metrics.Labels{Owner: me.cfg.Owner, Repo: me.cfg.Repo, Base: me.cfg.Base})
 	}
 	me.mu.Unlock() //nolint:staticcheck
 }
@@ -291,6 +295,7 @@ func (m *Manager) engineConfig(r forge.RepoRef, settings repoconfig.Settings, co
 		Policy:        m.cfg.Policy,
 		QueueComments: m.cfg.QueueComments,
 		QueueLabels:   m.cfg.QueueLabels,
+		Reports:       m.cfg.Reports,
 		BotUser:       m.cfg.BotUser,
 		ConfigSource:  configSource,
 		Metrics:       m.cfg.Metrics,

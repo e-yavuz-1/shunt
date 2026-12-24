@@ -158,7 +158,7 @@ func (p *Store) CheckUnmanaged(ctx context.Context, key checkpoint.QueueKey, hol
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return err
 	}
-	if len(state.Holds) == 0 && len(state.Pending) == 0 && state.Release == nil && state.Drain == nil && state.Outage == nil {
+	if len(state.Holds) == 0 && len(state.Pending) == 0 && len(state.Manual) == 0 && state.Release == nil && state.Drain == nil && state.Outage == nil {
 		return nil
 	}
 	_, err = p.db.ExecContext(ctx, `UPDATE shunt_queue_leases SET expires_at=clock_timestamp()
@@ -167,6 +167,18 @@ func (p *Store) CheckUnmanaged(ctx context.Context, key checkpoint.QueueKey, hol
 		return err
 	}
 	return errors.New("active holds require shared hold storage")
+}
+
+// OwnsLease checks the current holder without extending its lease.
+func (p *Store) OwnsLease(ctx context.Context, key checkpoint.QueueKey, holderID string) (bool, error) {
+	if err := p.ready(); err != nil {
+		return false, err
+	}
+	query := fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s
+WHERE owner = $1 AND repo = $2 AND base = $3 AND holder_id = $4 AND expires_at > clock_timestamp())`, p.leaseTbl)
+	var owned bool
+	err := p.db.QueryRowContext(ctx, query, key.Owner, key.Repo, key.Base, holderID).Scan(&owned)
+	return owned, err
 }
 
 // RenewLease extends only a live lease belonging to this worker.
