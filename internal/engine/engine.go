@@ -917,11 +917,6 @@ func (e *Engine) stageBusy(ctx context.Context, branch, sha string) (bool, error
 
 func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.MergedRef, replacing *activeBatch) (bool, error) {
 	s := e.cfg.Policy.Holds
-	if replacing != nil && (s != nil || e.cfg.Policy.StaleWorkflows != "") {
-		if busy, err := e.stageBusy(ctx, replacing.stagingBranch, replacing.stagingSHA); busy || err != nil {
-			return false, err
-		}
-	}
 	if s == nil || s.MaxTests == 0 {
 		e.capacityDirty = false
 		return true, nil
@@ -1356,6 +1351,11 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				// re-staging attempts, then bounce rather than creating refs forever.
 				if !e.readyToResolve(a) || (!timedOut && e.now().Sub(a.phaseSince) < missingGateGrace(a.missingGateRetries)) {
 					continue
+				}
+				if e.cfg.Policy.Holds != nil || e.cfg.Policy.StaleWorkflows != "" {
+					if busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA); busy || err != nil {
+						return false, err
+					}
 				}
 				if a.missingGateRetries >= missingGateMaxRetries {
 					if held, err := e.holdManualFailure(ctx, a.stagingBranch, a.prs, "Manual staging gate produced no result after retries"); err != nil {

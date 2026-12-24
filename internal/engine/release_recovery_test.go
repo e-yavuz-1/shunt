@@ -258,22 +258,37 @@ func TestReleaseTimestampPrecision(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
 	drive(e, 1)
-	a := e.active[0]
-	if _, err := s.BeginRelease(q, 1, m.prs[1].Head.Sha, a.stagingSHA); err != nil {
-		t.Fatal(err)
-	}
-	state, err := s.ReadOwned(q)
-	if err != nil || state.Release == nil {
-		t.Fatal("missing reservation", err)
-	}
-	status := forge.CommitStatus{Status: "success", Description: landingSuccessDescription, CreatedAt: state.Release.At.Truncate(time.Second), TargetURL: e.commitURL("other")}
-	m.latestStatus[1] = status
-	if !errors.Is(e.refreshHolds(t.Context()), hold.ErrConflict) {
-		t.Fatal("accepted a different staging commit")
-	}
-	status.TargetURL = e.commitURL(a.stagingSHA)
-	m.latestStatus[1] = status
-	if err := e.refreshHolds(t.Context()); err != nil {
-		t.Fatal("same-second delivery remains blocked", err)
+	stage := e.active[0].stagingSHA
+	for _, target := range []string{"", stage} {
+		finish, err := s.BeginRelease(q, 1, m.prs[1].Head.Sha, target)
+		if err != nil || finish == nil {
+			t.Fatal("missing reservation", err)
+		}
+		state, err := s.ReadOwned(q)
+		if err != nil || state.Release == nil {
+			t.Fatal("missing reservation", err)
+		}
+		status := forge.CommitStatus{
+			Context: e.cfg.StatusCtx, Status: "success", Description: landingSuccessDescription,
+			CreatedAt: state.Release.At.Truncate(time.Second), TargetURL: e.commitURL(stage),
+		}
+		m.latestStatus[1] = status
+		if target == "" {
+			// A legacy reservation cannot disambiguate writes in the same second.
+			if !errors.Is(e.refreshHolds(t.Context()), hold.ErrConflict) || finish() != nil {
+				t.Fatal("legacy reservation lost timestamp protection")
+			}
+			continue
+		}
+		other := status
+		other.TargetURL = e.commitURL("other")
+		m.latestStatus[1] = other
+		if !errors.Is(e.refreshHolds(t.Context()), hold.ErrConflict) {
+			t.Fatal("accepted a different staging commit")
+		}
+		m.latestStatus[1] = status
+		if err := e.refreshHolds(t.Context()); err != nil {
+			t.Fatal("same-second delivery remains blocked", err)
+		}
 	}
 }

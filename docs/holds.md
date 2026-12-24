@@ -59,7 +59,9 @@ Use a fresh ID per decision. Reusing an ID with different input for the
 same user and queue returns HTTP 409. Errors have a stable `error` field.
 Shunt checks holds again just before releasing a native merge. A new hold
 covering a release in flight returns HTTP 409. If delivery or leadership
-is interrupted, the next owner checks the forge for the release. It waits
+is interrupted, the next owner checks the forge for the release. New
+reservations include the staging SHA to match second-precision responses.
+Older reservations retain the original timestamp check. Shunt waits
 up to the native merge timeout for evidence before retrying. An unreadable
 forge keeps the queue paused. Already released native merges
 cannot be recalled. A paused queue still tracks releases in progress through
@@ -102,12 +104,15 @@ Group failures and cancellations do not count.
 
 By default in-flight checks may finish. Head changes, missing checks and
 `SHUNT_GATE_TIMEOUT` still retire stale attempts. A zero timeout leaves
-running checks unbounded. Only eligible members are retested. Held work
+running checks unbounded. With a shared test limit, a timed-out held
+attempt keeps its slot while the run is active or unreadable. Only
+eligible members are retested. Held work
 is excluded from retries and new groups. Set `cancel` to true on a hold to request
 best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the
-original bot push, branch, SHA and job attempts. Up to 64 additional
+original bot push, branch, SHA and job attempts. Reruns and incomplete job
+lists block cancellation. Up to 64 additional
 requests can wait for a free cancellation slot per queue. Overflow is
 logged. Pending cleanup stops on shutdown or loss of queue ownership. With durable
 checkpoints, outstanding attempts from the last save are checked again on
@@ -115,7 +120,8 @@ restore using the current workflow policy.
 
 For a single run use `shunt cancel` or `shunt cancel-hold`. Supply
 `scope: "sha"`, `pr`, `sha`, the active branch in `stage` and numeric
-Forgejo run ID in `run`, plus queue, ID and reason. Cancellation alone
+Forgejo run ID in `run`, plus queue, ID and reason. Shunt rechecks the
+operator's permission after fetching the run and jobs. Cancellation alone
 permits a fresh attempt. The combined operation records the hold before
 sending the cancellation. A sent request does not prove the runner has
 stopped. If delivery is uncertain, inspect the run before trying a new ID.

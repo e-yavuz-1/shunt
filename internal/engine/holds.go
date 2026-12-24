@@ -245,6 +245,15 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			case status == "" && elapsed >= missingGateGrace(a.missingGateRetries):
 				timedOut = true
 			}
+			if !d.Cancel && a.outcome == "" && timedOut && e.cfg.Policy.Holds.MaxTests > 0 {
+				busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
+				if err != nil {
+					return false, err
+				}
+				if busy {
+					continue
+				}
+			}
 			if !d.Cancel && a.outcome == "" && !timedOut {
 				// Tree candidates are checked together by checkActive.
 				if e.trees[a.runID] == nil {

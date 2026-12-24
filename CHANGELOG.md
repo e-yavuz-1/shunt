@@ -82,8 +82,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
-- Recheck scheduling after the shared-head scan and reject incomplete PR
-  and workflow job listings. Preserve uncertain native merges on restart.
+- Refresh approvals, schedules and staging results after the shared-head
+  scan. Reject inconsistent listings and older workflow attempts.
+- Recheck operator access before cancellation. Preserve active test slots
+  at timeout and accept long generated batch IDs during Hold import.
+- Keep verified merge evidence after a restart with a changed batch.
+  Preserve speculative retry links and reject stale operator reports.
 - Keep operator commands and slot cleanup available during verification
   holds. Prevent failed manual runs from replaying after unhold.
 - Preserve retry and split history, invalidate reads on queue retirement

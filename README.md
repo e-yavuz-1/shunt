@@ -171,13 +171,16 @@ Shunt fetches jobs only after the run checks pass. Each required name must
 identify exactly one job in the latest attempt. Duplicate names are ambiguous.
 Missing, ambiguous or skipped checks follow the missing-gate retry policy.
 A failed, cancelled or errored required job keeps its outcome even when its
-workflow reports success. API errors stop that poll. If a gate read fails at the configured
-deadline, Shunt requeues the work without rejecting the PRs.
+workflow reports success. API errors stop that poll. A read failure at the
+deadline can requeue work without rejecting the PRs. With operator controls
+or stale-run cancellation enabled, Shunt first checks that the previous
+run is no longer active. An unavailable run lookup delays the retry.
 Changing requirements invalidates cached staging work on restart.
 
 When the runs or tasks API reports a positive `total_count`, Shunt reads
 through short pages until it has that many entries. An incomplete or
-changing count stops the check. If the server silently caps pages and
+changing count stops the check. A conflicting `X-Total-Count` or a next
+link beyond the reported total also blocks release. If the server silently caps pages and
 omits the count, enable `SHUNT_STRICT_PAGINATION=true` so Shunt reads
 until an empty page. Verify that the server honors page numbers first.
 
@@ -646,9 +649,8 @@ target and timestamp against the staging attempt before trusting delivery.
 If delivery is uncertain, Shunt waits up to five minutes for evidence
 before retrying an open PR. A merged head without verifiable delivery
 holds the queue. Operator commands and test slot cleanup remain active
-during this hold. Shunt checks
-the native tree before discarding a stale remainder. It stops again if verification
-still fails. Without checkpoints a restart loses the in-memory batch.
+during this hold. Shunt checks the native tree before discarding a stale
+remainder. It stops again if verification still fails. Without checkpoints a restart loses the in-memory batch.
 
 ## Upgrading with checkpoints
 

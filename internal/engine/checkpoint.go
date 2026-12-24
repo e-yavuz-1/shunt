@@ -458,6 +458,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		if pr.Head.Sha == first.HeadSHA && pr.Base.Ref == e.cfg.Base && (state.Scheduled || pr.Merged) {
 			since := orNow(b.ReleasedAt, b.PhaseSince)
 			if pr.Merged || since.IsZero() || e.now().Before(since.Add(nativeMergeTimeout)) {
+				if err := e.dispatchControls(ctx); err != nil {
+					return err
+				}
 				return fmt.Errorf("waiting for native merge of PR #%d before discarding stale work", first.Number)
 			}
 			// A saved intent may never have been sent, or a newer decision
