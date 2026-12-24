@@ -163,3 +163,58 @@ func TestDelayedDeliveryBeforeBaseRead(t *testing.T) {
 		}
 	}
 }
+
+func TestStaleSuffixDoesNotDisableMergeTimeout(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	cfg := traceEngine(m, 4).cfg
+	cfg.Policy.VerifyMergeTrees = true
+	st := &treeStager{mock: m}
+	e := New(cfg, treeForge{m}, st)
+	drive(e, 2)
+	if m.nativePending[1] == "" {
+		t.Fatal("expected first release")
+	}
+	m.prs[2].Head.Sha = "changed"
+	e = New(cfg, treeForge{m}, st)
+	e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
+	drive(e, 2)
+	if !e.checkpointLoaded || m.latestStatus[1].Status == "success" || m.nativePending[2] != "" {
+		t.Fatal("stale suffix blocked timeout recovery", m.statuses)
+	}
+}
+
+func TestTreeHoldServicesControlsAndCapacity(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	if ok, err := s.Capacity(q, "completed", "", map[string]bool{}, time.Now().Add(-time.Hour)); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	calls := 0
+	s.Dispatch = func(context.Context, hold.Queue, func()) error {
+		calls++
+		return nil
+	}
+	e.treeHold = "unverified"
+	drive(e, 2)
+	if calls != 2 || len(m.staged) != 0 || len(m.merged) != 0 {
+		t.Errorf("dispatch=%d staged=%v merged=%v", calls, m.staged, m.merged)
+	}
+	q.Repo = "other"
+	if ok, err := s.Capacity(q, "new", "", map[string]bool{}, time.Now()); !ok || err != nil {
+		t.Fatal("completed slot stranded", err)
+	}
+}
+
+func TestBusyGateWithoutCapacityLimit(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.GateTimeout = time.Minute
+	m.runStatus = "running"
+	drive(e, 1)
+	e.now = func() time.Time { return time.Now().Add(time.Hour) }
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatal("duplicate test before cancellation", m.staged)
+	}
+}

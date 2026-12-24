@@ -118,3 +118,19 @@ func TestTimelineDoesNotIgnoreNextLink(t *testing.T) {
 		t.Fatal("accepted conflicting pagination evidence")
 	}
 }
+
+func TestPreviousTimelineLinkWithNextInURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "2")
+		if r.URL.Query().Get("page") == "1" {
+			fmt.Fprint(w, `[{"id":1,"type":"comment"}]`)
+			return
+		}
+		w.Header().Set("Link", `<https://example.org/next-app?page=1>; rel="prev"`)
+		fmt.Fprint(w, `[{"id":2,"type":"pull_scheduled_merge"}]`)
+	}))
+	defer srv.Close()
+	if state, err := New(srv.URL, "").AutomergeState(t.Context(), "o", "next-app", 1); err != nil || !state.Scheduled {
+		t.Fatal(state, err)
+	}
+}

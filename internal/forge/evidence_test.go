@@ -96,12 +96,17 @@ func TestTraceStablePendingState(t *testing.T) {
 func TestRequiredJobOutcome(t *testing.T) {
 	for _, tc := range []struct{ job, want string }{
 		{"failure", "failure"}, {"cancelled", "cancelled"}, {"error", "error"},
-		{"skipped", ""}, {"success", "success"}, {"duplicate", ""},
+		{"skipped", ""}, {"success", "success"}, {"duplicate", ""}, {"partial", ""},
 	} {
 		t.Run(tc.job, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasSuffix(r.URL.Path, "/jobs") {
 					jobs := []gateJob{{5, 1, "unit", tc.job}}
+					if tc.job == "partial" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+						w.Header().Set("X-Total-Count", "2")
+						jobs[0].Status = "success"
+					}
 					if tc.job == "duplicate" {
 						jobs = []gateJob{{5, 1, "unit", "success"}, {5, 1, "unit", "success"}}
 					}
@@ -116,7 +121,7 @@ func TestRequiredJobOutcome(t *testing.T) {
 			c := New(srv.URL, "test")
 			c.limiter = newTokenBucket(1000, 1000)
 			c.cfg.Required, _ = ParseRequiredChecks("", "build:unit")
-			if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != tc.want {
+			if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil && tc.job != "partial" || got != tc.want {
 				t.Fatalf("status %q, want %q, err %v", got, tc.want, err)
 			}
 		})
