@@ -194,46 +194,7 @@ jobs:
       - name: Run live Forge integration tests
         run: |
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
-            go test -timeout=6m ./internal/engine -run '^TestNativeBatchIntegration
-      - name: Verify exactly one gate execution per batch
-        run: |
-          expected=1
-          if [[ "$SHUNT_BATCH_LOAD" == true ]]; then expected=11; fi
-          docker exec -e EXPECTED="$expected" shunt-gate sh -ec '
-            test "$(wc -l < /tmp/shunt-gate-attempts)" -eq "$EXPECTED"
-            test "$(sort -u /tmp/shunt-gate-attempts | wc -l)" -eq "$EXPECTED"
-            cat /tmp/shunt-gate-attempts
-          '
-      - name: Inspect disposable containers on failure
-        if: failure()
-        run: |
-          docker inspect --format '{{.State.Status}}' shunt-forge-it || true
-          docker inspect --format '{{.State.Status}}' shunt-gate || true
-          docker exec shunt-gate sh -c 'wc -l /tmp/shunt-gate-attempts' || true
-          python3 - <<'PY'
-          import json, os, urllib.request, urllib.error
-          if not os.getenv("SHUNT_BATCH_REPO"):
-              raise SystemExit()
-          base = "http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/actions/"
-          fields = "id status conclusion event trigger_event run_attempt head_sha commit_sha head_branch prettyref workflow_id run_number index_in_repo".split()
-          for path in ("runs", "tasks", "runners"):
-              req = urllib.request.Request(base + path, headers={"Authorization": "token " + os.environ["SHUNT_FORGE_TOKEN"]})
-              try:
-                  with urllib.request.urlopen(req, timeout=10) as resp:
-                      data = json.load(resp)
-              except urllib.error.HTTPError as exc:
-                  print(path, exc.code)
-                  continue
-              print(path, list(data.keys()), data.get("total_count"))
-              if data.get("workflow_runs"):
-                  print("run fields", sorted(data["workflow_runs"][0]))
-              for item in (data.get("workflow_runs") or data.get("runners") or [])[:5]:
-                  print({key: item[key] for key in fields if key in item})
-          PY
-      - name: Stop disposable forge
-        if: always()
-        run: docker rm -f shunt-gate shunt-forge-it || true
- -count=1 -v
+            go test -timeout=6m ./internal/engine -run '^TestNativeBatchIntegration$' -count=1 -v
       - name: Verify exactly one gate execution per batch
         run: |
           expected=1
