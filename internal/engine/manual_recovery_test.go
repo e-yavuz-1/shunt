@@ -78,26 +78,70 @@ func TestRunNowCapacityAndRestart(t *testing.T) {
 	}
 }
 
-type lostStageResponse struct{ *mock }
+type lostStageResponse struct {
+	*mock
+	store *memoryCheckpointStore
+}
 
 func (s lostStageResponse) BuildStaging(ctx context.Context, base, anchor, branch string, refs []gitops.MergedRef) (string, int, error) {
-	_, _, _ = s.mock.BuildStaging(ctx, base, anchor, branch, refs)
+	if s.store.saved != nil && len(s.store.saved.Pending)+len(s.store.saved.Active) != 0 {
+		return "", 0, errors.New("manual retry still durable at push")
+	}
+	if _, _, err := s.mock.BuildStaging(ctx, base, anchor, branch, refs); err != nil {
+		return "", 0, err
+	}
 	return "", 0, errors.New("lost push response")
 }
 
 func TestRunNowLostPushResponse(t *testing.T) {
+	checkLostPushResponse(t, "initial")
+}
+
+func TestRunNowLostPushAfterCapacityWait(t *testing.T) {
+	checkLostPushResponse(t, "capacity")
+}
+
+func TestRunNowLostRetryResponse(t *testing.T) {
+	checkLostPushResponse(t, "retry")
+}
+
+func checkLostPushResponse(t *testing.T, mode string) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
 	e.cfg.BatchLinger = time.Hour
-	e.cfg.Checkpoint = &memoryCheckpointStore{}
-	e.st = lostStageResponse{m}
+	store := &memoryCheckpointStore{}
+	e.cfg.Checkpoint = store
+	e.st = lostStageResponse{m, store}
 	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
 	drive(e, 1)
 	cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
 	if _, err := s.Apply(q, "operator", cmd); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != 1 {
+	if mode == "capacity" {
+		s.MaxTests = 1
+		other := q
+		other.Repo = "busy"
+		if ok, err := s.Capacity(other, "active", "", map[string]bool{}, time.Now()); !ok || err != nil {
+			t.Fatal("reservation", err)
+		}
+		if err := e.Reconcile(t.Context()); err != nil || store.saved == nil || len(store.saved.Pending) != 1 {
+			t.Fatalf("expected pending manual request while waiting for capacity: %v", err)
+		}
+		if _, err := s.Capacity(other, "", "", map[string]bool{}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := 1
+	if mode == "retry" {
+		e.st = m
+		drive(e, 1)
+		m.runStatus, m.runStatusSet = "", true
+		e.now = func() time.Time { return time.Now().Add(time.Hour) }
+		e.st = lostStageResponse{m, store}
+		want++
+	}
+	if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != want {
 		t.Fatalf("expected one ambiguous staging push: %v, %v", m.staged, err)
 	}
 	e = New(e.cfg, m, m)
@@ -105,7 +149,7 @@ func TestRunNowLostPushResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := s.Read(q)
-	if err != nil || len(m.staged) != 1 || !state.Match(1, m.prs[1].Head.Sha).Held {
+	if err != nil || len(m.staged) != want || !state.Match(1, m.prs[1].Head.Sha).Held {
 		t.Fatalf("manual push repeated or unguarded: stages=%v holds=%v err=%v", m.staged, state.Holds, err)
 	}
 }

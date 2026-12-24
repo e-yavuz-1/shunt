@@ -238,7 +238,7 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			case status == "failure", status == "error", status == "cancelled", status == "success":
 				// Keep the slot until sibling workflows stop, even when a
 				// partial hold would otherwise requeue the remaining PRs.
-				if status == "cancelled" {
+				if status != "success" {
 					busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
 					if err != nil {
 						return false, err
@@ -357,13 +357,9 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		// The last push may have succeeded before its checkpoint. With no
 		// attempt to reconcile, hold only the captured heads for inspection.
 		if len(e.holds.Manual) > 0 && len(e.pending) == 0 && len(e.active) == 0 && len(e.trees) == 0 {
-			h, err := store.WithContext(ctx).HoldRunNow(e.holdQueue(), "recovery-"+rand.Text(), e.holds.Manual,
-				"Manual staging state unavailable; confirm the previous run stopped before unholding")
-			if err != nil {
+			if err := e.holdUnknownPush(ctx, "recovery-"+rand.Text()); err != nil {
 				return false, err
 			}
-			e.holds.Manual = nil
-			e.holds.Holds = append(e.holds.Holds, h)
 		}
 		if len(e.holds.Holds) > 0 {
 			if paused, err := e.reconcileHolds(ctx); paused || err != nil {
@@ -375,6 +371,16 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		}
 	}
 	return e.checkActive(ctx)
+}
+
+func (e *Engine) holdUnknownPush(ctx context.Context, branch string) error {
+	h, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), branch, e.holds.Manual,
+		"Manual staging state unavailable; confirm the previous run stopped before unholding")
+	if err == nil {
+		e.holds.Manual = nil
+		e.holds.Holds = append(e.holds.Holds, h)
+	}
+	return err
 }
 
 func (e *Engine) holdManualFailure(ctx context.Context, branch string, prs []forge.PullRequest, reason string) (bool, error) {

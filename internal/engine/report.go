@@ -133,8 +133,9 @@ func (e *Engine) publishReport() {
 			first[n] = i == 0
 		}
 	}
+	running := len(e.active) != 0
 	report := func(ctx context.Context, dry bool) (any, error) {
-		return snapshot.explain(ctx, order, active, first, dry)
+		return snapshot.explain(ctx, order, active, first, running, dry)
 	}
 	if store := e.cfg.Policy.Holds; store != nil {
 		store.SetReport(e.holdQueue(), report)
@@ -171,7 +172,7 @@ func (e *Engine) publishReport() {
 	}
 }
 
-func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, dry bool) (any, error) {
+func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, running, dry bool) (any, error) {
 	q := e.holdQueue()
 	var state hold.State
 	base := q.Base
@@ -207,6 +208,9 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	rows := make([]explanation, 0, len(prs))
 	var candidates []forge.PullRequest
 	uncertain := false
+	o := state.Outage
+	// An idle queue can probe at the deadline without reserving a slot here.
+	waiting := o != nil && !o.Until.IsZero() && (running || e.now().Before(o.Until) || o.Signal != e.gatePolicy())
 	position := 0
 	for _, p := range prs {
 		if p.Base.Ref != q.Base || p.Merged || p.State != "open" {
@@ -256,7 +260,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			switch {
 			case head.sha == sha:
 				row.Code, row.Next = "active", "Wait for testing and merge checks"
-			case state.Outage != nil && !state.Outage.Until.IsZero():
+			case waiting:
 				row.Code, row.Next = "outage", "Wait for a recovery probe"
 			case order[n] != 0:
 				row.Code, row.Next = "pending", "Wait for staging"

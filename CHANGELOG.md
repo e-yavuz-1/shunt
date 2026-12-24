@@ -82,6 +82,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Retry failed withdrawals and protect newer decisions on shared commits.
+  Restore confirmed merge events and labels when later heads change.
+- Hold uncertain manual pushes, wait for sibling workflows after failures
+  and show probe candidates when the outage cooldown expires.
+- Reject ambiguous run ordering and incomplete strict workflow listings.
 - Recover withdrawn releases with tree verification off. Preserve unrelated
   commit statuses and retry the remaining PRs after an ownership change.
 - Wait for sibling workflows during a partial hold and follow paginated

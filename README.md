@@ -123,7 +123,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_HOLD_POSTGRES` | `false` | Share holds through the checkpoint database. Enable on every replica with `SHUNT_POSTGRES_DSN`. See [migration instructions](docs/holds.md). |
 | `SHUNT_REQUIRE_IF_HOLD` | `false` | Require the observed hold identity on manual unhold commands. |
 | `SHUNT_HOLD_EVENTS_DURABLE` | `false` | Persist signed operator events until acknowledged. Requires a configured [event receiver](docs/holds.md). |
-| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. Failed rejection writes are retried on the next poll in either rejection mode. Configure durable checkpoints to preserve pending writes across restarts. |
+| `SHUNT_REJECT_BOUNCED_HEADS` | `false` | Ignore reschedules while the latest queue status on the exact commit is a Shunt rejection. A new commit is evaluated normally. Failed rejection writes are retried only for an unshared head on this base with no intervening status. Configure durable checkpoints to preserve pending writes across restarts. |
 | `SHUNT_EXTERNAL_MERGER` | `false` | Leave schedule creation and cancellation to the external merger. Shunt still sets queue statuses and ignores rejected heads until the commit changes. |
 | `SHUNT_REQUIRE_SCHEDULE_HEAD` | `false` | Require the last Forgejo pull_push event to precede scheduling and end at the current head. Missing or unreadable commit evidence blocks admission. Reschedule after a push. |
 | `SHUNT_REQUEUE_CANCELLED` | `false` | Requeue cancelled staging checks without splitting or rejecting PRs. Automatic with holds or stale workflow cancellation. Otherwise the default retains legacy gate handling. Does not request any workflow cancellations. |
@@ -183,6 +183,10 @@ changing count stops the check. A conflicting `X-Total-Count` or a next
 link beyond the reported total also blocks release. If the server silently caps pages and
 omits the count, enable `SHUNT_STRICT_PAGINATION=true` so Shunt reads
 until an empty page. Verify that the server honors page numbers first.
+Shunt cannot order matching staging runs or tasks without their run numbers.
+It waits for clear evidence before accepting a pass. On task-only servers,
+the check for running siblings can see only tasks the server has listed.
+Required workflows still need the runs API.
 
 The three PR label lists are optional and independent. For example,
 `SHUNT_MERGED_LABELS="merged,ready for release"` configures two names.
@@ -654,9 +658,10 @@ remainder. It stops again if verification still fails. Without checkpoints a res
 
 With tree verification off, Shunt can recover an interrupted release from
 the saved staging batch and its commit status. If a timeout reveals a
-shared head or another staging decision,
-Shunt leaves that status untouched and rechecks the remaining PRs on a fresh
+shared head or another staging decision, Shunt leaves that status untouched and rechecks the remaining PRs on a fresh
 base. Look for `release_superseded` when investigating the skipped head.
+Closing an unmerged PR or withdrawing its schedule revokes Shunt's own
+success on an unshared head. A failed write keeps the release pending.
 
 ## Upgrading with checkpoints
 

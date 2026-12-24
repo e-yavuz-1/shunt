@@ -235,7 +235,9 @@ the acceleration. Read a fresh window before requesting another start.
 
 If a manual request was consumed but no checkpoint identifies the attempt
 after restart, Shunt holds the selected heads instead of starting a duplicate
-run. This applies to both failure policies. Confirm the previous run has
+run. A staging error that leaves the push outcome unknown also puts the
+manual batch on hold. Both failure policies use this safeguard.
+Confirm the previous run has
 stopped before releasing the recovery hold with the batch command below.
 
 The status response includes `run_now_failure`. The default `hold` records

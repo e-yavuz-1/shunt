@@ -661,12 +661,15 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 		case "":
 			return "", nil
 		case "push":
+			if task.RunNumber <= 0 || task.WorkflowID == "" && latest[""] != 0 && latest[""] != task.RunNumber {
+				return "", nil
+			}
 			latest[task.WorkflowID] = max(latest[task.WorkflowID], task.RunNumber)
 		}
 	}
 	var statuses []string
 	for _, task := range tasks {
-		if matches(task) && events.check(task.Event, task.TriggerEvent) == "push" && task.RunNumber > 0 && task.RunNumber == latest[task.WorkflowID] {
+		if matches(task) && events.check(task.Event, task.TriggerEvent) == "push" && task.RunNumber == latest[task.WorkflowID] {
 			statuses = append(statuses, task.Status)
 		}
 	}
@@ -759,6 +762,9 @@ func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 		}
 		if event != "push" {
 			continue
+		}
+		if run.IndexInRepo <= 0 {
+			return nil
 		}
 		key := run.WorkflowID
 		if key == "" {
@@ -894,6 +900,7 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 
 // A server may cap the page size below the requested limit. Never accept a
 // partial result when it reports more entries than we have seen.
+// A zero limit requires an explicit empty page when no count is available.
 func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)) ([]T, error) {
 	var out []T
 	total := 0
@@ -905,7 +912,7 @@ func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)
 			}
 			return nil, err
 		}
-		if c.cfg.StrictPagination && page.WorkflowRuns == nil {
+		if (limit == 0 || c.cfg.StrictPagination) && page.WorkflowRuns == nil {
 			return nil, errors.New("missing action entries")
 		}
 		if len(out) == 0 {
@@ -1318,51 +1325,53 @@ func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string)
 		filter = "head_sha=" + url.QueryEscape(sha)
 	}
 	busy := false
-	err := c.checkRuns(ctx, owner, repo, filter, func(run workflowRun) bool {
-		if run.PrettyRef == "" || run.CommitSHA == "" {
+	check := func(ref, head, status string) bool {
+		if ref == "" || head == "" {
 			return false
 		}
-		if run.PrettyRef == branch {
-			switch run.Status {
+		if ref == branch {
+			switch status {
 			case "success", "failure", "error", "skipped", "cancelled":
 			default:
 				busy = true
 			}
 		}
 		return true
+	}
+	err := c.checkRuns(ctx, owner, repo, filter, func(run workflowRun) bool {
+		return check(run.PrettyRef, run.CommitSHA, run.Status)
 	})
-	return busy, err
+	if !errors.Is(err, ErrNotFound) || c.cfg.Required != nil {
+		return busy, err
+	}
+	next := actionPages[workflowTask](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks", taskPageLimit)
+	tasks, err := listActions(c, 0, next)
+	if err != nil {
+		return false, err
+	}
+	for _, task := range tasks {
+		if !check(task.HeadBranch, task.HeadSHA, task.Status) {
+			return false, ErrIneligibleRun
+		}
+	}
+	return busy, nil
 }
 
 func (c *Client) checkRuns(ctx context.Context, owner, repo, filter string, accept func(workflowRun) bool) error {
 	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?" + filter
 	next := actionPages[workflowRun](ctx, c, path, runPageLimit)
-	seen := make(map[int64]bool)
-	total := -1
-	for {
-		page, err := next()
-		if err != nil {
-			return err
-		}
-		if total == -1 {
-			total = page.TotalCount
-		}
-		if page.WorkflowRuns == nil || total != page.TotalCount || total < 0 {
-			return ErrIneligibleRun
-		}
-		for _, run := range page.WorkflowRuns {
-			if run.ID <= 0 || seen[run.ID] || !accept(run) {
-				return ErrIneligibleRun
-			}
-			seen[run.ID] = true
-		}
-		if len(seen) == total {
-			return nil
-		}
-		if len(seen) > total || len(page.WorkflowRuns) == 0 {
-			return ErrIneligibleRun
-		}
+	runs, err := listActions(c, 0, next)
+	if err != nil {
+		return err
 	}
+	seen := make(map[int64]bool)
+	for _, run := range runs {
+		if run.ID <= 0 || seen[run.ID] || !accept(run) {
+			return ErrIneligibleRun
+		}
+		seen[run.ID] = true
+	}
+	return nil
 }
 
 // CancellationResult inspects the selected attempt without repeating a POST.

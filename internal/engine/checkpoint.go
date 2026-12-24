@@ -296,7 +296,7 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 				if err != nil {
 					return false, fmt.Errorf("check checkpoint PR #%d: %w", ps.Number, err)
 				}
-				if !pr.Merged {
+				if !pr.Merged && pr.State == "open" {
 					state, err := e.schedule(ctx, ps.Number)
 					if err != nil {
 						return false, fmt.Errorf("check checkpoint PR #%d auto-merge: %w", ps.Number, err)
@@ -356,7 +356,12 @@ func (e *Engine) delivery(ctx context.Context, a *activeBatch, first forge.PullR
 
 type releaseRecovery struct {
 	pending *checkpoint.ActiveBatchSnapshot
-	merged  map[*checkpoint.ActiveBatchSnapshot]forge.PullRequest
+	merged  []recoveredMerge
+}
+
+type recoveredMerge struct {
+	batch *checkpoint.ActiveBatchSnapshot
+	pr    forge.PullRequest
 }
 
 // Check a possibly completed release before discarding a stale suffix. The
@@ -367,7 +372,7 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 		return nil
 	}
 	first := b.PRs[0]
-	if b.ReleasedPR == 0 && e.cfg.Policy.VerifyMergeTrees {
+	if b.ReleasedPR == 0 {
 		staged := forge.PullRequest{Number: first.Number}
 		staged.Head.Sha = first.HeadSHA
 		status, err := e.delivery(ctx, e.restoreBatch(*b, []forge.PullRequest{staged}), staged)
@@ -380,24 +385,15 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 		}
 		b.ReleasedPR, b.ReleasedAt = first.Number, status.CreatedAt
 	}
-	if b.ReleasedPR != 0 && b.ReleasedPR != first.Number {
+	if b.ReleasedPR != first.Number {
 		return nil
 	}
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
 	if err != nil {
 		return err
 	}
-	if pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
+	if !pr.Merged || pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
 		recovery.pending = b
-		return nil
-	}
-	if !pr.Merged {
-		if pr.State == "open" {
-			recovery.pending = b
-		}
-		return nil
-	}
-	if !e.cfg.Policy.VerifyMergeTrees {
 		return nil
 	}
 	want := b.ReleaseTree
@@ -414,52 +410,61 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), pr, anchor, want); err != nil {
 		return err
 	}
-	if anchor != "" && pr.MergeParentSHA == anchor && e.traceLimit() > 0 {
-		if recovery.merged == nil {
-			recovery.merged = make(map[*checkpoint.ActiveBatchSnapshot]forge.PullRequest)
-		}
-		recovery.merged[b] = pr
+	if anchor != "" && pr.MergeParentSHA == anchor {
+		recovery.merged = append(recovery.merged, recoveredMerge{b, pr})
 	}
 	return nil
 }
 
 // Without tree verification the saved batch already pins all staging inputs.
 // A crash can leave several merged PRs ahead of the last status write.
-func (e *Engine) pendingRelease(ctx context.Context, batches []checkpoint.ActiveBatchSnapshot, current restoredPRs) (*checkpoint.ActiveBatchSnapshot, error) {
-	for j := range batches {
-		b := &batches[j]
-		for i, p := range b.PRs {
-			pr, ok := current[p.Number]
-			if !ok {
-				var err error
-				pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
-				if err != nil {
-					return nil, err
-				}
+func (e *Engine) recoverRelease(ctx context.Context, b *checkpoint.ActiveBatchSnapshot, anchor string, current restoredPRs, recovery *releaseRecovery) error {
+	for i, p := range b.PRs {
+		pr, ok := current[p.Number]
+		if !ok {
+			var err error
+			pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
+			if err != nil {
+				return err
 			}
-			if pr.Merged {
-				continue
-			}
+		}
+		if pr.Merged && current != nil {
+			return nil // The live batch will confirm it in land.
+		}
+		at := b.ReleasedAt
+		if !pr.Merged || p.Number != b.ReleasedPR {
 			status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, p.HeadSHA, e.cfg.StatusCtx)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if ok && b.StagingSHA != "" && status.TargetURL == e.commitURL(b.StagingSHA) &&
-				e.ownsSuccess(status, b.StagingSHA, b.PhaseSince) && !status.CreatedAt.Before(b.PhaseSince.Truncate(time.Second)) {
-				if i == 0 {
-					// Holds must see a delivered release before they can retire the batch.
-					b.Outcome = "success"
-					b.ReleasedPR, b.ReleasedAt = p.Number, status.CreatedAt
-					return b, nil
+			if !ok || !e.deliveryMatches(status, b.StagingSHA, b.PhaseSince) {
+				if !pr.Merged {
+					return nil
 				}
-				pending := *b
-				pending.PRs, pending.ReleasedAt = b.PRs[i:], status.CreatedAt
-				return &pending, nil
+				anchor = ""
+				continue
 			}
-			break
+			at = status.CreatedAt
+		}
+		delivered := b
+		if i > 0 {
+			suffix := *b
+			suffix.PRs = b.PRs[i:]
+			delivered = &suffix
+		}
+		delivered.Outcome, delivered.ReleasedPR, delivered.ReleasedAt = "success", p.Number, at
+		if !pr.Merged {
+			recovery.pending = delivered
+			return nil
+		}
+		if anchor != "" && pr.MergeParentSHA == anchor && pr.Head.Sha == p.HeadSHA && pr.Base.Ref == e.cfg.Base && pr.MergeCommitSHA != "" {
+			recovery.merged = append(recovery.merged, recoveredMerge{delivered, pr})
+			anchor = pr.MergeCommitSHA
+		} else {
+			anchor = ""
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSnapshot) error {
@@ -476,11 +481,11 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 				return err
 			}
 		}
-	}
-	for _, tree := range snapshot.Trees {
-		for i := tree.Cursor; i < len(tree.Held); i++ {
-			if err := e.recoverTreeRelease(ctx, &tree.Held[i].Batch, tree.Anchor, &recovery); err != nil {
-				return err
+		for _, tree := range snapshot.Trees {
+			for i := tree.Cursor; i < len(tree.Held); i++ {
+				if err := e.recoverTreeRelease(ctx, &tree.Held[i].Batch, tree.Anchor, &recovery); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -495,29 +500,42 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			return err
 		}
 	}
-	if !e.cfg.Policy.VerifyMergeTrees && recovery.pending == nil {
-		var err error
-		recovery.pending, err = e.pendingRelease(ctx, snapshot.Active, current)
-		if err != nil {
-			return err
+	if !e.cfg.Policy.VerifyMergeTrees {
+		for _, tree := range snapshot.Trees {
+			if tree.Cursor == len(tree.Held) {
+				continue
+			}
+			b := &tree.Held[tree.Cursor].Batch
+			if b.ReleasedAt.IsZero() && b.ReleasedPR == 0 {
+				continue
+			}
+			if err := e.recoverRelease(ctx, b, tree.Anchor, current, &recovery); err != nil {
+				return err
+			}
+		}
+		for i := range snapshot.Active {
+			b := &snapshot.Active[i]
+			if err := e.recoverRelease(ctx, b, b.BaseAnchor, current, &recovery); err != nil {
+				return err
+			}
 		}
 	}
 	if b := recovery.pending; current == nil && b != nil {
 		first := b.PRs[0]
-		state, err := e.schedule(ctx, first.Number)
-		if err != nil {
-			return err
-		}
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
 		if err != nil {
 			return err
 		}
-		if pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
+		if pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base || !pr.Merged && pr.State == "closed" {
 			pr.Head.Sha = first.HeadSHA
 			if _, err := e.revokeRelease(ctx, pr, b.StagingSHA, b.PhaseSince, true); err != nil {
 				return err
 			}
 		} else {
+			state, err := e.schedule(ctx, first.Number)
+			if err != nil {
+				return err
+			}
 			since := orNow(b.ReleasedAt, b.PhaseSince)
 			if pr.Merged || state.Scheduled && (since.IsZero() || e.now().Before(since.Add(nativeMergeTimeout))) {
 				if err := e.dispatchControls(ctx); err != nil {
@@ -635,7 +653,11 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			attempts: ob.Attempts,
 		})
 	}
-	if current != nil {
+	if current == nil {
+		for _, m := range recovery.merged {
+			e.recordLanded(ctx, e.restoreBatch(*m.batch, []forge.PullRequest{m.pr}), m.pr)
+		}
+	} else {
 		e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "format_version", snapshot.FormatVersion,
 			"active_batches", len(e.active), "pending_batches", len(e.pending), "trees", len(e.trees), "outbox_events", len(e.outbox))
 	}
@@ -643,7 +665,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 }
 
 // Reattach only to work that independently passed checkpoint validation.
-func (e *Engine) restoreHistory(raw json.RawMessage, merged map[*checkpoint.ActiveBatchSnapshot]forge.PullRequest) {
+func (e *Engine) restoreHistory(raw json.RawMessage, merged []recoveredMerge) {
 	e.history = journal{raw: raw}
 	if len(raw) == 0 || e.traceLimit() <= 0 {
 		return
@@ -676,7 +698,8 @@ func (e *Engine) restoreHistory(raw json.RawMessage, merged map[*checkpoint.Acti
 		} else {
 			a.Decision, a.Ended = "interrupted", e.now()
 			// A stale suffix invalidates future work, not an observed merge.
-			for b, pr := range merged {
+			for _, m := range merged {
+				b, pr := m.batch, m.pr
 				if b.StagingBranch == a.Stage && b.StagingSHA == a.StagingSHA {
 					e.history.mark(a.ID, pr, false, b.ReleasedAt)
 					e.history.mark(a.ID, pr, true, a.Ended)

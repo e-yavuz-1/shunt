@@ -557,12 +557,30 @@ func (e *Engine) resetVolatileQueueState() {
 
 // Retry only failed writes. A lost response may have hidden a successful write.
 func (e *Engine) retryRejections(ctx context.Context) {
+	if len(e.pendingRejections) == 0 {
+		return
+	}
+	prs, err := e.fc.ListOpenPRs(forge.WithHeadCheck(ctx, 0, ""), e.cfg.Owner, e.cfg.Repo, "")
+	if err != nil {
+		return
+	}
+	owners := headOwners(prs)
+	for _, pr := range prs {
+		if pr.Base.Ref != e.cfg.Base {
+			delete(owners, pr.Head.Sha)
+		}
+	}
 	for sha, state := range e.pendingRejections {
-		status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx)
+		if owners[sha] == 0 {
+			delete(e.pendingRejections, sha)
+			continue
+		}
+		_, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx)
 		if err != nil {
 			continue
 		}
-		if ok && isRejection(status) {
+		// The checkpoint pins only the SHA, not a right to replace a decision.
+		if ok {
 			delete(e.pendingRejections, sha)
 			continue
 		}
@@ -983,7 +1001,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	}
 	var prs []forge.PullRequest
 	var err error
-	if len(e.pending) == 0 {
+	fresh := len(e.pending) == 0
+	if fresh {
 		if len(e.active) > 0 || e.holds.Drain != nil {
 			return false, nil
 		}
@@ -1111,10 +1130,27 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
+	// A manual root may have waited for capacity. Retire its saved retry
+	// before pushing so a crash leaves the durable Run now guard in charge.
+	manual := len(e.holds.Manual) > 0 && len(e.trees) == 0
+	if manual && !fresh && e.checkpointExists {
+		pending := e.pending
+		e.pending = nil
+		err := e.saveCheckpoint(ctx)
+		e.pending = pending
+		if err != nil {
+			return false, err
+		}
+	}
 	// Build each root child on the root's fixed base anchor.
 	sha, conflictPR, err, id := e.buildAttempt(ctx, anchor, stagingBranch, refs, e.history.Pending[cand[0]])
 	delete(e.history.Pending, cand[0])
 	if err != nil && conflictPR == 0 {
+		if manual {
+			e.dequeueCandidate()
+			delete(e.rootAnchor, runID)
+			return false, errors.Join(err, e.holdUnknownPush(ctx, stagingBranch))
+		}
 		e.history.plan(id, "staging_retry", 0, cand)
 	}
 	if err != nil {
@@ -1331,8 +1367,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				return false, err
 			}
-			// One cancelled workflow does not mean its siblings have stopped.
-			if status == "cancelled" && e.requeueCancelled() {
+			// A terminal failure or cancellation can precede the last sibling.
+			if (status == "cancelled" || status == "failure" || status == "error") && e.requeueCancelled() {
 				busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
 				if err != nil {
 					return false, err
@@ -1430,6 +1466,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				sha, conflictPR, err, id := e.buildAttempt(ctx, e.rootAnchor[a.runID], branch, refs, origin{From: a.traceID, Reason: "gate_timeout"})
 				if err != nil && conflictPR == 0 {
+					if len(e.holds.Manual) > 0 && len(e.trees) == 0 {
+						err = errors.Join(err, e.holdUnknownPush(ctx, branch))
+					}
 					return false, err
 				}
 				e.markBatchSuperseded(a, "staging gate produced no result")
@@ -1688,7 +1727,7 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 	return false, nil
 }
 
-func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, current forge.PullRequest, reason string) {
+func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, reason string) {
 	staged := a.prs[0]
 	logger := e.batchLogger(a)
 	if e.strikeMergeFailure(staged) {
@@ -1698,7 +1737,7 @@ func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, cu
 		e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 		return
 	}
-	e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
+	e.skipLand(ctx, a, "auto-merge is no longer scheduled")
 	e.requeue(logger, "requeued after auto-merge was cancelled", numbersOf(a.prs))
 	e.markBatchSuperseded(a, reason)
 	e.cleanupBatch(ctx, a)
@@ -1842,7 +1881,11 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 		if current.State != "open" || current.Base.Ref != e.cfg.Base {
-			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
+			if released {
+				if _, err := e.revokeRelease(ctx, staged, a.stagingSHA, a.phaseSince, true); err != nil {
+					return false, merged, err
+				}
+			}
 			e.requeue(e.batchLogger(a), "requeued after an earlier PR left the batch", numbersOf(a.prs[1:]))
 			e.markBatchSuperseded(a, "a PR left the batch before landing")
 			e.cleanupBatch(ctx, a)
@@ -1859,18 +1902,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 					return false, merged, err
 				}
 			}
-			if stop, err := e.retireIfReplaced(ctx, a, current); stop || err != nil {
+			if stop, err := e.blockSkipped(ctx, a, current); stop || err != nil {
 				return stop, merged, err
 			}
-			e.skipLand(
-				ctx,
-				staged,
-				current,
-				fmt.Sprintf("head changed from %s to %s", short(staged.Head.Sha), short(current.Head.Sha)),
-				len(a.prs) > 1,
-				a.debugURL,
-				true,
-			)
+			e.skipLand(ctx, a, fmt.Sprintf("head changed from %s to %s", short(staged.Head.Sha), short(current.Head.Sha)))
 			nums := numbersOf(a.prs)
 			e.history.plan(a.traceID, "revalidation", 0, nums)
 			e.requeue(e.batchLogger(a), "requeued after PR head changed", nums)
@@ -1884,10 +1919,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return false, merged, err
 		}
 		if !schedule.ForHead(staged.Head.Sha) {
-			if stop, err := e.retireIfReplaced(ctx, a, staged); stop || err != nil {
+			if stop, err := e.blockSkipped(ctx, a, staged); stop || err != nil {
 				return stop, merged, err
 			}
-			e.handleMergeCancellation(ctx, a, current, "auto-merge was cancelled before landing")
+			e.handleMergeCancellation(ctx, a, "auto-merge was cancelled before landing")
 			return true, merged, nil
 		}
 
@@ -1900,10 +1935,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		if blocked {
 			if reason != rejectedHead {
-				if stop, err := e.retireIfReplaced(ctx, a, staged); stop || err != nil {
+				if stop, err := e.blockSkipped(ctx, a, staged); stop || err != nil {
 					return stop, merged, err
 				}
-				e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
+				e.skipLand(ctx, a, reason)
 			}
 			e.requeue(e.batchLogger(a), "requeued after an earlier PR was blocked before landing", numbersOf(a.prs[1:]))
 			e.markBatchSuperseded(a, "branch protection changed before landing")
@@ -1943,10 +1978,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 				if released {
 					reason = "auto-merge was cancelled during recovery"
 				}
-				if stop, err := e.retireIfReplaced(ctx, a, staged); stop || err != nil {
+				if stop, err := e.blockSkipped(ctx, a, staged); stop || err != nil {
 					return stop, merged, err
 				}
-				e.handleMergeCancellation(ctx, a, current, reason)
+				e.handleMergeCancellation(ctx, a, reason)
 				return true, merged, nil
 			}
 		}
@@ -2293,7 +2328,8 @@ func (e *Engine) releasedByShunt(ctx context.Context, a *activeBatch, staged for
 	if err != nil {
 		return false, err
 	}
-	return ok && e.releaseStatus(status, a.stagingSHA, a.phaseSince), nil
+	// A legacy success may need timeout recovery, but cannot prove this merge.
+	return ok && e.deliveryMatches(status, a.stagingSHA, a.phaseSince), nil
 }
 
 // A replaced decision must not block unrelated PRs or be overwritten.
@@ -2322,13 +2358,17 @@ func (e *Engine) canSkip(ctx context.Context, a *activeBatch, pr forge.PullReque
 	return e.ownsSuccess(status, a.stagingSHA, a.phaseSince), nil
 }
 
-func (e *Engine) retireIfReplaced(ctx context.Context, a *activeBatch, pr forge.PullRequest) (bool, error) {
+// Keep the batch until the forge acknowledges the withdrawal.
+func (e *Engine) blockSkipped(ctx context.Context, a *activeBatch, pr forge.PullRequest) (bool, error) {
 	ok, err := e.canSkip(ctx, a, pr, false)
-	if err != nil || ok {
+	if err != nil {
 		return false, err
 	}
-	e.retireRelease(ctx, a)
-	return true, nil
+	if !ok {
+		e.retireRelease(ctx, a)
+		return true, nil
+	}
+	return false, e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "error", statusDescription("Skipped by merge queue"), a.debugURL)
 }
 
 // Recheck ownership after any repository scan before revoking a success.
@@ -2359,11 +2399,15 @@ func (e *Engine) ownsSuccess(status forge.CommitStatus, stage string, since time
 }
 
 func (e *Engine) releaseStatus(s forge.CommitStatus, stage string, since time.Time) bool {
-	if s.Status != "success" || s.Description != landingSuccessDescription {
-		return false
+	if e.cfg.Policy.VerifyMergeTrees {
+		return e.deliveryMatches(s, stage, since)
 	}
-	return !e.cfg.Policy.VerifyMergeTrees || s.TargetURL == e.commitURL(stage) &&
-		!s.CreatedAt.Before(since.Truncate(time.Second))
+	return s.Status == "success" && s.Description == landingSuccessDescription
+}
+
+func (e *Engine) deliveryMatches(s forge.CommitStatus, stage string, since time.Time) bool {
+	return stage != "" && s.Status == "success" && s.Description == landingSuccessDescription &&
+		s.TargetURL == e.commitURL(stage) && !s.CreatedAt.Before(since.Truncate(time.Second))
 }
 
 func (e *Engine) requeue(logger *slog.Logger, state string, nums []int) {
@@ -2406,16 +2450,10 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 	return nil
 }
 
-func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest, reason string, hasRemainder bool, debugURL string, willRetry bool) {
-	num := staged.Number
-	e.logger.Info("PR skipped before merge", "event", "pr_skipped", "pr", num, "reason", reason, "hasRemainder", hasRemainder)
-	if current.State == "open" && !current.Merged && current.Base.Ref == e.cfg.Base {
-		sha := current.Head.Sha
-		if sha == "" {
-			sha = staged.Head.Sha
-		}
-		e.notifyPR(ctx, num, sha, "error", "Skipped by merge queue", "shunt skipped this PR before landing because "+reason+". It will be re-tested if it remains queued.", debugURL, true, !willRetry)
-	}
+func (e *Engine) skipLand(ctx context.Context, a *activeBatch, reason string) {
+	num := a.prs[0].Number
+	e.logger.Info("PR skipped before merge", "event", "pr_skipped", "pr", num, "reason", reason, "hasRemainder", len(a.prs) > 1)
+	e.notifyPR(ctx, num, "", "", "Skipped by merge queue", "shunt skipped this PR before landing because "+reason+". It will be re-tested if it remains queued.", a.debugURL, true, false)
 }
 
 // bisectOrBounce: a size-1 failing batch bounces the culprit; a larger batch is
@@ -2643,6 +2681,14 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 		}
 		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
 			e.requeue(e.logger.With("run_id", runID, "staging_branch", stagingBranch), "requeued after PR head changed", []int{num})
+			return false
+		}
+	}
+	if err == nil && (e.cfg.Policy.Holds != nil || e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads) {
+		var unique bool
+		unique, err = e.uniqueHead(ctx, pr, false)
+		if err == nil && !unique {
+			e.observeQueueExit(num, "dropped")
 			return false
 		}
 	}

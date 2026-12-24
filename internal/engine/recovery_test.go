@@ -287,6 +287,42 @@ func TestRejectionRetryPreservesNewDecision(t *testing.T) {
 	}
 }
 
+func TestRejectionNeedsUniqueHead(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.prs[2].Base.Ref, m.prs[2].Head.Sha = "other", "head-1"
+	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{ExternalMerger: true}}, m, m)
+	if e.bounce(t.Context(), "run", 1, "head-1", "conflict", "failure", "") || len(m.statuses) != 0 {
+		t.Fatal("rejected a shared head")
+	}
+	e.pendingRejections = map[string]string{"head-1": "failure"}
+	e.retryRejections(t.Context())
+	if len(m.statuses)+len(e.pendingRejections) != 0 {
+		t.Fatal("replayed a rejection against a shared head")
+	}
+}
+
+func TestRetryKeepsExistingDecision(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{RejectBouncedHeads: true}}, m, m)
+	e.pendingRejections = map[string]string{"head-1": "error"}
+	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", TargetURL: e.commitURL("other")}
+	e.retryRejections(t.Context())
+	if len(m.statuses)+len(e.pendingRejections) != 0 {
+		t.Fatal("replayed a rejection over a newer decision")
+	}
+}
+
+func TestRetryAfterQueueAnnotation(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{RejectBouncedHeads: true}}, m, m)
+	e.pendingRejections = map[string]string{"head-1": "failure"}
+	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "pending", Description: queueBlockedDescription}
+	e.retryRejections(t.Context())
+	if !isRejection(m.latestStatus[1]) {
+		t.Fatal("prior queue annotation suppressed the rejection")
+	}
+}
+
 func TestRetryRejectedHead(t *testing.T) {
 	m := newMock(1, 1)
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}
