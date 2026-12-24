@@ -2,6 +2,9 @@ name: Queue policy comparison
 on:
   workflow_dispatch:
     inputs:
+      native:
+        type: boolean
+        default: false
       boundaries:
         type: boolean
         default: false
@@ -12,7 +15,7 @@ permissions:
   contents: read
 jobs:
   endurance:
-    if: inputs.endurance
+    if: inputs.endurance && !inputs.native
     runs-on: ubuntu-24.04
     timeout-minutes: 16
     steps:
@@ -50,7 +53,7 @@ jobs:
         if: ${{ !cancelled() && !inputs.boundaries }}
         run: /usr/bin/time -v go test ./internal/engine -run '^TestContinuousQueue$' -timeout=12m -count=1 -v
   verify:
-    if: ${{ !inputs.endurance }}
+    if: ${{ !inputs.endurance && !inputs.native }}
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -109,7 +112,7 @@ jobs:
             done
           done
   arm64:
-    if: ${{ !inputs.endurance }}
+    if: ${{ !inputs.endurance && !inputs.native }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -126,3 +129,20 @@ jobs:
           test "$(docker image inspect shunt:arm64 --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
           test "$(docker run --network none shunt:arm64 --version)" = "shunt $(<REVISION)"
           docker run --network none --entrypoint git shunt:arm64 --version
+  native:
+    if: inputs.native
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 5954c1b915375afd38f2a4fd0b156066ded7a70b
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.12'
+      - name: Run the test suite on native ARM64
+        run: |
+          git rev-parse HEAD
+          test "$(go env GOARCH)" = arm64
+          go test -race -count=1 ./...
