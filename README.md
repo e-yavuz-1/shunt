@@ -674,7 +674,9 @@ keeps the release pending.
 Commit statuses apply across branches. With holds, `SHUNT_EXTERNAL_MERGER`
 or `SHUNT_REJECT_BOUNCED_HEADS` enabled, Shunt checks all open PRs in the
 repository for shared heads. It skips a shared commit until only one open
-PR uses it. On large repositories these checks can require extra pages.
+PR uses it. The final batch check can also verify ownership for the first
+release. Each subsequent release needs a fresh scan, which can require
+extra pages on large repositories.
 
 ## Upgrading with checkpoints
 

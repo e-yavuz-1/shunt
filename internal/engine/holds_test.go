@@ -144,7 +144,7 @@ func TestHoldDuringFinalBaseRead(t *testing.T) {
 			t.Fatal(err)
 		}
 	}}
-	_, _, err := e.land(t.Context(), a.runID, a, true)
+	_, _, err := e.land(t.Context(), a.runID, a, releaseChecks{freshGate: true})
 	if err != nil || a.releasedPR != 0 || len(m.merged) != 0 {
 		t.Fatalf("release after hold: released=%d merged=%v err=%v", a.releasedPR, m.merged, err)
 	}

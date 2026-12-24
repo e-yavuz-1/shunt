@@ -2809,7 +2809,7 @@ func TestCancellationRequeuesEntireBatch(t *testing.T) {
 				}
 			}
 			a := e.active[0]
-			done, merged, err := e.land(t.Context(), a.runID, a, false)
+			done, merged, err := e.land(t.Context(), a.runID, a, releaseChecks{})
 			if err != nil || !done || merged != 0 || fmt.Sprint(e.pending) != "[[1 2]]" || fmt.Sprint(m.statuses) != "[head-1:error]" {
 				t.Fatalf("done=%t merged=%d pending=%v statuses=%v err=%v", done, merged, e.pending, m.statuses, err)
 			}
@@ -4799,7 +4799,7 @@ func TestFreshReleaseChecksScheduleOnceAfterGate(t *testing.T) {
 			}
 		}
 		a := e.active[0]
-		_, _, err := e.land(t.Context(), a.runID, a, true)
+		_, _, err := e.land(t.Context(), a.runID, a, releaseChecks{freshGate: true})
 		if err != nil || checks != 1 || (len(m.nativePending) != 0) == cancel {
 			t.Fatalf("cancel=%v checks=%d pending=%v err=%v", cancel, checks, m.nativePending, err)
 		}

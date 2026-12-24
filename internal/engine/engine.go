@@ -1374,8 +1374,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 		if len(e.holds.Holds) > 0 && a.releasedPR == 0 && e.heldAttempt(a).Held {
 			continue
 		}
-		freshGate := a.outcome == ""
-		if freshGate {
+		checks := releaseChecks{freshGate: a.outcome == ""}
+		if checks.freshGate {
 			var runtime time.Duration
 			gateCtx := ctx
 			if e.cfg.Metrics != nil {
@@ -1549,7 +1549,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			case "success", "failure", "cancelled", "error":
 				// A push can race either lookup. Check the batch once after both.
 				debugURL := e.debugURL(ctx, a)
-				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
+				var first *bool
+				if status == "success" && len(a.prs) > 1 && e.cfg.Policy.guardHeads() &&
+					!e.cfg.Policy.VerifyMergeTrees && e.trees[a.runID] == nil {
+					first = &checks.firstUnique
+				}
+				changed, err := e.checkBatchHeads(ctx, a, first)
 				if err != nil {
 					return false, err
 				}
@@ -1627,7 +1632,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if e.holdTreeLeaf(ctx, a, "success") {
 				return true, nil
 			}
-			resolved, merged, err := e.land(ctx, a.runID, a, freshGate)
+			resolved, merged, err := e.land(ctx, a.runID, a, checks)
 			if merged > 0 {
 				e.baseGen++
 				if !resolved {
@@ -1674,12 +1679,17 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// Read a fresh list for dense batches only. A missing PR may have closed,
-// changed base or fallen between pages. Check it individually to find out.
-func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest) (func(int) (forge.PullRequest, error), error) {
+// For an immediate guarded release, use the required all-base scan to
+// validate the batch too. Otherwise only list dense batches.
+func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first *bool) (func(int) (forge.PullRequest, error), error) {
 	var open map[int]forge.PullRequest
-	if len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
-		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	if first != nil || len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
+		base := e.cfg.Base
+		if first != nil {
+			ctx = forge.WithHeadCheck(ctx, 0, "")
+			base = ""
+		}
+		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 		if err != nil {
 			return nil, err
 		}
@@ -1689,12 +1699,22 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest) (func
 			if _, duplicate := open[pr.Number]; duplicate {
 				return nil, fmt.Errorf("duplicate PR #%d in open list", pr.Number)
 			}
+			if first != nil && pr.Head.Sha == prs[0].Head.Sha && pr.Number != prs[0].Number {
+				first = nil // Another PR owns this SHA. Let land resolve the conflict.
+			}
 			open[pr.Number] = pr
+		}
+		if first != nil {
+			*first = true
 		}
 	}
 	return func(n int) (forge.PullRequest, error) {
 		if pr, ok := open[n]; ok && pr.Head.Sha != "" && pr.Base.Ref != "" && pr.State == "open" && !pr.Merged {
 			return pr, nil
+		}
+		// A fallback read can outlive the scan.
+		if first != nil {
+			*first = false
 		}
 		return e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
 	}, nil
@@ -1709,7 +1729,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 		return false, err
 	}
 	gate := e.admissionGate(protection, e.logger.With("phase", "staging"))
-	get, err := e.batchReader(ctx, a.prs)
+	get, err := e.batchReader(ctx, a.prs, nil)
 	if err != nil {
 		return false, err
 	}
@@ -1762,7 +1782,11 @@ func (e *Engine) discardIneligibleActive(ctx context.Context, a *activeBatch, pr
 }
 
 func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
-	get, err := e.batchReader(ctx, a.prs)
+	return e.checkBatchHeads(ctx, a, nil)
+}
+
+func (e *Engine) checkBatchHeads(ctx context.Context, a *activeBatch, first *bool) (bool, error) {
+	get, err := e.batchReader(ctx, a.prs, first)
 	if err != nil {
 		return false, err
 	}
@@ -1844,6 +1868,12 @@ func (e *Engine) uniqueHead(ctx context.Context, staged forge.PullRequest, detac
 	return found || detached, nil
 }
 
+// Evidence is local to one gate poll. Never carry ownership across merges.
+type releaseChecks struct {
+	freshGate   bool
+	firstUnique bool
+}
+
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
 // The next PR is not released until the previous one is observed merged.
 // After each release it waits within a bounded grace window for the forge to
@@ -1852,7 +1882,7 @@ func (e *Engine) uniqueHead(ctx context.Context, staged forge.PullRequest, detac
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
 // rootID owns the current base. Inherited leaves keep their original run ID
 // for events even after their old root has been retired.
-func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshGate bool) (resolved bool, merged int, err error) {
+func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks releaseChecks) (resolved bool, merged int, err error) {
 	if e.cfg.Policy.VerifyMergeTrees && a.testedTrees == nil && len(a.prs) > 0 {
 		heads := make([]string, len(a.prs))
 		for i, pr := range a.prs {
@@ -1891,14 +1921,31 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		// A full ownership scan can outlive a green attempt or an approval.
 		scan := e.cfg.Policy.guardHeads() && a.releasedPR == 0
 		shared := false
-		if scan {
+		if scan && (merged > 0 || !checks.firstUnique) {
 			unique, err := e.uniqueHead(ctx, staged, false)
 			if err != nil {
 				return false, merged, err
 			}
 			shared = !unique
 		}
-		if merged == 0 || scan {
+		checks.firstUnique = false
+		// Confirm a completed handoff without rereading its admission rules.
+		// If still open, reread after the checks in case it merged meanwhile.
+		if a.releasedPR == staged.Number {
+			current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			if err != nil {
+				return false, merged, err
+			}
+			if current.Merged {
+				ok, err := e.confirmMerge(ctx, rootID, a, current)
+				if err != nil || !ok {
+					return err == nil, merged, err
+				}
+				merged++
+				continue
+			}
+		}
+		if gate.logger == nil || scan {
 			protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 			if err != nil {
 				return false, merged, err
@@ -1909,7 +1956,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		gate.release = &status
 		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged)
 		released := a.releasedPR == staged.Number || e.releaseStatus(status, a.stagingSHA, a.phaseSince)
-		rerun := !blocked && gateErr == nil && !released && (scan || !freshGate || merged > 0)
+		rerun := !blocked && gateErr == nil && !released && (scan || !checks.freshGate || merged > 0)
 		var result string
 		var runErr error
 		if rerun {
@@ -2016,7 +2063,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
-		if !freshGate || released {
+		if !checks.freshGate || released {
 			// Recheck the head and schedule before either release or recovery.
 			body := current.Body
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -2604,7 +2651,7 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 		}
 		if leaf.outcome == "success" {
 			remaining := len(leaf.batch.prs)
-			resolved, merged, err := e.land(ctx, runID, leaf.batch, false)
+			resolved, merged, err := e.land(ctx, runID, leaf.batch, releaseChecks{})
 			if err != nil {
 				return false, err
 			}

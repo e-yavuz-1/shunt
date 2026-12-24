@@ -24,12 +24,16 @@ func (p releasePages) ListOpenPRs(ctx context.Context, owner, repo, base string)
 
 type countedRules struct {
 	*mock
-	reads int
+	reads  int
+	onRead func()
 }
 
 func (c *countedRules) ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error) {
 	if branch == "main" {
 		c.reads++
+		if c.onRead != nil {
+			c.onRead()
+		}
 	}
 	return c.mock.ProtectedBranch(ctx, owner, repo, branch)
 }
@@ -62,6 +66,40 @@ func TestGuardedReleaseReadBudget(t *testing.T) {
 				t.Fatalf("merged=%v lists=%d rules=%d statuses=%d", m.merged, m.listCalls, c.reads, m.statusReads)
 			}
 		})
+	}
+}
+
+func TestMergeDuringHandoffChecks(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.fc = &countedRules{mock: m, onRead: func() {
+		m.advanceNative()
+		m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"ci"}}
+	}}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, tr := range e.Transitions() {
+		if tr.Kind == "landed" {
+			return
+		}
+	}
+	t.Fatal("missed native merge during branch protection lookup")
+}
+
+func TestSharedHeadBeforeFirstRelease(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, _, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	m.addPR(3)
+	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+	drive(e, 1)
+	if m.prs[1].Merged || m.latestStatus[1].Status == "success" {
+		t.Fatal("released a shared head on the first scan")
 	}
 }
 
