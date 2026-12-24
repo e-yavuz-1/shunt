@@ -1,9 +1,45 @@
 name: Queue policy comparison
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      endurance:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
+  endurance:
+    if: inputs.endurance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 740c7acf1ed537f3451c0a5e4919374935c8031e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.12'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: fixtures
+          sparse-checkout: |
+            acceptance_engine_test.go
+            acceptance_forge_test.go
+          sparse-checkout-cone-mode: false
+      - name: Check candidate
+        run: |
+          git rev-parse HEAD
+          cp fixtures/acceptance_engine_test.go internal/engine/
+          cp fixtures/acceptance_forge_test.go internal/forge/
+      - name: Exercise acceptance boundaries
+        run: go test ./internal/engine ./internal/forge -run '^TestAcceptance' -count=1 -v
+      - name: Sustain queue load for ten minutes
+        if: ${{ !cancelled() }}
+        run: /usr/bin/time -v go test ./internal/engine -run '^TestContinuousQueue$' -timeout=12m -count=1 -v
   verify:
+    if: ${{ !inputs.endurance }}
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -62,6 +98,7 @@ jobs:
             done
           done
   arm64:
+    if: ${{ !inputs.endurance }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
