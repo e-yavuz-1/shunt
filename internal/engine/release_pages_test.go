@@ -69,6 +69,46 @@ func TestGuardedReleaseReadBudget(t *testing.T) {
 	}
 }
 
+func TestNextGuardedReleaseReads(t *testing.T) {
+	for _, change := range []string{"none", "withdraw", "push"} {
+		t.Run(change, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e, _, _ := holdEngine(t, 0, m)
+			drive(e, 2)
+			var gets, schedules int
+			m.beforeGetPR = func(n int) {
+				if n == 2 {
+					gets++
+				}
+			}
+			m.beforeRunStatus = func(string) {
+				if change == "push" {
+					m.prs[2].Head.Sha = "replacement"
+				}
+			}
+			m.beforeAutomergeState = func(n int) {
+				if n == 2 {
+					schedules++
+					if change == "withdraw" {
+						m.automerge[n] = false
+					}
+				}
+			}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if change == "none" {
+				// One preflight and one native merge poll after release.
+				if gets != 2 || schedules != 1 || m.nativePending[2] == "" {
+					t.Fatalf("gets=%d schedules=%d pending=%v", gets, schedules, m.nativePending)
+				}
+			} else if m.nativePending[2] != "" || m.latestStatus[2].Status == "success" {
+				t.Fatalf("released after %s", change)
+			}
+		})
+	}
+}
+
 func TestMergeDuringHandoffChecks(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
