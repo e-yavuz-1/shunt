@@ -167,7 +167,9 @@ Every required status except shunt's own must succeed on the current head.
 Shunt rechecks statuses and reviews before staging (including retries) and
 before releasing each PR to native auto-merge. A blocked PR stays scheduled
 and can re-enter on a later poll. If a check blocks release, shunt retests
-the remaining PRs without it.
+the remaining PRs without it. On retry, a missing PR (HTTP 404) is dropped
+only when the open PR list also omits it. A failed lookup otherwise keeps
+the candidate pending.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.

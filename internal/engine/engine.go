@@ -436,8 +436,26 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		return nil, err
 	}
 	var out []forge.PullRequest
+	var open map[int]bool
 	for _, n := range nums {
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
+		if errors.Is(err, forge.ErrNotFound) {
+			// Confirm missing PRs with at most one listing per candidate.
+			if open == nil {
+				prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+				if err != nil {
+					return nil, err
+				}
+				open = make(map[int]bool, len(prs))
+				for _, p := range prs {
+					open[p.Number] = true
+				}
+			}
+			if !open[n] {
+				e.observeQueueExit(n, "dropped")
+				continue
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -459,7 +477,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
 			return nil, err
 		} else if blocked {
-			e.logger.Info("PR blocked before staging", "pr", n, "reason", reason)
+			e.logger.Info("PR blocked before staging", "event", "pr_blocked", "pr", n, "head_sha", pr.Head.Sha, "reason", reason)
 			e.observeQueueExit(n, "ineligible")
 			continue
 		}
