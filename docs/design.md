@@ -147,6 +147,8 @@ keep matching `mq/**`.
 `land` releases only the first remaining PR. A commit status applies to every
 PR sharing that head, even across target branches. Shunt skips shared heads
 at admission and checks all open PRs again before publishing success.
+The built-in client checks every branch. Embedded `mq.ForgeClient` hosts
+continue to list PRs for the configured base only.
 
 A merge advances the batch only when Shunt released that PR in this attempt
 and the forge reports the tested head and target branch. The built-in Git

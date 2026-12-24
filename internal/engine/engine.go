@@ -305,6 +305,11 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Statuses are commit-scoped, including PRs aimed at other branches.
+	heads := make(map[string]int)
+	for _, p := range prs {
+		heads[p.Head.Sha]++
+	}
 	// Fetch the base-branch protection rule once per admission pass. If the
 	// rule requires approvals or blocks on reviews, a PR that cannot satisfy
 	// it (approval-blocked, changes-requested) must not enter the queue at
@@ -315,11 +320,6 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 		return nil, err
 	}
 	gate := admissionGate{protection: protection, statusCtx: e.cfg.StatusCtx}
-	// Statuses are commit-scoped, including PRs aimed at other branches.
-	heads := make(map[string]int)
-	for _, p := range prs {
-		heads[p.Head.Sha]++
-	}
 	var nums []int
 	for _, p := range prs {
 		if p.Base.Ref != e.cfg.Base || p.Head.Sha == "" || heads[p.Head.Sha] != 1 {
@@ -541,10 +541,11 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		phase = "bisecting"
 		delete(e.bisectOrigins, cand[0])
 	}
+	sha := stage.SHA
 	a := &activeBatch{
 		prs:           prs,
 		stagingBranch: stagingBranch,
-		stagingSHA:    stage.SHA,
+		stagingSHA:    sha,
 		baseSHA:       stage.Base,
 		baseGen:       e.baseGen,
 		phase:         phase,
@@ -554,7 +555,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBatchesStarted(e.metricLabels())
 	}
-	e.logger.Info("testing batch", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(stage.SHA))
+	e.logger.Info("testing batch", "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
 	return true, nil
 }
 
