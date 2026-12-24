@@ -17,6 +17,7 @@ import (
 
 func TestOperatorControls(t *testing.T) {
 	var posts atomic.Int32
+	var jobsRead atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch path := strings.TrimPrefix(r.URL.Path, "/api/v1"); {
 		case path == "/user":
@@ -25,6 +26,8 @@ func TestOperatorControls(t *testing.T) {
 			fmt.Fprint(w, `{"permission":"owner"}`)
 		case path == "/repos/o/r/collaborators/admin/permission":
 			fmt.Fprint(w, `{"permission":"admin"}`)
+		case path == "/repos/o/r/collaborators/revoked/permission" && !jobsRead.Load():
+			fmt.Fprint(w, `{"permission":"admin"}`)
 		case path == "/teams/42/members/member":
 			w.WriteHeader(204)
 		case strings.Contains(path, "/collaborators/"):
@@ -32,6 +35,7 @@ func TestOperatorControls(t *testing.T) {
 		case path == "/repos/o/r/actions/runs":
 			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
 		case path == "/repos/o/r/actions/runs/42/jobs":
+			jobsRead.Store(true)
 			fmt.Fprint(w, `[{"run_id":42,"attempt":1}]`)
 		case path == "/repos/o/r/actions/runs/42/cancel":
 			posts.Add(1)
@@ -101,6 +105,11 @@ func TestOperatorControls(t *testing.T) {
 	c.PR = 5
 	send("writer", 200)
 	c = hold.Command{ID: "two", Action: "cancel_hold", Scope: "sha", PR: 1, SHA: sha, Stage: "stage", Run: 42, Reason: "investigate"}
+	delete(h.acl, "o/r")
+	send("revoked", 409)
+	if got, err := s.Lookup(q, "revoked", c.ID); err != nil || got.ID != "" || posts.Load() != 0 {
+		t.Fatalf("revoked operator created cancellation: %+v %v", got, err)
+	}
 	send("admin", 200)
 	send("admin", 200)
 	state, err := s.Read(q)

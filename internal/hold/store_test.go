@@ -307,3 +307,21 @@ func TestFailedRunNowCannotReplayAfterUnhold(t *testing.T) {
 		t.Fatalf("failed manual window survived unhold: %+v, %v", state, err)
 	}
 }
+
+func TestImportLongRunNowID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", strings.Repeat("a", 180)}
+	branch := "mq/" + q.Base + "/staging-1234567890123456789-0-1-r"
+	e, err := s.HoldRunNow(q, branch, map[int]string{1: strings.Repeat("b", 40)}, "failed")
+	if err != nil || !validEvent(q, e) {
+		t.Fatalf("cannot import generated hold: %v", err)
+	}
+	e.Actor = "operator"
+	if validEvent(q, e) {
+		t.Fatal("accepted oversized operator ID")
+	}
+}
