@@ -82,15 +82,17 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
-- Keep later PRs moving after a release changes ownership. Recover lost
-  responses and retry rejections without replacing newer decisions.
-- Protect manual split retries, wait for active workflows after infrastructure
-  failures and check all attempts before confirming cancellation.
-- Show holds on completed split children and recheck ownership on history reads.
-- Retry failed withdrawals and protect newer decisions on shared commits.
+- Preserve other staging decisions and withdraw owned successes on retarget.
+  Skip shared heads with an external merger or rejected-head protection.
+- Keep manual recovery holds scoped to the attempted heads across restarts.
+  Keep unrelated automatic batches separate from withdrawn manual requests.
+- Track distinct workflow attempts and wait for running siblings before
+  replacing a partially held batch, including after an alternative gate passes.
+- Align previews and queued labels with admission. Recover gate outcomes and
+  cumulative merge evidence in history. Recheck ownership on history reads.
+- Retry failed withdrawals and rejections without replacing newer decisions.
   Restore confirmed merge events and labels when later heads change.
-- Hold uncertain manual pushes, wait for sibling workflows after failures
-  and show probe candidates when the outage cooldown expires.
+- Show probe candidates when the outage cooldown expires.
 - Reject ambiguous run ordering and incomplete strict workflow listings.
 - Recover withdrawn releases with tree verification off. Preserve unrelated
   commit statuses and retry the remaining PRs after an ownership change.

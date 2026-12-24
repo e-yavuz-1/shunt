@@ -40,6 +40,8 @@ func TestStageBusyTracksDistinctAttempts(t *testing.T) {
 	done.Attempt, done.Status = 2, "cancelled"
 	active.Attempt, active.Status = 2, "running"
 	legacy.Attempt = 0
+	other := done
+	other.CommitSHA = "other"
 	for _, tc := range []struct {
 		runs          []workflowRun
 		busy, invalid bool
@@ -48,6 +50,7 @@ func TestStageBusyTracksDistinctAttempts(t *testing.T) {
 		{[]workflowRun{active, first}, true, false},
 		{[]workflowRun{first, first}, false, true},
 		{[]workflowRun{legacy, done}, false, true},
+		{[]workflowRun{first, other}, false, true},
 	} {
 		c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: len(tc.runs), WorkflowRuns: tc.runs}, tasksResponse{})
 		busy, err := c.StageBusy(t.Context(), "o", "r", "stage", "tip")

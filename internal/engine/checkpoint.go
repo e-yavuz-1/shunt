@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -576,6 +575,27 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			reason = "legacy"
 		}
 		e.logger.Warn("discarding stale or legacy checkpoint work", "event", "checkpoint_discarded", "format_version", snapshot.FormatVersion, "reason", reason)
+		if e.manualStage != "" && e.cfg.Policy.Holds != nil {
+			// A concurrent sibling may already be running. Preserve its own
+			// guard before discarding the checkpoint, excluding pending work.
+			for _, a := range snapshot.Active {
+				if a.Outcome != "" {
+					continue
+				}
+				members := make(map[int]string)
+				for _, pr := range a.PRs {
+					if e.manualHeads[pr.Number] != pr.HeadSHA {
+						members[pr.Number] = pr.HeadSHA
+					}
+				}
+				if len(members) > 0 {
+					if _, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), a.StagingBranch, members,
+						manualRecoveryReason); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		e.discardSnapshotBranches(ctx, snapshot)
 		// Terminal events describe completed work, independent of the frontier.
 		snapshot = checkpoint.QueueSnapshot{FormatVersion: checkpoint.CurrentFormatVersion, Key: snapshot.Key, TransitionOutbox: snapshot.TransitionOutbox}
@@ -711,7 +731,14 @@ func (e *Engine) restoreHistory(raw json.RawMessage, merged []recoveredMerge) {
 				if b.StagingBranch == a.Stage && b.StagingSHA == a.StagingSHA {
 					e.history.mark(a.ID, pr, false, b.ReleasedAt)
 					e.history.mark(a.ID, pr, true, a.Ended)
-					if len(a.Members) > 0 && !slices.ContainsFunc(a.Members, func(m TraceMember) bool { return m.MergedSHA == "" }) {
+					// Like live landing, finish only on the last owned PR.
+					// Earlier split siblings record their own merge facts.
+					if len(b.PRs) != 1 || len(a.Members) == 0 || pr.MergeCommitSHA == "" {
+						continue
+					}
+					last := a.Members[len(a.Members)-1]
+					if b.PRs[0].Number == pr.Number && b.PRs[0].HeadSHA == pr.Head.Sha &&
+						last.PR == pr.Number && last.SHA == pr.Head.Sha && last.MergedSHA == pr.MergeCommitSHA {
 						a.Decision = "merged"
 					}
 				}

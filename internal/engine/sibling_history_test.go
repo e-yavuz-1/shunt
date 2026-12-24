@@ -53,11 +53,12 @@ func TestCancelledGateWaitsForSibling(t *testing.T) {
 func TestPartialHoldWaitsForGateSibling(t *testing.T) {
 	// A successful alternative can leave the full workflow running.
 	for _, outcome := range []string{"cancelled", "failure", "error", "success"} {
-		t.Run(outcome, func(t *testing.T) { checkHeldSibling(t, outcome) })
+		t.Run(outcome, func(t *testing.T) { checkHeldSibling(t, outcome, false) })
 	}
+	t.Run("prior success", func(t *testing.T) { checkHeldSibling(t, "success", true) })
 }
 
-func checkHeldSibling(t *testing.T, outcome string) {
+func checkHeldSibling(t *testing.T, outcome string, observed bool) {
 	m := newMock(-1, 1, 2)
 	e, store, q := holdEngine(t, 0, m)
 	store.MaxTests = 1
@@ -69,6 +70,12 @@ func checkHeldSibling(t *testing.T, outcome string) {
 		t.Fatalf("expected both PRs in the first attempt: %v", m.staged)
 	}
 	branch := m.stagingBranches[0]
+	if observed {
+		e.capacityDirty = true
+		if err := e.observeGate(t.Context(), e.active[0], outcome); err != nil {
+			t.Fatal(err)
+		}
+	}
 	c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "investigate"}
 	if _, err := store.Apply(q, "operator", c); err != nil {
 		t.Fatal(err)

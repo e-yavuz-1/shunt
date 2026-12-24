@@ -225,6 +225,7 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 		if !d.Held || a.releasedPR != 0 {
 			continue
 		}
+		terminal := a.outcome
 		if a.outcome == "" {
 			status, err := e.runStatus(ctx, a)
 			if ctx.Err() != nil {
@@ -236,33 +237,11 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			case err != nil:
 				e.batchLogger(a).Warn("could not read held gate", "event", "held_gate_unavailable", "error", logging.Error(err))
 			case status == "failure", status == "error", status == "cancelled", status == "success":
-				// Keep the slot until sibling workflows stop, even when a
-				// partial hold would otherwise requeue the remaining PRs.
-				if status != "success" {
-					busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
-					if err != nil {
-						return false, err
-					}
-					if busy {
-						continue
-					}
-				}
-				if err := e.observeGate(ctx, a, status); err != nil {
-					return false, err
-				}
+				terminal = status
 			case status == "" && elapsed >= missingGateGrace(a.missingGateRetries):
 				timedOut = true
 			}
-			if !d.Cancel && a.outcome == "" && timedOut {
-				busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
-				if err != nil {
-					return false, err
-				}
-				if busy {
-					continue
-				}
-			}
-			if !d.Cancel && a.outcome == "" && !timedOut {
+			if !d.Cancel && terminal == "" && !timedOut {
 				// Tree candidates are checked together by checkActive.
 				if e.trees[a.runID] == nil {
 					if _, err := e.invalidateStaleActive(ctx, a); err != nil {
@@ -270,6 +249,22 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 					}
 				}
 				continue
+			}
+		}
+		// A successful alternative, even one recorded before the hold,
+		// can leave a sibling running. Keep the slot until it stops.
+		if terminal != "" || !d.Cancel {
+			busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
+			if err != nil {
+				return false, err
+			}
+			if busy {
+				continue
+			}
+		}
+		if a.outcome == "" && terminal != "" {
+			if err := e.observeGate(ctx, a, terminal); err != nil {
+				return false, err
 			}
 		}
 		if tree := e.trees[a.runID]; tree != nil {
@@ -378,13 +373,20 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 	return e.checkActive(ctx)
 }
 
+const manualRecoveryReason = "Manual staging state unavailable; confirm the previous run stopped before unholding"
+
 func (e *Engine) holdManualChild(ctx context.Context) error {
 	store := e.cfg.Policy.Holds
 	if store == nil {
 		return hold.ErrConflict
 	}
-	_, err := store.WithContext(ctx).HoldRunNow(e.holdQueue(), e.manualStage, e.manualHeads,
-		"Manual staging state unavailable; confirm the previous run stopped before unholding")
+	s := store.WithContext(ctx)
+	_, err := s.HoldRunNow(e.holdQueue(), e.manualStage, e.manualHeads, manualRecoveryReason)
+	if err == nil && len(e.pending) == 0 && len(e.active) == 0 && len(e.trees) == 0 {
+		// A stale checkpoint discarded the frontier. The child intent already
+		// identifies the uncertain push. Do not hold unstarted siblings.
+		err = s.NarrowRunNow(e.holdQueue(), nil)
+	}
 	if err == nil {
 		e.manualStage, e.manualHeads = "", nil
 	}
@@ -406,7 +408,18 @@ func (e *Engine) prepareManualRetry(ctx context.Context, branch string, prs []fo
 		}
 		return err
 	}
-	// A lone root already has the durable Run now guard.
+	// A hold or withdrawal may have reduced the last candidate. The
+	// durable guard must identify only the heads about to be pushed.
+	if len(prs) < len(e.holds.Manual) {
+		members := make(map[int]string, len(prs))
+		for _, pr := range prs {
+			members[pr.Number] = pr.Head.Sha
+		}
+		if err := e.cfg.Policy.Holds.WithContext(ctx).NarrowRunNow(e.holdQueue(), members); err != nil {
+			return err
+		}
+		e.holds.Manual = members
+	}
 	pending, active := e.pending, e.active
 	e.pending, e.active = nil, nil
 	err := e.saveCheckpoint(ctx)
@@ -415,8 +428,7 @@ func (e *Engine) prepareManualRetry(ctx context.Context, branch string, prs []fo
 }
 
 func (e *Engine) holdUnknownPush(ctx context.Context, branch string) error {
-	h, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), branch, e.holds.Manual,
-		"Manual staging state unavailable; confirm the previous run stopped before unholding")
+	h, err := e.cfg.Policy.Holds.WithContext(ctx).HoldRunNow(e.holdQueue(), branch, e.holds.Manual, manualRecoveryReason)
 	if err == nil {
 		e.holds.Manual = nil
 		e.holds.Holds = append(e.holds.Holds, h)

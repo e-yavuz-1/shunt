@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,8 @@ type labelScan struct {
 	after       int // last admitted PR for a partial scan
 	prs         []forge.LabelPR
 	unscheduled map[int]string
+	superseded  map[int]string
+	pending     map[string]string
 }
 
 type labelQueue struct {
@@ -216,6 +219,10 @@ func (e *Engine) syncLabels() {
 			q.nextScan = now.Add(30 * time.Second)
 		}
 		q.running = true
+		if scan && len(labels.Queued) > 0 {
+			q.scan.superseded = maps.Clone(e.supersededHeads)
+			q.scan.pending = maps.Clone(e.pendingRejections)
+		}
 		go q.run(e.cfg, e.logger, scan, q.scan)
 	}
 	q.scan = labelScan{}
@@ -359,7 +366,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 	ctx := forge.WithTransientLabel(q.ctx, &q.landing)
 	prs := snapshot.prs
 	if prs == nil {
-		if cfg.Policy.Holds != nil {
+		if cfg.Policy.guardHeads() {
 			ctx = forge.WithHeadCheck(ctx, 0, "")
 		}
 		var err error
@@ -370,7 +377,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 	}
 	// A status belongs to the commit across all target branches.
 	var heads map[string]int
-	if cfg.Policy.Holds != nil {
+	if cfg.Policy.guardHeads() {
 		heads = make(map[string]int, len(prs))
 		for _, pr := range prs {
 			heads[pr.Head.Sha]++
@@ -390,7 +397,8 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 		}
 		open[n] = pr.Head.Sha
 		shared := heads[pr.Head.Sha] > 1
-		if !shared && snapshot.after > 0 && (n <= snapshot.after || q.seen[n] == pr.Head.Sha) {
+		if !shared && snapshot.after > 0 && snapshot.superseded[n] != pr.Head.Sha && snapshot.pending[pr.Head.Sha] == "" &&
+			(n <= snapshot.after || q.seen[n] == pr.Head.Sha) {
 			continue
 		}
 		q.mu.Lock()
@@ -437,7 +445,10 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 					if err != nil {
 						return err
 					}
-					gate = &admissionGate{policy: cfg.Policy, protection: rule, statusCtx: cfg.StatusCtx, logger: slog.New(slog.DiscardHandler)}
+					gate = &admissionGate{
+						policy: cfg.Policy, protection: rule, statusCtx: cfg.StatusCtx, logger: slog.New(slog.DiscardHandler),
+						superseded: snapshot.superseded, pending: snapshot.pending,
+					}
 				}
 				blocked, _, err := gate.blocks(ctx, c, cfg.Owner, cfg.Repo, pr.PullRequest)
 				if err != nil {

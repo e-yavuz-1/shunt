@@ -1364,12 +1364,25 @@ func (c *Client) checkRuns(ctx context.Context, owner, repo, filter string, acce
 	if err != nil {
 		return err
 	}
-	seen := make(map[int64]bool)
-	for _, run := range runs {
-		if run.ID <= 0 || seen[run.ID] || !accept(run) {
+	// A rerun may reuse the ID. Check every attempt, but never combine
+	// unnumbered attempts or inconsistent run identities.
+	first := make(map[int64]int)
+	seen := make(map[[2]int64]bool)
+	for i, run := range runs {
+		key := [2]int64{run.ID, int64(run.Attempt)}
+		if run.ID <= 0 || run.Attempt < 0 || seen[key] || !accept(run) {
 			return ErrIneligibleRun
 		}
-		seen[run.ID] = true
+		if j, ok := first[run.ID]; ok {
+			prev := runs[j]
+			if prev.Attempt == 0 || run.Attempt == 0 || prev.CommitSHA != run.CommitSHA || prev.PrettyRef != run.PrettyRef ||
+				prev.IndexInRepo != run.IndexInRepo || prev.WorkflowID != run.WorkflowID || prev.Event != run.Event || prev.TriggerEvent != run.TriggerEvent {
+				return ErrIneligibleRun
+			}
+		} else {
+			first[run.ID] = i
+		}
+		seen[key] = true
 	}
 	return nil
 }

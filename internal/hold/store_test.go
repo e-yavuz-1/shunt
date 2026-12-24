@@ -291,7 +291,7 @@ func TestFailedRunNowCannotReplayAfterUnhold(t *testing.T) {
 	if _, err := s.HoldRunNow(q, "stage", members, "gate failed"); err != nil {
 		t.Fatal(err)
 	}
-	// Restart before CompleteRunNow can run.
+	// Restart before the manual window is cleared.
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}

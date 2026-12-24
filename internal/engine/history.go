@@ -159,6 +159,12 @@ func (j *journal) mark(id string, pr forge.PullRequest, merged bool, now time.Ti
 					member.MergedAt, member.MergedSHA = now, pr.MergeCommitSHA
 				} else {
 					member.ReleasedAt = now
+					// A confirmed release can outlive the last saved gate poll.
+					// The intervening run and job details are unavailable.
+					if a.Gate != "success" {
+						a.Incomplete = true
+						a.recordGate("success", now)
+					}
 				}
 				a.Members[i] = member
 				j.dirty = true
@@ -213,6 +219,15 @@ func (e *Engine) buildAttempt(ctx context.Context, anchor, stage string, refs []
 
 func sameInput(a, b TraceMember) bool { return a.PR == b.PR && a.SHA == b.SHA }
 
+func (a *Attempt) recordGate(gate string, at time.Time) {
+	a.Gate = gate
+	if len(a.Transitions) < 64 && !at.IsZero() {
+		a.Transitions = append(a.Transitions, GateTransition{gate, at})
+	} else {
+		a.Incomplete = true
+	}
+}
+
 func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, error) {
 	a := e.history.find(batch.traceID)
 	var runs []forge.RunEvidence
@@ -228,12 +243,7 @@ func (e *Engine) runStatus(ctx context.Context, batch *activeBatch) (string, err
 			gate = "unknown"
 		}
 		if a.Gate != gate {
-			a.Gate = gate
-			if len(a.Transitions) < 64 {
-				a.Transitions = append(a.Transitions, GateTransition{gate, e.now()})
-			} else {
-				a.Incomplete = true
-			}
+			a.recordGate(gate, e.now())
 			e.history.dirty = true
 		}
 		for _, run := range runs {

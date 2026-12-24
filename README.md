@@ -637,8 +637,11 @@ splitting for these batches, set `SHUNT_RUN_NOW_FAILURE=bisect` (Helm
 Set `SHUNT_VERIFY_MERGE_TREES=true` to compare each native merge with its
 tested prefix. Before release Shunt fetches the staging history and base
 commit by ID, checks the staged heads and reads tree IDs directly from Git.
-It fetches each native merge after it happens. This requires Git fetch
-access by object ID. The forge API can return a commit ID in the tree field.
+Shunt fetches the native commit only if its first parent matches the
+expected base. A different parent invalidates the tested prefix, so the
+remaining PRs return to the queue. This can happen with a multi-commit
+rebase. Git fetch access by object ID is required because the forge API
+can return a commit ID in the tree field.
 
 A failed lookup (`merge_tree_unavailable`) or a different native tree
 (`merge_tree_mismatch`) holds the queue without splitting or retesting.
@@ -664,8 +667,14 @@ shared head or another staging decision, Shunt leaves that status untouched
 and rechecks the remaining PRs on a fresh base. Look for `release_superseded` when investigating the skipped head.
 While another staging success remains on that head, Shunt skips it at
 admission. This hint is in memory, so restarting can cause one extra test.
-Closing an unmerged PR or withdrawing its schedule revokes Shunt's own
-success on an unshared head. A failed write keeps the release pending.
+Closing an unmerged PR, changing its target branch or withdrawing its
+schedule revokes Shunt's own success on an unshared head. A failed write
+keeps the release pending.
+
+Commit statuses apply across branches. With holds, `SHUNT_EXTERNAL_MERGER`
+or `SHUNT_REJECT_BOUNCED_HEADS` enabled, Shunt checks all open PRs in the
+repository for shared heads. It skips a shared commit until only one open
+PR uses it. On large repositories these checks can require extra pages.
 
 ## Upgrading with checkpoints
 

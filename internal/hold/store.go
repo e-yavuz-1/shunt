@@ -509,13 +509,20 @@ func (s *Store) HoldRunNow(q Queue, batch string, members map[int]string, reason
 	}, nil, "")
 }
 
-func (s *Store) CompleteRunNow(q Queue) error {
+// NarrowRunNow pins a reduced retry before retiring its checkpoint.
+// A nil set completes the window. Never admit a new or replacement head.
+func (s *Store) NarrowRunNow(q Queue, members map[int]string) error {
 	return s.access(q, true, func(b bucket) error {
 		state, err := readState(b)
 		if err != nil {
 			return err
 		}
-		state.Manual = nil
+		for n, sha := range members {
+			if sha == "" || state.Manual[n] != sha {
+				return ErrConflict
+			}
+		}
+		state.Manual = members
 		return put(b, "state", state)
 	})
 }

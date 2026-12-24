@@ -450,7 +450,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		}
 	} else {
 		if err == nil && len(e.holds.Manual) > 0 && len(e.active) == 0 && len(e.pending) == 0 && len(e.trees) == 0 {
-			err = errors.Join(err, e.cfg.Policy.Holds.WithContext(ctx).CompleteRunNow(e.holdQueue()))
+			err = e.cfg.Policy.Holds.WithContext(ctx).NarrowRunNow(e.holdQueue(), nil)
 		}
 		if e.capacityDirty {
 			if _, capacityErr := e.capacity(ctx, "", nil, nil); capacityErr != nil {
@@ -619,6 +619,10 @@ func (e *Engine) schedule(ctx context.Context, number int) (forge.AutomergeState
 	return e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, number)
 }
 
+func (p Policy) guardHeads() bool {
+	return p.Holds != nil || p.ExternalMerger || p.RejectBouncedHeads
+}
+
 // Commit statuses are shared across target branches. A zero owner means
 // another open PR could also be released by the same status.
 func headOwners(prs []forge.PullRequest) map[string]int {
@@ -652,7 +656,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		q.mu.Unlock()
 	}
 	base := e.cfg.Base
-	if e.cfg.Policy.Holds != nil {
+	if e.cfg.Policy.guardHeads() {
 		base = ""
 		ctx = forge.WithHeadCheck(ctx, 0, "")
 	}
@@ -683,7 +687,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 		e.supersededHeads = live
 	}
 	var owners map[string]int
-	if e.cfg.Policy.Holds != nil {
+	if e.cfg.Policy.guardHeads() {
 		owners = headOwners(prs)
 	}
 	// Fetch the base-branch protection rule once per admission pass. A PR
@@ -831,8 +835,8 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		if ok && g.release != nil {
 			*g.release = status
 		}
-		if ok && deferred && status.Status == "success" && status.Description == landingSuccessDescription {
-			return blocked("another staging release still owns this head", g.statusCtx, status.Status)
+		if ok && deferred && isLandingSuccess(status) {
+			return blocked(supersededHead, g.statusCtx, status.Status)
 		}
 		if ok && guard && isRejection(status) {
 			return blocked(rejectedHead, "", "")
@@ -929,14 +933,14 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if sha := e.holds.Manual[n]; sha != "" && sha != pr.Head.Sha {
+		if len(e.holds.Manual) > 0 && e.holds.Manual[n] != pr.Head.Sha {
 			continue
 		}
 		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || e.holds.Match(n, pr.Head.Sha).Held {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		if e.cfg.Policy.Holds != nil && owners == nil {
+		if e.cfg.Policy.guardHeads() && owners == nil {
 			prs, err := e.fc.ListOpenPRs(forge.WithHeadCheck(ctx, 0, ""), e.cfg.Owner, e.cfg.Repo, "")
 			if err != nil {
 				return nil, err
@@ -959,7 +963,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, pr); err != nil {
 			return nil, err
 		} else if blocked {
-			if reason == rejectedHead {
+			if reason == rejectedHead || reason == supersededHead {
 				e.observeQueueExit(n, "dropped")
 				continue
 			}
@@ -999,7 +1003,7 @@ func (e *Engine) capacity(ctx context.Context, branch string, refs []gitops.Merg
 		live[name] = true
 	}
 	for _, a := range e.active {
-		if a != replacing && a.outcome == "" {
+		if a != replacing && (a.outcome == "" || len(e.holds.Holds) > 0 && e.heldAttempt(a).Held) {
 			live[a.stagingBranch] = true
 		}
 	}
@@ -1035,7 +1039,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	var err error
 	fresh := len(e.pending) == 0
 	if fresh {
-		if len(e.active) > 0 || e.holds.Drain != nil {
+		// Finish the previous manual window after checkpointing its withdrawal.
+		if len(e.active) > 0 || e.holds.Drain != nil || len(e.holds.Manual) > 0 {
 			return false, nil
 		}
 		prs, err = e.readyPRs(ctx, e.logger.With("phase", "admission"))
@@ -1816,7 +1821,7 @@ func (e *Engine) holdTrees(a *activeBatch, event, reason string, fields ...any) 
 }
 
 // uniqueHead checks all targets because commit statuses apply to the SHA.
-func (e *Engine) uniqueHead(ctx context.Context, staged forge.PullRequest, allowAbsent bool) (bool, error) {
+func (e *Engine) uniqueHead(ctx context.Context, staged forge.PullRequest, detached bool) (bool, error) {
 	scan := forge.WithHeadCheck(ctx, staged.Number, staged.Head.Sha)
 	open, err := e.fc.ListOpenPRs(scan, e.cfg.Owner, e.cfg.Repo, "")
 	if errors.Is(err, forge.ErrSharedHead) {
@@ -1830,12 +1835,13 @@ func (e *Engine) uniqueHead(ctx context.Context, staged forge.PullRequest, allow
 		if pr.Head.Sha != staged.Head.Sha {
 			continue
 		}
-		if found || pr.Number != staged.Number || pr.Base.Ref != e.cfg.Base || pr.Merged || pr.State != "open" {
+		// Withdrawal can follow a retarget or closure of the original PR.
+		if found || pr.Number != staged.Number || !detached && pr.Base.Ref != e.cfg.Base || pr.Merged || pr.State != "open" {
 			return false, nil
 		}
 		found = true
 	}
-	return found || allowAbsent, nil
+	return found || detached, nil
 }
 
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
@@ -1883,7 +1889,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			q.mu.Unlock()
 		}
 		// A full ownership scan can outlive a green attempt or an approval.
-		scan := e.cfg.Policy.Holds != nil && a.releasedPR == 0
+		scan := e.cfg.Policy.guardHeads() && a.releasedPR == 0
 		shared := false
 		if scan {
 			unique, err := e.uniqueHead(ctx, staged, false)
@@ -1993,6 +1999,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			return true, merged, nil
 		}
 
+		if a.releasedPR == 0 && isLandingSuccess(status) && !e.ownsSuccess(status, a.stagingSHA, a.phaseSince) {
+			e.retireRelease(ctx, a)
+			return true, merged, nil
+		}
 		if released && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
 			return false, merged, nil
 		}
@@ -2308,10 +2318,9 @@ func (e *Engine) nativeMergeTimedOut(a *activeBatch, pr int, statusCreatedAt tim
 	if a.releasedPR == pr && !a.releasedAt.IsZero() {
 		releasedAt = a.releasedAt
 	}
+	// A missing timestamp is not evidence that we delivered this release.
 	if releasedAt.IsZero() {
-		a.releasedPR = pr
-		a.releasedAt = e.now()
-		return false
+		releasedAt = a.phaseSince
 	}
 	return !e.now().Before(releasedAt.Add(nativeMergeTimeout))
 }
@@ -2451,11 +2460,15 @@ func (e *Engine) releaseStatus(s forge.CommitStatus, stage string, since time.Ti
 	if e.cfg.Policy.VerifyMergeTrees {
 		return e.deliveryMatches(s, stage, since)
 	}
+	return isLandingSuccess(s)
+}
+
+func isLandingSuccess(s forge.CommitStatus) bool {
 	return s.Status == "success" && s.Description == landingSuccessDescription
 }
 
 func (e *Engine) deliveryMatches(s forge.CommitStatus, stage string, since time.Time) bool {
-	return stage != "" && s.Status == "success" && s.Description == landingSuccessDescription &&
+	return stage != "" && isLandingSuccess(s) &&
 		s.TargetURL == e.commitURL(stage) && !s.CreatedAt.Before(since.Truncate(time.Second))
 }
 
@@ -2733,7 +2746,7 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 			return false
 		}
 	}
-	if err == nil && (e.cfg.Policy.Holds != nil || e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads) {
+	if err == nil && e.cfg.Policy.guardHeads() {
 		var unique bool
 		unique, err = e.uniqueHead(ctx, pr, false)
 		if err == nil && !unique {
@@ -3788,6 +3801,7 @@ func terminalCommentBody(title, detail, debugURL string) string {
 }
 
 const rejectedHead = "merge queue: PR rejected"
+const supersededHead = "another staging release still owns this head"
 
 func statusDescription(title string) string {
 	switch title {

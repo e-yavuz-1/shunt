@@ -101,6 +101,7 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 
 type reportHead struct {
 	sha, outcome string
+	sibling      bool
 }
 
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
@@ -111,18 +112,22 @@ func (e *Engine) publishReport() {
 	e.staleMu.Unlock()
 	order := make(map[int]int)
 	active := make(map[int]reportHead)
+	var root string
+	if len(e.pending) > 0 && len(e.pending[0]) > 0 {
+		root = e.lineageRunID[e.pending[0][0]]
+	}
 	for _, a := range e.active {
 		for _, p := range a.prs {
 			order[p.Number] = len(order) + 1
-			active[p.Number] = reportHead{sha: p.Head.Sha}
+			active[p.Number] = reportHead{sha: p.Head.Sha, sibling: e.trees[root] != nil && a.runID == root}
 		}
 	}
 	// A terminal leaf still belongs to its tree until ordered finalization.
-	for _, tree := range e.trees {
+	for id, tree := range e.trees {
 		for _, leaf := range tree.held[tree.cursor:] {
 			for _, p := range leaf.batch.prs {
 				order[p.Number] = len(order) + 1
-				active[p.Number] = reportHead{sha: p.Head.Sha, outcome: leaf.outcome}
+				active[p.Number] = reportHead{sha: p.Head.Sha, outcome: leaf.outcome, sibling: id == root}
 			}
 		}
 	}
@@ -176,9 +181,11 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	q := e.holdQueue()
 	var state hold.State
 	base := q.Base
-	if store := e.cfg.Policy.Holds; store != nil {
+	if e.cfg.Policy.guardHeads() {
 		base = ""
 		ctx = forge.WithHeadCheck(ctx, 0, "")
+	}
+	if store := e.cfg.Policy.Holds; store != nil {
 		var err error
 		state, err = store.WithContext(ctx).ReadOwned(q)
 		if err != nil {
@@ -190,7 +197,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 		return nil, err
 	}
 	var owners map[string]int
-	if e.cfg.Policy.Holds != nil {
+	if e.cfg.Policy.guardHeads() {
 		owners = headOwners(prs)
 	}
 	protection, err := e.fc.ProtectedBranch(ctx, q.Owner, q.Repo, q.Base)
@@ -290,6 +297,12 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	if uncertain {
 		out.Batch = nil
 		return out, ctx.Err()
+	}
+	// Like startNext, wait for holds on siblings of the first pending child.
+	for n, head := range active {
+		if head.sibling && state.Match(n, head.sha).Held {
+			return out, ctx.Err()
+		}
 	}
 	if len(order) == 0 {
 		for _, p := range state.Pending {
