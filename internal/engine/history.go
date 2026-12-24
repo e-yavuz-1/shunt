@@ -117,6 +117,22 @@ func (j *journal) find(id string) *Attempt {
 	return nil
 }
 
+// A cached bisection result has no submission of its own. Resolve its
+// original attempt at split time, including after checkpoint recovery.
+func (e *Engine) splitSource(a *activeBatch) string {
+	if a.traceID != "" || len(e.history.Attempts) == 0 {
+		return a.traceID
+	}
+	root := e.cfg.StagingBranch + "-" + a.runID + "-"
+	for i := len(e.history.Attempts) - 1; i >= 0; i-- {
+		source := &e.history.Attempts[i]
+		if source.StagingSHA == a.stagingSHA && source.Gate == a.outcome && strings.HasPrefix(source.Stage, root) {
+			return source.ID
+		}
+	}
+	return ""
+}
+
 func (j *journal) plan(id, reason string, split int, group []int) {
 	if id == "" || len(group) == 0 {
 		return
@@ -274,22 +290,28 @@ func (e *Engine) trimHistory() {
 		}
 		j.dirty = true
 	}
+	for n := range j.Pending {
+		if !slices.ContainsFunc(e.pending, func(group []int) bool { return len(group) > 0 && group[0] == n }) {
+			delete(j.Pending, n)
+			j.dirty = true
+		}
+	}
 	remove := len(j.Attempts) - limit
 	if remove > 0 {
 		j.Attempts = slices.DeleteFunc(j.Attempts, func(a Attempt) bool {
 			if remove <= 0 || a.Ended.IsZero() {
 				return false
 			}
+			// Preserve the input and batch number until this retry is submitted.
+			for _, next := range j.Pending {
+				if next.Split == 0 && next.From == a.ID {
+					return false
+				}
+			}
 			j.dirty = true
 			remove--
 			return true
 		})
-	}
-	for n := range j.Pending {
-		if !slices.ContainsFunc(e.pending, func(group []int) bool { return len(group) > 0 && group[0] == n }) {
-			delete(j.Pending, n)
-			j.dirty = true
-		}
 	}
 }
 

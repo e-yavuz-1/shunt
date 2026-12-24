@@ -2459,8 +2459,9 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 	}
 	e.cleanupBatch(ctx, a)
 	e.history.finish(a.traceID, "split", e.now())
-	e.history.plan(a.traceID, "split", 1, first)
-	e.history.plan(a.traceID, "split", 2, second)
+	source := e.splitSource(a)
+	e.history.plan(source, "split", 1, first)
+	e.history.plan(source, "split", 2, second)
 	e.markBisectOrigins(first[0], second[0])
 	e.markLineage(a.runID, a.lineagePath, first, second)
 	e.enqueueWithState("retrying after gate "+status+"; isolating the batch", first, second)
