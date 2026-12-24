@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -316,6 +317,15 @@ func (j *journal) encode() json.RawMessage {
 	return j.raw
 }
 
+// The view owns immutable trace bytes for the lifetime of a request. Borrow
+// each object from that slice instead of copying all workflow and job data.
+type attemptJSON []byte
+
+func (a *attemptJSON) UnmarshalJSON(data []byte) error {
+	*a = data
+	return nil
+}
+
 // Views share immutable JSON. Historical reads cannot mutate the engine or
 // request forge data unless explicitly verifying a single attempt.
 func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilter) (HistoryPage, error) {
@@ -328,7 +338,7 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 	if !v.expires.IsZero() && !time.Now().Before(v.expires) {
 		return page, ErrNoReport
 	}
-	var j journal
+	var j struct{ Attempts []attemptJSON }
 	if len(v.trace) > 0 {
 		if err := json.Unmarshal(v.trace, &j); err != nil {
 			return page, err
@@ -337,15 +347,32 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 	if f.Limit <= 0 {
 		f.Limit = 10
 	}
+	attemptID, cursorID := []byte(f.Attempt), []byte(f.Before)
 	for i := len(j.Attempts) - 1; i >= 0; i-- {
-		a := j.Attempts[i]
-		if f.Before != "" {
-			if a.ID == f.Before {
-				f.Before = ""
-			}
+		data := j.Attempts[i]
+		if f.Before != "" && !bytes.Contains(data, cursorID) || f.Before == "" && f.Attempt != "" && !bytes.Contains(data, attemptID) {
 			continue
 		}
-		if f.Batch != "" && a.Batch != f.Batch || f.Attempt != "" && a.ID != f.Attempt {
+		if f.Before != "" || f.Attempt != "" {
+			var header struct{ ID string }
+			if err := json.Unmarshal(data, &header); err != nil {
+				return page, err
+			}
+			if f.Before != "" {
+				if header.ID == f.Before {
+					f.Before = ""
+				}
+				continue
+			}
+			if f.Attempt != "" && header.ID != f.Attempt {
+				continue
+			}
+		}
+		var a Attempt
+		if err := json.Unmarshal(data, &a); err != nil {
+			return page, err
+		}
+		if f.Batch != "" && a.Batch != f.Batch {
 			continue
 		}
 		member, revision := f.PR == 0, f.Commit == "" || f.Commit == a.BaseSHA || f.Commit == a.StagingSHA
@@ -364,16 +391,63 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 			break
 		}
 		if f.Verify && f.Attempt != "" {
+			a.fillPrefix(j.Attempts)
 			a.verifyTree(ctx, v, key)
 		}
 		a.links(v.linkBase, key)
 		a.LastPush, a.LastNumber = "", 0
 		page.Attempts = append(page.Attempts, a)
+		if f.Attempt != "" {
+			break
+		}
 	}
 	if f.Before != "" {
 		return page, ErrHistoryCursor
 	}
 	return page, nil
+}
+
+// Split siblings stage the accepted prefix again but only the owning leaf
+// records each native merge. Recover those facts for this read only. Older
+// checkpoints also identify a root by the stage name before "-<seq>-r...".
+func (a *Attempt) fillPrefix(entries []attemptJSON) {
+	if a.Decision != "merged" || len(a.Members) < 2 || !a.Members[0].MergedAt.IsZero() || !validRevision(a.BaseSHA) {
+		return
+	}
+	root := func(stage string) string {
+		i := strings.LastIndex(stage, "-r")
+		if i <= 0 || i+2 == len(stage) || strings.Trim(stage[i+2:], "01") != "" {
+			return ""
+		}
+		if n := strings.LastIndexByte(stage[:i], '-'); n > 0 && n+1 < i && strings.Trim(stage[n+1:i], "0123456789") == "" {
+			return stage[:n]
+		}
+		return ""
+	}
+	key := root(a.Stage)
+	if key == "" {
+		return
+	}
+	for _, data := range entries {
+		if !bytes.Contains(data, []byte(a.BaseSHA)) {
+			continue
+		}
+		var other struct {
+			Stage, Decision, Gate string
+			BaseSHA               string `json:"base_sha"`
+			Members               []TraceMember
+		}
+		if json.Unmarshal(data, &other) != nil || other.Decision != "merged" || other.Gate != "success" ||
+			other.BaseSHA != a.BaseSHA || root(other.Stage) != key || len(other.Members) >= len(a.Members) ||
+			!slices.EqualFunc(other.Members, a.Members[:len(other.Members)], sameInput) {
+			continue
+		}
+		for i, m := range other.Members {
+			if a.Members[i].MergedAt.IsZero() && !m.ReleasedAt.IsZero() && !m.MergedAt.IsZero() && validRevision(m.MergedSHA) {
+				a.Members[i] = m
+			}
+		}
+	}
 }
 
 // Only the final merge includes the whole ordered batch. A matching tree
