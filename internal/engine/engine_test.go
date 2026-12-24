@@ -1775,6 +1775,76 @@ func TestLandSkipsClosedOrMergedPR(t *testing.T) {
 	}
 }
 
+func TestUnexpectedMergeRestagesRemainder(t *testing.T) {
+	for _, scenario := range []string{"external", "old success", "different head", "different base"} {
+		t.Run(scenario, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+			tick := func() {
+				t.Helper()
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tick() // stage both PRs
+			switch scenario {
+			case "old success":
+				m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription}
+			case "different head":
+				tick() // release PR 1
+				m.prs[1].Head.Sha = "changed"
+			case "different base":
+				tick()
+				m.prs[1].Base.Ref = "other"
+			}
+			m.prs[1].State = "closed"
+			m.prs[1].Merged = true
+			tick()
+			if _, ok := m.nativePending[2]; ok {
+				t.Fatal("released PR 2 on an unverified prefix")
+			}
+			if strings.Contains(strings.Join(m.comments[1], "\n"), "Landed via merge queue") {
+				t.Fatal("claimed an unexpected merge")
+			}
+			tick()
+			if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
+				t.Fatalf("staged = %s, want fresh test of PR 2", got)
+			}
+		})
+	}
+}
+
+func TestNativeLandingRechecksBaseAfterClaim(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	m.beforeGetPR = func(n int) {
+		if m.latestStatus[n].Description == landingClaimDescription {
+			m.prs[n].Base.Ref = "other"
+		}
+	}
+	drive(e, 2)
+	if len(m.merged) != 0 || m.prs[1].Base.Ref != "other" {
+		t.Fatalf("merged = %v after retarget to %q", m.merged, m.prs[1].Base.Ref)
+	}
+}
+
+func TestNativeLandingBlocksSharedHead(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.addPR(2)
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	m.prs[2].Base.Ref = "other"
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.nativePending) != 0 {
+		t.Fatalf("released a shared commit: %v", m.nativePending)
+	}
+}
+
 func TestNativeLandingHandlesHeadChangeAfterRelease(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
