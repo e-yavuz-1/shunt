@@ -728,10 +728,19 @@ func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
 	}
 }
 
-func TestHeldTimeoutKeepsGlobalSlot(t *testing.T) {
+func TestHeldTimeoutKeepsRunningAttempt(t *testing.T) {
+	for _, limit := range []int{0, 1} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			checkHeldTimeout(t, limit)
+		})
+	}
+}
+
+func checkHeldTimeout(t *testing.T, limit int) {
+	t.Helper()
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
-	s.MaxTests = 1
+	s.MaxTests = limit
 	e.cfg.GateTimeout = time.Minute
 	m.runStatus = "running"
 	drive(e, 1)
