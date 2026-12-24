@@ -7,6 +7,7 @@ import (
 	"maps"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -56,19 +57,25 @@ type view struct {
 	trace    []byte
 	linkBase string
 	expires  time.Time
+	revoked  *atomic.Bool
 	owned    func(context.Context) bool
 	report   func(context.Context, bool) (any, error)
 }
 
 func (v view) available(ctx context.Context) bool {
-	return (v.expires.IsZero() || time.Now().Before(v.expires)) && (v.owned == nil || v.owned(ctx))
+	return (v.expires.IsZero() || time.Now().Before(v.expires)) && (v.owned == nil || v.owned(ctx)) &&
+		(v.revoked == nil || !v.revoked.Load())
 }
 
 var ErrNoReport = errors.New("queue report unavailable")
 
 func (r *Reports) Forget(key metrics.Labels) {
 	if r != nil {
-		r.queues.Delete(key)
+		if raw, ok := r.queues.LoadAndDelete(key); ok {
+			if revoked := raw.(view).revoked; revoked != nil {
+				revoked.Store(true)
+			}
+		}
 	}
 }
 
@@ -151,7 +158,16 @@ func (e *Engine) publishReport() {
 			}
 			v.expires = time.Now().Add(ttl)
 		}
-		r.queues.Store(e.metricLabels(), v)
+		// Reconciles replace snapshots, but only retiring the queue revokes
+		// readers of earlier snapshots. A replacement gets a new lifetime.
+		key := e.metricLabels()
+		if previous, ok := r.queues.Load(key); ok {
+			v.revoked = previous.(view).revoked
+		}
+		if v.revoked == nil {
+			v.revoked = new(atomic.Bool)
+		}
+		r.queues.Store(key, v)
 	}
 }
 
