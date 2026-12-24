@@ -120,7 +120,7 @@ func TestQueuePages(t *testing.T) {
 				cpu = queueCPU() - cpu
 				runtime.ReadMemStats(&b)
 				t.Logf("sample open=%d scheduled=%d delay=%d rate=%d hold=%t merged=%d pages=%d first_us=%d second_us=%d elapsed_us=%d cpu_us=%d alloc_KiB=%d gets=%d cap=%d gates=%d policy=%s total=%s rules=%d schedules=%d statuses=%d writes=%d", tc.open, tc.scheduled, tc.delay, tc.rate, enabled, len(m.merged), pages.Load(), first, second, elapsed, cpu, (b.TotalAlloc-a.TotalAlloc)/1024, gets, capacity, gates, policy, os.Getenv("REPORT_TOTAL"), rules, schedules, m.statusReads, len(m.statuses))
-				if tc.rate == 2 && enabled && elapsed < (pages.Load()-4)*500000-100000 {
+				if tc.rate == 2 && (enabled || policy != "") && elapsed < (pages.Load()-4)*500000-100000 {
 					t.Fatal("expected the process-wide rate limit to delay requests beyond the initial burst")
 				}
 				if len(m.merged) != target || first == 0 || second == 0 {

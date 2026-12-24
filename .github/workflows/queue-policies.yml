@@ -183,7 +183,7 @@ jobs:
             echo "run=$src"
             (cd "$src" && /usr/bin/time -f 'cpu=%U+%S rss=%M' ./engine.test -test.run '^TestFixedQueue$' -test.v)
           done
-      - name: Compare shared head checks with holds disabled
+      - name: Measure shared head checks with a fresh rate limiter
         run: |
           for src in before after after before before after; do
             echo "policy_revision=$src"
@@ -193,7 +193,8 @@ jobs:
                 export PAGE_CAP
                 for REPORT_TOTAL in false true; do
                   export REPORT_TOTAL
-                  (cd "$src" && ./engine.test -test.run '^TestQueuePages$/.*_false$' -test.v)
+                  (cd "$src" && ./engine.test -test.run '^TestQueuePages$/_100000\}_false$' -test.v)
+                  (cd "$src" && ./engine.test -test.run '^TestQueuePages$/_2\}_false$' -test.v)
                 done
               done
               (cd "$src" && ./engine.test -test.run '^TestSharedHeadProgress$' -test.v)
