@@ -337,6 +337,9 @@ func (h *controls) cancel(ctx context.Context, q hold.Queue, actor string, c hol
 		return e, hold.ErrBatch
 	}
 	err = h.client.CancelSelectedRun(ctx, q.Owner, q.Repo, c.Stage, b.SHA, h.bot, h.workflows, c.Run, func() error {
+		if !h.allowed(ctx, q, actor) {
+			return hold.ErrConflict
+		}
 		e, err = h.store.WithContext(ctx).ApplySelected(q, actor, c, b.SHA)
 		return err
 	})
