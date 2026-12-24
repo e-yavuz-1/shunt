@@ -749,3 +749,22 @@ func TestHeldTimeoutKeepsGlobalSlot(t *testing.T) {
 		t.Fatal("did not resume unaffected PR", m.merged)
 	}
 }
+
+func TestLastRetryStillRunning(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	e.cfg.GateTimeout = time.Minute
+	m.runStatus = "running"
+	drive(e, 1)
+	e.active[0].missingGateRetries = missingGateMaxRetries
+	e.now = func() time.Time { return time.Now().Add(time.Hour) }
+	drive(e, 1)
+	if len(e.active) != 1 || len(m.staged) != 1 || m.bounced[1] {
+		t.Fatal("retired a running final attempt", m.staged, m.bounced)
+	}
+	m.runStatus = "success"
+	drive(e, 3)
+	if fmt.Sprint(m.merged) != "[1]" {
+		t.Fatal("lost final result", m.merged)
+	}
+}
