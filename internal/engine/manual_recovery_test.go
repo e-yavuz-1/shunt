@@ -170,7 +170,7 @@ func (s lostSplitPush) BuildStaging(ctx context.Context, base, anchor, branch st
 }
 
 func TestRunNowLostSplitPush(t *testing.T) {
-	for _, mode := range []string{"initial", "retry", "crash", "retry-crash"} {
+	for _, mode := range []string{"initial", "retry", "crash", "retry-crash", "retry-crash-changed"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(1, 1, 2)
 			e, s, q := holdEngine(t, 0, m)
@@ -187,12 +187,12 @@ func TestRunNowLostSplitPush(t *testing.T) {
 			if len(e.pending) != 2 || len(e.trees) != 1 {
 				t.Fatal("expected two split children")
 			}
-			if mode == "retry" || mode == "retry-crash" {
+			if mode == "retry" || mode == "retry-crash" || mode == "retry-crash-changed" {
 				drive(e, 1)
 				m.runStatusSet = true
 				e.now = func() time.Time { return time.Now().Add(time.Hour) }
 			}
-			crash := mode == "crash" || mode == "retry-crash"
+			crash := mode == "crash" || mode == "retry-crash" || mode == "retry-crash-changed"
 			e.st = lostSplitPush{m, crash}
 			before := len(m.staged)
 			func() {
@@ -211,6 +211,11 @@ func TestRunNowLostSplitPush(t *testing.T) {
 				t.Fatal("missing push")
 			}
 			m.runStatusSet = false
+			if mode == "retry-crash-changed" {
+				m.prs[1].Head.Sha = "changed"
+				m.automerge[1] = false
+				e.cfg.BatchLinger = 0
+			}
 			e = New(e.cfg, m, m)
 			drive(e, 8)
 			state, err := s.Read(q)
@@ -221,5 +226,68 @@ func TestRunNowLostSplitPush(t *testing.T) {
 				t.Fatalf("replayed uncertain child or lost sibling: %v", m.staged)
 			}
 		})
+	}
+}
+
+func TestRunNowWithdrawalBeforeFreshBatch(t *testing.T) {
+	m := newMock(-1, 1)
+	m.runStatus = "running"
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger, e.cfg.BatchTarget = time.Hour, 2
+	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+	drive(e, 1)
+	cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
+	if _, err := s.Apply(q, "operator", cmd); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	m.automerge[1] = false
+	m.addPR(2)
+	m.addPR(3)
+	drive(e, 2)
+	state, err := s.Read(q)
+	if err != nil || len(m.staged) != 2 || len(m.staged[1]) != 2 || m.staged[1][0] != 2 || m.staged[1][1] != 3 {
+		t.Fatalf("expected fresh batch after withdrawal: %v, %v", m.staged, err)
+	}
+	if len(state.Manual) != 0 || len(state.Holds) != 0 {
+		t.Fatalf("fresh batch inherited withdrawn manual request: %+v", state)
+	}
+}
+
+func TestRunNowLostPushAfterPartialHold(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger = time.Hour
+	e.cfg.Checkpoint = &memoryCheckpointStore{}
+	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+	s.MaxTests = 1
+	other := q
+	other.Repo = "busy"
+	if ok, err := s.Capacity(other, "active", "", map[string]bool{}, time.Now()); !ok || err != nil {
+		t.Fatal("reservation", err)
+	}
+	drive(e, 1)
+	cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
+	if _, err := s.Apply(q, "operator", cmd); err != nil {
+		t.Fatal(err)
+	}
+	drive(e, 1)
+	if _, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Capacity(other, "", "", map[string]bool{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.st = lostSplitPush{m, false}
+	if err := e.Reconcile(t.Context()); !errors.Is(err, gitops.ErrPush) || len(m.staged) != 1 || len(m.staged[0]) != 1 || m.staged[0][0] != 2 {
+		t.Fatalf("expected ambiguous push for PR 2 alone: %v, %v", m.staged, err)
+	}
+	if _, err := s.Apply(q, "operator", hold.Command{ID: "release", Action: "unhold", Scope: "pr", PR: 1, IfHold: "operator/pause", Reason: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	drive(New(e.cfg, m, m), 1)
+	state, err := s.Read(q)
+	if err != nil || state.Match(1, "head-1").Held || !state.Match(2, "head-2").Held || len(m.staged) != 1 {
+		t.Fatalf("recovery must hold only the pushed head: %v, %v, %v", state.Holds, m.staged, err)
 	}
 }

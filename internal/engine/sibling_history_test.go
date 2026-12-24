@@ -51,7 +51,8 @@ func TestCancelledGateWaitsForSibling(t *testing.T) {
 }
 
 func TestPartialHoldWaitsForGateSibling(t *testing.T) {
-	for _, outcome := range []string{"cancelled", "failure", "error"} {
+	// A successful alternative can leave the full workflow running.
+	for _, outcome := range []string{"cancelled", "failure", "error", "success"} {
 		t.Run(outcome, func(t *testing.T) { checkHeldSibling(t, outcome) })
 	}
 }

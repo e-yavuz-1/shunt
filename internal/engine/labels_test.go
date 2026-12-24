@@ -165,6 +165,44 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	}
 }
 
+func TestQueuedLabelFollowsReleaseOwnership(t *testing.T) {
+	var writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls":
+			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
+		case "/api/v1/repos/o/r/issues/1/timeline":
+			if r.URL.Query().Get("page") == "1" {
+				fmt.Fprint(w, `[{"type":"pull_scheduled_merge","id":1}]`)
+				return
+			}
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/branch_protections":
+			fmt.Fprint(w, "[]")
+		case "/api/v1/repos/o/r/commits/a/statuses":
+			fmt.Fprintf(w, `[{"context":"queue","status":"success","description":%q,"target_url":"other"}]`, landingSuccessDescription)
+		case "/api/v1/repos/o/r/labels":
+			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
+		case "/api/v1/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}`)
+		case "/api/v1/repos/o/r/issues/1/labels":
+			writes.Add(1)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", QueueLabels: &QueueLabels{Queued: []string{"waiting"}}}
+	e := New(cfg, forge.New(server.URL, ""), newMock(-1))
+	defer e.StopLabels()
+	e.supersededHeads = map[int]string{1: "a"}
+	e.syncLabels()
+	waitForScan(t, e.labels)
+	if writes.Load() != 0 || e.labels.waiting[1] {
+		t.Fatal("superseded head labeled as waiting")
+	}
+}
+
 func TestFailedWaitingLabelRechecksSchedule(t *testing.T) {
 	var writes, timelines atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

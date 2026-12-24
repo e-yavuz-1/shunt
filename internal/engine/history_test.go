@@ -384,6 +384,56 @@ func TestTraceCumulativeVerification(t *testing.T) {
 	check("unknown")
 }
 
+func TestTraceRecoveredSplitMerge(t *testing.T) {
+	m := newMock(-1, 2)
+	e := traceEngine(m, 8)
+	tree := strings.Repeat("f", 40)
+	e.st = historyTreeReader{m, tree}
+	now := time.Now()
+	first := TraceMember{PR: 1, SHA: strings.Repeat("a", 40)}
+	last := TraceMember{PR: 2, SHA: strings.Repeat("b", 40)}
+	left := Attempt{ID: "left", Stage: "stage-100-0-2-r0", Decision: "merged", Gate: "success", BaseSHA: strings.Repeat("3", 40), Members: []TraceMember{first}}
+	left.Members[0].ReleasedAt, left.Members[0].MergedAt, left.Members[0].MergedSHA = now, now, strings.Repeat("1", 40)
+	right := Attempt{ID: "right", Stage: "stage-100-0-3-r1", Decision: "testing", Gate: "success", BaseSHA: left.BaseSHA,
+		TreeSHA: tree, StagingSHA: strings.Repeat("4", 40), Members: []TraceMember{first, last}}
+	j := journal{Attempts: []Attempt{left, right}, dirty: true}
+	pr := *m.prs[2]
+	pr.Head.Sha, pr.Merged, pr.MergeCommitSHA = last.SHA, true, strings.Repeat("2", 40)
+	b := &checkpoint.ActiveBatchSnapshot{StagingBranch: right.Stage, StagingSHA: right.StagingSHA, ReleasedAt: now, ReleasedPR: 2, Outcome: "success",
+		PRs: []checkpoint.PullRequestSnapshot{{Number: 2, HeadSHA: last.SHA}}}
+	e.restoreHistory(j.encode(), []recoveredMerge{{batch: b, pr: pr}})
+	e.publishReport()
+	page, err := e.cfg.Reports.History(t.Context(), e.metricLabels(), HistoryFilter{Attempt: right.ID, Verify: true})
+	if err != nil || len(page.Attempts) != 1 || page.Attempts[0].Decision != "merged" || page.Attempts[0].TreeComparison != "equal" {
+		t.Fatalf("lost recovered cumulative merge: %+v %v", page, err)
+	}
+}
+
+func TestTraceRecoveredGateAfterDelivery(t *testing.T) {
+	m := newMock(-1, 1)
+	cfg := traceEngine(m, 4).cfg
+	store := cfg.Checkpoint.(*memoryCheckpointStore)
+	f := &releaseForge{treeForge: treeForge{m}, store: store}
+	e := New(cfg, f, m)
+	m.runStatus = "running"
+	drive(e, 2)
+	m.runStatus = "success"
+	drive(e, 1)
+	if f.at == nil || m.nativePending[1] == "" {
+		t.Fatal("missing release")
+	}
+	// Crash after delivery but before the end-of-tick save.
+	store.saved = f.at
+	m.advanceNative()
+	e = New(cfg, f, m)
+	if err := e.loadCheckpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.history.Attempts) != 1 || e.history.Attempts[0].Decision != "merged" || e.history.Attempts[0].Gate != "success" {
+		t.Fatalf("lost successful gate after delivery: %+v", e.history.Attempts)
+	}
+}
+
 func TestTraceSingleAttemptSkipsOtherEvidence(t *testing.T) {
 	e := traceEngine(newMock(-1), 8)
 	// A later attempt uses an incompatible job schema. Its evidence is

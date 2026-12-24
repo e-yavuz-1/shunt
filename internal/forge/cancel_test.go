@@ -34,6 +34,29 @@ func TestCancellationResultTracksOriginalAttempt(t *testing.T) {
 	}
 }
 
+func TestStageBusyTracksDistinctAttempts(t *testing.T) {
+	first := workflowRun{ID: 5, IndexInRepo: 3, WorkflowID: "ci", CommitSHA: "tip", PrettyRef: "stage", Event: "push", Attempt: 1, Status: "failure"}
+	done, active, legacy := first, first, first
+	done.Attempt, done.Status = 2, "cancelled"
+	active.Attempt, active.Status = 2, "running"
+	legacy.Attempt = 0
+	for _, tc := range []struct {
+		runs          []workflowRun
+		busy, invalid bool
+	}{
+		{[]workflowRun{first, done}, false, false},
+		{[]workflowRun{active, first}, true, false},
+		{[]workflowRun{first, first}, false, true},
+		{[]workflowRun{legacy, done}, false, true},
+	} {
+		c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: len(tc.runs), WorkflowRuns: tc.runs}, tasksResponse{})
+		busy, err := c.StageBusy(t.Context(), "o", "r", "stage", "tip")
+		if (err != nil) != tc.invalid || busy != tc.busy {
+			t.Errorf("runs %+v: busy=%v, err=%v", tc.runs, busy, err)
+		}
+	}
+}
+
 func TestCancelSelectedRun(t *testing.T) {
 	var posts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
