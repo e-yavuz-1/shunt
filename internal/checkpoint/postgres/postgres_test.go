@@ -39,15 +39,26 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 	if ok, err := store.AcquireLease(ctx, key, "first", time.Minute); err != nil || !ok {
 		t.Fatalf("first lease: %v, %v", ok, err)
 	}
+	check := func(holder string, want bool) {
+		t.Helper()
+		if got, err := store.OwnsLease(ctx, key, holder); err != nil || got != want {
+			t.Fatalf("report lease for %q: %v, %v", holder, got, err)
+		}
+	}
+	check("first", true)
+	check("second", false)
 	if err := store.SaveQueue(first, snap); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases_test SET expires_at = now() WHERE holder_id = 'first'"); err != nil {
 		t.Fatal(err)
 	}
+	check("first", false)
 	if ok, err := store.AcquireLease(ctx, key, "second", time.Minute); err != nil || !ok {
 		t.Fatalf("takeover: %v, %v", ok, err)
 	}
+	check("first", false)
+	check("second", true)
 	if ok, err := store.RenewLease(ctx, key, "first", time.Minute); err != nil || ok {
 		t.Fatalf("stale renewal: %v, %v", ok, err)
 	}

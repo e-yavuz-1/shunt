@@ -335,7 +335,7 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 		return page, ErrNoReport
 	}
 	v := raw.(view)
-	if !v.expires.IsZero() && !time.Now().Before(v.expires) {
+	if !v.available(ctx) {
 		return page, ErrNoReport
 	}
 	var j struct{ Attempts []attemptJSON }
@@ -393,6 +393,9 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 		if f.Verify && f.Attempt != "" {
 			a.fillPrefix(j.Attempts)
 			a.verifyTree(ctx, v, key)
+			if !v.available(ctx) {
+				return HistoryPage{}, ErrNoReport
+			}
 		}
 		a.links(v.linkBase, key)
 		a.LastPush, a.LastNumber = "", 0
