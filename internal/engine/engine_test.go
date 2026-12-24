@@ -276,7 +276,7 @@ func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext st
 	}
 	return forge.CommitStatus{}, false, nil
 }
-func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, _ string) error {
+func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, target string) error {
 	if state == m.failStatusState && m.failStatusCount > 0 {
 		m.failStatusCount--
 		return fmt.Errorf("set %s status", state)
@@ -289,6 +289,7 @@ func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, stat
 				m.automerge[n] = false
 			}
 			m.latestStatus[n] = forge.CommitStatus{
+				TargetURL:   target,
 				ID:          m.eventSeq,
 				Status:      state,
 				Description: desc,

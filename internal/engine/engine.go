@@ -165,9 +165,10 @@ type Engine struct {
 	orphanChecks  map[string]time.Time
 	waitRecorded  map[int]bool
 
-	holds    hold.State
-	treeHold string
-	history  journal
+	holds     hold.State
+	treeHold  string
+	history   journal
+	uncertain *activeBatch // native status write returned an error
 
 	cfg     Config
 	fc      ForgeAPI
@@ -535,6 +536,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.mergeStrikes = map[int]mergeStrike{}
 	e.outbox = nil
 	e.treeHold = ""
+	e.uncertain = nil
 	e.history = journal{}
 	e.checkpointLoaded = false
 	e.checkpointExists = false
@@ -1731,7 +1733,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		var status forge.CommitStatus
 		gate.release = &status
 		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged)
-		released := status.Status == "success" && status.Description == landingSuccessDescription
+		released := e.releaseStatus(status, a.stagingSHA, a.phaseSince)
 		rerun := !blocked && gateErr == nil && !released && (!freshGate || merged > 0)
 		var result string
 		var runErr error
@@ -2009,6 +2011,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 			err = finish()
 		}
 		if err != nil {
+			if e.cfg.Policy.VerifyMergeTrees {
+				e.uncertain = a
+			}
 			e.batchLogger(a).Error("native merge release failed", "event", "merge_release_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
 			return false, merged, err
 		}
@@ -2204,7 +2209,15 @@ func (e *Engine) releasedByShunt(ctx context.Context, a *activeBatch, staged for
 	if err != nil {
 		return false, err
 	}
-	return ok && status.Status == "success" && status.Description == landingSuccessDescription, nil
+	return ok && e.releaseStatus(status, a.stagingSHA, a.phaseSince), nil
+}
+
+func (e *Engine) releaseStatus(s forge.CommitStatus, stage string, since time.Time) bool {
+	if s.Status != "success" || s.Description != landingSuccessDescription {
+		return false
+	}
+	return !e.cfg.Policy.VerifyMergeTrees || s.TargetURL == e.commitURL(stage) &&
+		!s.CreatedAt.Before(since.Truncate(time.Second))
 }
 
 func (e *Engine) requeue(logger *slog.Logger, state string, nums []int) {

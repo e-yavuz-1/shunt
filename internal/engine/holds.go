@@ -271,6 +271,10 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	for id, tree := range e.trees {
+		// Confirm the in-flight prefix before a hold can retire its siblings.
+		if tree.cursor < len(tree.held) && tree.held[tree.cursor].batch.releasedPR != 0 {
+			continue
+		}
 		for _, leaf := range tree.held[tree.cursor:] {
 			if e.heldBatch(leaf.batch).Held && leaf.batch.releasedPR == 0 {
 				if e.treeHasUnresolvedNode(id) {
@@ -291,6 +295,20 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
+	// A lost response can hide a native merge. Resolve it before either a
+	// hold or an advanced base can discard the tested prefix.
+	if a := e.uncertain; a != nil {
+		first := a.prs[0]
+		status, err := e.delivery(ctx, a, first)
+		if err != nil {
+			return false, err
+		}
+		if status != nil {
+			a.releasedPR, a.releasedAt = first.Number, status.CreatedAt
+			e.history.mark(a.traceID, first, false, a.releasedAt)
+		}
+		e.uncertain = nil
+	}
 	if store := e.cfg.Policy.Holds; store != nil {
 		if store.Dispatch != nil {
 			if err := store.Dispatch(ctx, e.holdQueue(), e.publishBatches); err != nil {

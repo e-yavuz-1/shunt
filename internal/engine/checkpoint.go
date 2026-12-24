@@ -334,6 +334,21 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 	return current, nil
 }
 
+func (e *Engine) delivery(ctx context.Context, a *activeBatch, first forge.PullRequest) (*forge.CommitStatus, error) {
+	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.Head.Sha, e.cfg.StatusCtx)
+	if err != nil {
+		return nil, err
+	}
+	if ok && e.releaseStatus(status, a.stagingSHA, a.phaseSince) {
+		return &status, nil
+	}
+	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
+	if err == nil && pr.Merged && pr.Head.Sha == first.Head.Sha && pr.Base.Ref == e.cfg.Base {
+		return nil, e.holdTrees(a, "merge_tree_unavailable", "cannot confirm release for this staging commit")
+	}
+	return nil, err
+}
+
 // Check a possibly completed release before discarding a stale suffix. The
 // tested tree records intent. Only a successful status proves delivery after
 // a crash between the forge write and the end-of-tick checkpoint.
@@ -343,8 +358,10 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 	}
 	first := b.PRs[0]
 	if b.ReleasedPR == 0 {
-		status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, first.HeadSHA, e.cfg.StatusCtx)
-		if err != nil || !ok || status.Status != "success" || status.Description != landingSuccessDescription {
+		staged := forge.PullRequest{Number: first.Number}
+		staged.Head.Sha = first.HeadSHA
+		status, err := e.delivery(ctx, e.restoreBatch(*b, []forge.PullRequest{staged}), staged)
+		if err != nil || status == nil {
 			return err
 		}
 		b.ReleasedPR, b.ReleasedAt = first.Number, status.CreatedAt

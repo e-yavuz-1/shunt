@@ -235,7 +235,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		return gateStatus(statuses), nil
 	}
 	if status, err := evaluate(required.jobs); err != nil || status != "success" {
-		return "", err
+		return status, err
 	}
 	if len(required.groups) == 0 {
 		return "success", nil

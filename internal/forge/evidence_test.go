@@ -114,6 +114,7 @@ func TestRequiredJobOutcome(t *testing.T) {
 			}))
 			defer srv.Close()
 			c := New(srv.URL, "test")
+			c.limiter = newTokenBucket(1000, 1000)
 			c.cfg.Required, _ = ParseRequiredChecks("", "build:unit")
 			if got, err := c.RunStatus(t.Context(), "o", "r", "sha", "stage"); err != nil || got != tc.want {
 				t.Fatalf("status %q, want %q, err %v", got, tc.want, err)
