@@ -55,6 +55,25 @@ func TestScheduleAutomergeTreatsAlreadyScheduledAsSuccess(t *testing.T) {
 	}
 }
 
+func TestScheduleAutomergeRejectsWithoutExposingResponse(t *testing.T) {
+	for _, status := range []int{http.StatusUnprocessableEntity, http.StatusForbidden, http.StatusConflict} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "private-response", status)
+			}))
+			defer srv.Close()
+
+			result, err := New(srv.URL, "token").ScheduleAutomerge(t.Context(), "o", "r", 7, "merge", "tip")
+			if result.Eligible || (err == nil) != (status == http.StatusUnprocessableEntity) {
+				t.Fatalf("unexpected eligibility or error for HTTP %d", status)
+			}
+			if err != nil && (strings.Contains(err.Error(), "private-response") || !strings.Contains(err.Error(), strconv.Itoa(status))) {
+				t.Error("expected HTTP status without response body")
+			}
+		})
+	}
+}
+
 func TestCancelAutomergeReportsWhetherScheduleExisted(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
