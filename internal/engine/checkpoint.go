@@ -46,8 +46,13 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if snapshot.Key != e.queueKey() {
 		return e.checkpointError("validate_key", fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base))
 	}
-	if err := e.applySnapshot(ctx, snapshot); err != nil && e.treeHold == "" {
-		return e.checkpointError("restore", err)
+	if err := e.applySnapshot(ctx, snapshot); err != nil {
+		if e.treeHold == "" {
+			return e.checkpointError("restore", err)
+		}
+		// Publish the original evidence without reviving stale work or
+		// marking its attempts interrupted while verification is on hold.
+		e.history = journal{raw: snapshot.Trace}
 	}
 	e.checkpointLoaded = true
 	e.checkpointExists = true
