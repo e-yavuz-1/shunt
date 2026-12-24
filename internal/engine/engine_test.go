@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strings"
@@ -2036,6 +2038,46 @@ func assertNoLand(t *testing.T, m *mock) {
 	}
 	if got := fmt.Sprint(m.merged); got != "[]" {
 		t.Errorf("merged = %s, want []", got)
+	}
+}
+
+func TestQueueEvents(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(2, 1, 2)
+	cfg := Config{
+		Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)), Checkpoint: &memoryCheckpointStore{},
+	}
+	if err := New(cfg, m, m).Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	drive(New(cfg, m, m), 12)
+
+	seen := map[string]bool{}
+	for line := range strings.Lines(logs.String()) {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		event, _ := record["event"].(string)
+		if event == "" || record["owner"] != "o" || record["repo"] != "r" || record["base"] != "main" {
+			t.Errorf("incomplete queue event: %s", line)
+		}
+		switch event {
+		case "staged", "bisected", "merge_released", "landed":
+			if record["staging_sha"] == nil || record["staging_branch"] == nil {
+				t.Errorf("missing batch identity: %s", line)
+			}
+		}
+		if (event == "merge_released" || event == "landed") && record["head_sha"] != "head-1" {
+			t.Errorf("wrong merged head: %s", line)
+		}
+		seen[event] = true
+	}
+	for _, event := range []string{"checkpoint_restored", "staged", "bisected", "merge_released", "landed", "bounced"} {
+		if !seen[event] {
+			t.Errorf("missing %s", event)
+		}
 	}
 }
 

@@ -16,6 +16,17 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+func TestIgnoredWebhookDoesNotLogInput(t *testing.T) {
+	var logs strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader("private-body"))
+	req.Header.Set("X-Forgejo-Event", "private-event")
+	webhookConfig{Logger: logger}.handler(httptest.NewRecorder(), req)
+	if !strings.Contains(logs.String(), `"event":"webhook_ignored"`) || strings.Contains(logs.String(), "private-") {
+		t.Errorf("expected an ignored event without request data, got %s", logs.String())
+	}
+}
+
 func TestForgeConfigFromEnv(t *testing.T) {
 	for _, name := range []string{
 		"SHUNT_FORGE_RATE_PER_SECOND",
