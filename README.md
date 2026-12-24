@@ -657,9 +657,13 @@ during this hold. Shunt checks the native tree before discarding a stale
 remainder. It stops again if verification still fails. Without checkpoints a restart loses the in-memory batch.
 
 With tree verification off, Shunt can recover an interrupted release from
-the saved staging batch and its commit status. If a timeout reveals a
+the saved staging batch and its commit status. After a lost response,
+Shunt checks the status target and time before treating a base change as
+unrelated to the release. If a timeout reveals a
 shared head or another staging decision, Shunt leaves that status untouched
 and rechecks the remaining PRs on a fresh base. Look for `release_superseded` when investigating the skipped head.
+While another staging success remains on that head, Shunt skips it at
+admission. This hint is in memory, so restarting can cause one extra test.
 Closing an unmerged PR or withdrawing its schedule revokes Shunt's own
 success on an unshared head. A failed write keeps the release pending.
 

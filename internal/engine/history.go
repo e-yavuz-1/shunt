@@ -415,9 +415,6 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 		if f.Verify && f.Attempt != "" {
 			a.fillPrefix(j.Attempts)
 			a.verifyTree(ctx, v, key)
-			if !v.available(ctx) {
-				return HistoryPage{}, ErrNoReport
-			}
 		}
 		a.links(v.linkBase, key)
 		a.LastPush, a.LastNumber = "", 0
@@ -425,6 +422,10 @@ func (r *Reports) History(ctx context.Context, key metrics.Labels, f HistoryFilt
 		if f.Attempt != "" {
 			break
 		}
+	}
+	// Ownership can change during a snapshot scan even without a tree lookup.
+	if !v.available(ctx) {
+		return HistoryPage{}, ErrNoReport
 	}
 	if f.Before != "" {
 		return page, ErrHistoryCursor

@@ -1380,19 +1380,37 @@ func (c *Client) CancellationResult(ctx context.Context, owner, repo, branch, sh
 	if err != nil {
 		return "", err
 	}
+	// A rerun may reuse the ID. It can keep the slot busy, but only the
+	// original attempt can confirm the outcome of our cancellation.
+	result := "unknown"
+	active := false
+	seen := make(map[int]bool)
 	for _, run := range runs {
-		if run.ID == id && run.CommitSHA == sha && run.PrettyRef == branch {
-			switch run.Status {
-			case "cancelled":
-				return "cancelled", nil
-			case "success", "failure", "error", "skipped":
-				return "completed", nil
-			default:
-				return "active", nil
+		if run.ID != id {
+			continue
+		}
+		if run.CommitSHA != sha || run.PrettyRef != branch || run.Attempt < 0 || seen[run.Attempt] ||
+			seen[0] || run.Attempt == 0 && len(seen) != 0 {
+			return "unknown", nil
+		}
+		seen[run.Attempt] = true
+		switch run.Status {
+		case "cancelled":
+			if run.Attempt <= 1 {
+				result = "cancelled"
 			}
+		case "success", "failure", "error", "skipped":
+			if run.Attempt <= 1 {
+				result = "completed"
+			}
+		default:
+			active = true
 		}
 	}
-	return "unknown", nil
+	if active {
+		return "active", nil
+	}
+	return result, nil
 }
 
 type timingKey struct{}

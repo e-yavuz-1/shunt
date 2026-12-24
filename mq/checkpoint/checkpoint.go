@@ -45,6 +45,8 @@ type QueueSnapshot struct {
 	TransitionOutbox []OutboxTransitionSnapshot `json:"TransitionOutbox,omitempty"`
 	// PendingRejections maps commit SHAs to failure states awaiting delivery.
 	PendingRejections map[string]string `json:"PendingRejections,omitempty"`
+	// RejectionStatusIDs pins the status before a failed write. Zero means absent.
+	RejectionStatusIDs map[string]int64 `json:"RejectionStatusIDs,omitempty"`
 	// PendingMergeLabels maps confirmed PRs to their tested heads until label delivery.
 	PendingMergeLabels map[int]string `json:"PendingMergeLabels,omitempty"`
 	// PendingCancellations maps retired staging branches to commit SHAs.
@@ -53,6 +55,9 @@ type QueueSnapshot struct {
 	MergeStrikes map[int]MergeStrike `json:"MergeStrikes,omitempty"`
 	// Trace holds optional history and never grants merge authority.
 	Trace json.RawMessage `json:"trace,omitempty"`
+	// A manual child may have reached the forge before its new attempt was saved.
+	ManualStage string         `json:"ManualStage,omitempty"`
+	ManualHeads map[int]string `json:"ManualHeads,omitempty"`
 }
 
 type MergeStrike struct {
@@ -155,6 +160,14 @@ func (s QueueSnapshot) Validate() error {
 	if err := s.Key.Validate(); err != nil {
 		return err
 	}
+	if (s.ManualStage == "") != (len(s.ManualHeads) == 0) {
+		return fmt.Errorf("incomplete manual staging intent")
+	}
+	for n, sha := range s.ManualHeads {
+		if n <= 0 || sha == "" {
+			return fmt.Errorf("invalid manual staging head")
+		}
+	}
 	if s.BaseGeneration < 0 {
 		return fmt.Errorf("queue checkpoint has negative base generation")
 	}
@@ -240,6 +253,11 @@ func (s QueueSnapshot) Validate() error {
 			return fmt.Errorf("invalid pending rejection")
 		}
 	}
+	for sha, id := range s.RejectionStatusIDs {
+		if id < 0 || s.PendingRejections[sha] == "" {
+			return fmt.Errorf("invalid rejection status reference")
+		}
+	}
 	for n, sha := range s.PendingMergeLabels {
 		if n <= 0 || sha == "" {
 			return fmt.Errorf("invalid pending merge label target")
@@ -282,6 +300,7 @@ func (k QueueKey) Validate() error {
 // Clone returns a deep copy of the snapshot.
 func (s QueueSnapshot) Clone() QueueSnapshot {
 	out := s
+	out.ManualHeads = maps.Clone(s.ManualHeads)
 	out.Trace = bytes.Clone(s.Trace)
 	out.Pending = clonePending(s.Pending)
 	out.PendingNodes = make([]PendingNodeSnapshot, len(s.PendingNodes))
@@ -306,6 +325,7 @@ func (s QueueSnapshot) Clone() QueueSnapshot {
 		}
 	}
 	out.PendingRejections = maps.Clone(s.PendingRejections)
+	out.RejectionStatusIDs = maps.Clone(s.RejectionStatusIDs)
 	out.MergeStrikes = maps.Clone(s.MergeStrikes)
 	out.PendingCancellations = maps.Clone(s.PendingCancellations)
 	out.PendingMergeLabels = maps.Clone(s.PendingMergeLabels)

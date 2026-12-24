@@ -47,6 +47,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if snapshot.Key != e.queueKey() {
 		return e.checkpointError("validate_key", fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base))
 	}
+	e.manualStage, e.manualHeads = snapshot.ManualStage, snapshot.ManualHeads
 	if err := e.applySnapshot(ctx, snapshot); err != nil {
 		if e.treeHold == "" {
 			return e.checkpointError("restore", err)
@@ -108,7 +109,7 @@ func (e *Engine) emptyCheckpoint() bool {
 	e.staleMu.Lock()
 	pending := len(e.staleRuns) > 0
 	e.staleMu.Unlock()
-	if pending || len(e.pendingRejections) > 0 || len(e.mergeStrikes) > 0 {
+	if pending || e.manualStage != "" || len(e.pendingRejections) > 0 || len(e.mergeStrikes) > 0 {
 		return false
 	}
 	if e.labels != nil {
@@ -185,6 +186,8 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 		}
 	}
 	snapshot := checkpoint.QueueSnapshot{
+		ManualStage:      e.manualStage,
+		ManualHeads:      e.manualHeads,
 		Trace:            e.history.encode(),
 		FormatVersion:    checkpoint.CurrentFormatVersion,
 		Key:              e.queueKey(),
@@ -208,6 +211,7 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	e.staleMu.Unlock()
 	snapshot.MergeStrikes = maps.Clone(e.mergeStrikes)
 	snapshot.PendingRejections = maps.Clone(e.pendingRejections)
+	snapshot.RejectionStatusIDs = maps.Clone(e.rejectionStatusIDs)
 	if e.labels != nil {
 		e.labels.mu.Lock()
 		snapshot.PendingMergeLabels = maps.Clone(e.labels.landed)
@@ -344,8 +348,11 @@ func (e *Engine) delivery(ctx context.Context, a *activeBatch, first forge.PullR
 	if err != nil {
 		return nil, err
 	}
-	if ok && e.releaseStatus(status, a.stagingSHA, a.phaseSince) {
+	if ok && e.deliveryMatches(status, a.stagingSHA, a.phaseSince) {
 		return &status, nil
+	}
+	if !e.cfg.Policy.VerifyMergeTrees {
+		return nil, nil
 	}
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
 	if err == nil && pr.Merged && pr.Head.Sha == first.Head.Sha && pr.Base.Ref == e.cfg.Base {
@@ -556,6 +563,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	}
 	if e.cfg.Policy.ExternalMerger || e.cfg.Policy.RejectBouncedHeads {
 		e.pendingRejections = maps.Clone(snapshot.PendingRejections)
+		e.rejectionStatusIDs = maps.Clone(snapshot.RejectionStatusIDs)
 	}
 	if e.labels != nil {
 		e.labels.mu.Lock()

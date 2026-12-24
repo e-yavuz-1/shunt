@@ -83,7 +83,8 @@ The read-only CLI and HTTP endpoints return errors such as
 ## Reading the result
 
 Explain reports a completed split child awaiting an ordered decision as
-`finalizing`. Dry runs exclude those heads. When verifying a cumulative
+`finalizing`. A hold takes precedence and returns `held` with the gate
+outcome in `status`. Dry runs exclude both. When verifying a cumulative
 staging result, Shunt can use earlier successful siblings from the same
 root with the same ordered prefix and base. If that evidence has expired,
 the comparison stays `unknown`.
@@ -95,6 +96,8 @@ describes the attempt. Run and job details depend on the forge and the
 checks evaluated. Missing information and truncated evidence
 (`incomplete`) cannot establish success.
 
+History checks queue ownership again before returning a page. If the
+queue retires or changes leaders during a read, retry on the current leader.
 A normal history read uses the published snapshot. With `verify=tree`,
 Shunt reads the last native merge's tree for a single completed attempt
 and reports `equal`, `different` or `unknown`. This read does not grant

@@ -105,7 +105,7 @@ type reportHead struct {
 
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
-	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), lingerSince: e.lingerSince}
+	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), supersededHeads: maps.Clone(e.supersededHeads), lingerSince: e.lingerSince}
 	e.staleMu.Lock()
 	snapshot.staleRuns = maps.Clone(e.staleRuns)
 	e.staleMu.Unlock()
@@ -225,10 +225,10 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			row.Code, row.Reason, row.Next = "held", e.treeHold, "Resolve merge tree verification"
 		case head.sha != "" && head.sha != sha:
 			row.Code, row.Next = "head_changed", "Wait for the new head to be evaluated"
+		case state.Match(n, sha).Held:
+			row.Code, row.Status, row.Next = "held", head.outcome, "Wait for release of the hold"
 		case head.outcome != "":
 			row.Code, row.Status, row.Next = "finalizing", head.outcome, "Wait for ordered bisection results"
-		case state.Match(n, sha).Held:
-			row.Code, row.Next = "held", "Wait for release of the hold"
 		case state.Manual[n] != "" && state.Manual[n] != sha:
 			row.Code, row.Next = "head_changed", "Wait for the next window after the manual run"
 		case owners != nil && owners[sha] != n:

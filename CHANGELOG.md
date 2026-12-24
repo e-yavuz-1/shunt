@@ -82,6 +82,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Keep later PRs moving after a release changes ownership. Recover lost
+  responses and retry rejections without replacing newer decisions.
+- Protect manual split retries, wait for active workflows after infrastructure
+  failures and check all attempts before confirming cancellation.
+- Show holds on completed split children and recheck ownership on history reads.
 - Retry failed withdrawals and protect newer decisions on shared commits.
   Restore confirmed merge events and labels when later heads change.
 - Hold uncertain manual pushes, wait for sibling workflows after failures

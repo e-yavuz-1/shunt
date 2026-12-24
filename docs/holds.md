@@ -237,8 +237,8 @@ If a manual request was consumed but no checkpoint identifies the attempt
 after restart, Shunt holds the selected heads instead of starting a duplicate
 run. A staging error that leaves the push outcome unknown also puts the
 manual batch on hold. Both failure policies use this safeguard.
-Confirm the previous run has
-stopped before releasing the recovery hold with the batch command below.
+After a split, only the uncertain child's heads need a recovery hold.
+Confirm the previous run has stopped before releasing the hold.
 
 The status response includes `run_now_failure`. The default `hold` records
 a failed manual batch against its exact PR heads instead of splitting it.
@@ -284,7 +284,9 @@ With operator storage enabled, pending manual and automatic cancellations
 block replacement staging of overlapping heads. A recovered attempt without
 membership data conservatively blocks the queue. The existing reconcile
 loop checks after 30 seconds and backs off to eight minutes. No second
-cancellation is sent by the confirmation check.
+cancellation is sent by the confirmation check. A running rerun keeps the
+guard active. When the forge returns multiple attempts, only the original
+attempt can confirm cancellation. Ambiguous records return `unknown`.
 
 `sent` records acceptance, `active` means still running, `failed` means
 still running after ten minutes and `unknown` means missing or unreadable

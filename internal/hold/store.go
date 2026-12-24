@@ -670,8 +670,8 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		if e.Action == "hold" || e.Action == "cancel_hold" {
 			state.Holds = append(state.Holds, e)
-			if e.Actor == "system:run-now" {
-				// A crash before CompleteRunNow must not replay this window on unhold.
+			if e.Actor == "system:run-now" && maps.Equal(state.Manual, e.Members) {
+				// Keep all heads pinned until the remaining split work finishes.
 				state.Manual = nil
 			}
 			changed = true

@@ -350,6 +350,11 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 		}
 		e.uncertain = nil
 	}
+	if e.manualStage != "" {
+		if err := e.holdManualChild(ctx); err != nil {
+			return false, err
+		}
+	}
 	if store := e.cfg.Policy.Holds; store != nil {
 		if err := e.refreshHolds(ctx); err != nil {
 			return false, err
@@ -373,9 +378,35 @@ func (e *Engine) checkHolds(ctx context.Context) (bool, error) {
 	return e.checkActive(ctx)
 }
 
-// A manual root runs alone. Until the next push is checkpointed, restore
-// must see the durable Run now guard rather than retry the previous attempt.
-func (e *Engine) prepareManualRetry(ctx context.Context) error {
+func (e *Engine) holdManualChild(ctx context.Context) error {
+	store := e.cfg.Policy.Holds
+	if store == nil {
+		return hold.ErrConflict
+	}
+	_, err := store.WithContext(ctx).HoldRunNow(e.holdQueue(), e.manualStage, e.manualHeads,
+		"Manual staging state unavailable; confirm the previous run stopped before unholding")
+	if err == nil {
+		e.manualStage, e.manualHeads = "", nil
+	}
+	return err
+}
+
+// Keep a split's frontier intact while recording exactly which child may
+// reach the forge. The next checkpoint replaces this intent with the result.
+func (e *Engine) prepareManualRetry(ctx context.Context, branch string, prs []forge.PullRequest) error {
+	if len(e.trees) != 0 || len(e.pending)+len(e.active) > 1 {
+		e.manualStage = branch
+		e.manualHeads = make(map[int]string, len(prs))
+		for _, pr := range prs {
+			e.manualHeads[pr.Number] = pr.Head.Sha
+		}
+		err := e.saveCheckpoint(ctx)
+		if err != nil {
+			e.manualStage, e.manualHeads = "", nil
+		}
+		return err
+	}
+	// A lone root already has the durable Run now guard.
 	pending, active := e.pending, e.active
 	e.pending, e.active = nil, nil
 	err := e.saveCheckpoint(ctx)
