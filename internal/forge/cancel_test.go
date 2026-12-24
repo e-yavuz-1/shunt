@@ -8,6 +8,32 @@ import (
 	"testing"
 )
 
+func TestCancellationResultTracksOriginalAttempt(t *testing.T) {
+	first := workflowRun{ID: 5, CommitSHA: "tip", PrettyRef: "stage", Attempt: 1, Status: "cancelled"}
+	active, done := first, first
+	active.Attempt, active.Status = 2, "running"
+	done.Attempt, done.Status = 2, "success"
+	legacy := first
+	legacy.Attempt = 0
+	for _, tc := range []struct {
+		runs []workflowRun
+		want string
+	}{
+		{[]workflowRun{first, active}, "active"},
+		{[]workflowRun{active, first}, "active"},
+		{[]workflowRun{done}, "unknown"},
+		{[]workflowRun{done, first}, "cancelled"},
+		{[]workflowRun{first, first}, "unknown"},
+		{[]workflowRun{legacy}, "cancelled"},
+	} {
+		c := newRunStatusDualEndpointClient(t, runsResponse{TotalCount: len(tc.runs), WorkflowRuns: tc.runs}, tasksResponse{})
+		got, err := c.CancellationResult(t.Context(), "o", "r", "stage", "tip", 5)
+		if err != nil || got != tc.want {
+			t.Errorf("runs %+v: got %q, %v, want %q", tc.runs, got, err, tc.want)
+		}
+	}
+}
+
 func TestCancelSelectedRun(t *testing.T) {
 	var posts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

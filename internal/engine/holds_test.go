@@ -531,6 +531,41 @@ type infraForge struct{ *mock }
 
 func (infraForge) GatePolicy() string { return "signal" }
 
+type infraSibling struct{ *siblingStage }
+
+func (infraSibling) GatePolicy() string { return "signal" }
+
+func TestInfrastructureRetryWaitsForSibling(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	s.InfraThreshold, s.Cooldown, s.MaxTests = 3, time.Minute, 1
+	f := &siblingStage{mock: m, busy: true}
+	e.fc = infraSibling{f}
+	m.runStatus = "infrastructure_error"
+	drive(e, 3)
+	if len(m.staged) != 1 || len(e.active) != 1 {
+		t.Fatalf("retried with a live sibling: %v", m.staged)
+	}
+	branch := m.stagingBranches[0]
+	f.busy, f.err = false, hold.ErrConflict
+	if err := e.Reconcile(t.Context()); err != f.err {
+		t.Fatalf("missing sibling lookup error: %v", err)
+	}
+	slots, err := s.Reservations(q)
+	if _, ok := slots[branch]; err != nil || !ok {
+		t.Fatalf("lost the sibling reservation: %v, %v", slots, err)
+	}
+	f.err = nil
+	drive(e, 1)
+	m.runStatus = "running"
+	drive(e, 1)
+	state, err := s.Read(q)
+	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 1 || !state.Outage.Attempts[branch] ||
+		len(m.staged) != 2 || m.stagingBranches[1] == branch || len(m.bounced) != 0 {
+		t.Fatalf("expected a single retry: %+v, %v, %v", state, m.staged, err)
+	}
+}
+
 func TestInfrastructureProbe(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)

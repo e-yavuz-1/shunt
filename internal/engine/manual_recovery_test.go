@@ -153,3 +153,73 @@ func checkLostPushResponse(t *testing.T, mode string) {
 		t.Fatalf("manual push repeated or unguarded: stages=%v holds=%v err=%v", m.staged, state.Holds, err)
 	}
 }
+
+type lostSplitPush struct {
+	*mock
+	crash bool
+}
+
+func (s lostSplitPush) BuildStaging(ctx context.Context, base, anchor, branch string, refs []gitops.MergedRef) (string, int, error) {
+	if _, _, err := s.mock.BuildStaging(ctx, base, anchor, branch, refs); err != nil {
+		return "", 0, err
+	}
+	if s.crash {
+		panic(gitops.ErrPush)
+	}
+	return "", 0, gitops.ErrPush
+}
+
+func TestRunNowLostSplitPush(t *testing.T) {
+	for _, mode := range []string{"initial", "retry", "crash", "retry-crash"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(1, 1, 2)
+			e, s, q := holdEngine(t, 0, m)
+			e.cfg.BatchLinger = time.Hour
+			e.cfg.Checkpoint = &memoryCheckpointStore{}
+			s.RunNowFailure = "bisect"
+			s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+			drive(e, 1)
+			cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
+			if _, err := s.Apply(q, "operator", cmd); err != nil {
+				t.Fatal(err)
+			}
+			drive(e, 2)
+			if len(e.pending) != 2 || len(e.trees) != 1 {
+				t.Fatal("expected two split children")
+			}
+			if mode == "retry" || mode == "retry-crash" {
+				drive(e, 1)
+				m.runStatusSet = true
+				e.now = func() time.Time { return time.Now().Add(time.Hour) }
+			}
+			crash := mode == "crash" || mode == "retry-crash"
+			e.st = lostSplitPush{m, crash}
+			before := len(m.staged)
+			func() {
+				if crash {
+					defer func() {
+						if recover() != gitops.ErrPush {
+							t.Fatal("expected crash during staging")
+						}
+					}()
+				}
+				if err := e.Reconcile(t.Context()); !errors.Is(err, gitops.ErrPush) {
+					t.Fatalf("expected lost push response: %v", err)
+				}
+			}()
+			if len(m.staged) != before+1 {
+				t.Fatal("missing push")
+			}
+			m.runStatusSet = false
+			e = New(e.cfg, m, m)
+			drive(e, 8)
+			state, err := s.Read(q)
+			if err != nil || !state.Match(1, "head-1").Held || state.Match(1, "changed").Held || state.Match(2, "head-2").Held {
+				t.Fatalf("expected only the uncertain child held: %v, %v", state.Holds, err)
+			}
+			if len(m.staged) != before+2 || len(m.staged[before+1]) != 1 || m.staged[before+1][0] != 2 || !m.prs[2].Merged || m.bounced[1] {
+				t.Fatalf("replayed uncertain child or lost sibling: %v", m.staged)
+			}
+		})
+	}
+}

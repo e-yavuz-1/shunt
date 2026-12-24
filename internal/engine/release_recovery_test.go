@@ -45,6 +45,36 @@ func TestLostMergeResponse(t *testing.T) {
 	}
 }
 
+func TestLostResponseWithoutTreeVerification(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e := traceEngine(m, 4)
+		e.fc = lostResponse{m}
+		drive(e, 1)
+		if err := e.Reconcile(t.Context()); err == nil || m.nativePending[1] == "" {
+			t.Fatal("expected ambiguous delivery", err)
+		}
+		if replaced {
+			status := m.latestStatus[1]
+			status.TargetURL = e.commitURL("other")
+			m.latestStatus[1] = status
+		}
+		m.advanceNative()
+		e.fc = m
+		drive(e, 4)
+		first := e.history.Attempts[0].Members[0]
+		if replaced {
+			if first.MergedSHA != "" || e.treeHold != "" {
+				t.Fatal("unrelated evidence confirmed a merge or enabled tree verification")
+			}
+			continue
+		}
+		if first.MergedSHA != "merge-1" || len(m.staged) != 1 || len(m.merged) != 2 {
+			t.Fatalf("lost release: first=%+v staged=%v merged=%v", first, m.staged, m.merged)
+		}
+	}
+}
+
 func TestHoldLaterLeafDuringNativeMerge(t *testing.T) {
 	e, m := readyPrefix()
 	m.beforeGetPR = nil
