@@ -91,6 +91,9 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 	if err := e.cfg.Checkpoint.SaveQueue(ctx, snapshot); err != nil {
 		return e.checkpointError("save", fmt.Errorf("save queue checkpoint: %w", err))
 	}
+	for _, a := range e.active {
+		a.savedStage = a.stagingSHA
+	}
 	e.history.saved = nil
 	// Tree snapshots borrow live result maps and cannot be cached.
 	if len(snapshot.Trace) > 0 && len(snapshot.Trees) == 0 {
@@ -244,6 +247,7 @@ func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.P
 		prs:                prs,
 		stagingBranch:      snap.StagingBranch,
 		stagingSHA:         snap.StagingSHA,
+		savedStage:         snap.StagingSHA,
 		baseGen:            snap.BaseGeneration,
 		outcome:            snap.Outcome,
 		phase:              phaseForOutcome(snap.Outcome),
@@ -419,6 +423,41 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 	return nil
 }
 
+// Without tree verification the saved batch already pins all staging inputs.
+// A crash can leave several merged PRs ahead of the last status write.
+func (e *Engine) pendingRelease(ctx context.Context, batches []checkpoint.ActiveBatchSnapshot) (*checkpoint.ActiveBatchSnapshot, error) {
+	for j := range batches {
+		b := &batches[j]
+		for i, p := range b.PRs {
+			pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
+			if err != nil {
+				return nil, err
+			}
+			if pr.Merged {
+				continue
+			}
+			status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, p.HeadSHA, e.cfg.StatusCtx)
+			if err != nil {
+				return nil, err
+			}
+			if ok && b.StagingSHA != "" && status.TargetURL == e.commitURL(b.StagingSHA) &&
+				e.ownsSuccess(status, b.StagingSHA, b.PhaseSince) && !status.CreatedAt.Before(b.PhaseSince.Truncate(time.Second)) {
+				if i == 0 {
+					// Holds must see a delivered release before they can retire the batch.
+					b.Outcome = "success"
+					b.ReleasedPR, b.ReleasedAt = p.Number, status.CreatedAt
+					return b, nil
+				}
+				pending := *b
+				pending.PRs, pending.ReleasedAt = b.PRs[i:], status.CreatedAt
+				return &pending, nil
+			}
+			break
+		}
+	}
+	return nil, nil
+}
+
 func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSnapshot) error {
 	if snapshot.FormatVersion > checkpoint.CurrentFormatVersion {
 		// A newer engine wrote this. Refuse rather than mis-read it (rollback
@@ -426,9 +465,17 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
 	var recovery releaseRecovery
-	for i := range snapshot.Active {
-		b := &snapshot.Active[i]
-		if err := e.recoverTreeRelease(ctx, b, b.BaseAnchor, &recovery); err != nil {
+	if e.cfg.Policy.VerifyMergeTrees {
+		for i := range snapshot.Active {
+			b := &snapshot.Active[i]
+			if err := e.recoverTreeRelease(ctx, b, b.BaseAnchor, &recovery); err != nil {
+				return err
+			}
+		}
+	} else {
+		var err error
+		recovery.pending, err = e.pendingRelease(ctx, snapshot.Active)
+		if err != nil {
 			return err
 		}
 	}

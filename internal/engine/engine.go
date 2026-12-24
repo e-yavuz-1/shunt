@@ -93,6 +93,7 @@ type activeBatch struct {
 	prs                []forge.PullRequest
 	stagingBranch      string
 	stagingSHA         string
+	savedStage         string
 	testedTrees        map[int]string
 	debugURL           string
 	baseGen            int
@@ -2064,7 +2065,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, freshG
 		}
 		// Persist the green prefix before the forge can merge it. Do this
 		// outside the hold reservation so a failed save never reserves a PR.
-		if e.cfg.Policy.VerifyMergeTrees || e.cfg.Checkpoint != nil {
+		if e.cfg.Policy.VerifyMergeTrees || e.cfg.Checkpoint != nil && (a.savedStage != a.stagingSHA || e.trees[rootID] != nil) {
 			a.releasedAt = e.now()
 			a.releaseTree = a.testedTrees[staged.Number]
 			if err := e.saveCheckpoint(ctx); err != nil {

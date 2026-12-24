@@ -3,6 +3,8 @@ package engine
 import (
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 func TestRecoverStaleSuffix(t *testing.T) {
@@ -91,6 +93,31 @@ func TestWithdrawnReleaseWithoutTreeVerification(t *testing.T) {
 	}
 	if m.latestStatus[1].Status != "error" {
 		t.Fatal("success survived withdrawal", m.statuses)
+	}
+}
+
+func TestRestoreDeliveredReleaseBeforeHolds(t *testing.T) {
+	m := newMock(-1, 1)
+	cfg := traceEngine(m, 4).cfg
+	_, controls, q := holdEngine(t, 0, m)
+	cfg.Policy.Holds = controls
+	store := cfg.Checkpoint.(*memoryCheckpointStore)
+	f := &releaseForge{treeForge: treeForge{m}, store: store}
+	drive(New(cfg, f, m), 2)
+	if f.at == nil || m.nativePending[1] == "" {
+		t.Fatal("missing release")
+	}
+	store.saved = f.at
+	e := New(cfg, f, m)
+	if err := e.loadCheckpoint(t.Context()); err != nil || len(e.active) != 1 || e.active[0].releasedPR != 1 {
+		t.Fatalf("lost release before hold processing: %v", err)
+	}
+	if _, err := controls.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "check"}); err != nil {
+		t.Fatal(err)
+	}
+	m.runStatus = "failure"
+	if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 1 || m.bounced[1] || m.latestStatus[1].Status != "success" {
+		t.Fatalf("lost in-flight merge after hold: %v, %v", err, m.statuses)
 	}
 }
 
