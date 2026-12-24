@@ -22,6 +22,33 @@ func (p releasePages) ListOpenPRs(ctx context.Context, owner, repo, base string)
 	return p.client.ListOpenPRs(ctx, owner, repo, base)
 }
 
+func TestReleaseUsesOneStatusList(t *testing.T) {
+	m := newMock(-1, 1)
+	e, _, _ := holdEngine(t, 0, m)
+	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"ci"}}
+	m.prStatuses[1] = []forge.CommitStatus{{Context: "ci", Status: "success"}}
+	drive(e, 1)
+	m.statusReads, m.statusLists = 0, 0
+	drive(e, 1)
+	if len(m.merged) != 1 || m.statusReads != 0 || m.statusLists != 1 {
+		t.Fatalf("merged=%v redundant reads=%d lists=%d", m.merged, m.statusReads, m.statusLists)
+	}
+}
+
+func TestResolveSkipsEmptyOwnershipScan(t *testing.T) {
+	m := newMock(-1, 1, 2, 3)
+	e, _, _ := holdEngine(t, 0, m)
+	m.prs[1].State = "closed"
+	m.prs[3].Base.Ref = "other"
+	m.prs[3].Head.Sha = m.prs[2].Head.Sha
+	for i, nums := range [][]int{{1}, {1, 2}} {
+		prs, err := e.resolve(t.Context(), nums)
+		if err != nil || len(prs) != 0 || m.listCalls != i {
+			t.Fatalf("resolve %v: %v, %v, scans=%d", nums, prs, err, m.listCalls)
+		}
+	}
+}
+
 func TestHoldSharedHeadAdmission(t *testing.T) {
 	for _, base := range []string{"main", "other"} {
 		m := newMock(-1, 1, 2, 3)

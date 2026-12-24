@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/rbtr/shunt/internal/hold"
 )
 
 type siblingStage struct {
@@ -45,6 +47,40 @@ func TestCancelledGateWaitsForSibling(t *testing.T) {
 	drive(e, 1)
 	if len(m.staged) != 2 || m.stagingBranches[1] == branch {
 		t.Fatalf("expected one replacement after sibling stopped: %v", m.stagingBranches)
+	}
+}
+
+func TestPartialHoldWaitsForCancelledGateSibling(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e, store, q := holdEngine(t, 0, m)
+	store.MaxTests = 1
+	f := &siblingStage{mock: m, busy: true}
+	e.fc = f
+	m.runStatus = "running"
+	drive(e, 1)
+	if len(m.staged) != 1 || len(m.staged[0]) != 2 {
+		t.Fatalf("expected both PRs in the first attempt: %v", m.staged)
+	}
+	branch := m.stagingBranches[0]
+	c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "investigate"}
+	if _, err := store.Apply(q, "operator", c); err != nil {
+		t.Fatal(err)
+	}
+	m.runStatus = "cancelled"
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatalf("retested the unheld PR while a sibling was running: %v", m.staged)
+	}
+	slots, err := store.Reservations(q)
+	if _, ok := slots[branch]; err != nil || !ok {
+		t.Fatalf("lost the live sibling's reservation: %v, %v", slots, err)
+	}
+	f.busy = false
+	drive(e, 1)
+	m.runStatus = "running"
+	drive(e, 1)
+	if len(m.staged) != 2 || len(m.staged[1]) != 1 || m.staged[1][0] != 2 {
+		t.Fatalf("expected only the unheld PR after the sibling stopped: %v", m.staged)
 	}
 }
 

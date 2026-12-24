@@ -164,6 +164,7 @@ type mock struct {
 	beforeRunStatus      func(string)
 	beforeRunURL         func(string)
 	statusReads          int
+	statusLists          int
 	failStatusState      string
 	failStatusCount      int
 	getPRErrors          map[int]int
@@ -257,6 +258,7 @@ func (m *mock) ProtectedBranch(_ context.Context, _, _, _ string) (forge.BranchP
 	return m.protection, nil
 }
 func (m *mock) CommitStatuses(_ context.Context, _, _, sha string) ([]forge.CommitStatus, error) {
+	m.statusLists++
 	for n, pr := range m.prs {
 		if pr.Head.Sha == sha {
 			return m.prStatuses[n], nil

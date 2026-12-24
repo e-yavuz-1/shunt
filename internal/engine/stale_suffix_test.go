@@ -77,6 +77,54 @@ func TestRecoverStaleSuffix(t *testing.T) {
 	}
 }
 
+func TestWithdrawnReleaseWithoutTreeVerification(t *testing.T) {
+	m := newMock(-1, 1)
+	cfg := traceEngine(m, 4).cfg
+	f := treeForge{m}
+	drive(New(cfg, f, m), 2)
+	if m.nativePending[1] == "" {
+		t.Fatal("missing release")
+	}
+	m.automerge[1], m.scheduleLive[1] = false, false
+	if err := New(cfg, f, m).loadCheckpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if m.latestStatus[1].Status != "error" {
+		t.Fatal("success survived withdrawal", m.statuses)
+	}
+}
+
+func TestWithdrawnReleasePreservesOtherDecisions(t *testing.T) {
+	for _, mode := range []string{"cancel", "push", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e, _, _ := holdEngine(t, 0, m)
+			e.fc = treeForge{m}
+			drive(e, 2)
+			if m.nativePending[1] == "" {
+				t.Fatal("missing release")
+			}
+			m.automerge[1], m.scheduleLive[1] = false, false
+			if mode == "shared" {
+				m.addPR(2)
+				m.prs[2].Base.Ref = "other"
+				m.prs[2].Head.Sha = m.prs[1].Head.Sha
+			} else {
+				if mode == "push" {
+					m.prs[1].Head.Sha = "replacement"
+				}
+				status := m.latestStatus[1]
+				status.TargetURL += "/other"
+				m.latestStatus[1] = status
+			}
+			writes := len(m.statuses)
+			if err := e.Reconcile(t.Context()); err != nil || len(m.statuses) != writes || len(e.active) != 0 {
+				t.Fatalf("withdrawal: %v, statuses %v, active %d", err, m.statuses, len(e.active))
+			}
+		})
+	}
+}
+
 func TestTimeoutResumesAfterRevocation(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
@@ -121,7 +169,9 @@ func TestTimeoutPreservesUnownedStatus(t *testing.T) {
 			}
 			e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
 			writes := len(m.statuses)
-			_ = e.Reconcile(t.Context())
+			if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 0 || len(e.pending) != 1 || len(e.pending[0]) != 1 || e.pending[0][0] != 2 {
+				t.Fatalf("recovery blocked the remaining PR: %v, pending %v", err, e.pending)
+			}
 			if len(m.statuses) != writes {
 				t.Fatal("overwrote status", m.statuses)
 			}

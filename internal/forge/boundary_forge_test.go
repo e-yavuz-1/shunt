@@ -82,7 +82,7 @@ func TestBoundaryPages(t *testing.T) {
 }
 
 func TestRejectIncompletePagination(t *testing.T) {
-	for _, mode := range []string{"timeline", "runs", "zero-count"} {
+	for _, mode := range []string{"timeline", "runs", "zero-count", "shared-head"} {
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				first := r.URL.Query().Get("page") == "1"
@@ -92,7 +92,9 @@ func TestRejectIncompletePagination(t *testing.T) {
 				switch {
 				case mode == "timeline" && first:
 					fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
-				case mode == "timeline":
+				case mode == "shared-head" && first:
+					fmt.Fprint(w, `[{"number":1,"head":{"sha":"tip"}}]`)
+				case mode == "timeline" || mode == "shared-head":
 					fmt.Fprint(w, "[]")
 				case !first:
 					fmt.Fprint(w, `{"workflow_runs":[]}`)
@@ -108,8 +110,46 @@ func TestRejectIncompletePagination(t *testing.T) {
 				if state, err := c.AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
 					t.Errorf("accepted incomplete timeline: %v, %v", state, err)
 				}
+			} else if mode == "shared-head" {
+				ctx := WithHeadCheck(t.Context(), 1, "tip")
+				if rows, err := c.ListOpenPRs(ctx, "o", "r", ""); err == nil || len(rows) != 0 {
+					t.Errorf("accepted incomplete head listing: %v, %v", rows, err)
+				}
 			} else if status, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || status != "" {
 				t.Errorf("accepted incomplete action listing: %q, %v", status, err)
+			}
+		})
+	}
+}
+
+func TestCommitStatusShortPages(t *testing.T) {
+	for _, mode := range []string{"next", "total"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := r.URL.Query().Get("page")
+				if mode == "total" {
+					w.Header().Set("X-Total-Count", "2")
+				} else if page == "1" {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+				}
+				switch page {
+				case "1":
+					fmt.Fprint(w, `[{"id":1,"context":"gate","status":"success"}]`)
+				case "2":
+					fmt.Fprint(w, `[{"id":2,"context":"gate","status":"failure"}]`)
+				default:
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer server.Close()
+			c := New(server.URL, "test")
+			rows, err := c.CommitStatuses(t.Context(), "o", "r", "tip")
+			if err != nil || len(rows) != 1 || rows[0].Status != "failure" {
+				t.Errorf("missed newer failure: %v, %v", rows, err)
+			}
+			row, ok, err := c.LatestCommitStatus(t.Context(), "o", "r", "tip", "gate")
+			if err != nil || !ok || row.Status != "failure" {
+				t.Errorf("wrong latest status: %v, %v, %v", row, ok, err)
 			}
 		})
 	}
