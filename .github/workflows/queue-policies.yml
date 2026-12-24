@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 33d9346f07278dd56e4690af937b2456df46a653
+          ref: 45fc3bc1a03918e6673920e52692d0b570adf2af
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.12'
@@ -32,17 +32,20 @@ jobs:
             queue_pages_test.go
             tree_cost_test.go
             queue_soak_test.go
+            release_soak_test.go
           sparse-checkout-cone-mode: false
       - name: Exercise restart, history and tree reads
         if: always() && !cancelled() && matrix.total == 'true'
         run: |
           git rev-parse HEAD
           cp fixtures/tree_cost_test.go internal/gitops/
-          cp fixtures/queue_soak_test.go internal/engine/
+          cp fixtures/queue_soak_test.go fixtures/release_soak_test.go internal/engine/
+          go test ./internal/engine -run '^TestExtendedReleaseFaultSequence$' -count=1 -v -timeout=4m
+          go test ./internal/engine -run '^$' -bench '^BenchmarkReadAttempt$' -benchtime=500ms -count=3 -benchmem
           /usr/bin/time -v go test ./internal/gitops -run '^TestLargeTreeCost$' -count=1 -v
           go test ./internal/gitops -run '^$' -bench '^BenchmarkTrace' -benchtime=3x -count=1 -benchmem
           /usr/bin/time -v go test ./internal/engine -run '^TestJournalSoak$' -count=1 -v -timeout=5m
-          go test -race ./internal/engine -count=3 -run '^Test(Trace|TreeReleaseCrash|VerifyMergeTrees|BurnIn|CheckpointRestartResumes|Explain|DiscardedCheckpoint)' -timeout=5m
+          go test -race ./internal/engine -count=3 -run '^Test(LostMergeResponse|ReleaseFaultSequence|HoldLaterLeaf|ReportChecksLease|Trace|TreeReleaseCrash|VerifyMergeTrees|BurnIn|CheckpointRestartResumes|Explain|DiscardedCheckpoint)' -timeout=5m
       - name: Measure paginated admission and release
         if: ${{ !cancelled() }}
         run: |
@@ -65,7 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 33d9346f07278dd56e4690af937b2456df46a653
+          ref: 45fc3bc1a03918e6673920e52692d0b570adf2af
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Verify cross-built image
         run: |
