@@ -539,13 +539,16 @@ func (c *Client) SetCommitStatus(ctx context.Context, owner, repo, sha, statusCo
 }
 
 func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, index int, style, headSHA string) (ScheduleAutomergeResult, error) {
-	_, _, err := c.request(ctx, http.MethodPost,
+	_, status, err := c.request(ctx, http.MethodPost,
 		fmt.Sprintf("/repos/%s/pulls/%d/merge", repoPath(owner, repo), index),
 		map[string]any{
 			"Do":                        style,
 			"head_commit_id":            headSHA,
 			"merge_when_checks_succeed": true,
 		})
+	if status == http.StatusUnprocessableEntity {
+		return ScheduleAutomergeResult{Eligible: false}, nil
+	}
 	if err != nil {
 		var statusErr *httpStatusError
 		if errors.As(err, &statusErr) && statusErr.status == http.StatusConflict &&
@@ -554,7 +557,6 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 			// This is a valid eligibility signal.
 			return ScheduleAutomergeResult{Eligible: true}, nil
 		}
-		// Other errors (422, network, auth) — pass through.
 		return ScheduleAutomergeResult{Eligible: false}, err
 	}
 	// 201 Created — schedule accepted.
