@@ -2,6 +2,9 @@ name: Queue policy comparison
 on:
   workflow_dispatch:
     inputs:
+      boundaries:
+        type: boolean
+        default: false
       endurance:
         type: boolean
         default: false
@@ -27,16 +30,24 @@ jobs:
           sparse-checkout: |
             acceptance_engine_test.go
             acceptance_forge_test.go
+            boundary_engine_test.go
+            boundary_forge_test.go
           sparse-checkout-cone-mode: false
       - name: Check candidate
         run: |
           git rev-parse HEAD
           cp fixtures/acceptance_engine_test.go internal/engine/
           cp fixtures/acceptance_forge_test.go internal/forge/
+      - name: Verify review findings
+        if: inputs.boundaries
+        run: |
+          cp fixtures/boundary_engine_test.go internal/engine/
+          cp fixtures/boundary_forge_test.go internal/forge/
+          go test ./internal/engine ./internal/forge -run '^TestBoundary' -count=1 -v
       - name: Exercise acceptance boundaries
         run: go test ./internal/engine ./internal/forge -run '^TestAcceptance' -count=1 -v
       - name: Sustain queue load for ten minutes
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.boundaries }}
         run: /usr/bin/time -v go test ./internal/engine -run '^TestContinuousQueue$' -timeout=12m -count=1 -v
   verify:
     if: ${{ !inputs.endurance }}
