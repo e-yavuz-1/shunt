@@ -359,11 +359,11 @@ type releaseRecovery struct {
 // tested tree records intent. Only a successful status proves delivery after
 // a crash between the forge write and the end-of-tick checkpoint.
 func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBatchSnapshot, anchor string, recovery *releaseRecovery) error {
-	if len(b.PRs) == 0 || b.ReleaseTree == "" && b.ReleasedPR == 0 {
+	if len(b.PRs) == 0 || b.ReleasedPR == 0 && b.ReleaseTree == "" && b.ReleasedAt.IsZero() {
 		return nil
 	}
 	first := b.PRs[0]
-	if b.ReleasedPR == 0 {
+	if b.ReleasedPR == 0 && e.cfg.Policy.VerifyMergeTrees {
 		staged := forge.PullRequest{Number: first.Number}
 		staged.Head.Sha = first.HeadSHA
 		status, err := e.delivery(ctx, e.restoreBatch(*b, []forge.PullRequest{staged}), staged)
@@ -376,17 +376,24 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 		}
 		b.ReleasedPR, b.ReleasedAt = first.Number, status.CreatedAt
 	}
-	if b.ReleasedPR != first.Number {
+	if b.ReleasedPR != 0 && b.ReleasedPR != first.Number {
 		return nil
 	}
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
-	if err != nil || pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
+	if err != nil {
 		return err
+	}
+	if pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
+		recovery.pending = b
+		return nil
 	}
 	if !pr.Merged {
 		if pr.State == "open" {
 			recovery.pending = b
 		}
+		return nil
+	}
+	if !e.cfg.Policy.VerifyMergeTrees {
 		return nil
 	}
 	want := b.ReleaseTree
@@ -419,18 +426,16 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
 	var recovery releaseRecovery
-	if e.cfg.Policy.VerifyMergeTrees {
-		for i := range snapshot.Active {
-			b := &snapshot.Active[i]
-			if err := e.recoverTreeRelease(ctx, b, b.BaseAnchor, &recovery); err != nil {
-				return err
-			}
+	for i := range snapshot.Active {
+		b := &snapshot.Active[i]
+		if err := e.recoverTreeRelease(ctx, b, b.BaseAnchor, &recovery); err != nil {
+			return err
 		}
-		for _, tree := range snapshot.Trees {
-			for i := tree.Cursor; i < len(tree.Held); i++ {
-				if err := e.recoverTreeRelease(ctx, &tree.Held[i].Batch, tree.Anchor, &recovery); err != nil {
-					return err
-				}
+	}
+	for _, tree := range snapshot.Trees {
+		for i := tree.Cursor; i < len(tree.Held); i++ {
+			if err := e.recoverTreeRelease(ctx, &tree.Held[i].Batch, tree.Anchor, &recovery); err != nil {
+				return err
 			}
 		}
 	}
@@ -455,7 +460,12 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		if err != nil {
 			return err
 		}
-		if pr.Head.Sha == first.HeadSHA && pr.Base.Ref == e.cfg.Base {
+		if pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
+			pr.Head.Sha = first.HeadSHA
+			if _, err := e.revokeRelease(ctx, pr, b.StagingSHA, b.PhaseSince, true); err != nil {
+				return err
+			}
+		} else {
 			since := orNow(b.ReleasedAt, b.PhaseSince)
 			if pr.Merged || state.Scheduled && (since.IsZero() || e.now().Before(since.Add(nativeMergeTimeout))) {
 				if err := e.dispatchControls(ctx); err != nil {
@@ -465,7 +475,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			}
 			// A saved intent may never have been sent, or a newer decision
 			// may own the status now. Revoke only this staging attempt.
-			if _, err := e.revokeRelease(ctx, pr, b.StagingSHA, b.PhaseSince); err != nil {
+			if _, err := e.revokeRelease(ctx, pr, b.StagingSHA, b.PhaseSince, false); err != nil {
 				return err
 			}
 			pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)

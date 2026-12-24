@@ -236,6 +236,17 @@ func (e *Engine) reconcileHolds(ctx context.Context) (bool, error) {
 			case err != nil:
 				e.batchLogger(a).Warn("could not read held gate", "event", "held_gate_unavailable", "error", logging.Error(err))
 			case status == "failure", status == "error", status == "cancelled", status == "success":
+				// Keep the slot until sibling workflows stop, even when a
+				// partial hold would otherwise requeue the remaining PRs.
+				if status == "cancelled" {
+					busy, err := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA)
+					if err != nil {
+						return false, err
+					}
+					if busy {
+						continue
+					}
+				}
 				if err := e.observeGate(ctx, a, status); err != nil {
 					return false, err
 				}

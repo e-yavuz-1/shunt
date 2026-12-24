@@ -351,6 +351,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 	total := -1
 	next := pagesWithHeaders[[]T](ctx, c, path, limit, &header)
 	var prs []T
+	var continuation bool
 	seen := make(map[int]bool)
 	for {
 		batch, err := next()
@@ -380,11 +381,12 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 			return nil, errors.New("inconsistent open pull request count")
 		}
 		if len(batch) == 0 {
-			if hasNext(header) {
+			if continuation || hasNext(header) {
 				return nil, errors.New("empty pull request page with continuation")
 			}
 			return prs, nil
 		}
+		continuation = hasNext(header)
 		for _, pr := range batch {
 			n, sha := pr.head()
 			if n <= 0 || seen[n] {
@@ -404,7 +406,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		if target.sha == "" {
 			prs = append(prs, batch...)
 		}
-		if !c.cfg.StrictPagination && len(seen) == total && !hasNext(header) {
+		if !c.cfg.StrictPagination && len(seen) == total && !continuation {
 			return prs, nil
 		}
 	}
@@ -582,27 +584,23 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 	return state.Scheduled, err
 }
 
+func (c *Client) listCommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	path := fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha))
+	return listPages[CommitStatus](ctx, c, path)
+}
+
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
-	next := pages[[]CommitStatus](ctx, c, fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha)), issuePageLimit)
+	statuses, err := c.listCommitStatuses(ctx, owner, repo, sha)
+	if err != nil {
+		return CommitStatus{}, false, err
+	}
 	var latest CommitStatus
-	for {
-		statuses, err := next()
-		if err != nil {
-			return CommitStatus{}, false, err
+	for _, status := range statuses {
+		if status.Context != statusContext {
+			continue
 		}
-		for _, status := range statuses {
-			if status.Context != statusContext {
-				continue
-			}
-			if latest.ID == 0 || later(status.ID, status.CreatedAt, latest.ID, latest.CreatedAt) {
-				latest = status
-			}
-		}
-		if latest.ID != 0 && !c.cfg.StrictPagination {
-			return latest, true, nil
-		}
-		if c.lastPage(len(statuses), issuePageLimit) {
-			break
+		if latest.ID == 0 || later(status.ID, status.CreatedAt, latest.ID, latest.CreatedAt) {
+			latest = status
 		}
 	}
 	return latest, latest.ID != 0, nil
@@ -613,25 +611,19 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // client-side: the combined status endpoint slices to a default page of 30
 // without a defined order, which can hide a required check on busy commits.
 func (c *Client) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	statuses, err := c.listCommitStatuses(ctx, owner, repo, sha)
+	if err != nil {
+		return nil, err
+	}
 	byContext := map[string]CommitStatus{}
-	next := pages[[]CommitStatus](ctx, c, fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha)), issuePageLimit)
-	for {
-		statuses, err := next()
-		if err != nil {
-			return nil, err
+	for _, status := range statuses {
+		cur, ok := byContext[status.Context]
+		newer := status.ID > cur.ID
+		if !ok || status.ID == 0 || cur.ID == 0 {
+			newer = later(status.ID, status.CreatedAt, cur.ID, cur.CreatedAt)
 		}
-		for _, status := range statuses {
-			cur, ok := byContext[status.Context]
-			newer := status.ID > cur.ID
-			if !ok || status.ID == 0 || cur.ID == 0 {
-				newer = later(status.ID, status.CreatedAt, cur.ID, cur.CreatedAt)
-			}
-			if !ok || newer {
-				byContext[status.Context] = status
-			}
-		}
-		if c.lastPage(len(statuses), issuePageLimit) {
-			break
+		if !ok || newer {
+			byContext[status.Context] = status
 		}
 	}
 	out := make([]CommitStatus, 0, len(byContext))

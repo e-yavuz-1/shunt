@@ -94,6 +94,31 @@ func TestWithdrawnReleaseWithoutTreeVerification(t *testing.T) {
 	}
 }
 
+func TestWithdrawnReleaseBeforeEndOfTick(t *testing.T) {
+	m := newMock(-1, 1)
+	cfg := traceEngine(m, 4).cfg
+	store := cfg.Checkpoint.(*memoryCheckpointStore)
+	f := &releaseForge{treeForge: treeForge{m}, store: store}
+	drive(New(cfg, f, m), 2)
+	if f.at == nil || m.nativePending[1] == "" {
+		t.Fatal("missing release")
+	}
+	store.saved = f.at
+	// Keep an addressable copy of the old commit after a push.
+	m.addPR(2)
+	m.prs[2].State = "closed"
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	m.latestStatus[2] = m.latestStatus[1]
+	m.prs[1].Head.Sha = "replacement"
+	m.automerge[1], m.scheduleLive[1] = false, false
+	if err := New(cfg, f, m).loadCheckpoint(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if m.latestStatus[2].Status != "error" || m.latestStatus[1].Status != "success" {
+		t.Fatal("success survived crash", m.statuses)
+	}
+}
+
 func TestWithdrawnReleasePreservesOtherDecisions(t *testing.T) {
 	for _, mode := range []string{"cancel", "push", "shared"} {
 		t.Run(mode, func(t *testing.T) {
