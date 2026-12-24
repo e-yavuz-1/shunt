@@ -54,6 +54,22 @@ func TestInvalidLogLevel(t *testing.T) {
 	}
 }
 
+func TestWebhookWakeEvent(t *testing.T) {
+	var logs strings.Builder
+	woke := false
+	cfg := webhookConfig{
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Wake:   func() { woke = true },
+	}
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader("private-body"))
+	req.Header.Set("X-Forgejo-Event", "push")
+	cfg.handler(httptest.NewRecorder(), req)
+	if !woke || !strings.Contains(logs.String(), `"event":"webhook_received"`) ||
+		!strings.Contains(logs.String(), `"webhook_event":"push"`) || strings.Contains(logs.String(), "private-body") {
+		t.Errorf("unexpected wake log: %s", logs.String())
+	}
+}
+
 func TestIgnoredWebhookDoesNotLogInput(t *testing.T) {
 	var logs strings.Builder
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
