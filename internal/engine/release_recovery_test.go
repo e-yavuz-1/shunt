@@ -219,3 +219,61 @@ func TestBusyGateWithoutCapacityLimit(t *testing.T) {
 		t.Fatal("duplicate test before cancellation", m.staged)
 	}
 }
+
+func TestUnreadableGateKeepsBusySlot(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, _ := holdEngine(t, 0, m)
+	s.MaxTests = 1
+	e.cfg.GateTimeout = time.Minute
+	m.runStatus = "running"
+	drive(e, 1)
+	e.now = func() time.Time { return time.Now().Add(time.Hour) }
+	m.runStatusErr = forge.ErrUnavailable
+	drive(e, 1)
+	m.runStatusErr = nil
+	drive(e, 2)
+	if len(m.staged) != 1 {
+		t.Fatal("duplicated busy workflow", m.staged)
+	}
+}
+
+func TestUncertainReleaseDispatch(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, _ := holdEngine(t, 0, m)
+	drive(e, 1)
+	e.uncertain = e.active[0]
+	e.uncertain.releasedAt = e.now()
+	calls := 0
+	s.Dispatch = func(context.Context, hold.Queue, func()) error {
+		calls++
+		return nil
+	}
+	drive(e, 2)
+	if calls != 2 || len(m.staged) != 1 || len(m.merged) != 0 {
+		t.Fatalf("dispatch=%d staged=%v merged=%v", calls, m.staged, m.merged)
+	}
+}
+
+func TestReleaseTimestampPrecision(t *testing.T) {
+	m := newMock(-1, 1)
+	e, s, q := holdEngine(t, 0, m)
+	drive(e, 1)
+	a := e.active[0]
+	if _, err := s.BeginRelease(q, 1, m.prs[1].Head.Sha); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.ReadOwned(q)
+	if err != nil || state.Release == nil {
+		t.Fatal("missing reservation", err)
+	}
+	status := forge.CommitStatus{Status: "success", Description: landingSuccessDescription, CreatedAt: state.Release.At.Truncate(time.Second), TargetURL: e.commitURL("other")}
+	m.latestStatus[1] = status
+	if !errors.Is(e.refreshHolds(t.Context()), hold.ErrConflict) {
+		t.Fatal("accepted a different staging commit")
+	}
+	status.TargetURL = e.commitURL(a.stagingSHA)
+	m.latestStatus[1] = status
+	if err := e.refreshHolds(t.Context()); err != nil {
+		t.Fatal("same-second delivery remains blocked", err)
+	}
+}
