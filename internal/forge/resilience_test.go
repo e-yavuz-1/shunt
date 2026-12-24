@@ -2,10 +2,12 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -438,6 +440,58 @@ func resetProcessLimiter(t *testing.T) {
 		processLimiter = previous
 		processLimiterMu.Unlock()
 	})
+}
+
+func TestLargeGreenQueuePages(t *testing.T) {
+	for _, tc := range []struct {
+		cap   int
+		total bool
+		want  int32
+	}{
+		{300, true, 167}, // Three initial pages, then 164 fresh reads.
+		{300, false, 332},
+		{100, true, 385},
+		{50, false, 825},
+	} {
+		t.Run(fmt.Sprint(tc), func(t *testing.T) {
+			resetProcessLimiter(t)
+			items := make([]PullRequest, 250)
+			for i := range items {
+				items[i].Number, items[i].Head.Sha = i+1, strconv.Itoa(i+1)
+			}
+			var pages, merged atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pages.Add(1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+				size := min(tc.cap, limit)
+				open := items[merged.Load():]
+				if tc.total {
+					w.Header().Set("X-Total-Count", strconv.Itoa(len(open)))
+				}
+				start := min((page-1)*size, len(open))
+				_ = json.NewEncoder(w).Encode(open[start:min(start+size, len(open))])
+			}))
+			defer srv.Close()
+			c := newTestClient(t, srv.URL, testResilienceConfig())
+			for n := 1; n <= 150; n++ {
+				if n%10 == 1 {
+					rows, err := c.ListOpenPRs(WithHeadCheck(t.Context(), 0, ""), "o", "r", "")
+					if err != nil || len(rows) != 251-n {
+						t.Fatalf("admission %d: %d rows, %v", n, len(rows), err)
+					}
+				}
+				rows, err := c.ListOpenPRs(WithHeadCheck(t.Context(), n, strconv.Itoa(n)), "o", "r", "")
+				if err != nil || len(rows) != 1 || rows[0].Number != n {
+					t.Fatalf("release %d: %v, %v", n, rows, err)
+				}
+				merged.Add(1)
+			}
+			if pages.Load() != tc.want {
+				t.Fatalf("pages=%d, want %d", pages.Load(), tc.want)
+			}
+		})
+	}
 }
 
 func TestListOpenPRsReadsEveryPage(t *testing.T) {
