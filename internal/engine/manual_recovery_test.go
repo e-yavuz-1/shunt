@@ -173,6 +173,10 @@ func TestRunNowLostSplitPush(t *testing.T) {
 	for _, mode := range []string{"initial", "retry", "crash", "retry-crash", "retry-crash-changed", "retry-crash-parallel"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(1, 1, 2)
+			parallel := mode == "retry-crash-parallel"
+			if parallel {
+				m.addPR(3)
+			}
 			e, s, q := holdEngine(t, 0, m)
 			e.cfg.BatchLinger = time.Hour
 			e.cfg.Checkpoint = &memoryCheckpointStore{}
@@ -187,11 +191,13 @@ func TestRunNowLostSplitPush(t *testing.T) {
 			if len(e.pending) != 2 || len(e.trees) != 1 {
 				t.Fatal("expected two split children")
 			}
-			parallel := mode == "retry-crash-parallel"
 			if parallel {
+				// Withdraw the last head so the second child cannot reuse
+				// the cached result of the full batch.
+				m.automerge[3], m.scheduleLive[3] = false, false
 				e.cfg.BisectFanout = 2
 			}
-			if mode == "retry" || mode == "retry-crash" || mode == "retry-crash-changed" || parallel {
+			if mode != "initial" && mode != "crash" {
 				drive(e, 1)
 				m.runStatusSet = true
 				e.now = func() time.Time { return time.Now().Add(time.Hour) }
@@ -225,7 +231,7 @@ func TestRunNowLostSplitPush(t *testing.T) {
 			state, err := s.Read(q)
 			if parallel {
 				if err != nil || before != 3 || len(m.staged) != before+1 || len(state.Holds) != 2 ||
-					!state.Match(1, "head-1").Held || !state.Match(2, "head-2").Held || state.Match(1, "changed").Held {
+					!state.Match(1, "head-1").Held || !state.Match(2, "head-2").Held || state.Match(1, "changed").Held || state.Match(3, "head-3").Held {
 					t.Fatalf("lost independent recovery holds: %v, %v, %v", state.Holds, m.staged, err)
 				}
 				return
