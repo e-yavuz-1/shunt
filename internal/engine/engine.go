@@ -1965,6 +1965,18 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		if rerun {
 			result, runErr = e.runStatus(ctx, a)
 		}
+		// The ownership scan already matched this PR, base and head.
+		// Bracket one fresh PR read with both schedule checks, so a
+		// retarget or withdrawal during the first lookup still stops release.
+		bracket := scan && !shared && merged > 0 && !checks.freshGate && rerun &&
+			runErr == nil && result == "success" && !e.cfg.Policy.Dependencies && !isLandingSuccess(status)
+		var schedule forge.AutomergeState
+		if bracket {
+			schedule, err = e.schedule(ctx, staged.Number)
+			if err != nil {
+				return false, merged, err
+			}
+		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, merged, err
@@ -2017,9 +2029,11 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			return true, merged, nil
 		}
 
-		schedule, err := e.schedule(ctx, current.Number)
-		if err != nil {
-			return false, merged, err
+		if !bracket {
+			schedule, err = e.schedule(ctx, current.Number)
+			if err != nil {
+				return false, merged, err
+			}
 		}
 		if !schedule.ForHead(staged.Head.Sha) {
 			if stop, err := e.blockSkipped(ctx, a, staged); stop || err != nil {
@@ -2066,8 +2080,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
-		if !checks.freshGate || released {
-			// Recheck the head and schedule before either release or recovery.
+		recheck := !checks.freshGate || released
+		if recheck && !bracket {
+			// Recovery and dependency lookups require another head check.
 			body := current.Body
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
@@ -2076,6 +2091,8 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			if current.Merged || current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha || e.cfg.Policy.Dependencies && current.Body != body {
 				continue
 			}
+		}
+		if recheck {
 			state, err := e.schedule(ctx, staged.Number)
 			if err != nil {
 				return false, merged, err
