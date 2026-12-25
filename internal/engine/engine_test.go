@@ -2254,6 +2254,31 @@ func (failedCancelForge) CancelAutomerge(context.Context, string, string, int) (
 	return false, forge.ErrUnavailable
 }
 
+func TestRecoveryLogDoesNotClaimBounceAfterHeadChange(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1)
+	m.failNativeMerge = 1
+	now := time.Now()
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	e.now = func() time.Time { return now }
+	drive(e, 2)
+	e.mergeStrikes[m.prs[1].Head.Sha] = mergeStrikeCap - 1
+	now = now.Add(nativeMergeTimeout + time.Second)
+	m.beforeGetPR = func(n int) {
+		if m.latestStatus[n].Status == "error" {
+			m.prs[n].Head.Sha = "new-head"
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `"event":"merge_recovery_exhausted"`) ||
+		!strings.Contains(logs.String(), `"event":"pr_requeued"`) || strings.Contains(logs.String(), "PR bounced") {
+		t.Fatalf("expected recovery exhaustion and requeue without a bounce: %s", logs.String())
+	}
+}
+
 func TestBounceLogDistinguishesFailedCancellation(t *testing.T) {
 	var logs strings.Builder
 	m := newMock(-1, 1)

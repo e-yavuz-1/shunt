@@ -237,3 +237,45 @@ func TestGateRequiresCompleteRunEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestTasksRejectMixedWorkflowIdentity(t *testing.T) {
+	old := workflowTask{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 7, Status: "success"}
+	newer := workflowTask{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 8, Status: "skipped"}
+	for _, tasks := range [][]workflowTask{{old, newer}, {newer, old}} {
+		c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: tasks})
+		if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "" {
+			t.Fatalf("mixed workflow identity = %q, %v", got, err)
+		}
+	}
+}
+
+func TestTaskPageBoundaryWithinRun(t *testing.T) {
+	job := workflowTask{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 7, Status: "success", HTMLURL: "runs/7/jobs/1"}
+	first := tasksResponse{WorkflowRuns: []workflowTask{job}}
+	job.HTMLURL = "runs/7/jobs/2"
+	second := tasksResponse{WorkflowRuns: []workflowTask{job}}
+	c := newRunStatusPagedTestClient(t, first, second)
+	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "success" {
+		t.Fatalf("distinct tasks = %q, %v", got, err)
+	}
+	c = newRunStatusPagedTestClient(t, first, first)
+	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got == "success" {
+		t.Fatalf("repeated task = %q, %v", got, err)
+	}
+}
+
+func TestRunURLIdentifiesFailedWorkflow(t *testing.T) {
+	runs := runsResponse{WorkflowRuns: []workflowRun{
+		{CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci", IndexInRepo: 8, Status: "failure", HTMLURL: "failed"},
+		{CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "lint", IndexInRepo: 9, Status: "success", HTMLURL: "passed"},
+	}}
+	tasks := tasksResponse{WorkflowRuns: []workflowTask{
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 8, Status: "failure", HTMLURL: "failed"},
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "lint", RunNumber: 9, Status: "success", HTMLURL: "passed"},
+	}}
+	for _, c := range []*Client{newRunStatusDualEndpointClient(t, runs, tasks), newRunStatusTestClient(t, tasks)} {
+		if got, err := c.RunTargetURL(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "failed" {
+			t.Errorf("URL = %q, %v, want failed workflow", got, err)
+		}
+	}
+}
