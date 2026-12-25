@@ -1983,7 +1983,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			if inherited, err := e.withdrawShared(ctx, staged, a.stagingSHA); err != nil {
 				return false, merged, err
 			} else if inherited {
-				e.requeueChangedActive(ctx, a)
+				e.retireRelease(ctx, a)
 				return true, merged, nil
 			}
 		}

@@ -115,6 +115,7 @@ func TestLabelScanReusesOnlyCurrentAdmission(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			w.Header().Set("X-Total-Count", "1")
 			lists.Add(1)
 			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
 		case "/api/v1/repos/o/r/branch_protections":
@@ -170,6 +171,7 @@ func TestQueuedLabelFollowsReleaseOwnership(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			w.Header().Set("X-Total-Count", "1")
 			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
 		case "/api/v1/repos/o/r/issues/1/timeline":
 			if r.URL.Query().Get("page") == "1" {
@@ -209,6 +211,7 @@ func TestFailedWaitingLabelRechecksSchedule(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			w.Header().Set("X-Total-Count", "1")
 			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}]`)
 		case "/api/v1/repos/o/r/issues/1/timeline":
 			timelines.Add(1)
@@ -251,6 +254,7 @@ func TestMergeDuringLabelScanInvalidatesOpenPR(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			w.Header().Set("X-Total-Count", "2")
 			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}},
 				{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":"b"},"labels":[{"id":1,"name":"waiting"}]}]`)
 		case "/api/v1/repos/o/r/issues/1/timeline":
@@ -491,6 +495,7 @@ func TestScanRepairsTrackedLabelsOnlyOnCurrentHead(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			w.Header().Set("X-Total-Count", "3")
 			fmt.Fprint(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}},
 				{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":"new"}},
 				{"number":3,"state":"open","base":{"ref":"main"},"head":{"sha":"b"},"labels":[{"id":1,"name":"testing"}]}]`)
@@ -526,6 +531,7 @@ func TestScanLeavesFailedUpdateForNextReconcile(t *testing.T) {
 		const pr = `{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}}`
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			w.Header().Set("X-Total-Count", "1")
 			fmt.Fprint(w, "["+pr+"]")
 		case "/api/v1/repos/o/r/pulls/1":
 			fmt.Fprint(w, pr)
@@ -560,7 +566,7 @@ func TestWaitingScanCoalescesRapidReconciles(t *testing.T) {
 			t.Errorf("unexpected request: %s", r.URL.Path)
 		}
 		if scans.Add(1) == 1 {
-			w.WriteHeader(http.StatusUnprocessableEntity)
+			w.WriteHeader(http.StatusConflict)
 			return
 		}
 		fmt.Fprint(w, "[]")
@@ -708,6 +714,7 @@ func TestWaitingHeadsBetweenFullScans(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/pulls":
+			w.Header().Set("X-Total-Count", "2")
 			lists.Add(1)
 			fmt.Fprintf(w, `[{"number":1,"state":"open","base":{"ref":"main"},"head":{"sha":"a"}},{"number":2,"state":"open","base":{"ref":"main"},"head":{"sha":%q}}]`, head.Load())
 		case "/api/v1/repos/o/r/branch_protections":
