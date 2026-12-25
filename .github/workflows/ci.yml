@@ -1,4 +1,4 @@
-name: Queue comparison
+name: ci
 on:
   workflow_dispatch:
 
@@ -6,59 +6,34 @@ permissions:
   contents: read
 
 jobs:
-  measure:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: test-only
-        ports:
-          - 5432:5432
-        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
-    env:
-      GOMAXPROCS: "2"
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [99bfb59fe6ec46f9b8a20ab757ee252769a8d23b, d5a2907a26b1f897c3b3d8beb9b19fcd0f1dd33c, 8acf024b0dab9ae4d83e091afdc9c0a1067defcc, 681fb0e919f28fe728dccacbb8ef086faa8c914a]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          fetch-depth: 0
+          ref: ${{ matrix.ref }}
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
-          go-version: "1.26.12"
-      - name: Compile identical fixtures
+          go-version: "1.25.13"
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -l .; exit 1; }
+      - name: vet
+        run: go vet ./...
+      - name: build
+        run: go build ./...
+      - name: test
+        run: go test ./...
+      - name: race
+        run: go test -race ./...
+      - name: govulncheck
         run: |
-          for rev in before after; do
-            ref=42f378279672a949acd84ad0e33ff14950b10e22
-            if [[ "$rev" == after ]]; then ref=c5a60290081afa23b8aea8945f15e7dea42d5874; fi
-            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
-            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
-            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
-          done
-      - name: Verify regression cases
-        run: |
-          git show HEAD:review.go.txt > "$RUNNER_TEMP/after/internal/engine/acceptance_test.go"
-          (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/acceptance_test.go && go test ./internal/engine -run '^TestReview' -v -count=1)
-      - name: Verify lease expiry and takeover with two engines
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestPostgresLeaderTransfer$" -test.v -test.timeout 30s'
-      - name: Check default rate and lease with PostgreSQL
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-          PROFILE: lease
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestOfferQueue$" -test.timeout 5m'
-      - name: Compare workloads in alternating order
-        if: ${{ !cancelled() }}
-        run: |
-          failed=0
-          for order in "before after" "after before" "before after"; do
-            for profile in busy large legacy limited slow filtered counted; do
-              for rev in $order; do
-                echo "$rev $profile"
-                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
-              done
-            done
-          done
-          exit "$failed"
+          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
+          govulncheck ./...
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+      - name: helm lint
+        run: helm lint charts/shunt
