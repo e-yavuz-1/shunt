@@ -107,6 +107,7 @@ func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
 		}
 		e.pending = append(e.pending, nums)
 	}
+	e.sortPending()
 	e.active = nil
 	e.lingerSince = snapshot.LingerSince
 	e.baseGen = snapshot.BaseGeneration
