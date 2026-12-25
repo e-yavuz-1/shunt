@@ -474,6 +474,7 @@ func TestUpsertCommentEditsExistingBotComment(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/issues/comments/42":
 			if err := json.NewDecoder(r.Body).Decode(&patched); err != nil {
@@ -501,6 +502,7 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"someone-else"}}]`))
 		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/issues/comments/42"):
 			sawPatch = true
@@ -589,6 +591,8 @@ func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 				}
 			case "2":
 				_, _ = w.Write([]byte(`[{"id":99,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
+			case "3":
+				fmt.Fprint(w, "[]")
 			default:
 				t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 			}

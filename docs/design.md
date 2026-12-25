@@ -108,8 +108,10 @@ durable queue lease before loading a checkpoint or calling the forge. The lease
 is renewed at the start of each reconcile and between PRs when a quarter of
 the TTL has elapsed. Each work window ends at half the TTL. A renewal must
 finish within the previous window or the worker stops. A single slow request
-or Git operation still has to fit in the remaining window. A replica that cannot acquire it does nothing for that queue; one that
-takes it over drops process-local queue and comment caches, then reloads the
+or Git operation still has to fit in the remaining window. After a polling gap,
+Postgres renews an expired lease in place only if its holder ID still matches.
+Use a unique holder ID for each process. On takeover, the new holder drops
+process-local queue and comment caches, then reloads the
 durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not
 coordinate replicas.
@@ -166,6 +168,11 @@ keep matching `mq/**`.
 `land` releases only the first remaining PR. A commit status applies to every
 PR sharing that head, even across target branches. Shunt skips shared heads
 at admission and checks all open PRs again before publishing success.
+If another PR inherits a released head, the built-in client marks its own
+success pending on the next check. It matches the queue context, successful
+result, description and staging URL before writing. This also applies when
+loading a saved active batch. A forge that merges before the next check
+cannot be stopped by polling. Use distinct heads for independent releases.
 The built-in client checks every branch. Embedded `mq.ForgeClient` hosts
 continue to list PRs for the configured base only.
 
@@ -220,6 +227,11 @@ pending until the target can be verified.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
+
+During release, shunt renews its lease between validation steps. After a
+partial timeout recovery, the active worker retries the interrupted step
+without granting success again. On restart an unresolved terminal status
+may require a fresh schedule.
 
 Before retrying cancellation, shunt checks that the same schedule is still
 active. The built-in client compares timeline event IDs. Embedded clients
