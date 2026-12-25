@@ -50,6 +50,19 @@ func TestNativeBatchIntegration(t *testing.T) {
 			t.Fatalf("open PR #%d: %v", n, err)
 		}
 		heads = append(heads, pr.Head.Sha)
+		if n == 1 {
+			if err := fc.SetCommitStatus(ctx, owner, repo, pr.Head.Sha, cfg.StatusCtx, "success", landingSuccessDescription, e.commitURL(base)); err != nil {
+				t.Fatal(err)
+			}
+			if shared, err := e.checkRelease(ctx, 2, pr.Head.Sha, base); err != nil || !shared {
+				t.Fatalf("missing shared head: %v", err)
+			}
+			status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, pr.Head.Sha, cfg.StatusCtx)
+			if err != nil || !ok || status.Status != "pending" {
+				t.Fatalf("inherited release not revoked: %s %v", status.Status, err)
+			}
+			t.Log("verified staging URL and withdrawal of inherited success")
+		}
 		if err := fc.SetCommitStatus(ctx, owner, repo, pr.Head.Sha, cfg.StatusCtx, "pending", "Waiting for the queue", ""); err != nil {
 			t.Fatal(err)
 		}
