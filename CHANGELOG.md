@@ -82,6 +82,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- In default mode, update PR comments when the forge returns 50 or more comments
+  on every page with a matching total. Reject missing or duplicate comment
+  IDs before writing.
 - Follow PR timelines past page-local counts so late scheduling, cancellation
   and rescheduling events determine queue membership.
 

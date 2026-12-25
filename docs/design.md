@@ -219,6 +219,11 @@ retried, or tested. A durable outcome comment records a landing, rejection, skip
 recovery, so a PR can have one comment of each type. Repeated reconciliation updates
 the matching comment instead of adding another.
 
+Some forges repeat the full comment list for every page. By default, shunt
+stops at the reported total when there is no next link. Strict pagination
+still requires an empty final page. Missing or duplicate comment IDs stop
+the update before any write.
+
 If sticky queue comments are enabled, terminal outcomes update the sticky comment
 too. Intermediate multi-PR batch failures are not broadcast to every source PR;
 bisection first isolates the terminal culprit so innocent PRs are not blamed or
