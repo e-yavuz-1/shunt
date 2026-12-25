@@ -807,6 +807,7 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int)
 // A short page may be a server cap. Never count overlapping reviews twice
 // or infer a live schedule from a truncated timeline.
 func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) int64) ([]T, error) {
+	timeline := strings.HasSuffix(path, "/timeline")
 	var rows []T
 	seen := make(map[int64]bool)
 	total, more := -1, false
@@ -823,10 +824,16 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 		}
 		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
 			n, err := strconv.Atoi(counts[0])
-			if err != nil || len(counts) != 1 || n < 0 || total >= 0 && total != n {
+			if err != nil || len(counts) != 1 || n < 0 {
 				return nil, errors.New("inconsistent issue count")
 			}
-			total = n
+			// Forgejo can report the number of events on this page as the total.
+			if !timeline || n != len(batch) {
+				if total >= 0 && total != n {
+					return nil, errors.New("inconsistent issue count")
+				}
+				total = n
+			}
 		}
 		for _, row := range batch {
 			key := id(row)
@@ -841,7 +848,7 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 			total >= 0 && (len(rows) > total || next && len(rows) == total) {
 			return nil, errors.New("incomplete issue pagination")
 		}
-		if len(batch) == 0 || len(rows) == total {
+		if len(batch) == 0 || !timeline && len(rows) == total {
 			return rows, nil
 		}
 		more = next

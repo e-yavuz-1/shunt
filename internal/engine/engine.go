@@ -376,15 +376,10 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		ok, err := e.queued(ctx, p)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			nums = append(nums, p.Number)
-			if len(nums) == e.cfg.MaxBatch {
-				break
-			}
+		// resolve rechecks the live schedule immediately before staging.
+		nums = append(nums, p.Number)
+		if len(nums) == e.cfg.MaxBatch {
+			break
 		}
 	}
 	return nums, nil
@@ -511,10 +506,6 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		out = append(out, pr)
 	}
 	return out, nil
-}
-
-func (e *Engine) queued(ctx context.Context, pr forge.PullRequest) (bool, error) {
-	return e.queueEligibility(ctx, pr)
 }
 
 func (e *Engine) queueEligibility(ctx context.Context, pr forge.PullRequest) (bool, error) {

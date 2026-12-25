@@ -122,3 +122,19 @@ func TestConfirmMissingPRBeyondPageCap(t *testing.T) {
 		t.Fatalf("incomplete confirmation: %v, %v", prs, err)
 	}
 }
+
+func TestAdmissionReadsTimelineOnceThenRechecksBeforeStaging(t *testing.T) {
+	m := newMock(-1, 1)
+	reads := 0
+	m.beforeAutomergeState = func(int) { reads++ }
+	e := New(Config{Owner: "o", Repo: "r", Base: "main"}, m, m)
+	ready, err := e.readyNumbers(t.Context())
+	if err != nil || len(ready) != 1 || reads != 1 {
+		t.Fatalf("ready=%v reads=%d err=%v", ready, reads, err)
+	}
+	m.automerge[1] = false
+	e.enqueue(ready)
+	if started, err := e.startNext(t.Context()); err != nil || started || reads != 2 || len(m.staged) != 0 {
+		t.Fatalf("started=%v reads=%d err=%v", started, reads, err)
+	}
+}
