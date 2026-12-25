@@ -19,24 +19,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Compile identical fixtures
+      - name: Exercise release boundaries
         run: |
-          for rev in before after; do
-            ref=a0b9c20c8aa14f318dd0c41701876c79019b5f6f
-            if [[ "$rev" == after ]]; then ref=460bbfd5054a3770b236465e5fa01bb242e5a998; fi
-            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
-            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
-            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
-          done
-      - name: Compare workloads in alternating order
-        run: |
-          failed=0
-          for order in "before after" "after before" "before after"; do
-            for profile in busy large legacy limited slow; do
-              for rev in $order; do
-                echo "$rev $profile"
-                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
-              done
-            done
-          done
-          exit "$failed"
+          git worktree add --detach "$RUNNER_TEMP/current" 460bbfd5054a3770b236465e5fa01bb242e5a998
+          git show HEAD:review.go.txt > "$RUNNER_TEMP/current/internal/engine/acceptance_test.go"
+          cd "$RUNNER_TEMP/current"
+          gofmt -w internal/engine/acceptance_test.go
+          go test ./internal/engine -run '^TestReview' -v -count=1

@@ -1,0 +1,85 @@
+package engine
+
+import (
+ "context"
+ "errors"
+ "fmt"
+ "net/http"
+ "net/http/httptest"
+ "testing"
+ "github.com/rbtr/shunt/internal/forge"
+ "github.com/rbtr/shunt/internal/gitops"
+)
+
+func TestReviewGate(t *testing.T) {
+ const green=`{"id":1,"index_in_repo":1,"workflow_id":"gate","commit_sha":"tip","prettyref":"stage","status":"success"}`
+ const red=`{"id":2,"index_in_repo":2,"workflow_id":"gate","commit_sha":"tip","status":"failure"}`
+ const x=`{"id":3,"index_in_repo":3,"workflow_id":"other","commit_sha":"x","prettyref":"b","status":"success"}`
+ const y=`{"id":4,"index_in_repo":4,"workflow_id":"other","commit_sha":"y","prettyref":"c","status":"success"}`
+ for _, mode:= range []string{"missing_ref","overlap"} {
+ t.Run(mode,func(t *testing.T){
+ srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+ if mode=="missing_ref" {fmt.Fprintf(w,`{"total_count":2,"workflow_runs":[%s,%s]}`,green,red);return}
+ if r.URL.Query().Get("page")=="1" {fmt.Fprintf(w,`{"total_count":4,"workflow_runs":[%s,%s]}`,green,x)}else{fmt.Fprintf(w,`{"total_count":4,"workflow_runs":[%s,%s]}`,x,y)}
+ }))
+ defer srv.Close()
+ verdict,err:=forge.New(srv.URL,"token").RunStatus(t.Context(),"o","r","tip","stage")
+ if err==nil && verdict=="success" {t.Errorf("incomplete evidence accepted as %s",verdict)}
+ })
+ }
+}
+
+func TestReviewOpenPages(t *testing.T) {
+ srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+ if r.URL.Query().Get("page")=="1" {
+ w.Header().Set("Link",`<?page=2>; rel="next"`)
+ fmt.Fprint(w,`[{"number":1,"base":{"ref":"main"},"head":{"sha":"shared"}}]`)
+ }else{fmt.Fprint(w,"[]")}
+ }))
+ defer srv.Close()
+ prs,err:=forge.New(srv.URL,"token").ListOpenPRs(t.Context(),"o","r","")
+ if err==nil && len(prs)==1 && uniqueHead(prs,prs[0]) {t.Error("declared unique despite empty advertised page")}
+}
+
+type transientStage struct{*mock;failed bool}
+func (m *transientStage) BuildStaging(ctx context.Context,base,branch string,refs []gitops.MergedRef)(gitops.Staging,int,error){
+ if !m.failed {m.failed=true;return gitops.Staging{},0,errors.New("fetch unavailable")}
+ return m.mock.BuildStaging(ctx,base,branch,refs)
+}
+
+func TestReviewStageOrder(t *testing.T){
+ m:=newMock(-1,1,2)
+ e:=New(Config{Owner:"o",Repo:"r",Base:"main",StatusCtx:"merge-queue"},m,&transientStage{mock:m})
+ e.enqueue([]int{1},[]int{2})
+ if err:=e.Reconcile(t.Context());err==nil{t.Fatal("expected error")}
+ drive(e,6)
+ if fmt.Sprint(m.merged)!="[1 2]"{t.Errorf("merge order after fetch failure: %v",m.merged)}
+}
+
+func TestReviewStaleFailure(t *testing.T){
+ m:=newMock(2,1,2)
+ e:=New(Config{Owner:"o",Repo:"r",Base:"main",StatusCtx:"merge-queue",BisectFanout:2},m,m)
+ e.enqueue([]int{1},[]int{2})
+ for range 2 {if _,err:=e.startNext(t.Context());err!=nil{t.Fatal(err)}}
+ first:=e.active[0]
+ m.beforeRunStatus=func(sha string){
+ if sha==first.stagingSHA {m.runStatus="running"} else {m.runStatus="failure"}
+ }
+ if _,err:=e.checkActive(t.Context());err!=nil{t.Fatal(err)}
+ m.beforeRunStatus=nil
+ m.runStatus="success"
+ m.badPR=-1
+ m.prs[1].State="closed"
+ m.scheduleLive[1]=false
+ drive(e,4)
+ if m.bounced[2]{t.Error("rejected PR 2 after successful rerun")}
+}
+
+func TestReviewStatusPage(t *testing.T){
+ srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+ if r.URL.Query().Get("page")=="1" {w.Header().Set("Link",`<?page=2>; rel="next"`);fmt.Fprint(w,`[{"id":2,"context":"other","status":"success"}]`)}else{fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)}
+ }))
+ defer srv.Close()
+ _,found,err:=forge.New(srv.URL,"token").LatestCommitStatus(t.Context(),"o","r","tip","ci")
+ if !found||err!=nil{t.Errorf("missed required status on next page, err=%v",err)}
+}
