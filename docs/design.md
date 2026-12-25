@@ -195,7 +195,10 @@ protection rule directly: `readyNumbers` reads the protection config once per
 admission pass and, when the rule requires approvals or blocks on reviews, the
 PR's review list. Insufficient approvals, live official changes requested or
 outstanding official review requests can block admission under these rules.
-Every required status except shunt's own must succeed on the current head.
+Each required status on the returned rule, except shunt's own, must succeed
+on the current head. Names are exact. Shunt does not expand wildcard rules
+or status patterns. Embedded clients can supply these checks through
+`mq.BranchProtection.EnableStatusCheck` and `StatusCheckContexts`.
 Shunt rechecks statuses and reviews before staging (including retries) and
 before releasing each PR to native auto-merge. A blocked PR stays scheduled
 and can re-enter on a later poll. If a check blocks release, shunt retests
