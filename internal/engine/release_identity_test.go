@@ -6,7 +6,7 @@ import (
 )
 
 func TestReleaseFollowsTestedPR(t *testing.T) {
-	for _, mode := range []string{"moved", "shared", "merged", "restart", "rescheduled", "foreign"} {
+	for _, mode := range []string{"moved", "shared", "merged", "restart", "rescheduled", "late", "foreign"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			cfg := Config{Base: "main", StatusCtx: "queue", Owner: "o", Repo: "r", StagingBranch: "mq/main/staging", Checkpoint: &memoryCheckpointStore{}}
@@ -21,10 +21,16 @@ func TestReleaseFollowsTestedPR(t *testing.T) {
 			if m.latestStatus[1].Status != "success" {
 				t.Fatal("missing release")
 			}
-			if mode == "rescheduled" {
+			if mode == "rescheduled" || mode == "late" {
 				e.mergeStrikes["head-1"] = mergeStrikeCap - 1
 				now = now.Add(nativeMergeTimeout + time.Second)
-				m.automergeAt[1] = m.nextEventTime()
+				reads := 0
+				m.beforeAutomergeState = func(int) {
+					reads++
+					if mode == "rescheduled" && reads == 1 || mode == "late" && reads == 2 {
+						m.automergeAt[1] = m.nextEventTime()
+					}
+				}
 			} else {
 				m.addPR(2)
 				m.prs[2].Base.Ref = "other"
@@ -49,8 +55,8 @@ func TestReleaseFollowsTestedPR(t *testing.T) {
 			if err := e.Reconcile(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "rescheduled" {
-				if !m.scheduleLive[1] || m.bounced[1] {
+			if mode == "rescheduled" || mode == "late" {
+				if !m.scheduleLive[1] || m.bounced[1] || m.latestStatus[1].Status == "success" {
 					t.Fatal("cancelled a replacement schedule")
 				}
 			} else if (m.latestStatus[2].Status == "success") != (mode == "foreign") {
