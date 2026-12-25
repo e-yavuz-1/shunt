@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -157,6 +158,7 @@ type AutomergeState struct {
 // or with write access when no rule exists); Stale marks a review made before
 // the head commit changed; Dismissed means an admin dismissed it.
 type Review struct {
+	ID        int64  `json:"id"`
 	State     string `json:"state"` // APPROVED | REQUEST_CHANGES | REQUEST_REVIEW | COMMENT | PENDING
 	Official  bool   `json:"official"`
 	Dismissed bool   `json:"dismissed"`
@@ -240,16 +242,24 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
-	var prs []PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?state=open&limit=50", repoPath(owner, repo)), nil, &prs); err != nil {
+	path := fmt.Sprintf("/repos/%s/pulls?state=open", repoPath(owner, repo))
+	prs, err := issuePages(ctx, c, path, func(p PullRequest) int64 { return int64(p.Number) })
+	if err != nil {
 		return nil, err
 	}
-	if base == "" {
-		return prs, nil
-	}
-	var out []PullRequest
+	out := prs[:0]
 	for _, p := range prs {
-		if p.Base.Ref == base {
+		if p.Head.Sha == "" {
+			number := p.Number
+			p, err = c.GetPR(ctx, owner, repo, number)
+			if err != nil {
+				return nil, err
+			}
+			if p.Number != number || p.State != "open" || p.Merged || p.Head.Sha == "" {
+				return nil, errors.New("cannot verify open PR head")
+			}
+		}
+		if base == "" || p.Base.Ref == base {
 			out = append(out, p)
 		}
 	}
@@ -274,23 +284,16 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // AutomergeState returns the latest scheduled-auto-merge transition recorded in
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
+	path := fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index)
+	comments, err := issuePages(ctx, c, path, func(t timelineComment) int64 { return t.ID })
+	if err != nil {
+		return AutomergeState{}, err
+	}
 	var latest timelineComment
-	for page := 1; ; page++ {
-		var comments []timelineComment
-		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
-			return AutomergeState{}, err
-		}
-		for _, comment := range comments {
-			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
-				continue
-			}
-			if later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
-				latest = comment
-			}
-		}
-		if len(comments) < issuePageLimit {
-			break
+	for _, comment := range comments {
+		if (comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") &&
+			later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
+			latest = comment
 		}
 	}
 	return AutomergeState{
@@ -305,6 +308,10 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 }
 
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
+	var latest CommitStatus
+	seen := make(map[int64]bool)
+	total := -1
+	var more bool
 	for page := 1; ; page++ {
 		var statuses []CommitStatus
 		path := fmt.Sprintf(
@@ -314,11 +321,19 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 			issuePageLimit,
 			page,
 		)
-		if err := c.do(ctx, http.MethodGet, path, nil, &statuses); err != nil {
+		var header http.Header
+		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
+		if err != nil {
 			return CommitStatus{}, false, err
 		}
-		var latest CommitStatus
+		if err := json.Unmarshal(data, &statuses); err != nil {
+			return CommitStatus{}, false, err
+		}
 		for _, status := range statuses {
+			if status.ID <= 0 || seen[status.ID] {
+				return CommitStatus{}, false, errors.New("invalid or duplicate commit status")
+			}
+			seen[status.ID] = true
 			if status.Context != statusContext {
 				continue
 			}
@@ -326,14 +341,24 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 				latest = status
 			}
 		}
-		if latest.ID != 0 {
-			return latest, true, nil
+		if raw := header.Get("X-Total-Count"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || total >= 0 && total != n {
+				return CommitStatus{}, false, errors.New("invalid commit status count")
+			}
+			total = n
 		}
-		if len(statuses) < issuePageLimit {
-			break
+		next := hasNext(header)
+		if total >= 0 && (len(seen) > total || next && len(seen) == total) ||
+			len(statuses) == 0 && (more || next || len(seen) < total) {
+			return CommitStatus{}, false, errors.New("inconsistent commit status pagination")
 		}
+		// Older servers may cap pages without advertising the limit.
+		if len(seen) == total || !next && total < 0 && (latest.ID != 0 || len(statuses) == 0) {
+			return latest, latest.ID != 0, nil
+		}
+		more = next
 	}
-	return CommitStatus{}, false, nil
 }
 
 // RunStatus returns the aggregate gate workflow status for (sha, branch), or ""
@@ -563,11 +588,74 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 
 // ListReviews returns the reviews posted on a pull request, newest first.
 func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error) {
-	var reviews []Review
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index), nil, &reviews); err != nil {
-		return nil, err
+	path := fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index)
+	return issuePages(ctx, c, path, func(r Review) int64 { return r.ID })
+}
+
+// A short page may be a server cap. Never count overlapping reviews twice
+// or infer a live schedule from a truncated timeline.
+func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) int64) ([]T, error) {
+	timeline := strings.HasSuffix(path, "/timeline")
+	if strings.Contains(path, "?") {
+		path += "&"
+	} else {
+		path += "?"
 	}
-	return reviews, nil
+	var rows []T
+	seen := make(map[int64]bool)
+	total, more := -1, false
+	var counted bool
+	for page := 1; ; page++ {
+		var header http.Header
+		url := fmt.Sprintf("%slimit=%d&page=%d", path, issuePageLimit, page)
+		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, url, nil, &header)
+		if err != nil {
+			return nil, err
+		}
+		// Both forges can return null past the last timeline page.
+		// The continuation and count checks below still apply.
+		var batch []T
+		if err := json.Unmarshal(data, &batch); err != nil {
+			return nil, errors.New("invalid issue page")
+		}
+		counts := header.Values("X-Total-Count")
+		if page == 1 {
+			counted = len(counts) == 1
+		}
+		if batch == nil && (!timeline || page == 1 || !counted || len(counts) == 0) {
+			return nil, errors.New("missing issue page")
+		}
+		if len(counts) > 0 || timeline && total >= 0 {
+			n, err := strconv.Atoi(header.Get("X-Total-Count"))
+			if err != nil || len(counts) != 1 || n < len(batch) || total >= 0 && total != n {
+				return nil, errors.New("inconsistent issue count")
+			}
+			// Forgejo can report the number of events on this page as the total.
+			if !timeline || n > len(batch) {
+				total = n
+				if page == 1 {
+					rows = make([]T, 0, min(n, 1024))
+				}
+			}
+		}
+		for _, row := range batch {
+			key := id(row)
+			if key <= 0 || seen[key] {
+				return nil, errors.New("invalid or duplicate issue entry")
+			}
+			seen[key] = true
+		}
+		rows = append(rows, batch...)
+		next := hasNext(header)
+		if len(batch) == 0 && (more || next || total > len(rows)) ||
+			total >= 0 && (len(rows) > total || next && len(rows) == total) {
+			return nil, errors.New("incomplete issue pagination")
+		}
+		if len(batch) == 0 || len(rows) == total {
+			return rows, nil
+		}
+		more = next
+	}
 }
 
 // ProtectedBranch returns the branch-protection rule for branch, or
