@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"testing"
@@ -62,6 +65,30 @@ func TestNativeBatchIntegration(t *testing.T) {
 				if err := fc.Comment(ctx, owner, repo, n, "Timeline entry"); err != nil {
 					t.Fatal(err)
 				}
+			}
+			for page := 1; page <= 2; page++ {
+				path := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues/%d/comments?limit=50&page=%d", instance, owner, repo, n, page)
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "token "+token)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var comments []forge.IssueComment
+				err = json.NewDecoder(resp.Body).Decode(&comments)
+				resp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("comment page %d: rows=%d total=%q link=%t", page, len(comments), resp.Header.Get("X-Total-Count"), resp.Header.Get("Link") != "")
+			}
+			probe, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			if err := fc.UpsertComment(probe, owner, repo, n, "<!-- probe -->", owner, "<!-- probe --> result"); err != nil {
+				t.Fatal(err)
 			}
 		}
 		if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, cfg.MergeStyle, heads[i]); err != nil {
