@@ -320,6 +320,41 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 	}
 }
 
+func TestRequiredStatusOnCappedPage(t *testing.T) {
+	for _, mode := range []string{"link", "total", "legacy", "overlap"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("page") {
+				case "1":
+					if mode == "link" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					} else if mode == "total" {
+						w.Header().Set("X-Total-Count", "2")
+					}
+					fmt.Fprint(w, `[{"id":2,"context":"other","status":"success"}]`)
+				case "2":
+					if mode == "overlap" {
+						fmt.Fprint(w, `[{"id":2,"context":"other","status":"success"}]`)
+					} else {
+						fmt.Fprint(w, `[{"id":1,"context":"ci","status":"success"}]`)
+					}
+				default:
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer srv.Close()
+			status, ok, err := New(srv.URL, "token").LatestCommitStatus(t.Context(), "o", "r", "tip", "ci")
+			if mode == "overlap" {
+				if err == nil {
+					t.Error("accepted duplicate status page")
+				}
+			} else if err != nil || !ok || status.Status != "success" {
+				t.Fatalf("status = %+v, found %t, err %v", status, ok, err)
+			}
+		})
+	}
+}
+
 func TestLatestCommitStatusPaginates(t *testing.T) {
 	wantTime := time.Date(2026, 7, 17, 10, 0, 0, 0, time.UTC)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
