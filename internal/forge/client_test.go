@@ -13,6 +13,120 @@ import (
 	"time"
 )
 
+func TestListOpenPRsFindsSharedHeadBeyondServerPageCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "", "1":
+			fmt.Fprint(w, `[{"number":1,"head":{"sha":"same"},"base":{"ref":"main"}}]`)
+		case "2":
+			fmt.Fprint(w, `[{"number":2,"head":{"sha":"same"},"base":{"ref":"other"}}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+
+	prs, err := New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "")
+	if err != nil || len(prs) != 2 || prs[1].Number != 2 {
+		t.Fatalf("open PRs = %v, %v", prs, err)
+	}
+}
+
+func TestOpenPRPageEvidence(t *testing.T) {
+	for _, mode := range []string{"empty next", "recover head", "missing head", "wrong PR"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/repos/o/r/pulls/1" {
+					switch mode {
+					case "recover head":
+						fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"tip"},"base":{"ref":"other"}}`)
+					case "wrong PR":
+						fmt.Fprint(w, `{"number":2,"state":"open","head":{"sha":"tip"},"base":{"ref":"main"}}`)
+					default:
+						fmt.Fprint(w, `{"number":1,"state":"open"}`)
+					}
+					return
+				}
+				if r.URL.Query().Get("page") != "1" {
+					fmt.Fprint(w, "[]")
+				} else if mode == "empty next" {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+					fmt.Fprint(w, `[{"number":1,"head":{"sha":"shared"}}]`)
+				} else {
+					fmt.Fprint(w, `[{"number":1}]`)
+				}
+			}))
+			defer srv.Close()
+			prs, err := New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "")
+			if mode == "recover head" {
+				if err != nil || len(prs) != 1 || prs[0].Head.Sha != "tip" {
+					t.Fatalf("head lookup: %v, %v", prs, err)
+				}
+			} else if err == nil {
+				t.Fatal("accepted an incomplete listing")
+			}
+		})
+	}
+}
+
+func TestBranchHeadReturnsTipCommit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/branches/main" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"name":"main","commit":{"id":"abc123def456","message":"x"}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token")
+	sha, err := c.BranchHead(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("BranchHead: %v", err)
+	}
+	if sha != "abc123def456" {
+		t.Fatalf("BranchHead = %q, want abc123def456", sha)
+	}
+	if _, err := c.BranchHead(context.Background(), "o", "r", "gone"); err == nil {
+		t.Fatal("BranchHead on a missing branch returned no error")
+	}
+}
+
+func TestMissingMergeCommitIsNotAMissingPR(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/pulls/1" {
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"gone"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 1)
+	if err != nil || !pr.Merged || pr.MergeParentSHA != "" {
+		t.Fatalf("missing merge evidence: %+v, %v", pr, err)
+	}
+}
+
+func TestGetPRUsesFirstParentOfReportedMerge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"merge"}`)
+		case "/api/v1/repos/o/r/git/commits/merge":
+			fmt.Fprint(w, `{"sha":"merge","parents":[{"sha":"base"},{"sha":"tip"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 1)
+	if err != nil || pr.MergeCommitSHA != "merge" || pr.MergeParentSHA != "base" {
+		t.Fatalf("merge evidence = %v, %v", pr, err)
+	}
+}
+
 func TestScheduleAutomergeSendsQueuedMergeRequest(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
