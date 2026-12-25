@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
@@ -111,5 +112,79 @@ func TestBatchCapLimitsAdmissionWork(t *testing.T) {
 	e := New(Config{Base: "main", MaxBatch: 1}, unorderedPRs{m}, m)
 	if ready, err := e.readyNumbers(t.Context()); err != nil || fmt.Sprint(ready) != "[2]" {
 		t.Fatalf("ready = %v, err = %v", ready, err)
+	}
+}
+
+func TestSharedHeadDuringRecovery(t *testing.T) {
+	for _, mode := range []string{"unscheduled", "timeout", "changed"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+			drive(e, 1)
+			m.addPR(2)
+			m.prs[2].Base.Ref = "other"
+			m.prs[2].Head.Sha = m.prs[1].Head.Sha
+			switch mode {
+			case "timeout":
+				m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+				m.latestStatus[2] = m.latestStatus[1]
+			case "unscheduled":
+				m.automerge[1] = false
+			case "changed":
+				e.active[0].outcome = "success"
+				m.prs[1].Head.Sha = "new"
+			}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for _, status := range m.statuses {
+				if status != "new:error" {
+					t.Fatalf("wrote shared status %q", status)
+				}
+			}
+		})
+	}
+}
+
+func TestBounceRetriesVerificationWithoutRestaging(t *testing.T) {
+	m := newMock(1, 1)
+	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+	drive(e, 1)
+	m.listErr = errors.New("unavailable")
+	if err := e.Reconcile(t.Context()); !errors.Is(err, m.listErr) {
+		t.Fatalf("verification error = %v", err)
+	}
+	m.listErr = nil
+	drive(e, 1)
+	if !m.bounced[1] || len(m.staged) != 1 {
+		t.Fatalf("bounced %v, staged %v", m.bounced, m.staged)
+	}
+}
+
+type movedBase struct{ *mock }
+
+func (movedBase) BranchHead(context.Context, string, string, string) (string, error) {
+	return "advanced", nil
+}
+
+func TestDiscardSupersededFailure(t *testing.T) {
+	for _, mode := range []string{"base", "running", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(1, 1)
+			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, movedBase{m}, m)
+			drive(e, 1)
+			if mode == "base" {
+				e.active[0].baseSHA = "original"
+			} else {
+				m.beforeRunURL = func(string) { m.runStatus = mode }
+			}
+			drive(e, 1)
+			if m.bounced[1] || !m.scheduleLive[1] {
+				t.Fatal("rejected superseded failure")
+			}
+			if mode == "base" && len(e.pending) == 0 {
+				t.Fatal("missing fresh test on updated base")
+			}
+		})
 	}
 }
