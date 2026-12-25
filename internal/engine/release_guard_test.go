@@ -65,6 +65,30 @@ func TestSpeculativeFailureSupersededWhileWaiting(t *testing.T) {
 	}
 }
 
+type shareDuringReview struct{ *mock }
+
+func (m shareDuringReview) ProtectedBranch(ctx context.Context, owner, repo, base string) (forge.BranchProtection, error) {
+	if m.latestStatus[1].Description == landingClaimDescription && m.prs[2] == nil {
+		m.addPR(2)
+		m.prs[2].Head.Sha = m.prs[1].Head.Sha
+		m.prs[2].Base.Ref = "other"
+	}
+	return m.mock.ProtectedBranch(ctx, owner, repo, base)
+}
+
+func TestSharedHeadDuringFinalAdmission(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, shareDuringReview{m}, m)
+	for range 2 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.prs[2] == nil || m.latestStatus[1].Status != "pending" || len(m.nativePending) != 0 {
+		t.Fatalf("PRs %v, statuses %v, merged %v", m.prs, m.statuses, m.merged)
+	}
+}
+
 func TestSharedHeadReceivesNoQueueStatus(t *testing.T) {
 	for _, status := range []string{"success", "failure"} {
 		t.Run(status, func(t *testing.T) {

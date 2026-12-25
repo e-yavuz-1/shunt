@@ -811,6 +811,7 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 	var rows []T
 	seen := make(map[int64]bool)
 	total, more := -1, false
+	var counted bool
 	for page := 1; ; page++ {
 		var header http.Header
 		url := fmt.Sprintf("%s?limit=%d&page=%d", path, issuePageLimit, page)
@@ -821,19 +822,23 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 		// Both forges can return null past the last timeline page.
 		// The continuation and count checks below still apply.
 		var batch []T
-		if err := json.Unmarshal(data, &batch); err != nil || batch == nil && !timeline {
+		if err := json.Unmarshal(data, &batch); err != nil {
 			return nil, errors.New("invalid issue page")
 		}
-		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
-			n, err := strconv.Atoi(counts[0])
-			if err != nil || len(counts) != 1 || n < 0 {
+		counts := header.Values("X-Total-Count")
+		if page == 1 {
+			counted = len(counts) == 1
+		}
+		if batch == nil && (!timeline || page == 1 || !counted || len(counts) == 0) {
+			return nil, errors.New("missing issue page")
+		}
+		if len(counts) > 0 || timeline && total >= 0 {
+			n, err := strconv.Atoi(header.Get("X-Total-Count"))
+			if err != nil || len(counts) != 1 || n < len(batch) || total >= 0 && total != n {
 				return nil, errors.New("inconsistent issue count")
 			}
 			// Forgejo can report the number of events on this page as the total.
-			if !timeline || n != len(batch) {
-				if total >= 0 && total != n {
-					return nil, errors.New("inconsistent issue count")
-				}
+			if !timeline || n > len(batch) {
 				total = n
 			}
 		}
@@ -850,7 +855,7 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 			total >= 0 && (len(rows) > total || next && len(rows) == total) {
 			return nil, errors.New("incomplete issue pagination")
 		}
-		if len(batch) == 0 || !timeline && len(rows) == total {
+		if len(batch) == 0 || len(rows) == total {
 			return rows, nil
 		}
 		more = next

@@ -242,7 +242,10 @@ func (m *mock) CancelAutomerge(_ context.Context, _, _ string, n int) (bool, err
 	return true, nil
 }
 
-func (m *mock) DeleteBranch(_ context.Context, _, _, branch string) error {
+func (m *mock) DeleteBranch(ctx context.Context, _, _, branch string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.calls = append(m.calls, "delete:"+branch)
 	return nil
 }
@@ -1114,7 +1117,14 @@ func TestNativeMergeRequeuesSpeculativeBatchesFromOldBase(t *testing.T) {
 		t.Fatalf("release first PR: %v", err)
 	}
 	m.advanceNative()
-	if err := e.Reconcile(context.Background()); err != nil {
+	// Force a lease renewal during landing. Cleanup must use the new window.
+	e.cfg.LeaseTTL = 10 * time.Minute
+	e.cfg.Lease = &scanLease{}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	e.window = &leaseWindow{parent: t.Context(), work: ctx, cancel: cancel}
+	defer func() { e.window.cancel() }()
+	if _, err := e.checkActive(ctx); err != nil {
 		t.Fatalf("observe merge: %v", err)
 	}
 
@@ -2314,6 +2324,10 @@ func TestQueueEvents(t *testing.T) {
 			t.Errorf("incomplete queue event: %s", line)
 		}
 		switch event {
+		case "checkpoint_restored":
+			if record["active"] != float64(1) || record["pending"] != float64(0) {
+				t.Errorf("wrong checkpoint counts: %s", line)
+			}
 		case "staged", "bisected", "merge_released", "landed":
 			if record["staging_sha"] == nil || record["staging_branch"] == nil {
 				t.Errorf("missing batch identity: %s", line)

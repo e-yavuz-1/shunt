@@ -311,7 +311,7 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "3":
-			fmt.Fprint(w, "null")
+			fmt.Fprint(w, "[]")
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
@@ -923,14 +923,16 @@ func TestTimelinePageLocalCounts(t *testing.T) {
 				var events []timelineComment
 				switch r.URL.Query().Get("page") {
 				case "1":
-					for i := 1; i <= 50; i++ {
+					for i := 1; i <= issuePageLimit; i++ {
 						events = append(events, timelineComment{ID: int64(i), Type: "comment"})
 					}
 					events[10].Type = tc.first
 				case "2":
 					events = []timelineComment{{ID: 51, Type: "comment"}, {ID: 52, Type: tc.last}, {ID: 53, Type: "comment"}}
 				default:
-					events = []timelineComment{}
+					if tc.queued {
+						events = []timelineComment{}
+					}
 				}
 				w.Header().Set("X-Total-Count", strconv.Itoa(len(events)))
 				if err := json.NewEncoder(w).Encode(events); err != nil {
@@ -946,18 +948,48 @@ func TestTimelinePageLocalCounts(t *testing.T) {
 	}
 }
 
-func TestMissingAdvertisedTimelinePage(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("page") == "1" {
-			w.Header().Set("Link", `<?page=2>; rel="next"`)
-			w.Header().Set("X-Total-Count", "1")
-			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
-			return
-		}
-		fmt.Fprint(w, "null")
-	}))
-	defer srv.Close()
-	if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
-		t.Fatalf("accepted incomplete timeline: %+v, %v", state, err)
+func TestIncompleteTimeline(t *testing.T) {
+	for _, name := range []string{"first null", "uncounted null", "missing count", "advertised page", "late total", "changed total"} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("page") {
+				case "1":
+					if name == "first null" {
+						fmt.Fprint(w, "null")
+						return
+					}
+					if name == "advertised page" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					}
+					if name == "changed total" {
+						w.Header().Set("X-Total-Count", "2")
+					} else if name != "uncounted null" {
+						w.Header().Set("X-Total-Count", "1")
+					}
+					fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+				case "2":
+					if name == "changed total" {
+						w.Header().Set("X-Total-Count", "1")
+						fmt.Fprint(w, `[{"id":2,"type":"comment"}]`)
+						return
+					}
+					if name == "late total" {
+						w.Header().Set("X-Total-Count", "3")
+						fmt.Fprint(w, `[{"id":2,"type":"comment"}]`)
+						return
+					}
+					if name != "missing count" {
+						w.Header().Set("X-Total-Count", "0")
+					}
+					fmt.Fprint(w, "null")
+				default:
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer srv.Close()
+			if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
+				t.Fatalf("accepted incomplete timeline: %+v, %v", state, err)
+			}
+		})
 	}
 }

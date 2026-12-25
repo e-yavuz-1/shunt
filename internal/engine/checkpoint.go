@@ -34,7 +34,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
 	e.applySnapshot(snapshot)
-	e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "restaging", len(snapshot.Active), "pending", len(snapshot.Pending))
+	e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "active", len(snapshot.Active), "pending", len(snapshot.Pending))
 	e.checkpointLoaded = true
 	e.checkpointExists = true
 	return nil
@@ -99,16 +99,15 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 }
 
 func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
-	pending := append([][]int(nil), snapshot.Pending...)
+	e.pending = clonePending(snapshot.Pending)
 	for _, active := range snapshot.Active {
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
 			nums[i] = pr.Number
 		}
-		pending = append(pending, nums)
+		e.pending = append(e.pending, nums)
 	}
-	e.pending = nil
-	e.enqueue(pending...)
+	e.sortPending()
 	e.active = nil
 	e.lingerSince = snapshot.LingerSince
 	e.baseGen = snapshot.BaseGeneration
