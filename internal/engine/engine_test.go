@@ -35,6 +35,7 @@ type mock struct {
 	reviews              map[int][]forge.Review
 	protection           forge.BranchProtection
 	latestStatus         map[int]forge.CommitStatus
+	ciBySHA              map[string]string
 	nativePending        map[int]string
 	batchOf              map[string][]int // staging sha -> PR numbers
 	badPR                int
@@ -133,6 +134,10 @@ func (m *mock) ProtectedBranch(_ context.Context, _, _, _ string) (forge.BranchP
 	return m.protection, nil
 }
 func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext string) (forge.CommitStatus, bool, error) {
+	if statusContext == "ci" && m.ciBySHA != nil {
+		state, ok := m.ciBySHA[sha]
+		return forge.CommitStatus{Context: statusContext, Status: state}, ok, nil
+	}
 	for n, pr := range m.prs {
 		if pr.Head.Sha == sha {
 			status, ok := m.latestStatus[n]
@@ -235,7 +240,10 @@ func (m *mock) CancelAutomerge(_ context.Context, _, _ string, n int) (bool, err
 	return true, nil
 }
 
-func (m *mock) DeleteBranch(_ context.Context, _, _, branch string) error {
+func (m *mock) DeleteBranch(ctx context.Context, _, _, branch string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.calls = append(m.calls, "delete:"+branch)
 	return nil
 }
@@ -359,6 +367,58 @@ func TestAdmissionAllowsPRWithEnoughApprovals(t *testing.T) {
 	}
 	if got := fmt.Sprint(e.pending); got != "[]" {
 		t.Fatalf("pending = %s, want []", got)
+	}
+}
+
+func TestDismissedApprovalBlocksRelease(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection = forge.BranchProtection{RequiredApprovals: 1}
+	m.reviews[1] = []forge.Review{{State: "APPROVED", Official: true}}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatal("expected the approved PR to enter staging")
+	}
+	m.reviews[1][0].Dismissed = true
+	drive(e, 2)
+	if len(m.merged) != 0 || m.bounced[1] {
+		t.Fatalf("dismissed approval: merged %v, bounced %v", m.merged, m.bounced)
+	}
+}
+
+func TestAdmissionRechecksRequiredStatus(t *testing.T) {
+	for _, point := range []string{"before staging", "before release"} {
+		t.Run(point, func(t *testing.T) {
+			m := newMock(-1, 1)
+			m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue", "ci"}}
+			m.ciBySHA = map[string]string{"head-1": "success"}
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+			if point == "before staging" {
+				e.enqueue([]int{1})
+				m.prs[1].Head.Sha = "new-head"
+				m.ciBySHA["new-head"] = "pending"
+			} else {
+				drive(e, 1)
+				if len(m.staged) != 1 {
+					t.Fatal("expected initial staging")
+				}
+				m.ciBySHA["head-1"] = "failure"
+			}
+
+			drive(e, 2)
+			if point == "before staging" && len(m.staged) != 0 {
+				t.Fatalf("staged with pending CI: %v", m.staged)
+			}
+			if len(m.merged) != 0 || m.bounced[1] {
+				t.Fatalf("required CI blocked: merged %v, bounced %v", m.merged, m.bounced)
+			}
+
+			m.ciBySHA[m.prs[1].Head.Sha] = "success"
+			drive(e, 3)
+			if got := fmt.Sprint(m.merged); got != "[1]" {
+				t.Fatalf("merged after CI recovered = %s, want [1]", got)
+			}
+		})
 	}
 }
 
@@ -950,7 +1010,7 @@ func TestNativeLandingReleasesOnePRAtATime(t *testing.T) {
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success]" {
 		t.Fatalf("statuses before first merge = %s, want only PR 1 released", got)
 	}
-	if got := fmt.Sprint(m.calls); got != "[schedule:1 schedule:2 status:pending status:success]" {
+	if got := fmt.Sprint(m.calls); got != "[status:pending status:success]" {
 		t.Fatalf("landing calls = %s, want status-only native release", got)
 	}
 	if got := fmt.Sprint(m.merged); got != "[]" {
@@ -1055,7 +1115,14 @@ func TestNativeMergeRequeuesSpeculativeBatchesFromOldBase(t *testing.T) {
 		t.Fatalf("release first PR: %v", err)
 	}
 	m.advanceNative()
-	if err := e.Reconcile(context.Background()); err != nil {
+	// Force a lease renewal during landing. Cleanup must use the new window.
+	e.cfg.LeaseTTL = 10 * time.Minute
+	e.cfg.Lease = &scanLease{}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	e.window = &leaseWindow{parent: t.Context(), work: ctx, cancel: cancel}
+	defer func() { e.window.cancel() }()
+	if _, err := e.checkActive(ctx); err != nil {
 		t.Fatalf("observe merge: %v", err)
 	}
 
@@ -1301,7 +1368,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	// The branch name is recorded by the mock at staging time; assert the
 	// full call sequence with the exact branch so the delete is pinned to
 	// its position in the recovery path.
-	wantCalls := fmt.Sprintf("[schedule:1 status:pending status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
+	wantCalls := fmt.Sprintf("[status:pending status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
 	if got := fmt.Sprint(m.calls); got != wantCalls {
 		t.Fatalf("recovery calls = %s, want %s", got, wantCalls)
 	}
@@ -1490,7 +1557,7 @@ func TestStaleLandingSuccessFromOlderVersionIsRecovered(t *testing.T) {
 
 func TestNewerTerminalStatusSuppressesOrphanedScheduleEvent(t *testing.T) {
 	m := newMock(-1, 1)
-	m.automerge[1] = false
+	// The timeline still says scheduled after the native worker lost the entry.
 	m.scheduleLive[1] = false
 	m.latestStatus[1] = forge.CommitStatus{
 		ID:          200,
