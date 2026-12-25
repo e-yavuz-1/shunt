@@ -188,7 +188,8 @@ outstanding official review requests can block admission under these rules.
 Each required status on the returned rule, except shunt's own, must succeed
 on the current head. Names are exact. Shunt does not expand wildcard rules
 or status patterns. Embedded clients can supply these checks through
-`mq.BranchProtection.EnableStatusCheck` and `StatusCheckContexts`.
+`mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
+implementations. If the combined lookup fails, admission waits.
 Shunt rechecks statuses and reviews before staging (including retries) and
 before releasing each PR to native auto-merge. A blocked PR stays scheduled
 and can re-enter on a later poll. If a check blocks release, shunt retests
