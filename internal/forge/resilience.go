@@ -334,5 +334,6 @@ func (e *httpStatusError) Error() string {
 }
 
 func (e *httpStatusError) Is(target error) bool {
-	return target == ErrRateLimited && e.status == http.StatusTooManyRequests
+	return target == ErrRateLimited && e.status == http.StatusTooManyRequests ||
+		target == ErrNotFound && e.status == http.StatusNotFound
 }
