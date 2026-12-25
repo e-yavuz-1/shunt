@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Shunt checks required commit statuses before staging and native release.
+  Embedded clients can return the same policy through `mq.BranchProtection`.
+  Its new slice field makes the struct non-comparable. Use named fields in
+  literals and compare individual fields instead of using `==`.
+
 ## [0.13.0] - 2026-08-12
 
 ### Fixed
