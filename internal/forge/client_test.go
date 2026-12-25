@@ -177,10 +177,8 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
-		case "3":
-			fmt.Fprint(w, "[]")
 		default:
-			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
 		}
 	}))
 	defer srv.Close()
@@ -810,42 +808,35 @@ func TestTimelinePageLocalCounts(t *testing.T) {
 }
 
 func TestIncompleteTimeline(t *testing.T) {
-	for _, name := range []string{"first null", "uncounted null", "missing count", "advertised page", "late total", "changed total"} {
+	const scheduled = `[{"id":1,"type":"pull_scheduled_merge"}]`
+	const comment = `[{"id":2,"type":"comment"}]`
+	type page struct {
+		count, body string
+		next        bool
+	}
+	for name, pages := range map[string][]page{
+		"first null":      {{"0", "null", false}},
+		"uncounted null":  {{"", scheduled, false}, {"0", "null", false}},
+		"missing count":   {{"1", scheduled, false}, {"", "null", false}},
+		"advertised page": {{"1", scheduled, true}, {"0", "null", false}},
+		"late total":      {{"1", scheduled, false}, {"3", comment, false}},
+		"changed total":   {{"2", scheduled, false}, {"1", comment, false}},
+	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Query().Get("page") {
-				case "1":
-					if name == "first null" {
-						fmt.Fprint(w, "null")
-						return
-					}
-					if name == "advertised page" {
-						w.Header().Set("Link", `<?page=2>; rel="next"`)
-					}
-					if name == "changed total" {
-						w.Header().Set("X-Total-Count", "2")
-					} else if name != "uncounted null" {
-						w.Header().Set("X-Total-Count", "1")
-					}
-					fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
-				case "2":
-					if name == "changed total" {
-						w.Header().Set("X-Total-Count", "1")
-						fmt.Fprint(w, `[{"id":2,"type":"comment"}]`)
-						return
-					}
-					if name == "late total" {
-						w.Header().Set("X-Total-Count", "3")
-						fmt.Fprint(w, `[{"id":2,"type":"comment"}]`)
-						return
-					}
-					if name != "missing count" {
-						w.Header().Set("X-Total-Count", "0")
-					}
-					fmt.Fprint(w, "null")
-				default:
+				n, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				if n < 1 || n > len(pages) {
 					fmt.Fprint(w, "[]")
+					return
 				}
+				p := pages[n-1]
+				if p.count != "" {
+					w.Header().Set("X-Total-Count", p.count)
+				}
+				if p.next {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+				}
+				fmt.Fprint(w, p.body)
 			}))
 			defer srv.Close()
 			if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
