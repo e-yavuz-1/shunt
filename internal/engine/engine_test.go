@@ -2224,6 +2224,48 @@ func assertNoLand(t *testing.T, m *mock) {
 	}
 }
 
+func TestRequeueLogIdentifiesStagingAttempt(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1, 2)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	drive(e, 1)
+	a := e.active[0]
+	m.prs[1].State = "closed"
+	drive(e, 1)
+	for line := range strings.Lines(logs.String()) {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["event"] == "batch_requeued" {
+			if record["staging_sha"] != a.stagingSHA || record["staging_branch"] != a.stagingBranch {
+				t.Errorf("wrong attempt: %s", line)
+			}
+			return
+		}
+	}
+	t.Fatal("missing batch_requeued event")
+}
+
+type failedCancelForge struct{ *mock }
+
+func (failedCancelForge) CancelAutomerge(context.Context, string, string, int) (bool, error) {
+	return false, forge.ErrUnavailable
+}
+
+func TestBounceLogDistinguishesFailedCancellation(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, failedCancelForge{m}, m)
+	e.bounce(t.Context(), 1, "head-1", "gate failed", "failure", "")
+	if !strings.Contains(logs.String(), `"event":"cancel_failed"`) ||
+		!strings.Contains(logs.String(), `"head_sha":"head-1"`) || strings.Contains(logs.String(), `"event":"bounced"`) {
+		t.Errorf("ambiguous cancellation: %s", logs.String())
+	}
+}
+
 func TestQueueEvents(t *testing.T) {
 	var logs strings.Builder
 	m := newMock(2, 1, 2)
