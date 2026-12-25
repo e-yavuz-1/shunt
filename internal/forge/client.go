@@ -137,8 +137,9 @@ type PullRequest struct {
 		Ref string `json:"ref"`
 	} `json:"base"`
 
-	MergeCommitSHA string `json:"merge_commit_sha"`
-	MergeParentSHA string `json:"-"`
+	MergeCommitSHA string         `json:"merge_commit_sha"`
+	MergeParentSHA string         `json:"-"`
+	Schedule       AutomergeState `json:"-"`
 }
 
 type IssueComment struct {
@@ -181,6 +182,7 @@ type CommitStatus struct {
 	Status      string    `json:"status"`
 	Description string    `json:"description"`
 	Context     string    `json:"context"`
+	TargetURL   string    `json:"target_url"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
