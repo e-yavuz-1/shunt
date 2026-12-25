@@ -615,7 +615,6 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int)
 // or infer a live schedule from a truncated timeline.
 func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) int64) ([]T, error) {
 	timeline := strings.HasSuffix(path, "/timeline")
-	comments := strings.HasSuffix(path, "/comments")
 	if strings.Contains(path, "?") {
 		path += "&"
 	} else {
@@ -672,7 +671,7 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 			return nil, errors.New("incomplete issue pagination")
 		}
 		// Some comment endpoints return the entire list regardless of page.
-		if len(batch) == 0 || len(rows) == total || comments && total < 0 && !next && len(batch) < issuePageLimit {
+		if len(batch) == 0 || len(rows) == total {
 			return rows, nil
 		}
 		more = next

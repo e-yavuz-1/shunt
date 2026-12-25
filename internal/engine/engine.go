@@ -64,6 +64,7 @@ type activeBatch struct {
 	rejecting     *rejection
 	releasedPR    int
 	releasedAt    time.Time
+	timeoutLogged bool
 	phase         string    // "waiting_gate", "waiting_merge", or "bisecting"
 	phaseSince    time.Time // when the current phase started
 }
@@ -878,7 +879,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
 				return requeue("auto-merge was cancelled", a.prs)
 			}
-			e.batchLogger(a).Error("native auto-merge timed out", "event", "merge_timeout", "pr", staged.Number, "head_sha", staged.Head.Sha)
+			if !a.timeoutLogged {
+				e.batchLogger(a).Error("native auto-merge timed out", "event", "merge_timeout", "pr", staged.Number, "head_sha", staged.Head.Sha)
+				a.timeoutLogged = true
+			}
 			// Keep tracking the outstanding release until its head is unique.
 			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
 			if err != nil || !uniqueHead(open, current) {
@@ -1045,6 +1049,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		a.releasedPR = staged.Number
 		a.releasedAt = e.now()
+		a.timeoutLogged = false
 		e.batchLogger(a).Info("PR released to native auto-merge", "event", "merge_released", "head_sha", staged.Head.Sha, "pr", staged.Number)
 
 		// Wait for the forge to complete the scheduled merge so the
@@ -1226,6 +1231,7 @@ func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge
 	a.rejecting = nil
 	a.releasedPR = 0
 	a.releasedAt = time.Time{}
+	a.timeoutLogged = false
 	return true
 }
 
