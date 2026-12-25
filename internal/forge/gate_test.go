@@ -132,14 +132,21 @@ func TestTasksIgnoreOlderAttempts(t *testing.T) {
 
 func TestGateShortPages(t *testing.T) {
 	const first = `{"workflow_runs":[{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"workflow_id":"ci","status":"success"}]}`
-	for _, mode := range []string{"no count", "header", "repeat", "missing next", "missing page"} {
+	for _, mode := range []string{"no count", "header", "ignored filter", "repeat", "missing next", "missing page"} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if mode == "header" {
+				if r.URL.Query().Get("head_sha") != "tip" {
+					t.Error("expected a head-scoped query on every page")
+				}
+				if mode == "header" || mode == "ignored filter" {
 					w.Header().Set("X-Total-Count", "2")
 				}
 				switch r.URL.Query().Get("page") {
 				case "1":
+					if mode == "ignored filter" {
+						fmt.Fprint(w, `{"workflow_runs":[{"commit_sha":"other","prettyref":"stage","index_in_repo":3,"workflow_id":"build","status":"success"}]}`)
+						return
+					}
 					if mode == "missing next" {
 						w.Header().Set("Link", `<?page=2>; rel="next"`)
 					}
@@ -211,8 +218,8 @@ func TestGateRequiresCompleteRunEvidence(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch mode {
 				case "filtered":
-					if r.URL.Query().Get("head_sha") != "tip" {
-						t.Error("expected a head-scoped query")
+					if r.URL.Query().Get("head_sha") != "tip" || r.URL.Query().Get("page") != "1" {
+						t.Error("expected a single head-scoped request")
 					}
 					fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[%s]}`, green)
 				case "overlap":
