@@ -1825,7 +1825,7 @@ func TestBounceNeedsCurrentTarget(t *testing.T) {
 		} else {
 			m.getPRErrors[1] = 1
 		}
-		if e.bounce(t.Context(), 1, "head-1", "failure", "error", "") || m.bounced[1] || len(m.statuses) != 0 {
+		if bounced, _ := e.bounce(t.Context(), 1, "head-1", "failure", "error", ""); bounced || m.bounced[1] || len(m.statuses) != 0 {
 			t.Errorf("rejected an unverified PR after %s", mode)
 		}
 	}
