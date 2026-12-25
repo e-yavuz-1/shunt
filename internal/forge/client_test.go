@@ -32,6 +32,43 @@ func TestListOpenPRsFindsSharedHeadBeyondServerPageCap(t *testing.T) {
 	}
 }
 
+func TestOpenPRPageEvidence(t *testing.T) {
+	for _, mode := range []string{"empty next", "recover head", "missing head", "wrong PR"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/repos/o/r/pulls/1" {
+					switch mode {
+					case "recover head":
+						fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"tip"},"base":{"ref":"other"}}`)
+					case "wrong PR":
+						fmt.Fprint(w, `{"number":2,"state":"open","head":{"sha":"tip"},"base":{"ref":"main"}}`)
+					default:
+						fmt.Fprint(w, `{"number":1,"state":"open"}`)
+					}
+					return
+				}
+				if r.URL.Query().Get("page") != "1" {
+					fmt.Fprint(w, "[]")
+				} else if mode == "empty next" {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+					fmt.Fprint(w, `[{"number":1,"head":{"sha":"shared"}}]`)
+				} else {
+					fmt.Fprint(w, `[{"number":1}]`)
+				}
+			}))
+			defer srv.Close()
+			prs, err := New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "")
+			if mode == "recover head" {
+				if err != nil || len(prs) != 1 || prs[0].Head.Sha != "tip" {
+					t.Fatalf("head lookup: %v, %v", prs, err)
+				}
+			} else if err == nil {
+				t.Fatal("accepted an incomplete listing")
+			}
+		})
+	}
+}
+
 func TestBranchHeadReturnsTipCommit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/branches/main" {
