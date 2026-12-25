@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,5 +188,52 @@ func TestDiscardSupersededFailure(t *testing.T) {
 				t.Fatal("missing fresh test on updated base")
 			}
 		})
+	}
+}
+
+type flakyCancel struct {
+	*mock
+	err error
+}
+
+func (m *flakyCancel) CancelAutomerge(ctx context.Context, owner, repo string, n int) (bool, error) {
+	if m.err != nil {
+		return false, m.err
+	}
+	return m.mock.CancelAutomerge(ctx, owner, repo, n)
+}
+
+func TestRetryFailedCancellation(t *testing.T) {
+	m := &flakyCancel{newMock(1, 1), errors.New("cancel unavailable")}
+	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+	drive(e, 1)
+	if err := e.Reconcile(t.Context()); !errors.Is(err, m.err) || m.bounced[1] {
+		t.Fatalf("cancel err = %v, bounced %v", err, m.bounced)
+	}
+	m.err = nil
+	drive(e, 1)
+	if !m.bounced[1] || m.scheduleLive[1] || len(m.staged) != 1 {
+		t.Fatalf("bounced %v, scheduled %v, staged %v", m.bounced, m.scheduleLive, m.staged)
+	}
+}
+
+func TestSinglePRLandingStopLog(t *testing.T) {
+	for _, reason := range []string{"ambiguous head", "unexpected merge"} {
+		m := newMock(-1, 1)
+		var logs strings.Builder
+		e := New(Config{Base: "main", Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+		drive(e, 1)
+		if reason == "ambiguous head" {
+			m.addPR(2)
+			m.prs[2].Head.Sha = m.prs[1].Head.Sha
+		} else {
+			m.prs[1].Merged = true
+		}
+		drive(e, 1)
+		for _, field := range []string{`"event":"landing_stopped"`, `"pr":1`, `"head_sha":"head-1"`, `"reason":"` + reason + `"`} {
+			if !strings.Contains(logs.String(), field) {
+				t.Fatalf("missing %s in %s", field, logs.String())
+			}
+		}
 	}
 }
