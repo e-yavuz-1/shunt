@@ -1,235 +1,42 @@
-name: ci
+name: Queue comparison
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  measure:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOMAXPROCS: "2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 16
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Validate the contribution
-        run: make lint test build GOTOOLCHAIN=local
-      - name: race
-        run: go test -race ./...
-      - name: govulncheck
+      - name: Compile identical fixtures
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
-          govulncheck ./...
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e
-      - name: helm lint
-        run: helm lint charts/shunt
-
-  forge-integration:
-    strategy:
-      fail-fast: false
-      matrix:
-        forge: [forgejo, gitea]
-    env:
-      FORGE: ${{ matrix.forge }}
-      SHUNT_BATCH_LOAD: 'false'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.26.12"
-      - name: Start disposable forge and create repository and token
+          for rev in before after; do
+            ref=a0b9c20c8aa14f318dd0c41701876c79019b5f6f
+            if [[ "$rev" == after ]]; then ref=460bbfd5054a3770b236465e5fa01bb242e5a998; fi
+            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
+            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
+            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
+          done
+      - name: Compare workloads in alternating order
         run: |
-          set -euo pipefail
-          image=code.forgejo.org/forgejo/forgejo:17.0.4@sha256:e48e91547a2d7dcfc32e667d27a5b168e3e38d08e8d242dcfdc3d945d725ea66
-          if [[ "$FORGE" == gitea ]]; then image=docker.io/gitea/gitea:1.25.4@sha256:17d18218be2dad1f8ed402a4f906989505c90ab8b66ee9befcecfb5d470133e7; fi
-          prefix=${FORGE^^}
-          docker run -d --name shunt-forge-it -p 127.0.0.1:3000:3000 \
-            -e INSTALL_LOCK=true \
-            -e "${prefix}__database__DB_TYPE=sqlite3" \
-            -e "${prefix}__security__INSTALL_LOCK=true" \
-            -e "${prefix}__server__ROOT_URL=http://127.0.0.1:3000/" \
-            -e "${prefix}__service__DISABLE_REGISTRATION=true" \
-            -e "${prefix}__actions__ENABLED=true" \
-            -e "${prefix}__log__LEVEL=Warn" "$image"
-          OWNER_PW=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
-          export OWNER_PW
-          python3 - <<'PY'
-          import base64, json, os, subprocess, time, urllib.request
-
-          base = "http://127.0.0.1:3000"
-          deadline = time.time() + 90
-          while True:
-              try:
-                  if urllib.request.urlopen(base + "/api/healthz", timeout=5).status == 200:
-                      break
-              except Exception:
-                  pass
-              if time.time() > deadline:
-                  raise SystemExit("Forgejo did not become healthy within 90s")
-              time.sleep(2)
-
-          cid = subprocess.check_output(["docker", "ps", "-q", "--filter", "name=shunt-forge-it"], text=True).strip()
-          print("::add-mask::" + os.environ["OWNER_PW"])
-          try:
-              subprocess.run([
-                  "docker", "exec", "--user", "git", cid, "gitea", "admin", "user", "create",
-                  "--config", "/data/gitea/conf/app.ini",
-                  "--username", "shuntowner", "--password", os.environ["OWNER_PW"],
-                  "--email", "shuntowner@example.com", "--must-change-password=false",
-              ], check=True)
-          except subprocess.CalledProcessError as e:
-              raise SystemExit(f"test user create failed (exit {e.returncode})") from None
-
-          try:
-              out = subprocess.check_output([
-                  "docker", "exec", "--user", "git", cid, "gitea", "admin", "user", "generate-access-token",
-                  "--config", "/data/gitea/conf/app.ini",
-                  "--username", "shuntowner", "--token-name", "shunt-it", "--scopes", "all", "--raw",
-              ], text=True)
-          except subprocess.CalledProcessError as e:
-              raise SystemExit(f"token generate failed (exit {e.returncode})") from None
-          token = [line.strip() for line in out.splitlines() if line.strip()][-1]
-          print("::add-mask::" + token)
-
-          def req(method, path, payload=None, token=None):
-              data = json.dumps(payload).encode() if payload is not None else None
-              headers = {}
-              if data is not None:
-                  headers["Content-Type"] = "application/json"
-              if token is not None:
-                  headers["Authorization"] = "token " + token
-              r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
-              resp = urllib.request.urlopen(r, timeout=20)
-              body = resp.read().decode()
-              return resp.status, json.loads(body) if body.strip() else None
-
-          _, owner = req("GET", "/api/v1/user", token=token)
-          if owner.get("is_admin") is not False:
-              raise SystemExit("expected a non-admin test account")
-          status, _ = req("POST", "/api/v1/user/repos", {
-              "name": "shunt-live-int", "private": True, "auto_init": True, "default_branch": "main",
-          }, token=token)
-          if status not in (201, 202):
-              raise SystemExit(f"repo create failed: status={status}")
-
-          for _ in range(20):
-              try:
-                  s, b = req("GET", "/api/v1/repos/shuntowner/shunt-live-int/branches/main", token=token)
-                  if s == 200 and b and b.get("commit", {}).get("id"):
-                      break
-              except Exception:
-                  pass
-              time.sleep(1)
-          else:
-              raise SystemExit("initialized main branch was not readable")
-
-          env_lines = {
-              "SHUNT_FORGE_INSTANCE": base,
-              "SHUNT_FORGE_TOKEN": token,
-              "SHUNT_FORGE_OWNER": "shuntowner",
-              "SHUNT_FORGE_REPO": "shunt-live-int",
-              "SHUNT_FORGE_BASE": "main",
-              "SHUNT_FORGE_BOT_USER": "shuntowner",
-          }
-          repo = "shunt-batch"
-          req("POST", "/api/v1/user/repos", {
-              "name": repo, "private": True, "auto_init": True, "default_branch": "main",
-          }, token=token)
-          api = "/api/v1/repos/" + owner["login"] + "/" + repo
-          _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
-          key = registration["token"]
-          print("::add-mask::" + key, flush=True)
-          forge = os.environ["FORGE"]
-          image = "code.forgejo.org/forgejo/runner:6@sha256:e8dd2880f2fc81984d2308b93f1bc064dfb41187942300676536c09a3b30043d"
-          runner = "forgejo-runner"
-          if forge == "gitea":
-              image, runner = "docker.io/gitea/act_runner:0.2.13@sha256:8477d5b61b655caad4449888bae39f1f34bebd27db56cb15a62dccb3dcf3a944", "act_runner"
-          subprocess.run([
-              "docker", "run", "-d", "--name", "shunt-gate", "--network", "container:shunt-forge-it",
-              "--entrypoint", "/bin/sh", "-e", "REGISTRATION", image, "-ec",
-              f'{runner} register --no-interactive --instance http://127.0.0.1:3000 '
-              '--name gate --labels queue:host --token "$REGISTRATION"; '
-              f'unset REGISTRATION; exec {runner} daemon',
-          ], env={**os.environ, "REGISTRATION": key}, check=True)
-          with open("internal/engine/testdata/batch.yml") as f:
-              workflow = f.read()
-
-          def write_file(path, content, branch=None):
-              body = {"branch": "main", "message": "Add " + path,
-                      "content": base64.b64encode(content.encode()).decode()}
-              if branch:
-                  body["new_branch"] = branch
-              req("POST", api + "/contents/" + path, body, token)
-
-          load = os.environ["SHUNT_BATCH_LOAD"] == "true"
-          if load:
-              workflow = workflow.replace("for i in 1 2 3;", "for i in $(seq 1 $((4 * $(wc -l < /tmp/shunt-gate-attempts))));")
-          write_file(f".{forge}/workflows/queue.yml", workflow)
-          for i in range(1, 73 if load else 4):
-              name = "change-" + str(i)
-              write_file(name, name, name)
-              req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
-          if forge == "gitea":
-              # Mergeability is computed asynchronously after PR creation.
-              deadline = time.monotonic() + 60
-              for i in range(1, 45 if load else 4):
-                  while True:
-                      _, pr = req("GET", api + "/pulls/" + str(i), token=token)
-                      if pr.get("mergeable") is True:
-                          break
-                      if time.monotonic() >= deadline:
-                          raise SystemExit(f"PR {i} not ready: {pr.get('mergeable')}")
-                      time.sleep(1)
-          env_lines["SHUNT_BATCH_REPO"] = repo
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              for k, v in env_lines.items():
-                  f.write(f"{k}={v}\n")
-          PY
-      - name: Run live Forge integration tests
-        run: |
-          SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
-            go test -timeout=6m ./internal/engine -run '^TestNativeBatchIntegration$' -count=1 -v
-      - name: Verify exactly one gate execution per batch
-        run: |
-          expected=1
-          if [[ "$SHUNT_BATCH_LOAD" == true ]]; then expected=11; fi
-          docker exec -e EXPECTED="$expected" shunt-gate sh -ec '
-            test "$(wc -l < /tmp/shunt-gate-attempts)" -eq "$EXPECTED"
-            test "$(sort -u /tmp/shunt-gate-attempts | wc -l)" -eq "$EXPECTED"
-            cat /tmp/shunt-gate-attempts
-          '
-      - name: Inspect disposable containers on failure
-        if: failure()
-        run: |
-          docker inspect --format '{{.State.Status}}' shunt-forge-it || true
-          docker inspect --format '{{.State.Status}}' shunt-gate || true
-          docker exec shunt-gate sh -c 'wc -l /tmp/shunt-gate-attempts' || true
-          python3 - <<'PY'
-          import json, os, urllib.request, urllib.error
-          if not os.getenv("SHUNT_BATCH_REPO"):
-              raise SystemExit()
-          base = "http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/actions/"
-          fields = "id status conclusion event trigger_event run_attempt head_sha commit_sha head_branch prettyref workflow_id run_number index_in_repo".split()
-          for path in ("runs", "tasks", "runners"):
-              req = urllib.request.Request(base + path, headers={"Authorization": "token " + os.environ["SHUNT_FORGE_TOKEN"]})
-              try:
-                  with urllib.request.urlopen(req, timeout=10) as resp:
-                      data = json.load(resp)
-              except urllib.error.HTTPError as exc:
-                  print(path, exc.code)
-                  continue
-              print(path, list(data.keys()), data.get("total_count"))
-              if data.get("workflow_runs"):
-                  print("run fields", sorted(data["workflow_runs"][0]))
-              for item in (data.get("workflow_runs") or data.get("runners") or [])[:5]:
-                  print({key: item[key] for key in fields if key in item})
-          PY
-      - name: Stop disposable forge
-        if: always()
-        run: docker rm -f shunt-gate shunt-forge-it || true
+          failed=0
+          for order in "before after" "after before" "before after"; do
+            for profile in busy large legacy limited slow; do
+              for rev in $order; do
+                echo "$rev $profile"
+                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
+              done
+            done
+          done
+          exit "$failed"

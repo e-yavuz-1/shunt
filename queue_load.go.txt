@@ -1,0 +1,166 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
+)
+
+type queueFixture struct {
+	sync.Mutex
+	prs []forge.PullRequest
+	eligible, history, limit int
+	total bool
+	slow, fault bool
+	tip, branch string
+	start time.Time
+	stages, finishes []int64
+	calls, actions, lists, writes, faults, invalid int
+}
+
+func (f *queueFixture) BuildStaging(_ context.Context, _, branch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
+	f.Lock()
+	defer f.Unlock()
+	for i, ref := range refs {
+		if ref.PR != len(f.prs)-f.eligible+len(f.finishes)+i+1 {
+			f.invalid++
+		}
+	}
+	f.branch = branch
+	f.stages = append(f.stages, time.Since(f.start).Microseconds())
+	return gitops.Staging{SHA:"stage",Base:f.tip},0,nil
+}
+
+func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
+	if f.slow { time.Sleep(time.Millisecond) }
+	f.Lock()
+	defer f.Unlock()
+	f.calls++
+	if r.Method != "GET" { f.writes++ }
+	path:=strings.TrimPrefix(r.URL.Path,"/api/v1/repos/example/project/")
+	parts:=strings.Split(path+"//","/")
+	n,_:=strconv.Atoi(strings.TrimPrefix(parts[1],"h"))
+	page,_:=strconv.Atoi(r.URL.Query().Get("page"))
+	limit,_:=strconv.Atoi(r.URL.Query().Get("limit"))
+	limit=min(limit,f.limit)
+	start:=max(0,page-1)*limit
+	send:=func(x any){ _=json.NewEncoder(w).Encode(x) }
+	switch {
+	case path=="pulls":
+		f.lists++
+		open:=make([]forge.PullRequest,0,len(f.prs))
+		for _,p:=range f.prs {if !p.Merged {open=append(open,p)}}
+		if f.total {w.Header().Set("X-Total-Count",strconv.Itoa(len(open)))}
+		send(open[min(start,len(open)):min(start+limit,len(open))])
+	case parts[0]=="pulls" && parts[2]=="merge" && r.Method=="POST":
+		w.WriteHeader(201)
+	case parts[0]=="pulls" && r.Method=="GET":
+		send(f.prs[n-1])
+	case parts[2]=="timeline":
+		if page==1 && n>len(f.prs)-f.eligible {fmt.Fprint(w,`[{"id":1,"type":"pull_scheduled_merge"}]`)} else {fmt.Fprint(w,"[]")}
+	case parts[0]=="branch_protections":
+		fmt.Fprint(w,`{"enable_status_check":true,"status_check_contexts":["merge-queue","ci"]}`)
+	case parts[0]=="commits":
+		fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)
+	case parts[0]=="branches" && r.Method=="GET":
+		fmt.Fprintf(w,`{"commit":{"id":%q}}`,f.tip)
+	case parts[0]=="branches" && r.Method=="DELETE", parts[2]=="comments",path=="/api/healthz":
+		fmt.Fprint(w,"[]")
+	case path=="actions/runs":
+		f.actions++
+		if f.fault && f.faults<len(f.stages) && start==0 {f.faults++;w.WriteHeader(503);return}
+		if f.total {fmt.Fprintf(w,`{"total_count":%d,`,f.history)} else {fmt.Fprint(w,"{")}
+		fmt.Fprint(w,`"workflow_runs":[`)
+		for i:=start;i<min(start+limit,f.history);i++ {
+			if i>start {fmt.Fprint(w,",")}
+			head,branch:="other","old"
+			if i==0 {head,branch="stage",f.branch}
+			fmt.Fprintf(w,`{"id":%d,"commit_sha":%q,"prettyref":%q,"index_in_repo":%d,"workflow_id":"ci","status":"success","event":"push","html_url":"run"}`,f.history-i,head,branch,f.history-i)
+		}
+		fmt.Fprint(w,"]}")
+	case parts[0]=="statuses":
+		var body struct{State string}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.State=="pending" {return}
+		if body.State!="success" || n!=len(f.prs)-f.eligible+1+len(f.finishes){f.invalid++;w.WriteHeader(400);return}
+		p:=&f.prs[n-1]
+		p.Merged,p.State=true,"closed"
+		p.MergeCommitSHA=fmt.Sprint("m",n)
+		p.MergeParentSHA,f.tip=f.tip,p.MergeCommitSHA
+		f.finishes=append(f.finishes,time.Since(f.start).Microseconds())
+	case parts[0]=="git" && parts[1]=="commits":
+		id,_:=strconv.Atoi(strings.TrimPrefix(parts[2],"m"))
+		fmt.Fprintf(w,`{"sha":%q,"parents":[{"sha":%q}]}`,parts[2],f.prs[id-1].MergeParentSHA)
+	default:
+		f.invalid++
+		w.WriteHeader(400)
+	}
+}
+
+func usage() (int64,int64) {
+	var u syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF,&u)
+	return u.Utime.Nano()/1000+u.Stime.Nano()/1000,u.Maxrss
+}
+
+func TestOfferQueue(t *testing.T){
+	mode:=os.Getenv("PROFILE")
+	f:=&queueFixture{eligible:44,history:40,limit:50,total:true,tip:"base"}
+	count:=72
+	cfg:=forge.DefaultConfig()
+	cfg.RatePerSecond,cfg.RateBurst=1000000,1000000
+	switch mode{
+	case "large":count,f.eligible,f.history=300,100,500
+	case "legacy":f.total,f.limit,f.history=false,20,120
+	case "slow": f.slow,f.fault=true,true
+	case "limited":cfg.RatePerSecond,cfg.RateBurst=500,4
+	case "busy":
+	default:t.Skip()
+	}
+	for i:=1;i<=count;i++{
+		p:=forge.PullRequest{Number:i,State:"open"}
+		p.Head.Sha,p.Base.Ref=fmt.Sprint("h",i),"main"
+		f.prs=append(f.prs,p)
+	}
+	srv:=httptest.NewServer(f)
+	defer srv.Close()
+	fc,err:=forge.NewWithConfig(srv.URL,"token",cfg)
+	if err!=nil{t.Fatal(err)}
+	e:=New(Config{Owner:"example",Repo:"project",Base:"main",StatusCtx:"merge-queue",StagingBranch:"mq/main/staging",MaxBatch:4,Logger:slog.New(slog.NewJSONHandler(io.Discard,nil))},fc,f)
+	ctx,cancel:=context.WithTimeout(t.Context(),90*time.Second)
+	defer cancel()
+	runtime.GC()
+	var before,after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	cpu,_:=usage()
+	f.start=time.Now()
+	for tick:=0;tick<100;tick++ {
+		if err:=e.Reconcile(ctx);err!=nil{t.Fatalf("tick %d: %v",tick,err)}
+		f.Lock()
+		done:=len(f.finishes)==f.eligible
+		f.Unlock()
+		if done{break}
+	}
+	elapsed:=time.Since(f.start).Microseconds()
+	end,rss:=usage()
+	runtime.ReadMemStats(&after)
+	f.Lock()
+	defer f.Unlock()
+	if f.invalid!=0||len(f.finishes)!=f.eligible||len(f.stages)!=f.eligible/4{t.Fatalf("merged %d staged %d calls %d invalid %d",len(f.finishes),len(f.stages),f.calls,f.invalid)}
+	fmt.Println("RESULT",os.Getenv("REV"),mode,len(f.finishes),elapsed,end-cpu,rss,f.calls,f.actions,f.lists,f.writes,f.faults,f.finishes[0],f.stages[1],f.finishes[(f.eligible*95+99)/100-1],after.TotalAlloc-before.TotalAlloc)
+}
