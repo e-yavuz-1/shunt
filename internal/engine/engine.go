@@ -979,13 +979,6 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 			continue
 		}
-		// A second PR can start sharing the head during the pending write.
-		if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
-			return stop, merged, err
-		}
-		if stale, err := e.checkBase(ctx, a); stale || err != nil {
-			return stale, merged, err
-		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, merged, err
@@ -1007,6 +1000,13 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.requeueActiveRemainder(a, "requeued after an earlier PR was blocked", a.prs[1:])
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
+		}
+		// A second PR can start sharing the head during the final review checks.
+		if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
+			return stop, merged, err
+		}
+		if stale, err := e.checkBase(ctx, a); stale || err != nil {
+			return stale, merged, err
 		}
 		if err := e.fc.SetCommitStatus(
 			ctx,

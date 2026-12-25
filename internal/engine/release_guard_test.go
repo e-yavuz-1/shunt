@@ -79,8 +79,12 @@ func (m shareDuringReview) ProtectedBranch(ctx context.Context, owner, repo, bas
 func TestSharedHeadDuringFinalAdmission(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, shareDuringReview{m}, m)
-	drive(e, 2)
-	if m.prs[2] == nil || m.latestStatus[1].Status == "success" || len(m.merged) != 0 {
+	for range 2 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.prs[2] == nil || m.latestStatus[1].Status != "pending" || len(m.nativePending) != 0 {
 		t.Fatalf("PRs %v, statuses %v, merged %v", m.prs, m.statuses, m.merged)
 	}
 }
