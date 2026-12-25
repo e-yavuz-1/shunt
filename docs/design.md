@@ -31,9 +31,17 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
 1. **Auto-merge is detected from the PR timeline, not the PR object.** The PR
    API object does not expose a pending "merge when checks succeed". Instead the
    issue timeline (`GET /repos/{o}/{r}/issues/{n}/timeline`) contains
-   `pull_scheduled_merge` / `pull_cancel_scheduled_merge` events. shunt scans all
-   pages and uses the latest transition. A newer terminal `merge-queue` status
-   invalidates an orphaned schedule event left behind by a failed native merge.
+   `pull_scheduled_merge` / `pull_cancel_scheduled_merge` events. shunt follows
+   the timeline until an empty page or a confirmed collection total, then
+   uses the latest transition. A short page or `X-Total-Count` equal to the page
+   length does not prove the end of the history. The engine checks the schedule
+   again before staging and release.
+   Admission reads the schedule without issuing a merge request. If some
+   schedule transitions have timestamps and others do not, the scan stops
+   with an error. When all timestamps are absent, event IDs determine order.
+   After a terminal queue failure, a new schedule must have a strictly later
+   timestamp. The built-in client reads all status contexts in one pass per
+   decision. It does not reuse that result for the next decision.
 
 2. **A fast-forward does NOT auto-mark PRs merged.** Pushing the base branch to
    a tested staging commit (the classic bors trick) leaves the PRs *open* even
@@ -97,9 +105,10 @@ releases keep the historical process-local state.
 
 When Postgres is configured, each `(owner, repo, base)` must first acquire its
 durable queue lease before loading a checkpoint or calling the forge. The lease
-is renewed once per `Reconcile()` call, and that call receives a deadline at
-half the configured lease TTL so no holder keeps mutating after its lease can
-expire. A replica that cannot acquire it does nothing for that queue; one that
+is renewed at the start of each reconcile and between PRs when a quarter of
+the TTL has elapsed. Each work window ends at half the TTL. A renewal must
+finish within the previous window or the worker stops. A single slow request
+or Git operation still has to fit in the remaining window. A replica that cannot acquire it does nothing for that queue; one that
 takes it over drops process-local queue and comment caches, then reloads the
 durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not
@@ -171,12 +180,26 @@ holds even for approval-blocked PRs), so shunt cannot reject a never-mergeable
 PR at admission via that field alone. Instead, shunt consults the base-branch
 protection rule directly: `readyNumbers` reads the protection config once per
 admission pass and, when the rule requires approvals or blocks on reviews, the
-PR's review list. A PR barred by the rule — insufficient official approvals, a
-live official changes-requested review, or an outstanding official review
-request — is refused entry to the queue entirely (no staging, no CI run). The
-rule is only consulted when it actually gates on something: a repo with no
-protection rule, or a rule without approval/review requirements, admits PRs
-unchanged. Approval semantics mirror Forgejo's merge gate: approvals must be
+PR's review list. Insufficient approvals, live official changes requested or
+outstanding official review requests can block admission under these rules.
+Each required status on the returned rule, except shunt's own, must succeed
+on the current head. Names are exact. Shunt does not expand wildcard rules
+or status patterns. Embedded clients can supply these checks through
+`mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
+implementations. If the combined lookup fails, admission waits.
+Shunt rechecks statuses and reviews before staging (including retries) and
+before releasing each PR to native auto-merge. A blocked PR stays scheduled
+and can re-enter on a later poll. If a check blocks release, shunt retests
+the remaining PRs without it. On retry, a missing PR (HTTP 404) is dropped
+only when the open PR list also omits it. A failed lookup otherwise keeps
+the candidate pending. Required status checks follow advertised pages and
+search beyond short pages for missing contexts. When restoring a timed-out
+merge fails, only the remaining PRs re-enter staging directly. The timed-out
+PR needs a newer schedule event after a failed restoration or a bounce.
+An open PR whose detail response omits the base branch keeps its candidate
+pending until the target can be verified.
+
+Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
 
 Separately, a PR whose scheduled native merge still does not complete within

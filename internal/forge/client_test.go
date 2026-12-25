@@ -87,11 +87,12 @@ func TestCancelAutomergeReportsWhetherScheduleExisted(t *testing.T) {
 
 func TestListReviewsParsesReviewFlags(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "3")
 		if r.URL.Path != "/api/v1/repos/o/r/pulls/7/reviews" {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `[{"state":"APPROVED","official":true,"dismissed":false,"stale":true},{"state":"REQUEST_CHANGES","official":true},{"state":"COMMENT","official":false}]`)
+		fmt.Fprint(w, `[{"id":1,"state":"APPROVED","official":true,"dismissed":false,"stale":true},{"id":2,"state":"REQUEST_CHANGES","official":true},{"id":3,"state":"COMMENT","official":false}]`)
 	}))
 	defer srv.Close()
 
@@ -103,10 +104,10 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	if len(reviews) != 3 {
 		t.Fatalf("reviews = %d, want 3", len(reviews))
 	}
-	if reviews[0] != (Review{State: "APPROVED", Official: true, Stale: true}) {
+	if reviews[0] != (Review{ID: 1, State: "APPROVED", Official: true, Stale: true}) {
 		t.Fatalf("review[0] = %+v", reviews[0])
 	}
-	if reviews[1] != (Review{State: "REQUEST_CHANGES", Official: true}) {
+	if reviews[1] != (Review{ID: 2, State: "REQUEST_CHANGES", Official: true}) {
 		t.Fatalf("review[1] = %+v", reviews[1])
 	}
 }
@@ -158,12 +159,17 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 		}
 		switch r.URL.Query().Get("page") {
 		case "1":
-			comments := make([]timelineComment, issuePageLimit)
+			w.Header().Set("Link", `<?page=2>; rel="next"`)
+			comments := make([]timelineComment, 20)
+			for i := range comments {
+				comments[i].ID = int64(i + 1)
+			}
 			comments[0] = timelineComment{ID: 1, Type: "pull_scheduled_merge", CreatedAt: scheduledAt}
 			if err := json.NewEncoder(w).Encode(comments); err != nil {
 				t.Fatal(err)
 			}
 		case "2":
+			w.Header().Set("X-Total-Count", "21")
 			if err := json.NewEncoder(w).Encode([]timelineComment{{
 				ID:        51,
 				Type:      "pull_cancel_scheduled_merge",
@@ -172,7 +178,7 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 				t.Fatal(err)
 			}
 		default:
-			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
 		}
 	}))
 	defer srv.Close()
@@ -182,8 +188,43 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AutomergeState: %v", err)
 	}
-	if state.Scheduled || !state.UpdatedAt.Equal(cancelledAt) {
+	if state.Scheduled || state.EventID != 51 || !state.UpdatedAt.Equal(cancelledAt) {
 		t.Fatalf("state = %#v, want latest cancellation", state)
+	}
+}
+
+func TestRequiredStatusOnCappedPage(t *testing.T) {
+	for _, mode := range []string{"link", "total", "legacy", "overlap"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("page") {
+				case "1":
+					if mode == "link" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					} else if mode == "total" {
+						w.Header().Set("X-Total-Count", "2")
+					}
+					fmt.Fprint(w, `[{"id":2,"context":"other","status":"success"}]`)
+				case "2":
+					if mode == "overlap" {
+						fmt.Fprint(w, `[{"id":2,"context":"other","status":"success"}]`)
+					} else {
+						fmt.Fprint(w, `[{"id":1,"context":"ci","status":"success"}]`)
+					}
+				default:
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer srv.Close()
+			status, ok, err := New(srv.URL, "token").LatestCommitStatus(t.Context(), "o", "r", "tip", "ci")
+			if mode == "overlap" {
+				if err == nil {
+					t.Error("accepted duplicate status page")
+				}
+			} else if err != nil || !ok || status.Status != "success" {
+				t.Fatalf("status = %+v, found %t, err %v", status, ok, err)
+			}
+		})
 	}
 }
 
@@ -212,6 +253,8 @@ func TestLatestCommitStatusPaginates(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+		case "3":
+			fmt.Fprint(w, "[]")
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
@@ -711,4 +754,102 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 	}))
 	t.Cleanup(srv.Close)
 	return New(srv.URL, "token")
+}
+
+func TestReviewBeyondShortPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "2":
+			fmt.Fprint(w, `[{"id":2,"official":true,"state":"REQUEST_CHANGES"}]`)
+		case "3":
+			fmt.Fprint(w, "[]")
+		default:
+			fmt.Fprint(w, `[{"id":1,"official":true,"state":"APPROVED"}]`)
+		}
+	}))
+	defer srv.Close()
+	reviews, err := New(srv.URL, "token").ListReviews(t.Context(), "o", "r", 7)
+	if err != nil || len(reviews) != 2 || reviews[1].State != "REQUEST_CHANGES" {
+		t.Fatalf("reviews = %v, err = %v", reviews, err)
+	}
+}
+
+func TestTimelinePageLocalCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  string
+		last   string
+		queued bool
+	}{
+		{"late schedule", "comment", "pull_scheduled_merge", true},
+		{"rescheduled", "pull_cancel_scheduled_merge", "pull_scheduled_merge", true},
+		{"cancelled", "pull_scheduled_merge", "pull_cancel_scheduled_merge", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var events []timelineComment
+				switch r.URL.Query().Get("page") {
+				case "1":
+					for i := 1; i <= issuePageLimit; i++ {
+						events = append(events, timelineComment{ID: int64(i), Type: "comment"})
+					}
+					events[10].Type = tc.first
+				case "2":
+					events = []timelineComment{{ID: 51, Type: "comment"}, {ID: 52, Type: tc.last}, {ID: 53, Type: "comment"}}
+				default:
+					if tc.queued {
+						events = []timelineComment{}
+					}
+				}
+				w.Header().Set("X-Total-Count", strconv.Itoa(len(events)))
+				if err := json.NewEncoder(w).Encode(events); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+			state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1)
+			if err != nil || state.Scheduled != tc.queued {
+				t.Fatalf("scheduled = %v, want %v, err = %v", state.Scheduled, tc.queued, err)
+			}
+		})
+	}
+}
+
+func TestIncompleteTimeline(t *testing.T) {
+	const scheduled = `[{"id":1,"type":"pull_scheduled_merge"}]`
+	const comment = `[{"id":2,"type":"comment"}]`
+	type page struct {
+		count, body string
+		next        bool
+	}
+	for name, pages := range map[string][]page{
+		"first null":      {{"0", "null", false}},
+		"uncounted null":  {{"", scheduled, false}, {"0", "null", false}},
+		"missing count":   {{"1", scheduled, false}, {"", "null", false}},
+		"advertised page": {{"1", scheduled, true}, {"0", "null", false}},
+		"late total":      {{"1", scheduled, false}, {"3", comment, false}},
+		"changed total":   {{"2", scheduled, false}, {"1", comment, false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				if n < 1 || n > len(pages) {
+					fmt.Fprint(w, "[]")
+					return
+				}
+				p := pages[n-1]
+				if p.count != "" {
+					w.Header().Set("X-Total-Count", p.count)
+				}
+				if p.next {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+				}
+				fmt.Fprint(w, p.body)
+			}))
+			defer srv.Close()
+			if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
+				t.Fatalf("accepted incomplete timeline: %+v, %v", state, err)
+			}
+		})
+	}
 }
