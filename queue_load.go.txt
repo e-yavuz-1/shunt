@@ -75,6 +75,7 @@ func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	case parts[0]=="pulls" && r.Method=="GET":
 		send(f.prs[n-1])
 	case parts[2]=="timeline":
+		if os.Getenv("PROFILE")=="counted" { w.Header().Set("X-Total-Count","0"); if page==1 && n>len(f.prs)-f.eligible {w.Header().Set("X-Total-Count","1")} }
 		if page==1 && n>len(f.prs)-f.eligible {fmt.Fprint(w,`[{"id":1,"type":"pull_scheduled_merge"}]`)} else {fmt.Fprint(w,"[]")}
 	case parts[0]=="branch_protections":
 		fmt.Fprint(w,`{"enable_status_check":true,"status_check_contexts":["merge-queue","ci"]}`)
@@ -135,7 +136,7 @@ func TestOfferQueue(t *testing.T){
 	case "legacy":f.total,f.limit,f.history=false,20,120
 	case "slow": f.slow,f.fault=true,true
 	case "limited":cfg.RatePerSecond,cfg.RateBurst=500,4
-	case "busy":
+	case "busy","counted":
 	default:t.Skip()
 	}
 	for i:=1;i<=count;i++{
@@ -214,6 +215,9 @@ func TestPostgresLeaderTransfer(t *testing.T) {
 	calls:=len(m.calls)
 	tick(first)
 	if first.leaseHeld||len(m.calls)!=calls||len(m.merged)!=0{t.Fatal("old leader acted after takeover")}
+	tick(second)
+	if fmt.Sprint(m.nativePending)!="map[2:head-2]" {t.Fatalf("pending native merge = %v",m.nativePending)}
+	m.advanceNative()
 	tick(second)
 	if fmt.Sprint(m.merged)!="[2]" || fmt.Sprint(m.staged)!="[[2] [2]]" {t.Fatalf("after takeover: merged %v staged %v",m.merged,m.staged)}
 	t.Log("lease expired, standby restored checkpoint and merged once, former leader inactive")

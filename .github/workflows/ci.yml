@@ -31,7 +31,7 @@ jobs:
         run: |
           for rev in before after; do
             ref=4605a6fb93ce7dbccfb05879e22d4276f58f6311
-            if [[ "$rev" == after ]]; then ref=51ed94216e577b691bc9e59a60595050370030cb; fi
+            if [[ "$rev" == after ]]; then ref=42f378279672a949acd84ad0e33ff14950b10e22; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
@@ -54,7 +54,7 @@ jobs:
         run: |
           failed=0
           for order in "before after" "after before" "before after"; do
-            for profile in busy large legacy limited slow filtered; do
+            for profile in busy large legacy limited slow filtered counted; do
               for rev in $order; do
                 echo "$rev $profile"
                 REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
