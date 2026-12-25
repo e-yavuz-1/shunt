@@ -8,6 +8,31 @@ import (
 	"testing"
 )
 
+func TestStagingSigningFailureIsNotAConflict(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	stager, git := traceRepository(t)
+	git("switch", "-c", "feature")
+	git("commit", "--allow-empty", "-m", "feature")
+	head := git("rev-parse", "HEAD")
+	git("update-ref", "refs/pull/1/head", head)
+
+	t.Setenv("GIT_CONFIG_COUNT", "2")
+	t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgSign")
+	t.Setenv("GIT_CONFIG_VALUE_0", "true")
+	t.Setenv("GIT_CONFIG_KEY_1", "gpg.program")
+	t.Setenv("GIT_CONFIG_VALUE_1", filepath.Join(stager.remoteURL, "missing-signer"))
+	ref := MergedRef{PR: 1, Ref: "refs/pull/1/head", ExpectedSHA: head}
+	sha, pr, err := stager.BuildStaging(t.Context(), "base", "", "stage", []MergedRef{ref})
+	if err == nil || !strings.Contains(err.Error(), "merge pr 1:") || pr != 0 || sha != "" {
+		t.Fatalf("signing failure: sha %q, conflict %d, error %v", sha, pr, err)
+	}
+	if git("branch", "--list", "stage") != "" {
+		t.Fatal("failed staging pushed a branch")
+	}
+}
+
 func TestGitCommandAllowsAskpassWhenAmbientConfigDisablesPrompts(t *testing.T) {
 	const token = "example"
 
