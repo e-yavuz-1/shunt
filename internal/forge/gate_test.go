@@ -27,13 +27,16 @@ func TestGiteaGateEvidence(t *testing.T) {
 		if err := json.Unmarshal([]byte("{"+identity+","+tc.fields+"}"), &run); err != nil {
 			t.Fatal(err)
 		}
+		if err := run.normalize(); err != nil {
+			t.Fatal(err)
+		}
 		if got := aggregateMatchingRuns([]workflowRun{run}, "tip", "stage"); got != tc.want || run.WorkflowID != "check.yml" {
 			t.Errorf("%s: got %q for %q, want %q", tc.fields, got, run.WorkflowID, tc.want)
 		}
 	}
 	for _, extra := range []string{"", `,"event":"push","commit_sha":"other"`} {
 		var run workflowRun
-		if json.Unmarshal([]byte("{"+identity+extra+"}"), &run) == nil {
+		if json.Unmarshal([]byte("{"+identity+extra+"}"), &run) == nil && run.normalize() == nil {
 			t.Errorf("accepted ambiguous run: %s", extra)
 		}
 	}
@@ -49,6 +52,11 @@ func TestGateUsesLatestPush(t *testing.T) {
 		{`+run+`,"id":3,"event":"schedule","run_number":3,"conclusion":"success"}
 	]`), &runs); err != nil {
 		t.Fatal(err)
+	}
+	for i := range runs {
+		if err := runs[i].normalize(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	const want = "failure"
 	for range 2 {
