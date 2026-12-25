@@ -82,6 +82,13 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Check the latest staging attempt and complete evidence pages before
+  accepting a gate. Keep distinct task links across page boundaries.
+- Recheck the schedule before cancelling a PR. Withdraw a shared head's
+  inherited success only when it matches the staging attempt.
+- Log a native merge timeout once across recovery polls and distinguish
+  saved checkpoint counts from resumed work.
+
 - In default mode, update PR comments when the forge returns 50 or more comments
   on every page with a matching total. Reject missing or duplicate comment
   IDs before writing.

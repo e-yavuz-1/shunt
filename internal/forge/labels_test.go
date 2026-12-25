@@ -179,7 +179,10 @@ func TestRepeatedPageStopsListing(t *testing.T) {
 			case "runs":
 				_, err = c.listActionRuns(ctx, "o", "r", "")
 			case "tasks":
-				_, err = c.listActionTasks(ctx, "o", "r")
+				next := actionPages[workflowTask](ctx, c, "/repos/o/r/actions/tasks", taskPageLimit)
+				for page := 1; page <= 3 && err == nil; page++ {
+					_, err = next()
+				}
 			case "repos":
 				_, err = c.SearchReposByTopic(ctx, "queue")
 			}

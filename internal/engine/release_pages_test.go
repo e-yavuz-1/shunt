@@ -57,12 +57,13 @@ func TestGuardedReleaseReadBudget(t *testing.T) {
 				}
 				m.advanceNative()
 			}
-			// One admission and a fresh ownership and rules check per release.
+			// One admission, ownership before and after each release, and
+			// one branch protection read before each release.
 			statuses := 10
 			if mode != "holds" {
 				statuses += 10 // Rejection checks at admission.
 			}
-			if len(m.merged) != 10 || m.listCalls != 11 || c.reads != 11 || m.statusReads != statuses {
+			if len(m.merged) != 10 || m.listCalls != 21 || c.reads != 11 || m.statusReads != statuses {
 				t.Fatalf("merged=%v lists=%d rules=%d statuses=%d", m.merged, m.listCalls, c.reads, m.statusReads)
 			}
 		})

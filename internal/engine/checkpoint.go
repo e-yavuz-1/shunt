@@ -307,6 +307,7 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 					if !state.ForHead(pr.Head.Sha) {
 						return false, nil
 					}
+					pr.Schedule = state
 				}
 				current[ps.Number] = pr
 			}
@@ -526,10 +527,20 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			}
 		}
 	}
+	for _, merged := range recovery.merged {
+		if _, err := e.withdrawShared(ctx, merged.pr, merged.batch.StagingSHA); err != nil {
+			return err
+		}
+	}
 	if b := recovery.pending; current == nil && b != nil {
 		first := b.PRs[0]
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
 		if err != nil {
+			return err
+		}
+		staged := pr
+		staged.Head.Sha = first.HeadSHA
+		if _, err := e.withdrawShared(ctx, staged, b.StagingSHA); err != nil {
 			return err
 		}
 		if pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base || !pr.Merged && pr.State == "closed" {
@@ -687,6 +698,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		}
 	} else {
 		e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "format_version", snapshot.FormatVersion,
+			"saved_active", len(snapshot.Active), "saved_pending", len(snapshot.Pending),
 			"active_batches", len(e.active), "pending_batches", len(e.pending), "trees", len(e.trees), "outbox_events", len(e.outbox))
 	}
 	return nil

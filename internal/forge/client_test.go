@@ -20,6 +20,7 @@ func TestReviewAndHookPagination(t *testing.T) {
 			http.Error(w, "unexpected", 400)
 			return
 		}
+		w.Header().Set("X-Total-Count", "51")
 		if r.URL.Query().Get("page") == "1" {
 			_ = json.NewEncoder(w).Encode(make([]struct{}, issuePageLimit))
 		} else if strings.HasSuffix(r.URL.Path, "/reviews") {
@@ -142,6 +143,7 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Total-Count", "3")
 		fmt.Fprint(w, `[{"state":"APPROVED","official":true,"dismissed":false,"stale":true},{"state":"REQUEST_CHANGES","official":true},{"state":"COMMENT","official":false}]`)
 	}))
 	defer srv.Close()
@@ -387,6 +389,7 @@ func TestCommitStatusesPaginatesAndPicksLatestPerContext(t *testing.T) {
 			return
 		}
 		pages = append(pages, r.URL.Query().Get("page"))
+		w.Header().Set("X-Total-Count", "51")
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("page") == "1" {
 			rows := make([]string, 0, 50)
@@ -485,7 +488,7 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AutomergeState: %v", err)
 	}
-	if state.Scheduled || !state.UpdatedAt.Equal(cancelledAt) {
+	if state.Scheduled || state.EventID != 51 || !state.UpdatedAt.Equal(cancelledAt) {
 		t.Fatalf("state = %#v, want latest cancellation", state)
 	}
 }
@@ -656,6 +659,7 @@ func TestLatestCommitStatusPaginates(t *testing.T) {
 		if r.URL.Path != "/api/v1/repos/o/r/commits/abc123/statuses" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
+		w.Header().Set("X-Total-Count", "51")
 		switch r.URL.Query().Get("page") {
 		case "1":
 			statuses := make([]CommitStatus, issuePageLimit)
@@ -761,6 +765,7 @@ func TestUpsertCommentEditsExistingBotComment(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/issues/comments/42":
 			if err := json.NewDecoder(r.Body).Decode(&patched); err != nil {
@@ -788,6 +793,7 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"someone-else"}}]`))
 		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/issues/comments/42"):
 			sawPatch = true
@@ -881,6 +887,8 @@ func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 				}
 			case "2":
 				_, _ = w.Write([]byte(`[{"id":99,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
+			case "3":
+				fmt.Fprint(w, "[]")
 			default:
 				t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 			}
@@ -1122,6 +1130,9 @@ func TestRunTargetURLFallsBackToTargetURL(t *testing.T) {
 
 func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 	t.Helper()
+	if payload.TotalCount == 0 {
+		payload.TotalCount = len(payload.WorkflowRuns)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
 			w.WriteHeader(http.StatusNotFound)
@@ -1140,6 +1151,9 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 
 func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasksResponse) *Client {
 	t.Helper()
+	if runs.TotalCount == 0 {
+		runs.TotalCount = len(runs.WorkflowRuns)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
@@ -1173,7 +1187,7 @@ func newRunStatusPagedDualEndpointClient(t *testing.T, runs []runsResponse, task
 			}
 			idx := pageNum - 1
 			if idx < 0 || idx >= len(runs) {
-				if err := json.NewEncoder(w).Encode(runsResponse{}); err != nil {
+				if err := json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{}}); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -1204,9 +1218,15 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		page := r.URL.Query().Get("page")
-		index := 0
-		if page == "2" {
-			index = 1
+		number, err := strconv.Atoi(page)
+		if err != nil || number < 1 {
+			t.Errorf("invalid page %s", page)
+			return
+		}
+		index := number - 1
+		if index == len(pages) {
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+			return
 		}
 		if index >= len(pages) {
 			t.Fatalf("unexpected page %s", page)
@@ -1229,7 +1249,7 @@ func TestRunStatusAsksForTheCommitsRunsOnly(t *testing.T) {
 		if got := r.URL.Query().Get("head_sha"); got != "sha" {
 			t.Fatalf("head_sha = %q, want sha", got)
 		}
-		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{
+		_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
 			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
 			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 7, WorkflowID: "ci.yaml", Status: "failure"},
 		}})
@@ -1250,9 +1270,9 @@ func TestRunStatusWalksAllRunsWhenTheForgeIgnoresTheFilter(t *testing.T) {
 	var pages []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pages = append(pages, r.URL.RawQuery)
-		runs := []workflowRun{{CommitSHA: "other", PrettyRef: "mq/main/staging", IndexInRepo: 9, Status: "running"}}
+		runs := []workflowRun{}
 		if r.URL.Query().Get("page") == "1" {
-			runs = append(runs, workflowRun{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, Status: "success"})
+			runs = append(runs, workflowRun{CommitSHA: "other", PrettyRef: "mq/main/staging", IndexInRepo: 9, Status: "running"}, workflowRun{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, Status: "success"})
 		}
 		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: runs})
 	}))
@@ -1264,7 +1284,7 @@ func TestRunStatusWalksAllRunsWhenTheForgeIgnoresTheFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	if status != "success" || len(pages) != 2 {
-		t.Fatalf("RunStatus = %q after requests %v, want success after the filtered try and one page", status, pages)
+		t.Fatalf("RunStatus = %q after requests %v, want success after the filtered page and empty terminal page", status, pages)
 	}
 }
 
@@ -1345,7 +1365,7 @@ func TestTaskFallbackReadsReportedTotal(t *testing.T) {
 			status = "failure"
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 2, "workflow_runs": []workflowTask{
-			{HeadSHA: "sha", HeadBranch: "stage", RunNumber: 1, WorkflowID: "build", Status: status},
+			{HeadSHA: "sha", HeadBranch: "stage", RunNumber: 1, WorkflowID: "build", Status: status, HTMLURL: "job/" + r.URL.Query().Get("page")},
 		}})
 	}))
 	defer srv.Close()

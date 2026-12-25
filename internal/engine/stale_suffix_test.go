@@ -40,6 +40,10 @@ func TestRecoverStaleSuffix(t *testing.T) {
 				m.addPR(3)
 				m.prs[3].Base.Ref = "other"
 				m.prs[3].Head.Sha = m.prs[1].Head.Sha
+				// This grant belongs to a different staging attempt.
+				status := m.latestStatus[1]
+				status.TargetURL += "/other"
+				m.latestStatus[1] = status
 			default:
 				store.saved = f.at
 				m.advanceNative()
@@ -238,6 +242,10 @@ func TestWithdrawnReleasePreservesOtherDecisions(t *testing.T) {
 				m.addPR(2)
 				m.prs[2].Base.Ref = "other"
 				m.prs[2].Head.Sha = m.prs[1].Head.Sha
+				// This grant belongs to a different staging attempt.
+				status := m.latestStatus[1]
+				status.TargetURL += "/other"
+				m.latestStatus[1] = status
 			} else {
 				if mode == "push" {
 					m.prs[1].Head.Sha = "replacement"
@@ -288,6 +296,10 @@ func TestTimeoutPreservesUnownedStatus(t *testing.T) {
 				m.addPR(3)
 				m.prs[3].Base.Ref = "other"
 				m.prs[3].Head.Sha = m.prs[1].Head.Sha
+				// This grant belongs to a different staging attempt.
+				status := m.latestStatus[1]
+				status.TargetURL += "/other"
+				m.latestStatus[1] = status
 			} else {
 				status := m.latestStatus[1]
 				status.TargetURL += "/other"

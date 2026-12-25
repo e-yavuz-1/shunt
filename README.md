@@ -364,7 +364,10 @@ Use `pr` for individual decisions and `prs` for groups. For `webhook_received`,
 
 With durable state enabled, `checkpoint_restored` reports active and
 pending batch counts, bisection trees and undelivered events after a
-restart or ownership change. `checkpoint_discarded` identifies stale or
+restart or ownership change. Compare `saved_active` and `saved_pending`
+with `active_batches` and `pending_batches` to see what resumed. A native
+release emits `merge_timeout` once even when recovery needs several polls.
+`checkpoint_discarded` identifies stale or
 legacy work. `checkpoint_failed` names the failed operation. Debug logs
 also show missing, saved and deleted checkpoints.
 

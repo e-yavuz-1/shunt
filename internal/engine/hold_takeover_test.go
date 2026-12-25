@@ -52,6 +52,23 @@ func TestHeldBatchTakeoverPostgres(t *testing.T) {
 	}
 	poll(first)
 	poll(second)
+	// A polling gap must preserve a running test. Also exercise first to
+	// other to first without the returning worker observing a refused poll.
+	other, _ := replica("other")
+	stage := first.active[0].stagingSHA
+	for _, next := range []*Engine{first, other, first} {
+		if _, err := db.ExecContext(ctx, "UPDATE shunt_queue_leases SET expires_at=now() WHERE owner='org' AND repo='repo' AND base='main'"); err != nil {
+			t.Fatal(err)
+		}
+		previous := first.active[0]
+		poll(next)
+		if !next.leaseHeld || len(next.active) != 1 || next.active[0].stagingSHA != stage || len(m.staged) != 1 {
+			t.Fatalf("worker %s failed to resume running test: %v", next.cfg.LeaseHolderID, m.staged)
+		}
+		if next == first && first.active[0] == previous {
+			t.Fatal("returning worker retained volatile state across expiry")
+		}
+	}
 	q := first.holdQueue()
 	a := first.active[0]
 	c := hold.Command{ID: "stop", Action: "cancel_hold", PR: 1, SHA: m.prs[1].Head.Sha, Scope: "sha",
