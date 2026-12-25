@@ -7,6 +7,7 @@ import (
  "net/http"
  "net/http/httptest"
  "testing"
+ "time"
  "github.com/rbtr/shunt/internal/forge"
  "github.com/rbtr/shunt/internal/gitops"
 )
@@ -82,4 +83,34 @@ func TestReviewStatusPage(t *testing.T){
  defer srv.Close()
  _,found,err:=forge.New(srv.URL,"token").LatestCommitStatus(t.Context(),"o","r","tip","ci")
  if !found||err!=nil{t.Errorf("missed required status on next page, err=%v",err)}
+}
+
+func TestReviewRecoveryRejection(t *testing.T){
+ m:=newMock(-1,1)
+ m.failNativeMerge=1
+ now:=time.Now()
+ e:=New(Config{Owner:"o",Repo:"r",Base:"main",StatusCtx:"merge-queue"},m,m)
+ e.now=func()time.Time{return now}
+ drive(e,2)
+ now=now.Add(nativeMergeTimeout+time.Second)
+ m.scheduleRejected=true
+ if err:=e.Reconcile(t.Context());err==nil{t.Fatal("expected restoration rejection")}
+ if err:=e.Reconcile(t.Context());err!=nil{t.Fatal(err)}
+ if len(m.staged)>1{t.Errorf("staged again after restore rejection: %v",m.staged)}
+}
+
+func TestReviewSharedStatus(t *testing.T){
+ for _,status:=range []string{"success","failure"}{
+ t.Run(status,func(t *testing.T){
+ m:=newMock(-1,1)
+ e:=New(Config{Owner:"o",Repo:"r",Base:"main",StatusCtx:"merge-queue"},m,m)
+ drive(e,1)
+ m.addPR(2)
+ m.prs[2].Base.Ref="other"
+ m.prs[2].Head.Sha=m.prs[1].Head.Sha
+ m.runStatus=status
+ if err:=e.Reconcile(t.Context());err!=nil{t.Fatal(err)}
+ if len(m.statuses)>0{t.Errorf("status written to shared head: %v",m.statuses)}
+ })
+ }
 }
