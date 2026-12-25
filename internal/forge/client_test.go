@@ -311,7 +311,7 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "3":
-			fmt.Fprint(w, "[]")
+			fmt.Fprint(w, "null")
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
@@ -943,5 +943,21 @@ func TestTimelinePageLocalCounts(t *testing.T) {
 				t.Fatalf("scheduled = %v, want %v, err = %v", state.Scheduled, tc.queued, err)
 			}
 		})
+	}
+}
+
+func TestMissingAdvertisedTimelinePage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			w.Header().Set("Link", `<?page=2>; rel="next"`)
+			w.Header().Set("X-Total-Count", "1")
+			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+			return
+		}
+		fmt.Fprint(w, "null")
+	}))
+	defer srv.Close()
+	if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
+		t.Fatalf("accepted incomplete timeline: %+v, %v", state, err)
 	}
 }
