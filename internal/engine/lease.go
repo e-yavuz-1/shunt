@@ -14,6 +14,12 @@ type QueueLease interface {
 	AcquireLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error)
 }
 
+// A holder renewal must never insert a row or take over another holder's
+// lease. Holder IDs must be unique to the lifetime of each replica.
+type holderRenewer interface {
+	RenewLeaseIfHolder(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error)
+}
+
 type alwaysHeldLease struct{}
 
 func (alwaysHeldLease) AcquireLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {

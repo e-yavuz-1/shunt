@@ -293,6 +293,19 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 
 func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 	until := e.now().Add(e.cfg.LeaseTTL)
+	// An atomic same-holder renewal proves nobody else took the queue,
+	// even if the previous lease expired during a long poll interval.
+	if lease, ok := e.cfg.Lease.(holderRenewer); ok && e.leaseHeld {
+		renewed, err := lease.RenewLeaseIfHolder(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
+		if err == nil && renewed {
+			e.leaseUntil = until
+			return true, nil
+		}
+		e.leaseHeld = false
+		if err != nil {
+			return false, err
+		}
+	}
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
 		e.leaseHeld = false
