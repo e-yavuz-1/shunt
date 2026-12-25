@@ -87,6 +87,7 @@ func TestCancelAutomergeReportsWhetherScheduleExisted(t *testing.T) {
 
 func TestListReviewsParsesReviewFlags(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "3")
 		if r.URL.Path != "/api/v1/repos/o/r/pulls/7/reviews" {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
 		}
@@ -158,12 +159,14 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 		}
 		switch r.URL.Query().Get("page") {
 		case "1":
-			comments := make([]timelineComment, issuePageLimit)
+			w.Header().Set("Link", `<?page=2>; rel="next"`)
+			comments := make([]timelineComment, 20)
 			comments[0] = timelineComment{ID: 1, Type: "pull_scheduled_merge", CreatedAt: scheduledAt}
 			if err := json.NewEncoder(w).Encode(comments); err != nil {
 				t.Fatal(err)
 			}
 		case "2":
+			w.Header().Set("X-Total-Count", "21")
 			if err := json.NewEncoder(w).Encode([]timelineComment{{
 				ID:        51,
 				Type:      "pull_cancel_scheduled_merge",
@@ -740,4 +743,22 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 	}))
 	t.Cleanup(srv.Close)
 	return New(srv.URL, "token")
+}
+
+func TestReviewBeyondShortPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "2":
+			fmt.Fprint(w, `[{"id":2,"official":true,"state":"REQUEST_CHANGES"}]`)
+		case "3":
+			fmt.Fprint(w, "[]")
+		default:
+			fmt.Fprint(w, `[{"id":1,"official":true,"state":"APPROVED"}]`)
+		}
+	}))
+	defer srv.Close()
+	reviews, err := New(srv.URL, "token").ListReviews(t.Context(), "o", "r", 7)
+	if err != nil || len(reviews) != 2 || reviews[1].State != "REQUEST_CHANGES" {
+		t.Fatalf("reviews = %v, err = %v", reviews, err)
+	}
 }
