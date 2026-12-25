@@ -98,6 +98,13 @@ type BranchProtection struct {
 	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
 }
 
+// BranchProtectionWithChecks optionally replaces ForgeClient.ProtectedBranch.
+// Return the same review policy and the exact required status names in one
+// lookup. An empty list disables status checks.
+type BranchProtectionWithChecks interface {
+	ProtectedBranchWithChecks(ctx context.Context, owner, repo, branch string) (BranchProtection, []string, error)
+}
+
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
 type CommitStatus struct {
 	ID          int64     `json:"id"`
@@ -262,11 +269,20 @@ func (a *adapter) ListReviews(ctx context.Context, owner, repo string, index int
 }
 
 func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error) {
-	p, err := a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	var p BranchProtection
+	var checks []string
+	var err error
+	if fc, ok := a.fc.(BranchProtectionWithChecks); ok {
+		p, checks, err = fc.ProtectedBranchWithChecks(ctx, owner, repo, branch)
+	} else {
+		p, err = a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	}
 	if err != nil {
 		return forge.BranchProtection{}, err
 	}
 	return forge.BranchProtection{
+		EnableStatusCheck:             len(checks) > 0,
+		StatusCheckContexts:           checks,
 		RequiredApprovals:             p.RequiredApprovals,
 		EnableApprovalsWhitelist:      p.EnableApprovalsWhitelist,
 		BlockOnRejectedReviews:        p.BlockOnRejectedReviews,
