@@ -203,6 +203,13 @@ PR must pass fresh admission before shunt can test it again.
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
 
+Before retrying cancellation, shunt checks that the same schedule is still
+active. The built-in client compares timeline event IDs. Embedded clients
+supply the transition time. If another PR shares a released head at timeout,
+shunt keeps the batch active without changing the shared status. Recovery
+resumes once that head is unique. A forge can still change between the last
+read and the write.
+
 Separately, a PR whose scheduled native merge still does not complete within
 `nativeMergeTimeout` (5 minutes) accumulates a strike keyed by its head SHA.
 After `mergeStrikeCap` (2) consecutive timeouts on the same head, shunt
