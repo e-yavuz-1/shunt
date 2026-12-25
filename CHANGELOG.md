@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format is based on
 - Forge HTTP errors report the method, path and status without the response
   body. Shunt logs HTTP 422 during queue admission as `pr_rejected` instead
   of an operational failure.
+- Result comments no longer stall a batch when the forge returns all 50 or
+  more comments on every page with a matching total.
 - Shunt checks required commit statuses before staging and native release.
   Embedded clients can return the same policy through `mq.BranchProtection`.
   Its new slice field makes the struct non-comparable. Use named fields in
