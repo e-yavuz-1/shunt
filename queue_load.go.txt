@@ -162,7 +162,7 @@ func TestOfferQueue(t *testing.T){
 		if len(f.stages)!=1||f.invalid!=0{t.Fatalf("stages=%v invalid=%d",f.stages,f.invalid)}
 		held,err:=store.AcquireLease(t.Context(),e.queueKey(),"standby",45*time.Second)
 		if err!=nil||held{t.Fatalf("standby acquired %t err %v",held,err)}
-		fmt.Printf("LEASE 300/100 first-stage=%v calls=%d rate=%v burst=%d TTL=%v\\n",time.Since(f.start),f.calls,cfg.RatePerSecond,cfg.RateBurst,e.cfg.LeaseTTL)
+		fmt.Printf("LEASE 300/100 first-stage=%v calls=%d rate=%v burst=%d TTL=%v\n",time.Since(f.start),f.calls,cfg.RatePerSecond,cfg.RateBurst,e.cfg.LeaseTTL)
 		return
 	}
 	e:=New(ec,fc,f)
@@ -187,4 +187,34 @@ func TestOfferQueue(t *testing.T){
 	defer f.Unlock()
 	if f.invalid!=0||len(f.finishes)!=f.eligible||len(f.stages)!=f.eligible/4{t.Fatalf("merged %d staged %d calls %d invalid %d",len(f.finishes),len(f.stages),f.calls,f.invalid)}
 	fmt.Println("RESULT",os.Getenv("REV"),mode,len(f.finishes),elapsed,end-cpu,rss,f.calls,f.actions,f.lists,f.writes,f.faults,f.finishes[0],f.stages[1],f.finishes[(f.eligible*95+99)/100-1],after.TotalAlloc-before.TotalAlloc)
+}
+
+func TestPostgresLeaderTransfer(t *testing.T) {
+	const ttl = 2*time.Second
+	m:=newMock(-1,2)
+	node:=func(id string)*Engine {
+		db,err:=sql.Open("pgx",os.Getenv("TEST_DSN"))
+		if err!=nil{t.Fatal(err)}
+		t.Cleanup(func(){db.Close()})
+		store:=postgres.New(db,"")
+		if err:=store.ApplyMigrations(t.Context());err!=nil{t.Fatal(err)}
+		return New(Config{Owner:"example",Repo:"takeover",Base:"main",StatusCtx:"merge-queue",
+			StagingBranch:"mq/main/staging",Lease:store,LeaseTTL:ttl,LeaseHolderID:id,Checkpoint:store},m,m)
+	}
+	first,second:=node("first"),node("second")
+	tick:=func(e *Engine) {if err:=e.Reconcile(t.Context());err!=nil{t.Fatal(err)}}
+	// A cold scan would also pick PR 1. Only the checkpoint selects PR 2 alone.
+	tick(first)
+	m.addPR(1)
+	tick(second)
+	if fmt.Sprint(m.staged)!="[[2]]" || second.leaseHeld {t.Fatalf("standby staged: %v",m.staged)}
+	time.Sleep(ttl+100*time.Millisecond)
+	tick(second)
+	if !second.leaseHeld || fmt.Sprint(m.staged)!="[[2] [2]]" || len(m.stagingBranches)!=2 || m.stagingBranches[0]==m.stagingBranches[1] {t.Fatalf("checkpoint not restaged: %v %v",m.staged,m.stagingBranches)}
+	calls:=len(m.calls)
+	tick(first)
+	if first.leaseHeld||len(m.calls)!=calls||len(m.merged)!=0{t.Fatal("old leader acted after takeover")}
+	tick(second)
+	if fmt.Sprint(m.merged)!="[2]" || fmt.Sprint(m.staged)!="[[2] [2]]" {t.Fatalf("after takeover: merged %v staged %v",m.merged,m.staged)}
+	t.Log("lease expired, standby restored checkpoint and merged once, former leader inactive")
 }
