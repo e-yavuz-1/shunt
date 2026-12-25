@@ -82,6 +82,10 @@ type outageCircuit struct {
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
+	return c.requestWithHeaders(ctx, method, path, body, nil)
+}
+
+func (c *Client) requestWithHeaders(ctx context.Context, method, path string, body any, headers *http.Header) ([]byte, int, error) {
 	var payload []byte
 	var err error
 	if body != nil {
@@ -117,6 +121,9 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 		}
 
 		if status >= 200 && status < 300 {
+			if headers != nil {
+				*headers = header
+			}
 			return data, status, nil
 		}
 		statusErr := &httpStatusError{method: method, path: path, status: status, body: data}

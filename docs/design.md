@@ -169,7 +169,10 @@ before releasing each PR to native auto-merge. A blocked PR stays scheduled
 and can re-enter on a later poll. If a check blocks release, shunt retests
 the remaining PRs without it. On retry, a missing PR (HTTP 404) is dropped
 only when the open PR list also omits it. A failed lookup otherwise keeps
-the candidate pending.
+the candidate pending. Required status checks follow advertised pages and
+search beyond short pages for missing contexts. When restoring a timed-out
+merge fails, only the remaining PRs re-enter staging directly. The timed-out
+PR must pass fresh admission before shunt can test it again.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.

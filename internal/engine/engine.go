@@ -833,11 +833,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 					"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL)
 				return true, merged, nil
 			}
-			e.requeueActiveRemainder("retrying after forge merge recovery", a.prs)
 			e.cleanupBatch(ctx, a)
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
+				e.requeueActiveRemainder("requeued after merge restoration failed", a.prs[1:])
 				return false, merged, fmt.Errorf("restore auto-merge for PR #%d: %w", staged.Number, err)
 			}
+			e.requeueActiveRemainder("retrying after forge merge recovery", a.prs)
 			if err := e.fc.SetCommitStatus(
 				ctx,
 				e.cfg.Owner,

@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -305,6 +306,10 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 }
 
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
+	var latest CommitStatus
+	seen := make(map[int64]bool)
+	total := -1
+	var more bool
 	for page := 1; ; page++ {
 		var statuses []CommitStatus
 		path := fmt.Sprintf(
@@ -314,11 +319,19 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 			issuePageLimit,
 			page,
 		)
-		if err := c.do(ctx, http.MethodGet, path, nil, &statuses); err != nil {
+		var header http.Header
+		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
+		if err != nil {
 			return CommitStatus{}, false, err
 		}
-		var latest CommitStatus
+		if err := json.Unmarshal(data, &statuses); err != nil {
+			return CommitStatus{}, false, err
+		}
 		for _, status := range statuses {
+			if status.ID <= 0 || seen[status.ID] {
+				return CommitStatus{}, false, errors.New("invalid or duplicate commit status")
+			}
+			seen[status.ID] = true
 			if status.Context != statusContext {
 				continue
 			}
@@ -326,14 +339,24 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 				latest = status
 			}
 		}
-		if latest.ID != 0 {
-			return latest, true, nil
+		if raw := header.Get("X-Total-Count"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || total >= 0 && total != n {
+				return CommitStatus{}, false, errors.New("invalid commit status count")
+			}
+			total = n
 		}
-		if len(statuses) < issuePageLimit {
-			break
+		next := hasNext(header)
+		if total >= 0 && (len(seen) > total || next && len(seen) == total) ||
+			len(statuses) == 0 && (more || next || len(seen) < total) {
+			return CommitStatus{}, false, errors.New("inconsistent commit status pagination")
 		}
+		// Older servers may cap pages without advertising the limit.
+		if len(seen) == total || !next && total < 0 && (latest.ID != 0 || len(statuses) == 0) {
+			return latest, latest.ID != 0, nil
+		}
+		more = next
 	}
-	return CommitStatus{}, false, nil
 }
 
 // RunStatus returns the aggregate gate workflow status for (sha, branch), or ""
