@@ -216,6 +216,7 @@ Logs are structured JSON on stdout, with stable fields such as `component`,
 `owner`, `repo`, and `base` where they apply. Filter queue records by `event`
 (e.g. `pr_blocked`, `checkpoint_restored`, `staged`, `gate_success`, `bisected`,
 `batch_requeued`, `merge_released`, `merge_timeout`, `merge_restored`, or `landed`).
+Shunt reports `merge_timeout` once per release even if recovery takes several polls.
 Use `staging_branch` and `staging_sha` to follow a test attempt and `pr` and
 `head_sha` to follow a release. Set `SHUNT_LOG_LEVEL=debug` to see unscheduled
 PRs during admission. Webhook wake logs carry the forge event in `webhook_event`
