@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -184,32 +186,59 @@ type timelineComment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-type workflowTask struct {
-	HeadSHA    string `json:"head_sha"`
-	HeadBranch string `json:"head_branch"`
-	RunNumber  int    `json:"run_number"`
-	WorkflowID string `json:"workflow_id"`
-	Status     string `json:"status"`
-	Event      string `json:"event"`
-	HTMLURL    string `json:"html_url"`
-	TargetURL  string `json:"target_url"`
-}
-
-type tasksResponse struct {
-	WorkflowRuns []workflowTask `json:"workflow_runs"`
-}
-
 type workflowRun struct {
+	ID           int64  `json:"id"`
+	Attempt      int    `json:"run_attempt"`
+	Event        string `json:"event"`
+	TriggerEvent string `json:"trigger_event"`
+
 	CommitSHA   string `json:"commit_sha"`
 	PrettyRef   string `json:"prettyref"`
 	IndexInRepo int    `json:"index_in_repo"`
 	WorkflowID  string `json:"workflow_id"`
 	Status      string `json:"status"`
 	HTMLURL     string `json:"html_url"`
+
+	// Gitea runs and legacy tasks use the head_* fields.
+	HeadSHA    string `json:"head_sha"`
+	HeadBranch string `json:"head_branch"`
+	RunNumber  int    `json:"run_number"`
+	Path       string `json:"path"`
+	Conclusion string `json:"conclusion"`
+	TargetURL  string `json:"target_url"`
 }
+
+// Gitea reports a run's lifecycle in status and its result in conclusion.
+func (r *workflowRun) normalize() error {
+	if r.HeadSHA == "" && r.HeadBranch == "" && r.RunNumber == 0 && r.Conclusion == "" {
+		return nil
+	}
+	if r.CommitSHA != "" || r.PrettyRef != "" || r.IndexInRepo != 0 || r.WorkflowID != "" ||
+		r.HeadSHA == "" || r.HeadBranch == "" || r.RunNumber <= 0 || r.Path == "" || r.ID <= 0 || r.Event == "" {
+		return errors.New("incomplete or mixed workflow run identity")
+	}
+	r.CommitSHA, r.PrettyRef, r.IndexInRepo = r.HeadSHA, r.HeadBranch, r.RunNumber
+	r.WorkflowID = strings.TrimPrefix(r.Path, ".gitea/workflows/")
+	switch r.Status {
+	case "completed":
+		r.Status = r.Conclusion
+		if r.Status == "canceled" {
+			r.Status = "cancelled"
+		}
+	case "queued", "waiting", "in_progress", "pending", "running":
+		r.Status = "running"
+	default:
+		r.Status = ""
+	}
+	return nil
+}
+
+type workflowTask = workflowRun
+type tasksResponse = runsResponse
 
 type runsResponse struct {
 	WorkflowRuns []workflowRun `json:"workflow_runs"`
+	TotalCount   *int          `json:"total_count,omitempty"`
 }
 
 const taskPageLimit = 100
@@ -340,195 +369,302 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // if no run exists yet. Prefer Forgejo's run-level status because dependent task
 // rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
-	} else if !strings.Contains(err.Error(), "http 404") {
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
-	tasks, err := c.listActionTasks(ctx, owner, repo)
+	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
 	if err != nil {
 		return "", err
 	}
 
-	var runNumber int
-	var workflowID string
-	for _, task := range tasks {
-		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
-			if task.RunNumber > runNumber {
-				runNumber = task.RunNumber
-				workflowID = task.WorkflowID
-			}
-		}
+	var statuses []string
+	for _, task := range latestTasks(tasks, sha, branch) {
+		statuses = append(statuses, task.Status)
 	}
-	if runNumber == 0 {
-		return "", nil
-	}
-
-	sawTerminal := false
-	pendingStatus := ""
-	for _, task := range tasks {
-		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
-			continue
-		}
-		if task.RunNumber != runNumber || task.WorkflowID != workflowID {
-			continue
-		}
-		switch task.Status {
-		case "failure", "cancelled", "error":
-			return task.Status, nil
-		case "success", "skipped":
-			sawTerminal = true
-		default:
-			if pendingStatus == "" {
-				pendingStatus = task.Status
-			}
-		}
-	}
-	if pendingStatus != "" {
-		return pendingStatus, nil
-	}
-	if sawTerminal {
-		return "success", nil
-	}
-	return "", nil
+	return gateStatus(statuses), nil
 }
 
-// RunTargetURL returns a browser/debug URL for the newest matching staging run
-// when Forgejo/Gitea exposes one. Not every version includes this in the task
-// payload, so an empty URL is a valid "not available" result.
+// RunTargetURL links to the workflow explaining the gate verdict.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := c.listActionRuns(ctx, owner, repo)
+	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
 	if err == nil {
-		if run := latestMatchingRun(runs, sha, branch); run != nil {
-			if run.HTMLURL != "" {
-				return run.HTMLURL, nil
-			}
+		latest := latestRuns(runs, sha, branch)
+		rows := make([]workflowRun, 0, len(latest))
+		for _, run := range latest {
+			rows = append(rows, run)
 		}
-	} else if !strings.Contains(err.Error(), "http 404") {
+		if target := gateTarget(rows); target != "" {
+			return target, nil
+		}
+	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
-
-	tasks, err := c.listActionTasks(ctx, owner, repo)
+	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
 	if err != nil {
 		return "", err
 	}
-	runNumber, workflowID := latestRun(tasks, sha, branch)
-	if runNumber == 0 {
-		return "", nil
-	}
-	for _, task := range tasks {
-		if task.HeadSHA != sha || (branch != "" && task.HeadBranch != branch) {
-			continue
-		}
-		if task.RunNumber != runNumber || task.WorkflowID != workflowID {
-			continue
-		}
-		if task.HTMLURL != "" {
-			return task.HTMLURL, nil
-		}
-		if task.TargetURL != "" {
-			return task.TargetURL, nil
-		}
-	}
-	return "", nil
+	return gateTarget(latestTasks(tasks, sha, branch)), nil
 }
 
-func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+func gateTarget(rows []workflowRun) string {
+	statuses := make([]string, 0, len(rows))
+	for _, row := range rows {
+		statuses = append(statuses, row.Status)
+	}
+	verdict := gateStatus(statuses)
+	var number int
+	var target string
+	for _, row := range rows {
+		n := cmp.Or(row.IndexInRepo, row.RunNumber)
+		if row.Status == verdict && (n > number || n == number && target == "") {
+			number, target = n, cmp.Or(row.HTMLURL, row.TargetURL)
+		}
+	}
+	return target
+}
+
+func latestTasks(tasks []workflowTask, sha, branch string) []workflowTask {
+	matches := func(task workflowTask) bool {
+		return task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch)
+	}
+	var events stagingEvents
+	type attempt struct{ run, number int }
+	latest := make(map[string]attempt)
+	for _, task := range tasks {
+		if !matches(task) {
+			continue
+		}
+		switch events.check(task.Event, task.TriggerEvent) {
+		case "":
+			return nil
+		case "push":
+			if _, anonymous := latest[""]; len(latest) > 0 && anonymous != (task.WorkflowID == "") {
+				return nil
+			}
+			prev := latest[task.WorkflowID]
+			if task.RunNumber <= 0 || task.Attempt < 0 || task.WorkflowID == "" && prev.run != 0 && prev.run != task.RunNumber {
+				return nil
+			}
+			if task.RunNumber == prev.run && (task.Attempt == 0) != (prev.number == 0) {
+				return nil
+			}
+			if task.RunNumber > prev.run || task.RunNumber == prev.run && task.Attempt > prev.number {
+				latest[task.WorkflowID] = attempt{task.RunNumber, task.Attempt}
+			}
+		}
+	}
+	var matched []workflowTask
+	for _, task := range tasks {
+		if matches(task) && events.check(task.Event, task.TriggerEvent) == "push" && latest[task.WorkflowID] == (attempt{task.RunNumber, task.Attempt}) {
+			matched = append(matched, task)
+		}
+	}
+	return matched
+}
+
+// Older forges omit the event on every row. Do not mix those rows with
+// explicitly identified events on the same staging ref.
+type stagingEvents struct{ known, missing bool }
+
+func (s *stagingEvents) check(event, trigger string) string {
+	if event == "" && trigger == "" {
+		s.missing = true
+	} else {
+		s.known = true
+	}
+	if s.known && s.missing {
+		return ""
+	}
+	if event != "" && trigger != "" && event != trigger {
+		return ""
+	}
+	return cmp.Or(event, trigger, "push")
+}
+
+func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
+	var events stagingEvents
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
 		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
 			continue
 		}
+		event := events.check(run.Event, run.TriggerEvent)
+		if event == "" {
+			return nil
+		}
+		if event != "push" {
+			continue
+		}
+		if run.IndexInRepo <= 0 || run.Attempt < 0 {
+			return nil
+		}
 		key := run.WorkflowID
-		if key == "" {
-			key = fmt.Sprintf("run-%d", run.IndexInRepo)
+		if _, anonymous := latest[""]; anonymous || key == "" && len(latest) > 0 {
+			return nil
 		}
-		if previous, ok := latest[key]; !ok || later(int64(run.IndexInRepo), time.Time{}, int64(previous.IndexInRepo), time.Time{}) {
-			latest[key] = run
+		if previous, ok := latest[key]; ok {
+			if run.IndexInRepo == previous.IndexInRepo {
+				if run.ID != previous.ID || run.Attempt < 1 || previous.Attempt < 1 {
+					return nil
+				}
+				if run.Attempt == previous.Attempt {
+					// An ambiguous attempt cannot pass, but a later one can supersede it.
+					run.Status = ""
+				}
+				if run.Attempt < previous.Attempt {
+					continue
+				}
+			} else if run.IndexInRepo < previous.IndexInRepo {
+				continue
+			}
 		}
+		latest[key] = run
 	}
-	if len(latest) == 0 {
-		return ""
-	}
-	pending := ""
-	missing := false
+	return latest
+}
+
+func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+	latest := latestRuns(runs, sha, branch)
+	statuses := make([]string, 0, len(latest))
 	for _, run := range latest {
-		switch run.Status {
-		case "failure", "cancelled", "error":
-			return run.Status
-		case "success", "skipped":
+		statuses = append(statuses, run.Status)
+	}
+	return gateStatus(statuses)
+}
+
+func gateStatus(statuses []string) string {
+	var pending, terminal string
+	var passed, missing bool
+	for _, status := range statuses {
+		switch status {
+		case "failure":
+			return status
+		case "error":
+			terminal = status
+		case "cancelled":
+			if terminal == "" {
+				terminal = status
+			}
+		case "success":
+			passed = true
+		case "skipped":
 		case "":
 			missing = true
 		default:
-			if pending == "" {
-				pending = run.Status
+			if pending != "running" {
+				pending = status
 			}
 		}
+	}
+	if terminal != "" {
+		return terminal
 	}
 	if missing {
 		return ""
 	}
-	if pending != "" {
+	if pending != "" || !passed {
 		return pending
 	}
 	return "success"
 }
 
-func latestMatchingRun(runs []workflowRun, sha, branch string) *workflowRun {
-	var out *workflowRun
-	for i := range runs {
-		run := &runs[i]
-		if run.CommitSHA != sha || (branch != "" && run.PrettyRef != branch) {
-			continue
-		}
-		if out == nil || run.IndexInRepo > out.IndexInRepo {
-			out = run
-		}
+// A server may ignore head_sha. Walk every page of the returned listing,
+// keep only staging rows and reject duplicate identities before counting them.
+func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind string, limit int) ([]workflowRun, error) {
+	type identity struct {
+		id      int64
+		attempt int
+		number  int
+		name    string
+		job     string
 	}
-	return out
-}
-
-func latestRun(tasks []workflowTask, sha, branch string) (int, string) {
-	var runNumber int
-	var workflowID string
-	for _, task := range tasks {
-		if task.HeadSHA == sha && (branch == "" || task.HeadBranch == branch) {
-			if task.RunNumber > runNumber {
-				runNumber = task.RunNumber
-				workflowID = task.WorkflowID
-			}
-		}
-	}
-	return runNumber, workflowID
-}
-
-func (c *Client) listActionRuns(ctx context.Context, owner, repo string) ([]workflowRun, error) {
 	var out []workflowRun
-	for page := 1; ; page++ {
-		var rr runsResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/runs?limit=%d&page=%d", repoPath(owner, repo), runPageLimit, page), nil, &rr); err != nil {
-			return nil, err
-		}
-		out = append(out, rr.WorkflowRuns...)
-		if len(rr.WorkflowRuns) < runPageLimit {
-			return out, nil
-		}
+	seen := make(map[identity]int)
+	total, read := -1, 0
+	var more bool
+	filter := ""
+	if kind == "runs" {
+		filter = "&head_sha=" + url.QueryEscape(sha)
 	}
-}
-
-func (c *Client) listActionTasks(ctx context.Context, owner, repo string) ([]workflowTask, error) {
-	var out []workflowTask
 	for page := 1; ; page++ {
-		var tr tasksResponse
-		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/actions/tasks?limit=%d&page=%d", repoPath(owner, repo), taskPageLimit, page), nil, &tr); err != nil {
+		var header http.Header
+		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page) + filter
+		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
+		if status == http.StatusNotFound {
+			if page > 1 {
+				return nil, errors.New("missing Actions page")
+			}
+			return nil, ErrNotFound
+		}
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, tr.WorkflowRuns...)
-		if len(tr.WorkflowRuns) < taskPageLimit {
+		var body runsResponse
+		if err := json.Unmarshal(data, &body); err != nil {
+			return nil, err
+		}
+		for _, row := range body.WorkflowRuns {
+			key := identity{id: row.ID, attempt: row.Attempt}
+			if row.ID == 0 {
+				key.number, key.name = cmp.Or(row.IndexInRepo, row.RunNumber), row.WorkflowID
+				if kind == "tasks" {
+					key.job = cmp.Or(row.HTMLURL, row.TargetURL)
+				}
+			}
+			// A job without its own ID may cross a page boundary only
+			// when its link distinguishes it from earlier jobs of that run.
+			if prev := seen[key]; prev != 0 && (prev != page || kind == "runs" || row.ID != 0) {
+				return nil, errors.New("overlapping Actions pages")
+			}
+			seen[key] = page
+			if (row.HeadSHA != "" || row.CommitSHA != "") && row.HeadSHA != sha && row.CommitSHA != sha ||
+				branch != "" && (row.HeadBranch != "" || row.PrettyRef != "") && row.HeadBranch != branch && row.PrettyRef != branch {
+				continue
+			}
+			head, ref := row.HeadSHA, row.HeadBranch
+			if kind == "runs" {
+				if err := row.normalize(); err != nil {
+					return nil, err
+				}
+				head, ref = row.CommitSHA, row.PrettyRef
+			}
+			if head != sha || branch != "" && ref != branch {
+				return nil, errors.New("incomplete staging identity")
+			}
+			out = append(out, row)
+		}
+		read += len(body.WorkflowRuns)
+		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
+			n, err := strconv.Atoi(counts[0])
+			if err != nil || len(counts) != 1 || body.TotalCount != nil && *body.TotalCount != n {
+				return nil, errors.New("invalid Actions count header")
+			}
+			body.TotalCount = &n
+		}
+		if n := body.TotalCount; n != nil {
+			if total >= 0 && *n != total || *n < 0 {
+				return nil, errors.New("inconsistent Actions count")
+			}
+			total = *n
+		}
+		next := hasNext(header)
+		if len(body.WorkflowRuns) == 0 {
+			if more || next || total > read || read > 0 && body.WorkflowRuns == nil {
+				return nil, errors.New("incomplete Actions page")
+			}
 			return out, nil
 		}
+		if total >= 0 && read >= total {
+			if next || read > total {
+				return nil, errors.New("unexpected Actions continuation")
+			}
+			return out, nil
+		}
+		more = next
 	}
 }
 

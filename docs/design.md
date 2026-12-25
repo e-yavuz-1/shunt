@@ -61,6 +61,16 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    pollable commit *status*; shunt reads the newest matching workflow run from
    `GET /repos/{o}/{r}/actions/runs`, matched on `(commit_sha, prettyref)`, and
    uses that run's aggregate `status` (`success` / `failure` / `running` / …).
+   Gitea identifies the same push by `(head_sha, head_branch)` and reports its
+   `conclusion` once `status` is `completed`. Only the latest attempt of each
+   matching push workflow counts. Skipped work can accompany a success, but
+   a gate containing only skipped work cannot release a batch. Older servers
+   that omit events on all matching rows still rely on branch and SHA.
+   Shunt requests runs by `head_sha` and filters locally even when the server
+   ignores the filter. Overlapping pages or an incomplete staging identity
+   cannot authorize a merge. Shunt follows pagination to an empty page
+   when counts are absent. A short page can reflect a server-side limit.
+   A malformed run blocks release unless it belongs to another head or ref.
    This is intentionally run-level instead of task-level: Forgejo creates
    dependent job rows lazily, so a multi-job workflow can briefly show every
    materialized task as green while later jobs are not even present yet. shunt
