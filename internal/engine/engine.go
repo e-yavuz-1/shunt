@@ -658,7 +658,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if !resolved {
 					a.baseGen = e.baseGen
 				}
-				e.requeueStaleActives(ctx)
+				e.requeueStaleActives(e.currentWindow(ctx))
 			}
 			if err != nil {
 				return merged > 0, err
@@ -1203,6 +1203,10 @@ func (e *Engine) enqueue(cands ...[]int) {
 		e.markQueued(copyCand...)
 		e.pending = append(e.pending, copyCand)
 	}
+	e.sortPending()
+}
+
+func (e *Engine) sortPending() {
 	sort.SliceStable(e.pending, func(i, j int) bool {
 		return e.pending[i][0] < e.pending[j][0]
 	})
