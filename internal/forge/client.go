@@ -162,6 +162,7 @@ type AutomergeState struct {
 // or with write access when no rule exists); Stale marks a review made before
 // the head commit changed; Dismissed means an admin dismissed it.
 type Review struct {
+	ID        int64  `json:"id"`
 	State     string `json:"state"` // APPROVED | REQUEST_CHANGES | REQUEST_REVIEW | COMMENT | PENDING
 	Official  bool   `json:"official"`
 	Dismissed bool   `json:"dismissed"`
@@ -386,23 +387,16 @@ func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([
 // AutomergeState returns the latest scheduled-auto-merge transition recorded in
 // the PR timeline. Forgejo does not expose the live state on the PR object.
 func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index int) (AutomergeState, error) {
+	path := fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index)
+	comments, err := issuePages(ctx, c, path, func(t timelineComment) int64 { return t.ID })
+	if err != nil {
+		return AutomergeState{}, err
+	}
 	var latest timelineComment
-	for page := 1; ; page++ {
-		var comments []timelineComment
-		path := fmt.Sprintf("/repos/%s/issues/%d/timeline?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
-			return AutomergeState{}, err
-		}
-		for _, comment := range comments {
-			if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
-				continue
-			}
-			if later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
-				latest = comment
-			}
-		}
-		if len(comments) < issuePageLimit {
-			break
+	for _, comment := range comments {
+		if (comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") &&
+			later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
+			latest = comment
 		}
 	}
 	return AutomergeState{
@@ -806,11 +800,52 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 
 // ListReviews returns the reviews posted on a pull request, newest first.
 func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error) {
-	var reviews []Review
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index), nil, &reviews); err != nil {
-		return nil, err
+	path := fmt.Sprintf("/repos/%s/pulls/%d/reviews", repoPath(owner, repo), index)
+	return issuePages(ctx, c, path, func(r Review) int64 { return r.ID })
+}
+
+// A short page may be a server cap. Never count overlapping reviews twice
+// or infer a live schedule from a truncated timeline.
+func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) int64) ([]T, error) {
+	var rows []T
+	seen := make(map[int64]bool)
+	total, more := -1, false
+	for page := 1; ; page++ {
+		var header http.Header
+		url := fmt.Sprintf("%s?limit=%d&page=%d", path, issuePageLimit, page)
+		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, url, nil, &header)
+		if err != nil {
+			return nil, err
+		}
+		var batch []T
+		if err := json.Unmarshal(data, &batch); err != nil || batch == nil {
+			return nil, errors.New("invalid issue page")
+		}
+		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
+			n, err := strconv.Atoi(counts[0])
+			if err != nil || len(counts) != 1 || n < 0 || total >= 0 && total != n {
+				return nil, errors.New("inconsistent issue count")
+			}
+			total = n
+		}
+		for _, row := range batch {
+			key := id(row)
+			if key <= 0 || seen[key] {
+				return nil, errors.New("invalid or duplicate issue entry")
+			}
+			seen[key] = true
+		}
+		rows = append(rows, batch...)
+		next := hasNext(header)
+		if len(batch) == 0 && (more || next || total > len(rows)) ||
+			total >= 0 && (len(rows) > total || next && len(rows) == total) {
+			return nil, errors.New("incomplete issue pagination")
+		}
+		if len(batch) == 0 || len(rows) == total {
+			return rows, nil
+		}
+		more = next
 	}
-	return reviews, nil
 }
 
 // ProtectedBranch returns the branch-protection rule for branch, or
