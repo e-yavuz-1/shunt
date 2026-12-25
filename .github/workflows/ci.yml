@@ -23,133 +23,96 @@ jobs:
       - name: Check regressions
         run: |
           git apply - <<'PATCH'
-          diff --git a/internal/forge/evidence_test.go b/internal/forge/evidence_test.go
+          diff --git a/internal/engine/rejection_test.go b/internal/engine/rejection_test.go
           new file mode 100644
-          index 0000000..48c64a4
+          index 0000000..e91475d
           --- /dev/null
-          +++ b/internal/forge/evidence_test.go
-          @@ -0,0 +1,54 @@
-          +package forge
-          +
-          +import "testing"
-          +
-          +func TestGateRejectsContradictoryRunAttempts(t *testing.T) {
-          +	green := workflowRun{ID: 7, CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 4, Attempt: 1, WorkflowID: "ci", Event: "push", Status: "success"}
-          +	failed := green
-          +	failed.IndexInRepo, failed.Attempt, failed.Status = 3, 2, "failure"
-          +	other := green
-          +	other.WorkflowID, other.Attempt = "build", 2
-          +	changed := failed
-          +	changed.CommitSHA = "other"
-          +	for _, row := range []workflowRun{failed, other, changed} {
-          +		for _, pair := range [][]workflowRun{{row, green}, {green, row}} {
-          +			c := newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: pair}, tasksResponse{})
-          +			if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && got == "success" {
-          +				t.Errorf("accepted contradictory run attempts %+v", pair)
-          +			}
-          +		}
-          +	}
-          +}
-          +
-          +func TestGateRejectsContradictoryTaskFields(t *testing.T) {
-          +	task := workflowTask{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 4, WorkflowID: "ci", Event: "push", Status: "success"}
-          +	head, branch, number := task, task, task
-          +	head.CommitSHA, branch.PrettyRef, number.IndexInRepo = "other", "other", 3
-          +	for _, row := range []workflowTask{head, branch, number} {
-          +		c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{row}})
-          +		if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && got == "success" {
-          +			t.Errorf("accepted contradictory task %+v", row)
-          +		}
-          +	}
-          +}
-          +
-          +func TestGateChecksCountOnEmptyFinalPage(t *testing.T) {
-          +	zero := 0
-          +	c := newRunStatusPagedDualEndpointClient(t, []runsResponse{
-          +		{WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "ci", Status: "success"}}},
-          +		{WorkflowRuns: []workflowRun{}, TotalCount: &zero},
-          +	}, tasksResponse{})
-          +	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil {
-          +		t.Errorf("accepted zero total after one run, status %q", got)
-          +	}
-          +}
-          +
-          +func TestFailedRunDoesNotLinkToUnrelatedTask(t *testing.T) {
-          +	c := newRunStatusDualEndpointClient(t,
-          +		runsResponse{WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 4, WorkflowID: "ci", Status: "failure"}}},
-          +		tasksResponse{WorkflowRuns: []workflowTask{{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 5, WorkflowID: "lint", Status: "success", HTMLURL: "passed"}}},
-          +	)
-          +	if got, err := c.RunTargetURL(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "" {
-          +		t.Errorf("target = %q, %v, want no link", got, err)
-          +	}
-          +}
-          diff --git a/internal/engine/status_scan_test.go b/internal/engine/status_scan_test.go
-          new file mode 100644
-          index 0000000..393888c
-          --- /dev/null
-          +++ b/internal/engine/status_scan_test.go
-          @@ -0,0 +1,62 @@
+          +++ b/internal/engine/rejection_test.go
+          @@ -0,0 +1,85 @@
           +package engine
           +
           +import (
-          +	"fmt"
-          +	"net/http"
-          +	"net/http/httptest"
+          +	"errors"
+          +	"slices"
           +	"testing"
-          +
-          +	"github.com/rbtr/shunt/internal/forge"
+          +	"time"
           +)
           +
-          +func TestOneStatusScanPerGate(t *testing.T) {
-          +	for _, counted := range []bool{true, false} {
-          +		calls := 0
-          +		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-          +			calls++
-          +			if counted {
-          +				w.Header().Set("X-Total-Count", "3")
+          +func TestRejectionRetry(t *testing.T) {
+          +	for _, mode := range []string{"merged", "withdrawn", "replaced", "missing", "unchanged"} {
+          +		t.Run(mode, func(t *testing.T) {
+          +			m := &flakyCancel{newMock(-1, 1, 2), errors.New("cancel unavailable")}
+          +			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+          +			now := time.Now()
+          +			e.now = func() time.Time { return now }
+          +			e.mergeStrikes["head-1"] = mergeStrikeCap - 1
+          +			drive(e, 2)
+          +			now = now.Add(nativeMergeTimeout + time.Second)
+          +			if err := e.Reconcile(t.Context()); !errors.Is(err, m.err) {
+          +				t.Fatalf("expected cancellation failure, got %v", err)
           +			}
-          +			switch r.URL.Query().Get("page") {
-          +			case "1":
-          +				fmt.Fprint(w, `[{"id":1,"context":"ci","status":"success"},{"id":2,"context":"lint","status":"success"}]`)
-          +			case "2":
-          +				fmt.Fprint(w, `[{"id":3,"context":"ci","status":"failure"}]`)
-          +			default:
-          +				fmt.Fprint(w, "[]")
+          +			m.err = nil
+          +			switch mode {
+          +			case "merged":
+          +				m.advanceNative()
+          +			case "withdrawn":
+          +				m.automerge[1], m.scheduleLive[1] = false, false
+          +				m.automergeAt[1] = m.nextEventTime()
+          +			case "replaced":
+          +				m.automergeAt[1] = m.nextEventTime()
+          +			case "missing":
+          +				m.scheduleLive[1] = false
           +			}
-          +		}))
-          +		g := admissionGate{protection: forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"lint", "ci"}}}
-          +		blocked, _, err := g.blocks(t.Context(), forge.New(srv.URL, "token"), "o", "r", 1, "tip")
-          +		srv.Close()
-          +		want := 3
-          +		if counted {
-          +			want = 2
-          +		}
-          +		if err != nil || !blocked || calls != want {
-          +			t.Errorf("counted=%t blocked=%t calls=%d want=%d err=%v", counted, blocked, calls, want, err)
-          +		}
+          +			if err := e.Reconcile(t.Context()); err != nil {
+          +				t.Fatal(err)
+          +			}
+          +			if m.bounced[2] || !m.scheduleLive[2] {
+          +				t.Fatal("PR 2 inherited PR 1's rejection")
+          +			}
+          +			if mode == "merged" && m.nativePending[2] == "" {
+          +				t.Fatal("PR 2 did not advance after PR 1 merged")
+          +			}
+          +			if m.bounced[1] != (mode == "unchanged") {
+          +				t.Fatalf("unexpected bounce result for PR 1: %v", m.bounced[1])
+          +			}
+          +			if (mode == "withdrawn" || mode == "replaced") && slices.Contains(m.calls, "cancel:1") {
+          +				t.Fatal("retried cancellation against a different schedule")
+          +			}
+          +		})
           +	}
           +}
           +
-          +func TestMixedStatusTimes(t *testing.T) {
-          +	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-          +		w.Header().Set("X-Total-Count", "2")
-          +		fmt.Fprint(w, `[{"id":1,"context":"ci","status":"success","created_at":"2026-01-01T00:00:00Z"},{"id":2,"context":"ci","status":"failure"}]`)
-          +	}))
-          +	defer srv.Close()
-          +	_, _, err := forge.New(srv.URL, "token").LatestCommitStatus(t.Context(), "o", "r", "tip", "ci")
-          +	if err == nil {
-          +		t.Fatal("accepted an ambiguous status history")
+          +func TestGateRetryPreservesReplacementSchedule(t *testing.T) {
+          +	m := &flakyCancel{newMock(1, 1), errors.New("cancel unavailable")}
+          +	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+          +	drive(e, 1)
+          +	if err := e.Reconcile(t.Context()); !errors.Is(err, m.err) {
+          +		t.Fatalf("expected cancellation error: %v", err)
+          +	}
+          +	m.err = nil
+          +	m.automergeAt[1] = m.nextEventTime()
+          +	if err := e.Reconcile(t.Context()); err != nil || !m.scheduleLive[1] || m.bounced[1] {
+          +		t.Fatalf("replacement schedule lost: %v %v", err, m.calls)
           +	}
           +}
           +
-          +func TestRetryChecksTerminalStatus(t *testing.T) {
+          +func TestRescheduleDuringTimeout(t *testing.T) {
           +	m := newMock(-1, 1)
-          +	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "error", Description: statusDescription("Merge did not complete"), CreatedAt: m.nextEventTime()}
-          +	e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
-          +	e.enqueue([]int{1})
-          +	if started, err := e.startNext(t.Context()); err != nil || started {
-          +		t.Fatalf("restaged a terminal entry: %t %v", started, err)
+          +	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+          +	now := time.Now()
+          +	e.now = func() time.Time { return now }
+          +	e.mergeStrikes["head-1"] = mergeStrikeCap - 1
+          +	drive(e, 2)
+          +	now = now.Add(nativeMergeTimeout + time.Second)
+          +	m.beforeAutomergeState = func(int) {
+          +		if m.latestStatus[1].Status == "error" {
+          +			m.automergeAt[1] = m.nextEventTime()
+          +			m.beforeAutomergeState = nil
+          +		}
+          +	}
+          +	if err := e.Reconcile(t.Context()); err != nil || !m.scheduleLive[1] || m.bounced[1] {
+          +		t.Fatalf("replacement schedule lost during timeout: %v %v", err, m.calls)
           +	}
           +}
           PATCH
-          go test ./internal/engine -count=1 -run 'Test(MixedStatusTimes|RetryChecksTerminalStatus|GateRejectsContradictoryRunAttempts)'
+          go test ./internal/engine -count=1 -run 'Test(GateRetryPreservesReplacementSchedule|RescheduleDuringTimeout)'
