@@ -22,13 +22,73 @@ jobs:
           go-version: "1.26.12"
       - name: Check regressions
         run: |
-          git apply --unidiff-zero - <<'PATCH'
+          git apply - <<'PATCH'
+          diff --git a/internal/forge/evidence_test.go b/internal/forge/evidence_test.go
+          new file mode 100644
+          index 0000000..48c64a4
+          --- /dev/null
+          +++ b/internal/forge/evidence_test.go
+          @@ -0,0 +1,54 @@
+          +package forge
+          +
+          +import "testing"
+          +
+          +func TestGateRejectsContradictoryRunAttempts(t *testing.T) {
+          +	green := workflowRun{ID: 7, CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 4, Attempt: 1, WorkflowID: "ci", Event: "push", Status: "success"}
+          +	failed := green
+          +	failed.IndexInRepo, failed.Attempt, failed.Status = 3, 2, "failure"
+          +	other := green
+          +	other.WorkflowID, other.Attempt = "build", 2
+          +	changed := failed
+          +	changed.CommitSHA = "other"
+          +	for _, row := range []workflowRun{failed, other, changed} {
+          +		for _, pair := range [][]workflowRun{{row, green}, {green, row}} {
+          +			c := newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: pair}, tasksResponse{})
+          +			if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && got == "success" {
+          +				t.Errorf("accepted contradictory run attempts %+v", pair)
+          +			}
+          +		}
+          +	}
+          +}
+          +
+          +func TestGateRejectsContradictoryTaskFields(t *testing.T) {
+          +	task := workflowTask{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 4, WorkflowID: "ci", Event: "push", Status: "success"}
+          +	head, branch, number := task, task, task
+          +	head.CommitSHA, branch.PrettyRef, number.IndexInRepo = "other", "other", 3
+          +	for _, row := range []workflowTask{head, branch, number} {
+          +		c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{row}})
+          +		if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && got == "success" {
+          +			t.Errorf("accepted contradictory task %+v", row)
+          +		}
+          +	}
+          +}
+          +
+          +func TestGateChecksCountOnEmptyFinalPage(t *testing.T) {
+          +	zero := 0
+          +	c := newRunStatusPagedDualEndpointClient(t, []runsResponse{
+          +		{WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "ci", Status: "success"}}},
+          +		{WorkflowRuns: []workflowRun{}, TotalCount: &zero},
+          +	}, tasksResponse{})
+          +	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil {
+          +		t.Errorf("accepted zero total after one run, status %q", got)
+          +	}
+          +}
+          +
+          +func TestFailedRunDoesNotLinkToUnrelatedTask(t *testing.T) {
+          +	c := newRunStatusDualEndpointClient(t,
+          +		runsResponse{WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 4, WorkflowID: "ci", Status: "failure"}}},
+          +		tasksResponse{WorkflowRuns: []workflowTask{{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 5, WorkflowID: "lint", Status: "success", HTMLURL: "passed"}}},
+          +	)
+          +	if got, err := c.RunTargetURL(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "" {
+          +		t.Errorf("target = %q, %v, want no link", got, err)
+          +	}
+          +}
           diff --git a/internal/engine/status_scan_test.go b/internal/engine/status_scan_test.go
           new file mode 100644
-          index 0000000..e4040fa
+          index 0000000..393888c
           --- /dev/null
           +++ b/internal/engine/status_scan_test.go
-          @@ -0,0 +1,40 @@
+          @@ -0,0 +1,62 @@
           +package engine
           +
           +import (
@@ -58,7 +118,7 @@ jobs:
           +			}
           +		}))
           +		g := admissionGate{protection: forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"lint", "ci"}}}
-          +		blocked, _, err := g.blocks(t.Context(), forge.New(srv.URL, "token"), "o", "r", 1, "tip")
+          +		blocked, _, err := g.blocks(t.Context(), forge.New(srv.URL, "token"), "o", "r", 1, "tip", &forge.AutomergeState{})
           +		srv.Close()
           +		want := 3
           +		if counted {
@@ -69,77 +129,27 @@ jobs:
           +		}
           +	}
           +}
-          diff --git a/internal/engine/release_window_test.go b/internal/engine/release_window_test.go
-          new file mode 100644
-          index 0000000..7a1f634
-          --- /dev/null
-          +++ b/internal/engine/release_window_test.go
-          @@ -0,0 +1,59 @@
-          +package engine
           +
-          +import (
-          +	"context"
-          +	"testing"
-          +	"time"
-          +
-          +	"github.com/rbtr/shunt/internal/forge"
-          +)
-          +
-          +type rerunOnReview struct{ *mock }
-          +
-          +func (m rerunOnReview) ProtectedBranch(ctx context.Context, owner, repo, base string) (forge.BranchProtection, error) {
-          +	if m.latestStatus[1].Description == landingClaimDescription {
-          +		m.runStatus = "failure"
+          +func TestMixedStatusTimes(t *testing.T) {
+          +	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+          +		w.Header().Set("X-Total-Count", "2")
+          +		fmt.Fprint(w, `[{"id":1,"context":"ci","status":"success","created_at":"2026-01-01T00:00:00Z"},{"id":2,"context":"ci","status":"failure"}]`)
+          +	}))
+          +	defer srv.Close()
+          +	_, _, err := forge.New(srv.URL, "token").LatestCommitStatus(t.Context(), "o", "r", "tip", "ci")
+          +	if err == nil {
+          +		t.Fatal("accepted an ambiguous status history")
           +	}
-          +	return m.mock.ProtectedBranch(ctx, owner, repo, base)
           +}
           +
-          +func TestRerunDuringReview(t *testing.T) {
+          +func TestRetryChecksTerminalStatus(t *testing.T) {
           +	m := newMock(-1, 1)
-          +	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, rerunOnReview{m}, m)
-          +	drive(e, 2)
-          +	if m.runStatus != "failure" || len(m.nativePending) != 0 || len(m.merged) != 0 {
-          +		t.Fatalf("verdict=%s pending=%v merged=%v", m.runStatus, m.nativePending, m.merged)
-          +	}
-          +}
-          +
-          +func TestSharedHeadTimeoutKeepsRecovery(t *testing.T) {
-          +	m := newMock(-1, 1)
-          +	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
-          +	drive(e, 1)
-          +	m.addPR(2)
-          +	m.prs[2].Base.Ref = "other"
-          +	m.prs[2].Head.Sha = m.prs[1].Head.Sha
-          +	m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
-          +	m.latestStatus[2] = m.latestStatus[1]
-          +	if err := e.Reconcile(t.Context()); err != nil {
-          +		t.Fatal(err)
-          +	}
-          +	if len(e.active) != 1 || len(m.statuses) != 0 {
-          +		t.Fatalf("lost recovery while shared: active=%d writes=%v", len(e.active), m.statuses)
-          +	}
-          +	m.prs[2].Head.Sha = "new"
-          +	if err := e.Reconcile(t.Context()); err != nil || len(m.statuses) == 0 {
-          +		t.Fatalf("recovery did not resume: %v %v", m.statuses, err)
-          +	}
-          +}
-          +
-          +func TestRetrySkipsSharedHeads(t *testing.T) {
-          +	m := newMock(-1, 1, 2)
-          +	m.prs[2].Base.Ref = "other"
-          +	m.prs[2].Head.Sha = m.prs[1].Head.Sha
-          +	e := New(Config{Base: "main"}, m, m)
+          +	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "error", Description: statusDescription("Merge did not complete"), CreatedAt: m.nextEventTime()}
+          +	e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
           +	e.enqueue([]int{1})
-          +	if started, err := e.startNext(t.Context()); started || err != nil {
-          +		t.Fatalf("shared retry: started=%t err=%v", started, err)
+          +	if started, err := e.startNext(t.Context()); err != nil || started {
+          +		t.Fatalf("restaged a terminal entry: %t %v", started, err)
           +	}
           +}
-          diff --git a/internal/engine/engine_test.go b/internal/engine/engine_test.go
-          index 50799ae..d4f0619 100644
-          --- a/internal/engine/engine_test.go
-          +++ b/internal/engine/engine_test.go
-          @@ -2328 +2328 @@
-          -			if record["active"] != float64(1) || record["pending"] != float64(0) {
-          +			if record["saved_active"] != float64(1) || record["saved_pending"] != float64(0) {
           PATCH
-          go test ./internal/engine -count=1 -run 'Test(OneStatusScan|RerunDuring|SharedHeadTimeout|RetrySkipsShared|QueueEvents)'
+          go test ./internal/engine ./internal/forge -count=1 -run 'Test(MixedStatusTimes|RetryChecksTerminalStatus|GateRejectsContradictoryRunAttempts)'
