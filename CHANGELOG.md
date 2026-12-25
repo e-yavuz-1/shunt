@@ -82,6 +82,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Follow PR timelines past page-local counts so late scheduling, cancellation
+  and rescheduling events determine queue membership.
+
 - Recognize Gitea Actions run identifiers and distinguish a completed run
   from a successful one when checking the staging branch.
 - Preserve other staging decisions and withdraw owned successes on retarget.
