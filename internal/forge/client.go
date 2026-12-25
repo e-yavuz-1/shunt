@@ -388,36 +388,43 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	return gateStatus(statuses), nil
 }
 
-// RunTargetURL returns a browser/debug URL for the newest matching staging run
-// when Forgejo/Gitea exposes one. Not every version includes this in the task
-// payload, so an empty URL is a valid "not available" result.
+// RunTargetURL links to the workflow explaining the gate verdict.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
 	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
 	if err == nil {
-		if run := latestMatchingRun(runs, sha, branch); run != nil {
-			if run.HTMLURL != "" {
-				return run.HTMLURL, nil
-			}
+		latest := latestRuns(runs, sha, branch)
+		rows := make([]workflowRun, 0, len(latest))
+		for _, run := range latest {
+			rows = append(rows, run)
+		}
+		if target := gateTarget(rows); target != "" {
+			return target, nil
 		}
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
-
 	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
 	if err != nil {
 		return "", err
 	}
-	var run int
+	return gateTarget(latestTasks(tasks, sha, branch)), nil
+}
+
+func gateTarget(rows []workflowRun) string {
+	statuses := make([]string, 0, len(rows))
+	for _, row := range rows {
+		statuses = append(statuses, row.Status)
+	}
+	verdict := gateStatus(statuses)
+	var number int
 	var target string
-	for _, task := range latestTasks(tasks, sha, branch) {
-		if task.RunNumber > run {
-			run, target = task.RunNumber, ""
-		}
-		if task.RunNumber == run && target == "" {
-			target = cmp.Or(task.HTMLURL, task.TargetURL)
+	for _, row := range rows {
+		n := cmp.Or(row.IndexInRepo, row.RunNumber)
+		if row.Status == verdict && (n > number || n == number && target == "") {
+			number, target = n, cmp.Or(row.HTMLURL, row.TargetURL)
 		}
 	}
-	return target, nil
+	return target
 }
 
 func latestTasks(tasks []workflowTask, sha, branch string) []workflowTask {
@@ -435,6 +442,9 @@ func latestTasks(tasks []workflowTask, sha, branch string) []workflowTask {
 		case "":
 			return nil
 		case "push":
+			if _, anonymous := latest[""]; len(latest) > 0 && anonymous != (task.WorkflowID == "") {
+				return nil
+			}
 			prev := latest[task.WorkflowID]
 			if task.RunNumber <= 0 || task.Attempt < 0 || task.WorkflowID == "" && prev.run != 0 && prev.run != task.RunNumber {
 				return nil
@@ -562,16 +572,6 @@ func gateStatus(statuses []string) string {
 	return "success"
 }
 
-func latestMatchingRun(runs []workflowRun, sha, branch string) *workflowRun {
-	var out *workflowRun
-	for _, run := range latestRuns(runs, sha, branch) {
-		if out == nil || run.IndexInRepo > out.IndexInRepo {
-			out = &run
-		}
-	}
-	return out
-}
-
 // A server may ignore head_sha. Walk every page of the returned listing,
 // keep only staging rows and reject duplicate identities before counting them.
 func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind string, limit int) ([]workflowRun, error) {
@@ -580,6 +580,7 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		attempt int
 		number  int
 		name    string
+		job     string
 	}
 	var out []workflowRun
 	seen := make(map[identity]int)
@@ -610,8 +611,12 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 			key := identity{id: row.ID, attempt: row.Attempt}
 			if row.ID == 0 {
 				key.number, key.name = cmp.Or(row.IndexInRepo, row.RunNumber), row.WorkflowID
+				if kind == "tasks" {
+					key.job = cmp.Or(row.HTMLURL, row.TargetURL)
+				}
 			}
-			// Legacy tasks can have multiple job rows without individual IDs.
+			// A job without its own ID may cross a page boundary only
+			// when its link distinguishes it from earlier jobs of that run.
 			if prev := seen[key]; prev != 0 && (prev != page || kind == "runs" || row.ID != 0) {
 				return nil, errors.New("overlapping Actions pages")
 			}
