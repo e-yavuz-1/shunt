@@ -98,14 +98,16 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 }
 
 func (e *Engine) applySnapshot(snapshot checkpoint.QueueSnapshot) {
-	e.pending = clonePending(snapshot.Pending)
+	pending := append([][]int(nil), snapshot.Pending...)
 	for _, active := range snapshot.Active {
 		nums := make([]int, len(active.PRs))
 		for i, pr := range active.PRs {
 			nums[i] = pr.Number
 		}
-		e.pending = append(e.pending, nums)
+		pending = append(pending, nums)
 	}
+	e.pending = nil
+	e.enqueue(pending...)
 	e.active = nil
 	e.lingerSince = snapshot.LingerSince
 	e.baseGen = snapshot.BaseGeneration
