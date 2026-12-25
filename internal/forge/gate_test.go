@@ -27,13 +27,16 @@ func TestGiteaGateEvidence(t *testing.T) {
 		if err := json.Unmarshal([]byte("{"+identity+","+tc.fields+"}"), &run); err != nil {
 			t.Fatal(err)
 		}
+		if err := run.normalize(); err != nil {
+			t.Fatal(err)
+		}
 		if got := aggregateMatchingRuns([]workflowRun{run}, "tip", "stage"); got != tc.want || run.WorkflowID != "check.yml" {
 			t.Errorf("%s: got %q for %q, want %q", tc.fields, got, run.WorkflowID, tc.want)
 		}
 	}
 	for _, extra := range []string{"", `,"event":"push","commit_sha":"other"`} {
 		var run workflowRun
-		if json.Unmarshal([]byte("{"+identity+extra+"}"), &run) == nil {
+		if json.Unmarshal([]byte("{"+identity+extra+"}"), &run) == nil && run.normalize() == nil {
 			t.Errorf("accepted ambiguous run: %s", extra)
 		}
 	}
@@ -49,6 +52,11 @@ func TestGateUsesLatestPush(t *testing.T) {
 		{`+run+`,"id":3,"event":"schedule","run_number":3,"conclusion":"success"}
 	]`), &runs); err != nil {
 		t.Fatal(err)
+	}
+	for i := range runs {
+		if err := runs[i].normalize(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	const want = "failure"
 	for range 2 {
@@ -191,5 +199,41 @@ func TestTaskURLFollowsLatestPushAttempt(t *testing.T) {
 	}})
 	if got, err := c.RunTargetURL(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "latest" {
 		t.Errorf("URL = %q, %v, want latest push attempt", got, err)
+	}
+}
+
+func TestGateRequiresCompleteRunEvidence(t *testing.T) {
+	const green = `{"id":1,"index_in_repo":1,"workflow_id":"gate","commit_sha":"tip","prettyref":"stage","status":"success"}`
+	const missing = `{"id":2,"index_in_repo":2,"workflow_id":"gate","commit_sha":"tip","status":"failure"}`
+	const other = `{"id":3,"index_in_repo":3,"workflow_id":"build","commit_sha":"x","prettyref":"b","status":"success"}`
+	for _, mode := range []string{"missing ref", "null", "overlap", "filtered"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch mode {
+				case "filtered":
+					if r.URL.Query().Get("head_sha") != "tip" {
+						t.Error("expected a head-scoped query")
+					}
+					fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[%s]}`, green)
+				case "overlap":
+					if r.URL.Query().Get("page") == "1" {
+						fmt.Fprintf(w, `{"total_count":4,"workflow_runs":[%s,%s]}`, green, other)
+					} else {
+						fmt.Fprintf(w, `{"total_count":4,"workflow_runs":[%s,{"id":4,"index_in_repo":4,"commit_sha":"y","prettyref":"b"}]}`, other)
+					}
+				default:
+					row := missing
+					if mode == "null" {
+						row = "null"
+					}
+					fmt.Fprintf(w, `{"total_count":2,"workflow_runs":[%s,%s]}`, green, row)
+				}
+			}))
+			defer srv.Close()
+			got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage")
+			if (got == "success" && err == nil) != (mode == "filtered") {
+				t.Fatalf("gate = %q, %v", got, err)
+			}
+		})
 	}
 }

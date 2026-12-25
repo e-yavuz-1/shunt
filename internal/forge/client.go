@@ -6,7 +6,6 @@ package forge
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -190,22 +189,6 @@ type timelineComment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-type workflowTask struct {
-	TriggerEvent string `json:"trigger_event"`
-	Attempt      int    `json:"run_attempt"`
-
-	HeadSHA    string `json:"head_sha"`
-	HeadBranch string `json:"head_branch"`
-	RunNumber  int    `json:"run_number"`
-	WorkflowID string `json:"workflow_id"`
-	Status     string `json:"status"`
-	Event      string `json:"event"`
-	HTMLURL    string `json:"html_url"`
-	TargetURL  string `json:"target_url"`
-}
-
-type tasksResponse = actionPage[workflowTask]
-
 type workflowRun struct {
 	ID           int64  `json:"id"`
 	Attempt      int    `json:"run_attempt"`
@@ -218,36 +201,30 @@ type workflowRun struct {
 	WorkflowID  string `json:"workflow_id"`
 	Status      string `json:"status"`
 	HTMLURL     string `json:"html_url"`
+
+	// Gitea runs and legacy tasks use the head_* fields.
+	HeadSHA    string `json:"head_sha"`
+	HeadBranch string `json:"head_branch"`
+	RunNumber  int    `json:"run_number"`
+	Path       string `json:"path"`
+	Conclusion string `json:"conclusion"`
+	TargetURL  string `json:"target_url"`
 }
 
 // Gitea reports a run's lifecycle in status and its result in conclusion.
-// Keep Forgejo's native representation for the rest of the client.
-func (r *workflowRun) UnmarshalJSON(data []byte) error {
-	type native workflowRun
-	var v struct {
-		native
-		HeadSHA    string `json:"head_sha"`
-		HeadBranch string `json:"head_branch"`
-		Number     int    `json:"run_number"`
-		Path       string `json:"path"`
-		Conclusion string `json:"conclusion"`
-	}
-	if err := json.Unmarshal(data, &v); err != nil {
-		return err
-	}
-	*r = workflowRun(v.native)
-	if v.HeadSHA == "" && v.HeadBranch == "" && v.Number == 0 && v.Conclusion == "" {
+func (r *workflowRun) normalize() error {
+	if r.HeadSHA == "" && r.HeadBranch == "" && r.RunNumber == 0 && r.Conclusion == "" {
 		return nil
 	}
 	if r.CommitSHA != "" || r.PrettyRef != "" || r.IndexInRepo != 0 || r.WorkflowID != "" ||
-		v.HeadSHA == "" || v.HeadBranch == "" || v.Number <= 0 || v.Path == "" || r.ID <= 0 || r.Event == "" {
+		r.HeadSHA == "" || r.HeadBranch == "" || r.RunNumber <= 0 || r.Path == "" || r.ID <= 0 || r.Event == "" {
 		return errors.New("incomplete or mixed workflow run identity")
 	}
-	r.CommitSHA, r.PrettyRef, r.IndexInRepo = v.HeadSHA, v.HeadBranch, v.Number
-	r.WorkflowID = strings.TrimPrefix(v.Path, ".gitea/workflows/")
+	r.CommitSHA, r.PrettyRef, r.IndexInRepo = r.HeadSHA, r.HeadBranch, r.RunNumber
+	r.WorkflowID = strings.TrimPrefix(r.Path, ".gitea/workflows/")
 	switch r.Status {
 	case "completed":
-		r.Status = v.Conclusion
+		r.Status = r.Conclusion
 		if r.Status == "canceled" {
 			r.Status = "cancelled"
 		}
@@ -259,11 +236,12 @@ func (r *workflowRun) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type runsResponse = actionPage[workflowRun]
+type workflowTask = workflowRun
+type tasksResponse = runsResponse
 
-type actionPage[T any] struct {
-	WorkflowRuns []T  `json:"workflow_runs"`
-	TotalCount   *int `json:"total_count,omitempty"`
+type runsResponse struct {
+	WorkflowRuns []workflowRun `json:"workflow_runs"`
+	TotalCount   *int          `json:"total_count,omitempty"`
 }
 
 const taskPageLimit = 100
@@ -297,6 +275,7 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	var prs []PullRequest
 	seen := make(map[int]bool)
 	total := -1
+	var more bool
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), issuePageLimit, page)
 		var header http.Header
@@ -304,30 +283,53 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 		if err != nil {
 			return nil, err
 		}
-		var batch []PullRequest
+		next := hasNext(header)
+		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
+			n, err := strconv.Atoi(counts[0])
+			if err != nil || len(counts) != 1 || n < 0 || total >= 0 && n != total {
+				return nil, errors.New("inconsistent open PR count")
+			}
+			total = n
+			if page == 1 {
+				prs = make([]PullRequest, 0, min(n, 1024))
+			}
+		}
+		batch := make([]PullRequest, 0, issuePageLimit)
 		if err := json.Unmarshal(data, &batch); err != nil || batch == nil {
 			return nil, errors.New("invalid open PR page")
 		}
+		if len(batch) == 0 {
+			if more || next || total >= 0 && len(seen) != total {
+				return nil, errors.New("incomplete open PR listing")
+			}
+			return prs, nil
+		}
 		for _, p := range batch {
-			if p.Number <= 0 || seen[p.Number] || p.Head.Sha == "" {
+			if p.Number <= 0 || seen[p.Number] {
 				return nil, errors.New("incomplete or duplicate open PR")
+			}
+			if p.Head.Sha == "" {
+				detail, err := c.GetPR(ctx, owner, repo, p.Number)
+				if err != nil {
+					return nil, err
+				}
+				if detail.Number != p.Number || detail.State != "open" || detail.Merged || detail.Head.Sha == "" {
+					return nil, errors.New("cannot verify open PR head")
+				}
+				p = detail
 			}
 			seen[p.Number] = true
 			if base == "" || p.Base.Ref == base {
 				prs = append(prs, p)
 			}
 		}
-		// A short page alone is inconclusive on servers that cap the limit.
-		if count := header.Get("X-Total-Count"); count != "" || total >= 0 {
-			n, err := strconv.Atoi(count)
-			if err != nil || n < len(seen) || total >= 0 && n != total || len(batch) == 0 && n != len(seen) {
+		if total >= 0 && len(seen) >= total {
+			if next || len(seen) != total {
 				return nil, errors.New("inconsistent open PR count")
 			}
-			total = n
-		}
-		if len(batch) == 0 || len(seen) == total && header.Get("Link") == "" {
 			return prs, nil
 		}
+		more = next
 	}
 }
 
@@ -450,14 +452,14 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // if no run exists yet. Prefer Forgejo's run-level status because dependent task
 // rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := listActions[workflowRun](ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
+	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
 	if err == nil {
 		return aggregateMatchingRuns(runs, sha, branch), nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 
-	tasks, err := listActions[workflowTask](ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
+	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
 	if err != nil {
 		return "", err
 	}
@@ -473,7 +475,7 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 // when Forgejo/Gitea exposes one. Not every version includes this in the task
 // payload, so an empty URL is a valid "not available" result.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := listActions[workflowRun](ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
+	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
 	if err == nil {
 		if run := latestMatchingRun(runs, sha, branch); run != nil {
 			if run.HTMLURL != "" {
@@ -484,7 +486,7 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 		return "", err
 	}
 
-	tasks, err := listActions[workflowTask](ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
+	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
 	if err != nil {
 		return "", err
 	}
@@ -653,48 +655,26 @@ func latestMatchingRun(runs []workflowRun, sha, branch string) *workflowRun {
 	return out
 }
 
-// Malformed rows can be ignored only when neither provider's identity
-// could refer to the requested head and staging branch.
-func unrelatedAction(data []byte, sha, branch string) bool {
-	var row struct {
-		HeadSHA    string `json:"head_sha"`
-		HeadBranch string `json:"head_branch"`
-		CommitSHA  string `json:"commit_sha"`
-		PrettyRef  string `json:"prettyref"`
+// A server may ignore head_sha. Walk every page of the returned listing,
+// keep only staging rows and reject duplicate identities before counting them.
+func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind string, limit int) ([]workflowRun, error) {
+	type identity struct {
+		id      int64
+		attempt int
+		number  int
+		name    string
 	}
-	if json.Unmarshal(data, &row) != nil {
-		return false
-	}
-	return (row.HeadSHA != "" || row.CommitSHA != "") && row.HeadSHA != sha && row.CommitSHA != sha ||
-		branch != "" && (row.HeadBranch != "" || row.PrettyRef != "") && row.HeadBranch != branch && row.PrettyRef != branch
-}
-
-// Only inspect link relations. A repository name can itself contain "next".
-func hasNext(header http.Header) bool {
-	for _, link := range strings.Split(strings.Join(header.Values("Link"), ","), ",") {
-		_, params, _ := strings.Cut(link, ">")
-		for _, param := range strings.Split(params, ";") {
-			key, value, _ := strings.Cut(param, "=")
-			if strings.EqualFold(strings.TrimSpace(key), "rel") {
-				for _, rel := range strings.Fields(strings.Trim(strings.TrimSpace(value), `"`)) {
-					if strings.EqualFold(rel, "next") {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
-func listActions[T any](ctx context.Context, c *Client, owner, repo, sha, branch, kind string, limit int) ([]T, error) {
-	var out []T
-	seen := make(map[[32]byte]bool)
+	var out []workflowRun
+	seen := make(map[identity]int)
 	total, read := -1, 0
 	var more bool
+	filter := ""
+	if kind == "runs" {
+		filter = "&head_sha=" + url.QueryEscape(sha)
+	}
 	for page := 1; ; page++ {
 		var header http.Header
-		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page)
+		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page) + filter
 		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
 		if status == http.StatusNotFound {
 			if page > 1 {
@@ -705,24 +685,35 @@ func listActions[T any](ctx context.Context, c *Client, owner, repo, sha, branch
 		if err != nil {
 			return nil, err
 		}
-		var body actionPage[json.RawMessage]
+		var body runsResponse
 		if err := json.Unmarshal(data, &body); err != nil {
 			return nil, err
 		}
-		key := sha256.Sum256(data)
-		if seen[key] {
-			return nil, errors.New("repeated Actions page")
-		}
-		seen[key] = true
 		for _, row := range body.WorkflowRuns {
-			var item T
-			if err := json.Unmarshal(row, &item); err != nil {
-				if unrelatedAction(row, sha, branch) {
-					continue
-				}
-				return nil, err
+			key := identity{id: row.ID, attempt: row.Attempt}
+			if row.ID == 0 {
+				key.number, key.name = cmp.Or(row.IndexInRepo, row.RunNumber), row.WorkflowID
 			}
-			out = append(out, item)
+			// Legacy tasks can have multiple job rows without individual IDs.
+			if prev := seen[key]; prev != 0 && (prev != page || kind == "runs" || row.ID != 0) {
+				return nil, errors.New("overlapping Actions pages")
+			}
+			seen[key] = page
+			if (row.HeadSHA != "" || row.CommitSHA != "") && row.HeadSHA != sha && row.CommitSHA != sha ||
+				branch != "" && (row.HeadBranch != "" || row.PrettyRef != "") && row.HeadBranch != branch && row.PrettyRef != branch {
+				continue
+			}
+			head, ref := row.HeadSHA, row.HeadBranch
+			if kind == "runs" {
+				if err := row.normalize(); err != nil {
+					return nil, err
+				}
+				head, ref = row.CommitSHA, row.PrettyRef
+			}
+			if head != sha || branch != "" && ref != branch {
+				return nil, errors.New("incomplete staging identity")
+			}
+			out = append(out, row)
 		}
 		read += len(body.WorkflowRuns)
 		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
