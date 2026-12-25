@@ -154,6 +154,7 @@ type IssueComment struct {
 
 type AutomergeState struct {
 	Scheduled bool
+	EventID   int64
 	UpdatedAt time.Time
 }
 
@@ -357,13 +358,19 @@ func (c *Client) AutomergeState(ctx context.Context, owner, repo string, index i
 	}
 	var latest timelineComment
 	for _, comment := range comments {
-		if (comment.Type == "pull_scheduled_merge" || comment.Type == "pull_cancel_scheduled_merge") &&
-			later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
+		if comment.Type != "pull_scheduled_merge" && comment.Type != "pull_cancel_scheduled_merge" {
+			continue
+		}
+		if latest.ID != 0 && latest.CreatedAt.IsZero() != comment.CreatedAt.IsZero() {
+			return AutomergeState{}, errors.New("inconsistent schedule transition timestamps")
+		}
+		if later(comment.ID, comment.CreatedAt, latest.ID, latest.CreatedAt) {
 			latest = comment
 		}
 	}
 	return AutomergeState{
 		Scheduled: latest.Type == "pull_scheduled_merge",
+		EventID:   latest.ID,
 		UpdatedAt: latest.CreatedAt,
 	}, nil
 }
@@ -374,57 +381,29 @@ func (c *Client) AutomergeScheduled(ctx context.Context, owner, repo string, ind
 }
 
 func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error) {
-	var latest CommitStatus
-	seen := make(map[int64]bool)
-	total := -1
-	var more bool
-	for page := 1; ; page++ {
-		var statuses []CommitStatus
-		path := fmt.Sprintf(
-			"/repos/%s/commits/%s/statuses?limit=%d&page=%d",
-			repoPath(owner, repo),
-			url.PathEscape(sha),
-			issuePageLimit,
-			page,
-		)
-		var header http.Header
-		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
-		if err != nil {
-			return CommitStatus{}, false, err
-		}
-		if err := json.Unmarshal(data, &statuses); err != nil {
-			return CommitStatus{}, false, err
-		}
-		for _, status := range statuses {
-			if status.ID <= 0 || seen[status.ID] {
-				return CommitStatus{}, false, errors.New("invalid or duplicate commit status")
-			}
-			seen[status.ID] = true
-			if status.Context != statusContext {
-				continue
-			}
-			if latest.ID == 0 || later(status.ID, status.CreatedAt, latest.ID, latest.CreatedAt) {
-				latest = status
-			}
-		}
-		if raw := header.Get("X-Total-Count"); raw != "" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n < 0 || total >= 0 && total != n {
-				return CommitStatus{}, false, errors.New("invalid commit status count")
-			}
-			total = n
-		}
-		next := hasNext(header)
-		if total >= 0 && (len(seen) > total || next && len(seen) == total) ||
-			len(statuses) == 0 && (more || next || len(seen) < total) {
-			return CommitStatus{}, false, errors.New("inconsistent commit status pagination")
-		}
-		// Older servers may cap pages without advertising the limit.
-		if len(seen) == total || !next && total < 0 && (latest.ID != 0 || len(statuses) == 0) {
-			return latest, latest.ID != 0, nil
-		}
-		more = next
+	statuses, err := c.LatestCommitStatuses(ctx, owner, repo, sha)
+	status, ok := statuses[statusContext]
+	return status, ok, err
+}
+
+// LatestCommitStatuses reads the history once for all checks on this head.
+func (c *Client) LatestCommitStatuses(ctx context.Context, owner, repo, sha string) (map[string]CommitStatus, error) {
+	path := fmt.Sprintf("/repos/%s/commits/%s/statuses", repoPath(owner, repo), url.PathEscape(sha))
+	rows, err := issuePages(ctx, c, path, func(s CommitStatus) int64 { return s.ID })
+	if err != nil {
+		return nil, err
 	}
+	latest := make(map[string]CommitStatus)
+	for _, s := range rows {
+		prev, ok := latest[s.Context]
+		if ok && prev.CreatedAt.IsZero() != s.CreatedAt.IsZero() {
+			return nil, errors.New("inconsistent commit status timestamps")
+		}
+		if !ok || later(s.ID, s.CreatedAt, prev.ID, prev.CreatedAt) {
+			latest[s.Context] = s
+		}
+	}
+	return latest, nil
 }
 
 // RunStatus returns the aggregate gate workflow status for (sha, branch), or ""

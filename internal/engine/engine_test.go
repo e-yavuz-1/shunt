@@ -1012,7 +1012,7 @@ func TestNativeLandingReleasesOnePRAtATime(t *testing.T) {
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success]" {
 		t.Fatalf("statuses before first merge = %s, want only PR 1 released", got)
 	}
-	if got := fmt.Sprint(m.calls); got != "[schedule:1 schedule:2 status:pending status:success]" {
+	if got := fmt.Sprint(m.calls); got != "[status:pending status:success]" {
 		t.Fatalf("landing calls = %s, want status-only native release", got)
 	}
 	if got := fmt.Sprint(m.merged); got != "[]" {
@@ -1370,7 +1370,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	// The branch name is recorded by the mock at staging time; assert the
 	// full call sequence with the exact branch so the delete is pinned to
 	// its position in the recovery path.
-	wantCalls := fmt.Sprintf("[schedule:1 status:pending status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
+	wantCalls := fmt.Sprintf("[status:pending status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
 	if got := fmt.Sprint(m.calls); got != wantCalls {
 		t.Fatalf("recovery calls = %s, want %s", got, wantCalls)
 	}
@@ -1559,7 +1559,7 @@ func TestStaleLandingSuccessFromOlderVersionIsRecovered(t *testing.T) {
 
 func TestNewerTerminalStatusSuppressesOrphanedScheduleEvent(t *testing.T) {
 	m := newMock(-1, 1)
-	m.automerge[1] = false
+	// The timeline still says scheduled after the native worker lost the entry.
 	m.scheduleLive[1] = false
 	m.latestStatus[1] = forge.CommitStatus{
 		ID:          200,
@@ -2325,7 +2325,7 @@ func TestQueueEvents(t *testing.T) {
 		}
 		switch event {
 		case "checkpoint_restored":
-			if record["active"] != float64(1) || record["pending"] != float64(0) {
+			if record["saved_active"] != float64(1) || record["saved_pending"] != float64(0) {
 				t.Errorf("wrong checkpoint counts: %s", line)
 			}
 		case "staged", "bisected", "merge_released", "landed":
