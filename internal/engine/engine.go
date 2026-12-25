@@ -132,6 +132,7 @@ type Engine struct {
 	checkpointLoaded bool
 	checkpointExists bool
 	leaseHeld        bool
+	leaseUntil       time.Time
 	durableLease     bool
 	window           *leaseWindow
 }
@@ -276,14 +277,18 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 }
 
 func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
+	until := e.now().Add(e.cfg.LeaseTTL)
 	held, err := e.cfg.Lease.AcquireLease(ctx, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held {
 		e.leaseHeld = false
 		return held, err
 	}
-	if !e.leaseHeld && e.durableLease {
+	// A different holder may have come and gone between two successful calls.
+	// Only reuse state if acquisition finished within the previous lease.
+	if e.durableLease && (!e.leaseHeld || !e.now().Before(e.leaseUntil)) {
 		e.resetVolatileQueueState()
 	}
+	e.leaseUntil = until
 	e.leaseHeld = true
 	return true, nil
 }
@@ -337,26 +342,7 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			e.observeQueueExit(p.Number, "ineligible")
 			continue
 		}
-		// Admission gate: ask Forgejo to accept the PR into the merge queue.
-		// For PRs already scheduled, Forgejo returns 409 (already scheduled) → eligible.
-		// For new PRs, Forgejo validates merge requirements (e.g. approvals) and
-		// returns 422 if the PR doesn't meet them.
-		result, err := e.fc.ScheduleAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, p.Number, e.cfg.MergeStyle, p.Head.Sha)
-		if err != nil {
-			e.logger.Info("PR not eligible for merge queue", "pr", p.Number, "error", err)
-			e.observeQueueExit(p.Number, "ineligible")
-			continue
-		}
-		if !result.Eligible {
-			e.logger.Info("PR rejected by forge for merge queue", "pr", p.Number)
-			e.observeQueueExit(p.Number, "ineligible")
-			continue
-		}
-		// For an already-scheduled PR the 409 path skips Forgejo's 422
-		// requirement validation, so re-check branch protection ourselves:
-		// a PR blocked by a required status or review policy would never merge
-		// and must not consume a staging/CI run.
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha); err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, p.Number, p.Head.Sha, &state); err != nil {
 			return nil, err
 		} else if blocked {
 			e.logger.Info("PR blocked from merge queue by review policy", "pr", p.Number, "reason", reason)
@@ -391,14 +377,45 @@ func (e *Engine) admissionGate(ctx context.Context) (admissionGate, error) {
 // protection. Required statuses other than shunt's own must be successful.
 // Review semantics mirror HasEnoughApprovals, MergeBlockedByRejectedReview,
 // and MergeBlockedByOfficialReviewRequests.
-func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, sha string) (bool, string, error) {
+func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, sha string, schedule *forge.AutomergeState) (bool, string, error) {
+	// Share one fresh scan within this decision, never across releases.
+	var statuses map[string]forge.CommitStatus
+	read := func(name string) (forge.CommitStatus, bool, error) {
+		reader, ok := fc.(interface {
+			LatestCommitStatuses(context.Context, string, string, string) (map[string]forge.CommitStatus, error)
+		})
+		if !ok {
+			return fc.LatestCommitStatus(ctx, owner, repo, sha, name)
+		}
+		if statuses == nil {
+			var err error
+			statuses, err = reader.LatestCommitStatuses(ctx, owner, repo, sha)
+			if err != nil {
+				return forge.CommitStatus{}, false, err
+			}
+		}
+		status, found := statuses[name]
+		return status, found, nil
+	}
+	// A failed restoration may leave a stale schedule on the timeline.
+	if schedule != nil {
+		status, ok, err := read(g.statusCtx)
+		if err != nil {
+			return false, "", err
+		}
+		if ok && (status.Status == "error" || status.Status == "failure") &&
+			(status.Description == statusDescription("Merge did not complete") || status.Description == statusDescription("Bounced from merge queue")) &&
+			(status.CreatedAt.IsZero() || !schedule.UpdatedAt.After(status.CreatedAt)) {
+			return true, "needs a new schedule after a terminal queue status", nil
+		}
+	}
 	p := g.protection
 	if p.EnableStatusCheck {
 		for _, context := range p.StatusCheckContexts {
 			if context == g.statusCtx {
 				continue
 			}
-			status, ok, err := fc.LatestCommitStatus(ctx, owner, repo, sha, context)
+			status, ok, err := read(context)
 			if err != nil {
 				return false, "", err
 			}
@@ -469,12 +486,13 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
+		if pr.State == "open" && !pr.Merged && pr.Base.Ref == "" {
+			return nil, fmt.Errorf("cannot verify base branch for PR #%d", n)
+		}
 		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || pr.Head.Sha == "" {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		// Fast-fail for bounced/cancelled PRs — don't call ScheduleAutomerge
-		// (which is an admission gate for new PRs) just to re-check already-bounced ones.
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, n)
 		if err != nil {
 			return nil, err
@@ -484,7 +502,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha); err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, n, pr.Head.Sha, &state); err != nil {
 			return nil, err
 		} else if blocked {
 			e.logger.Info("PR blocked before staging", "event", "pr_blocked", "pr", n, "head_sha", pr.Head.Sha, "reason", reason)
@@ -929,7 +947,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, staged.Head.Sha); err != nil {
+		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged.Number, staged.Head.Sha, nil); err != nil {
 			return false, merged, err
 		} else if blocked {
 			e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)

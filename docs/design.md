@@ -36,6 +36,12 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    uses the latest transition. A short page or `X-Total-Count` equal to the page
    length does not prove the end of the history. The engine checks the schedule
    again before staging and release.
+   Admission reads the schedule without issuing a merge request. If some
+   schedule transitions have timestamps and others do not, the scan stops
+   with an error. When all timestamps are absent, event IDs determine order.
+   After a terminal queue failure, a new schedule must have a strictly later
+   timestamp. The built-in client reads all status contexts in one pass per
+   decision. It does not reuse that result for the next decision.
 
 2. **A fast-forward does NOT auto-mark PRs merged.** Pushing the base branch to
    a tested staging commit (the classic bors trick) leaves the PRs *open* even
@@ -179,7 +185,9 @@ only when the open PR list also omits it. A failed lookup otherwise keeps
 the candidate pending. Required status checks follow advertised pages and
 search beyond short pages for missing contexts. When restoring a timed-out
 merge fails, only the remaining PRs re-enter staging directly. The timed-out
-PR must pass fresh admission before shunt can test it again.
+PR needs a newer schedule event after a failed restoration or a bounce.
+An open PR whose detail response omits the base branch keeps its candidate
+pending until the target can be verified.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
