@@ -2325,7 +2325,7 @@ func TestQueueEvents(t *testing.T) {
 		}
 		switch event {
 		case "checkpoint_restored":
-			if record["active"] != float64(1) || record["pending"] != float64(0) {
+			if record["saved_active"] != float64(1) || record["saved_pending"] != float64(0) {
 				t.Errorf("wrong checkpoint counts: %s", line)
 			}
 		case "staged", "bisected", "merge_released", "landed":
