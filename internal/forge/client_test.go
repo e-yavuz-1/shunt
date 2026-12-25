@@ -169,6 +169,25 @@ func TestScheduleAutomergeTreatsAlreadyScheduledAsSuccess(t *testing.T) {
 	}
 }
 
+func TestScheduleAutomergeRejectsWithoutExposingResponse(t *testing.T) {
+	for _, status := range []int{http.StatusUnprocessableEntity, http.StatusForbidden, http.StatusConflict} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "private-response", status)
+			}))
+			defer srv.Close()
+
+			result, err := New(srv.URL, "token").ScheduleAutomerge(t.Context(), "o", "r", 7, "merge", "tip")
+			if result.Eligible || (err == nil) != (status == http.StatusUnprocessableEntity) {
+				t.Fatalf("unexpected eligibility or error for HTTP %d", status)
+			}
+			if err != nil && (strings.Contains(err.Error(), "private-response") || !strings.Contains(err.Error(), strconv.Itoa(status))) {
+				t.Error("expected HTTP status without response body")
+			}
+		})
+	}
+}
+
 func TestCancelAutomergeReportsWhetherScheduleExisted(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -455,6 +474,7 @@ func TestUpsertCommentEditsExistingBotComment(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/issues/comments/42":
 			if err := json.NewDecoder(r.Body).Decode(&patched); err != nil {
@@ -482,6 +502,7 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"someone-else"}}]`))
 		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/issues/comments/42"):
 			sawPatch = true
@@ -509,6 +530,50 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 	}
 }
 
+func TestUpsertCommentWhenPaginationIsIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		size    int
+		counted bool
+		badID   bool
+	}{
+		{issuePageLimit, true, false},
+		{issuePageLimit + 1, true, false},
+		{issuePageLimit + 1, false, false},
+		{1, true, true}, // missing ID
+		{2, true, true}, // duplicate ID
+	} {
+		comments := make([]IssueComment, tc.size)
+		for i := range comments {
+			comments[i].ID = int64(i + 1)
+		}
+		if tc.badID {
+			comments[tc.size-1].ID--
+		}
+		if tc.counted {
+			comments[tc.size-1].Body = "marker"
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			if r.Method != http.MethodGet || page != "1" && (tc.counted || page != "2") {
+				t.Errorf("unexpected %s %s", r.Method, r.URL)
+				http.NotFound(w, r)
+				return
+			}
+			if tc.counted {
+				w.Header().Set("X-Total-Count", strconv.Itoa(tc.size))
+			}
+			if err := json.NewEncoder(w).Encode(comments); err != nil {
+				t.Error(err)
+			}
+		}))
+		defer srv.Close()
+		err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 7, "marker", "", "marker")
+		if (err == nil) != (tc.counted && !tc.badID) {
+			t.Errorf("size %d, counted %t: %v", tc.size, tc.counted, err)
+		}
+	}
+}
+
 func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 	var patched map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -526,6 +591,8 @@ func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 				}
 			case "2":
 				_, _ = w.Write([]byte(`[{"id":99,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
+			case "3":
+				fmt.Fprint(w, "[]")
 			default:
 				t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 			}
