@@ -22,243 +22,124 @@ jobs:
           go-version: "1.26.12"
       - name: Check regressions
         run: |
-          git apply - <<'PATCH'
-          diff --git a/internal/engine/rejection_test.go b/internal/engine/rejection_test.go
+          git apply --unidiff-zero - <<'PATCH'
+          diff --git a/internal/engine/status_scan_test.go b/internal/engine/status_scan_test.go
           new file mode 100644
-          index 0000000..b3e4acc
+          index 0000000..e4040fa
           --- /dev/null
-          +++ b/internal/engine/rejection_test.go
-          @@ -0,0 +1,52 @@
+          +++ b/internal/engine/status_scan_test.go
+          @@ -0,0 +1,40 @@
           +package engine
-          +
-          +import (
-          +	"errors"
-          +	"slices"
-          +	"testing"
-          +	"time"
-          +)
-          +
-          +func TestRejectionRetry(t *testing.T) {
-          +	for _, mode := range []string{"merged", "withdrawn", "replaced", "missing", "unchanged"} {
-          +		t.Run(mode, func(t *testing.T) {
-          +			m := &flakyCancel{newMock(-1, 1, 2), errors.New("cancel unavailable")}
-          +			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
-          +			now := time.Now()
-          +			e.now = func() time.Time { return now }
-          +			e.mergeStrikes["head-1"] = mergeStrikeCap - 1
-          +			drive(e, 2)
-          +			now = now.Add(nativeMergeTimeout + time.Second)
-          +			if err := e.Reconcile(t.Context()); !errors.Is(err, m.err) {
-          +				t.Fatalf("expected cancellation failure, got %v", err)
-          +			}
-          +			m.err = nil
-          +			switch mode {
-          +			case "merged":
-          +				m.advanceNative()
-          +			case "withdrawn":
-          +				m.automerge[1], m.scheduleLive[1] = false, false
-          +				m.automergeAt[1] = m.nextEventTime()
-          +			case "replaced":
-          +				m.automergeAt[1] = m.nextEventTime()
-          +			case "missing":
-          +				m.scheduleLive[1] = false
-          +			}
-          +			if err := e.Reconcile(t.Context()); err != nil {
-          +				t.Fatal(err)
-          +			}
-          +			if m.bounced[2] || !m.scheduleLive[2] {
-          +				t.Fatal("PR 2 inherited PR 1's rejection")
-          +			}
-          +			if mode == "merged" && m.nativePending[2] == "" {
-          +				t.Fatal("PR 2 did not advance after PR 1 merged")
-          +			}
-          +			if m.bounced[1] != (mode == "unchanged") {
-          +				t.Fatalf("unexpected bounce result for PR 1: %v", m.bounced[1])
-          +			}
-          +			if (mode == "withdrawn" || mode == "replaced") && slices.Contains(m.calls, "cancel:1") {
-          +				t.Fatal("retried cancellation against a different schedule")
-          +			}
-          +		})
-          +	}
-          +}
-          diff --git a/internal/engine/continuity_test.go b/internal/engine/continuity_test.go
-          new file mode 100644
-          index 0000000..6f409d7
-          --- /dev/null
-          +++ b/internal/engine/continuity_test.go
-          @@ -0,0 +1,42 @@
-          +package engine
-          +
-          +import (
-          +	"fmt"
-          +	"testing"
-          +	"time"
-          +)
-          +
-          +func TestLeaseTakeoverBetweenSuccessfulAcquisitions(t *testing.T) {
-          +	m := newMock(2, 1, 2)
-          +	store := &memoryCheckpointStore{}
-          +	lease := &holderQueueLease{holder: "a"}
-          +	cfg := Config{
-          +		Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging",
-          +		Checkpoint: store, Lease: lease, LeaseHolderID: "a", LeaseTTL: time.Minute,
-          +	}
-          +	a := New(cfg, m, m)
-          +	cfg.LeaseHolderID = "b"
-          +	b := New(cfg, m, m)
-          +	now := time.Now()
-          +	a.now = func() time.Time { return now }
-          +	b.now = a.now
-          +	tick := func(e *Engine) {
-          +		t.Helper()
-          +		if err := e.Reconcile(t.Context()); err != nil {
-          +			t.Fatal(err)
-          +		}
-          +	}
-          +
-          +	tick(a)
-          +	// A sleeps through B's entire tenure, never seeing a refused lease.
-          +	now = now.Add(cfg.LeaseTTL)
-          +	lease.holder = "b"
-          +	tick(b) // Restore the batch.
-          +	tick(b) // Split it without losing B's active state.
-          +	now = now.Add(cfg.LeaseTTL)
-          +	lease.holder = "a"
-          +	tick(a) // Resume B's split, not A's original active batch.
-          +	if got := fmt.Sprint(m.staged); got != "[[1 2] [1 2] [1]]" || store.loads != 3 {
-          +		t.Fatalf("staged %s, loads %d, want first split and three checkpoint loads", got, store.loads)
-          +	}
-          +}
-          diff --git a/internal/engine/eligibility_test.go b/internal/engine/eligibility_test.go
-          new file mode 100644
-          index 0000000..716ebed
-          --- /dev/null
-          +++ b/internal/engine/eligibility_test.go
-          @@ -0,0 +1,34 @@
-          +package engine
-          +
-          +import (
-          +	"fmt"
-          +	"strings"
-          +	"testing"
-          +)
-          +
-          +func TestAdmissionNeverSchedules(t *testing.T) {
-          +	m := newMock(-1, 1, 2)
-          +	m.scheduleLive[1] = false // Cancellation after the timeline read.
-          +	e := New(Config{Owner: "o", Repo: "r", Base: "main"}, m, m)
-          +	if _, err := e.readyNumbers(t.Context()); err != nil {
-          +		t.Fatal(err)
-          +	}
-          +	if m.scheduleLive[1] || strings.Contains(fmt.Sprint(m.calls), "schedule:") {
-          +		t.Fatalf("admission changed or probed the schedule: %v", m.calls)
-          +	}
-          +}
-          +
-          +func TestRetryRetainsMissingBase(t *testing.T) {
-          +	m := newMock(-1, 1, 2)
-          +	m.prs[1].Base.Ref = ""
-          +	e := New(Config{Owner: "o", Repo: "r", Base: "main"}, m, m)
-          +	e.enqueue([]int{1, 2})
-          +	started, err := e.startNext(t.Context())
-          +	if started || err == nil || !strings.Contains(err.Error(), "base") || fmt.Sprint(e.pending) != "[[1 2]]" {
-          +		t.Fatalf("started=%t err=%v pending=%v", started, err, e.pending)
-          +	}
-          +	m.prs[1].Base.Ref = "main"
-          +	if _, err := e.startNext(t.Context()); err != nil || fmt.Sprint(m.staged) != "[[1 2]]" {
-          +		t.Fatalf("retry staged=%v err=%v", m.staged, err)
-          +	}
-          +}
-          diff --git a/internal/forge/transition_test.go b/internal/forge/transition_test.go
-          new file mode 100644
-          index 0000000..64dc6be
-          --- /dev/null
-          +++ b/internal/forge/transition_test.go
-          @@ -0,0 +1,27 @@
-          +package forge
           +
           +import (
           +	"fmt"
           +	"net/http"
           +	"net/http/httptest"
           +	"testing"
+          +
+          +	"github.com/rbtr/shunt/internal/forge"
           +)
           +
-          +func TestMixedTransitionTimestamps(t *testing.T) {
-          +	const schedule = `{"id":1,"type":"pull_scheduled_merge","created_at":"2026-01-01T00:00:00Z"}`
-          +	const cancel = `{"id":2,"type":"pull_cancel_scheduled_merge"}`
-          +	for _, events := range []string{schedule + "," + cancel, cancel + "," + schedule} {
+          +func TestOneStatusScanPerGate(t *testing.T) {
+          +	for _, counted := range []bool{true, false} {
+          +		calls := 0
           +		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-          +			if r.URL.Query().Get("page") == "1" {
-          +				fmt.Fprintf(w, "[%s]", events)
-          +				return
+          +			calls++
+          +			if counted {
+          +				w.Header().Set("X-Total-Count", "3")
           +			}
-          +			fmt.Fprint(w, "[]")
+          +			switch r.URL.Query().Get("page") {
+          +			case "1":
+          +				fmt.Fprint(w, `[{"id":1,"context":"ci","status":"success"},{"id":2,"context":"lint","status":"success"}]`)
+          +			case "2":
+          +				fmt.Fprint(w, `[{"id":3,"context":"ci","status":"failure"}]`)
+          +			default:
+          +				fmt.Fprint(w, "[]")
+          +			}
           +		}))
-          +		state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1)
+          +		g := admissionGate{protection: forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"lint", "ci"}}}
+          +		blocked, _, err := g.blocks(t.Context(), forge.New(srv.URL, "token"), "o", "r", 1, "tip")
           +		srv.Close()
-          +		if err == nil || state.Scheduled {
-          +			t.Errorf("accepted ambiguous transitions %s: %+v, %v", events, state, err)
+          +		want := 3
+          +		if counted {
+          +			want = 2
+          +		}
+          +		if err != nil || !blocked || calls != want {
+          +			t.Errorf("counted=%t blocked=%t calls=%d want=%d err=%v", counted, blocked, calls, want, err)
           +		}
           +	}
           +}
-          diff --git a/internal/forge/evidence_test.go b/internal/forge/evidence_test.go
+          diff --git a/internal/engine/release_window_test.go b/internal/engine/release_window_test.go
           new file mode 100644
-          index 0000000..1cff6fd
+          index 0000000..7a1f634
           --- /dev/null
-          +++ b/internal/forge/evidence_test.go
-          @@ -0,0 +1,52 @@
-          +package forge
+          +++ b/internal/engine/release_window_test.go
+          @@ -0,0 +1,59 @@
+          +package engine
           +
-          +import "testing"
+          +import (
+          +	"context"
+          +	"testing"
+          +	"time"
           +
-          +func TestGateRejectsContradictoryRunAttempts(t *testing.T) {
-          +	green := workflowRun{ID: 7, CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 4, Attempt: 1, WorkflowID: "ci", Event: "push", Status: "success"}
-          +	failed := green
-          +	failed.IndexInRepo, failed.Attempt, failed.Status = 3, 2, "failure"
-          +	other := green
-          +	other.WorkflowID, other.Attempt = "build", 2
-          +	for _, row := range []workflowRun{failed, other} {
-          +		for _, pair := range [][]workflowRun{{row, green}, {green, row}} {
-          +			c := newRunStatusDualEndpointClient(t, runsResponse{WorkflowRuns: pair}, tasksResponse{})
-          +			if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && got == "success" {
-          +				t.Errorf("accepted contradictory run attempts %+v", pair)
-          +			}
-          +		}
+          +	"github.com/rbtr/shunt/internal/forge"
+          +)
+          +
+          +type rerunOnReview struct{ *mock }
+          +
+          +func (m rerunOnReview) ProtectedBranch(ctx context.Context, owner, repo, base string) (forge.BranchProtection, error) {
+          +	if m.latestStatus[1].Description == landingClaimDescription {
+          +		m.runStatus = "failure"
+          +	}
+          +	return m.mock.ProtectedBranch(ctx, owner, repo, base)
+          +}
+          +
+          +func TestRerunDuringReview(t *testing.T) {
+          +	m := newMock(-1, 1)
+          +	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, rerunOnReview{m}, m)
+          +	drive(e, 2)
+          +	if m.runStatus != "failure" || len(m.nativePending) != 0 || len(m.merged) != 0 {
+          +		t.Fatalf("verdict=%s pending=%v merged=%v", m.runStatus, m.nativePending, m.merged)
           +	}
           +}
           +
-          +func TestGateRejectsContradictoryTaskFields(t *testing.T) {
-          +	task := workflowTask{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 4, WorkflowID: "ci", Event: "push", Status: "success"}
-          +	head, branch, number := task, task, task
-          +	head.CommitSHA, branch.PrettyRef, number.IndexInRepo = "other", "other", 3
-          +	for _, row := range []workflowTask{head, branch, number} {
-          +		c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{row}})
-          +		if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && got == "success" {
-          +			t.Errorf("accepted contradictory task %+v", row)
-          +		}
+          +func TestSharedHeadTimeoutKeepsRecovery(t *testing.T) {
+          +	m := newMock(-1, 1)
+          +	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+          +	drive(e, 1)
+          +	m.addPR(2)
+          +	m.prs[2].Base.Ref = "other"
+          +	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+          +	m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+          +	m.latestStatus[2] = m.latestStatus[1]
+          +	if err := e.Reconcile(t.Context()); err != nil {
+          +		t.Fatal(err)
+          +	}
+          +	if len(e.active) != 1 || len(m.statuses) != 0 {
+          +		t.Fatalf("lost recovery while shared: active=%d writes=%v", len(e.active), m.statuses)
+          +	}
+          +	m.prs[2].Head.Sha = "new"
+          +	if err := e.Reconcile(t.Context()); err != nil || len(m.statuses) == 0 {
+          +		t.Fatalf("recovery did not resume: %v %v", m.statuses, err)
           +	}
           +}
           +
-          +func TestGateChecksCountOnEmptyFinalPage(t *testing.T) {
-          +	zero := 0
-          +	c := newRunStatusPagedDualEndpointClient(t, []runsResponse{
-          +		{WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "ci", Status: "success"}}},
-          +		{WorkflowRuns: []workflowRun{}, TotalCount: &zero},
-          +	}, tasksResponse{})
-          +	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil {
-          +		t.Errorf("accepted zero total after one run, status %q", got)
+          +func TestRetrySkipsSharedHeads(t *testing.T) {
+          +	m := newMock(-1, 1, 2)
+          +	m.prs[2].Base.Ref = "other"
+          +	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+          +	e := New(Config{Base: "main"}, m, m)
+          +	e.enqueue([]int{1})
+          +	if started, err := e.startNext(t.Context()); started || err != nil {
+          +		t.Fatalf("shared retry: started=%t err=%v", started, err)
           +	}
           +}
-          +
-          +func TestFailedRunDoesNotLinkToUnrelatedTask(t *testing.T) {
-          +	c := newRunStatusDualEndpointClient(t,
-          +		runsResponse{WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 4, WorkflowID: "ci", Status: "failure"}}},
-          +		tasksResponse{WorkflowRuns: []workflowTask{{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 5, WorkflowID: "lint", Status: "success", HTMLURL: "passed"}}},
-          +	)
-          +	if got, err := c.RunTargetURL(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "" {
-          +		t.Errorf("target = %q, %v, want no link", got, err)
-          +	}
-          +}
+          diff --git a/internal/engine/engine_test.go b/internal/engine/engine_test.go
+          index 50799ae..d4f0619 100644
+          --- a/internal/engine/engine_test.go
+          +++ b/internal/engine/engine_test.go
+          @@ -2328 +2328 @@
+          -			if record["active"] != float64(1) || record["pending"] != float64(0) {
+          +			if record["saved_active"] != float64(1) || record["saved_pending"] != float64(0) {
           PATCH
-          go test ./internal/engine ./internal/forge -count=1 -run 'Test(RejectionRetry|AdmissionNever|RetryRetains|MixedTransition|LeaseTakeoverBetween|GateRejectsContradictory|GateChecksCount|FailedRunDoesNot)'
+          go test ./internal/engine -count=1 -run 'Test(OneStatusScan|RerunDuring|SharedHeadTimeout|RetrySkipsShared|QueueEvents)'
