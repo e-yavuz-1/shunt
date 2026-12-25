@@ -23,87 +23,122 @@ jobs:
       - name: Check regressions
         run: |
           git apply - <<'PATCH'
-          diff --git a/internal/engine/lease_gap_test.go b/internal/engine/lease_gap_test.go
+          diff --git a/internal/engine/release_identity_test.go b/internal/engine/release_identity_test.go
           new file mode 100644
-          index 0000000..a6797b9
+          index 0000000..fcfc1f5
           --- /dev/null
-          +++ b/internal/engine/lease_gap_test.go
-          @@ -0,0 +1,69 @@
+          +++ b/internal/engine/release_identity_test.go
+          @@ -0,0 +1,63 @@
           +package engine
           +
           +import (
-          +	"context"
-          +	"errors"
           +	"testing"
           +	"time"
-          +
-          +	"github.com/rbtr/shunt/internal/checkpoint"
           +)
           +
-          +type gapLease struct {
-          +	holderQueueLease
-          +	err error
-          +}
-          +
-          +func (l *gapLease) RenewLeaseIfHolder(_ context.Context, _ checkpoint.QueueKey, holder string, _ time.Duration) (bool, error) {
-          +	return l.holder == holder && l.err == nil, l.err
-          +}
-          +
-          +func TestLeaseGap(t *testing.T) {
-          +	for _, mode := range []string{"same", "replaced", "error"} {
+          +func TestReleaseFollowsTestedPR(t *testing.T) {
+          +	for _, mode := range []string{"moved", "shared", "rescheduled", "foreign"} {
           +		t.Run(mode, func(t *testing.T) {
           +			m := newMock(-1, 1)
-          +			m.runStatus = "running"
-          +			reads := 0
-          +			m.beforeRunStatus = func(string) { reads++ }
-          +			store := &memoryCheckpointStore{}
-          +			lease := &gapLease{}
-          +			e := New(Config{
-          +				Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging",
-          +				Checkpoint: store, Lease: lease, LeaseHolderID: "a", LeaseTTL: 45 * time.Second,
-          +			}, m, m)
+          +			e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
           +			now := time.Now()
           +			e.now = func() time.Time { return now }
-          +			if err := e.Reconcile(t.Context()); err != nil {
-          +				t.Fatal(err)
-          +			}
-          +			now = now.Add(time.Minute)
-          +			switch mode {
-          +			case "replaced":
-          +				lease.holder = "b"
-          +			case "error":
-          +				lease.err = errors.New("renewal failed")
-          +			}
-          +			err := e.Reconcile(t.Context())
-          +			if !errors.Is(err, lease.err) {
-          +				t.Fatalf("reconcile: %v, want %v", err, lease.err)
-          +			}
-          +			wantReads := 0
-          +			if mode == "same" {
-          +				wantReads = 1
-          +			}
-          +			if reads != wantReads || len(m.staged) != 1 || store.loads != 1 {
-          +				t.Fatalf("reads=%d staged=%v loads=%d", reads, m.staged, store.loads)
-          +			}
-          +			if mode != "same" {
-          +				lease.err = nil
-          +				lease.holder = ""
+          +			for range 2 {
           +				if err := e.Reconcile(t.Context()); err != nil {
           +					t.Fatal(err)
           +				}
-          +				if reads != 0 || len(m.staged) != 2 || store.loads != 2 {
-          +					t.Fatal("lost continuity must reload the durable checkpoint")
+          +			}
+          +			if m.latestStatus[1].Status != "success" {
+          +				t.Fatal("missing release")
+          +			}
+          +			if mode == "rescheduled" {
+          +				e.mergeStrikes["head-1"] = mergeStrikeCap - 1
+          +				now = now.Add(nativeMergeTimeout + time.Second)
+          +				m.automergeAt[1] = m.nextEventTime()
+          +			} else {
+          +				m.addPR(2)
+          +				m.prs[2].Base.Ref = "other"
+          +				m.prs[2].Head.Sha = "head-1"
+          +				m.latestStatus[2] = m.latestStatus[1]
+          +				if mode != "shared" {
+          +					m.prs[1].Head.Sha = "new"
           +				}
+          +				if mode == "foreign" {
+          +					status := m.latestStatus[2]
+          +					status.Description = "independent"
+          +					m.latestStatus[2] = status
+          +				}
+          +			}
+          +			if err := e.Reconcile(t.Context()); err != nil {
+          +				t.Fatal(err)
+          +			}
+          +			if mode == "rescheduled" {
+          +				if !m.scheduleLive[1] || m.bounced[1] {
+          +					t.Fatal("cancelled a replacement schedule")
+          +				}
+          +			} else if (m.latestStatus[2].Status == "success") != (mode == "foreign") {
+          +				t.Fatalf("unexpected inherited status: %+v", m.latestStatus[2])
           +			}
           +		})
           +	}
           +}
+          +
+          +func TestReplacementBeforeGateFailure(t *testing.T) {
+          +	m := newMock(1, 1)
+          +	e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
+          +	drive(e, 1)
+          +	m.automergeAt[1] = m.nextEventTime()
+          +	if err := e.Reconcile(t.Context()); err != nil || !m.scheduleLive[1] || m.bounced[1] {
+          +		t.Fatalf("replacement cancelled: %v %v", m.calls, err)
+          +	}
+          +}
+          diff --git a/internal/engine/release_lease_test.go b/internal/engine/release_lease_test.go
+          new file mode 100644
+          index 0000000..ba72cb6
+          --- /dev/null
+          +++ b/internal/engine/release_lease_test.go
+          @@ -0,0 +1,35 @@
+          +package engine
+          +
+          +import (
+          +	"context"
+          +	"testing"
+          +	"time"
+          +
+          +	"github.com/rbtr/shunt/internal/forge"
+          +)
+          +
+          +type slowRelease struct{ *mock }
+          +
+          +func (m slowRelease) AutomergeState(ctx context.Context, owner, repo string, n int) (forge.AutomergeState, error) {
+          +	select {
+          +	case <-ctx.Done():
+          +		return forge.AutomergeState{}, ctx.Err()
+          +	case <-time.After(150 * time.Millisecond):
+          +		return m.mock.AutomergeState(ctx, owner, repo, n)
+          +	}
+          +}
+          +
+          +func TestLeaseDuringRelease(t *testing.T) {
+          +	for _, lose := range []bool{false, true} {
+          +		m := newMock(-1, 1)
+          +		lease := &scanLease{}
+          +		e := New(Config{Base: "main", StatusCtx: "queue", Lease: lease, LeaseTTL: 500 * time.Millisecond}, m, m)
+          +		drive(e, 1)
+          +		e.fc = slowRelease{m}
+          +		lease.calls, lease.lose = 0, lose
+          +		err := e.Reconcile(t.Context())
+          +		if lease.calls < 2 || lose && len(m.statuses) != 0 || !lose && (err != nil || m.nativePending[1] == "") {
+          +			t.Fatalf("lose=%t attempts=%d statuses=%v err=%v", lose, lease.calls, m.statuses, err)
+          +		}
+          +	}
+          +}
           diff --git a/internal/engine/timeout_resume_test.go b/internal/engine/timeout_resume_test.go
           new file mode 100644
-          index 0000000..1e025af
+          index 0000000..144718c
           --- /dev/null
           +++ b/internal/engine/timeout_resume_test.go
-          @@ -0,0 +1,64 @@
+          @@ -0,0 +1,65 @@
           +package engine
           +
           +import (
@@ -153,7 +188,8 @@ jobs:
           +			if fault == "pending" {
           +				f.failStatusState, f.failStatusCount = "pending", 1
           +			}
-          +			if err := e.Reconcile(t.Context()); err == nil || f.latestStatus[1].Status != "error" {
+          +			// Reconcile defers ErrUnavailable to the next tick.
+          +			if err := e.Reconcile(t.Context()); (err != nil) != (fault == "pending") || f.latestStatus[1].Status != "error" {
           +				t.Fatalf("expected interrupted timeout, got %v, %v", err, f.statuses)
           +			}
           +			f.listErr = nil
@@ -168,33 +204,172 @@ jobs:
           +		})
           +	}
           +}
-          diff --git a/internal/forge/task_links_test.go b/internal/forge/task_links_test.go
+          diff --git a/internal/gitops/staging_test.go b/internal/gitops/staging_test.go
           new file mode 100644
-          index 0000000..54d771e
+          index 0000000..4cdc3e7
           --- /dev/null
-          +++ b/internal/forge/task_links_test.go
-          @@ -0,0 +1,22 @@
+          +++ b/internal/gitops/staging_test.go
+          @@ -0,0 +1,89 @@
+          +package gitops
+          +
+          +import (
+          +	"os"
+          +	"os/exec"
+          +	"path/filepath"
+          +	"strings"
+          +	"testing"
+          +)
+          +
+          +func TestBuildStagingVerifiesFetchedHeadAndClassifiesFailures(t *testing.T) {
+          +	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+          +	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+          +	t.Setenv("GIT_CONFIG_COUNT", "0")
+          +	repo := t.TempDir()
+          +	git := func(args ...string) string {
+          +		t.Helper()
+          +		cmd := exec.CommandContext(t.Context(), "git", args...)
+          +		cmd.Dir = repo
+          +		out, err := cmd.CombinedOutput()
+          +		if err != nil {
+          +			t.Fatalf("git %v: %v: %s", args, err, out)
+          +		}
+          +		return strings.TrimSpace(string(out))
+          +	}
+          +	commit := func(file, value string) string {
+          +		t.Helper()
+          +		if err := os.WriteFile(filepath.Join(repo, file), []byte(value+"\n"), 0o600); err != nil {
+          +			t.Fatal(err)
+          +		}
+          +		git("add", file)
+          +		git("commit", "-m", value)
+          +		return git("rev-parse", "HEAD")
+          +	}
+          +
+          +	git("init", "-b", "main")
+          +	git("config", "user.name", "Test")
+          +	git("config", "user.email", "test@example.invalid")
+          +	root := commit("shared", "original")
+          +	git("checkout", "-b", "feature")
+          +	head := commit("addition", "clean")
+          +	git("update-ref", "refs/pull/7/head", head)
+          +	git("checkout", "-b", "conflicting", root)
+          +	conflict := commit("shared", "change")
+          +	git("update-ref", "refs/pull/8/head", conflict)
+          +	git("checkout", "main")
+          +	base := commit("shared", "base")
+          +
+          +	stager := NewStager(repo, "", "", "Test", "test@example.invalid")
+          +	clean := MergedRef{PR: 7, Ref: "refs/pull/7/head", Head: head}
+          +	stage, culprit, err := stager.BuildStaging(t.Context(), "main", "mq/valid", []MergedRef{clean})
+          +	if err != nil || culprit != 0 || stage.Base != base || stage.SHA != git("rev-parse", "mq/valid") {
+          +		t.Fatalf("valid staging: %+v, culprit %d, err %v", stage, culprit, err)
+          +	}
+          +	if got := git("rev-list", "--parents", "-1", stage.SHA); got != stage.SHA+" "+base+" "+head {
+          +		t.Fatalf("unexpected staging parents: %s", got)
+          +	}
+          +
+          +	for _, tc := range []struct {
+          +		name    string
+          +		ref     MergedRef
+          +		culprit int
+          +		message string
+          +	}{
+          +		{"changed", MergedRef{PR: 7, Ref: clean.Ref, Head: root}, 0, "cannot verify staged head"},
+          +		{"missing", MergedRef{PR: 9, Ref: "refs/pull/9/head", Head: head}, 0, "fetch pr 9"},
+          +		{"conflict", MergedRef{PR: 8, Ref: "refs/pull/8/head", Head: conflict}, 8, "merge pr 8 conflict"},
+          +		{"signing", clean, 0, "merge pr 7"},
+          +	} {
+          +		t.Run(tc.name, func(t *testing.T) {
+          +			if tc.name == "signing" {
+          +				// Fail a clean merge at commit creation, with no unmerged paths.
+          +				t.Setenv("GIT_CONFIG_COUNT", "2")
+          +				t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgSign")
+          +				t.Setenv("GIT_CONFIG_VALUE_0", "true")
+          +				t.Setenv("GIT_CONFIG_KEY_1", "gpg.program")
+          +				t.Setenv("GIT_CONFIG_VALUE_1", filepath.Join(repo, "missing-signer"))
+          +			}
+          +			branch := "mq/" + tc.name
+          +			stage, culprit, err := stager.BuildStaging(t.Context(), "main", branch, []MergedRef{tc.ref})
+          +			if err == nil || !strings.Contains(err.Error(), tc.message) || culprit != tc.culprit || stage != (Staging{}) {
+          +				t.Fatalf("stage %+v, culprit %d, err %v", stage, culprit, err)
+          +			}
+          +			if got := git("branch", "--list", branch); got != "" {
+          +				t.Fatalf("failed staging pushed %s", got)
+          +			}
+          +		})
+          +	}
+          +}
+          diff --git a/internal/engine/timeout_log_test.go b/internal/engine/timeout_log_test.go
+          new file mode 100644
+          index 0000000..bebd886
+          --- /dev/null
+          +++ b/internal/engine/timeout_log_test.go
+          @@ -0,0 +1,25 @@
+          +package engine
+          +
+          +import (
+          +	"log/slog"
+          +	"strings"
+          +	"testing"
+          +	"time"
+          +
+          +	"github.com/rbtr/shunt/internal/forge"
+          +)
+          +
+          +func TestOneTimeoutPerRelease(t *testing.T) {
+          +	m := newMock(-1, 1)
+          +	var log strings.Builder
+          +	e := New(Config{Base: "main", StatusCtx: "queue", Logger: slog.New(slog.NewJSONHandler(&log, nil))}, m, m)
+          +	drive(e, 1)
+          +	m.addPR(2)
+          +	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+          +	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+          +	m.latestStatus[2] = m.latestStatus[1]
+          +	drive(e, 2)
+          +	if strings.Count(log.String(), `"event":"merge_timeout"`) != 1 {
+          +		t.Fatal(log.String())
+          +	}
+          +}
+          diff --git a/internal/forge/short_comments_test.go b/internal/forge/short_comments_test.go
+          new file mode 100644
+          index 0000000..68f3dd7
+          --- /dev/null
+          +++ b/internal/forge/short_comments_test.go
+          @@ -0,0 +1,35 @@
           +package forge
           +
-          +import "testing"
+          +import (
+          +	"fmt"
+          +	"net/http"
+          +	"net/http/httptest"
+          +	"testing"
+          +)
           +
-          +func TestTaskPageBoundaryWithSharedRunURL(t *testing.T) {
-          +	job := workflowTask{
-          +		HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 7,
-          +		Status: "success", HTMLURL: "runs/7", TargetURL: "runs/7/jobs/1",
-          +	}
-          +	first := tasksResponse{WorkflowRuns: []workflowTask{job}}
-          +	job.TargetURL = "runs/7/jobs/2"
-          +	second := tasksResponse{WorkflowRuns: []workflowTask{job}}
-          +
-          +	c := newRunStatusPagedTestClient(t, first, second)
-          +	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "success" {
-          +		t.Errorf("distinct job targets = %q, %v, want success", got, err)
-          +	}
-          +	c = newRunStatusPagedTestClient(t, first, first)
-          +	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got == "success" {
-          +		t.Errorf("repeated job target = %q, %v, want overlap error", got, err)
+          +func TestCommentPageCapWithoutHeaders(t *testing.T) {
+          +	var patched bool
+          +	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+          +		if r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/issues/comments/2" {
+          +			patched = true
+          +			return
+          +		}
+          +		if r.Method != http.MethodGet {
+          +			t.Errorf("unexpected write %s", r.Method)
+          +			return
+          +		}
+          +		switch r.URL.Query().Get("page") {
+          +		case "1":
+          +			fmt.Fprint(w, `[{"id":1,"body":"first"}]`)
+          +		case "2":
+          +			fmt.Fprint(w, `[{"id":2,"body":"marker","user":{"login":"bot"}}]`)
+          +		default:
+          +			fmt.Fprint(w, "[]")
+          +		}
+          +	}))
+          +	err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 1, "marker", "bot", "marker updated")
+          +	srv.Close()
+          +	if err != nil || !patched {
+          +		t.Fatalf("patch=%t err=%v", patched, err)
           +	}
           +}
           PATCH
-          go test ./internal/engine ./internal/forge -run 'Test(LeaseGap|TimeoutResume|TaskPageBoundaryWithSharedRunURL)' -count=1
+          go test ./internal/engine ./internal/forge ./internal/gitops -count=1 -v -run 'Test(ReleaseFollows|ReplacementBefore|LeaseDuringRelease|TimeoutResume|OneTimeoutPer|CommentPageCap|BuildStagingVerifies)'
