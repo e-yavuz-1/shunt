@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
@@ -57,5 +58,31 @@ func TestBlockedRetryLog(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"event":"pr_blocked"`) || !strings.Contains(logs.String(), `"head_sha":"head-1"`) {
 		t.Errorf("incomplete retry log: %s", logs.String())
+	}
+}
+
+func TestRejectedRestoreRequiresFreshAdmission(t *testing.T) {
+	m := newMock(-1, 1)
+	m.failNativeMerge = 1
+	now := time.Now()
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	e.now = func() time.Time { return now }
+	drive(e, 2)
+	now = now.Add(nativeMergeTimeout + time.Second)
+	m.scheduleRejected = true
+	if err := e.Reconcile(t.Context()); err == nil {
+		t.Fatal("expected restore rejection")
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.staged) != 1 {
+		t.Fatalf("staged after restore rejection: %v", m.staged)
+	}
+	m.scheduleRejected = false
+	m.failNativeMerge = 0
+	drive(e, 3)
+	if fmt.Sprint(m.merged) != "[1]" {
+		t.Fatalf("merges after readmission: %v", m.merged)
 	}
 }
