@@ -32,9 +32,10 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    API object does not expose a pending "merge when checks succeed". Instead the
    issue timeline (`GET /repos/{o}/{r}/issues/{n}/timeline`) contains
    `pull_scheduled_merge` / `pull_cancel_scheduled_merge` events. shunt follows
-   the timeline to an empty page and uses the latest transition. A short page
-   or `X-Total-Count` equal to the page size does not prove the end of the
-   history. The engine checks the schedule again before staging and release.
+   the timeline until an empty page or a confirmed collection total, then
+   uses the latest transition. A short page or `X-Total-Count` equal to the page
+   length does not prove the end of the history. The engine checks the schedule
+   again before staging and release.
 
 2. **A fast-forward does NOT auto-mark PRs merged.** Pushing the base branch to
    a tested staging commit (the classic bors trick) leaves the PRs *open* even
