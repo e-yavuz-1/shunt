@@ -118,7 +118,7 @@ jobs:
           +			}
           +		}))
           +		g := admissionGate{protection: forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"lint", "ci"}}}
-          +		blocked, _, err := g.blocks(t.Context(), forge.New(srv.URL, "token"), "o", "r", 1, "tip", &forge.AutomergeState{})
+          +		blocked, _, err := g.blocks(t.Context(), forge.New(srv.URL, "token"), "o", "r", 1, "tip")
           +		srv.Close()
           +		want := 3
           +		if counted {
@@ -152,4 +152,4 @@ jobs:
           +	}
           +}
           PATCH
-          go test ./internal/engine ./internal/forge -count=1 -run 'Test(MixedStatusTimes|RetryChecksTerminalStatus|GateRejectsContradictoryRunAttempts)'
+          go test ./internal/engine -count=1 -run 'Test(MixedStatusTimes|RetryChecksTerminalStatus|GateRejectsContradictoryRunAttempts)'
