@@ -98,6 +98,13 @@ type BranchProtection struct {
 	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
 }
 
+// BranchProtectionWithChecks optionally replaces ForgeClient.ProtectedBranch.
+// Return the same review policy and the exact required status names in one
+// lookup. An empty list disables status checks.
+type BranchProtectionWithChecks interface {
+	ProtectedBranchWithChecks(ctx context.Context, owner, repo, branch string) (BranchProtection, []string, error)
+}
+
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
 type CommitStatus struct {
 	ID          int64     `json:"id"`
@@ -166,7 +173,7 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		eCfg.BisectFanout = 1
 	}
 
-	return &Engine{e: engine.New(eCfg, &adapter{fc}, &stagerAdapter{st})}
+	return &Engine{e: engine.New(eCfg, &adapter{fc: fc, base: eCfg.Base}, &stagerAdapter{st})}
 }
 
 // mqLogger returns the configured engine logger, defaulting to slog.Default
@@ -222,10 +229,15 @@ type Stager interface {
 
 // adapter wraps a mq.ForgeClient to satisfy engine.ForgeAPI.
 type adapter struct {
-	fc ForgeClient
+	fc   ForgeClient
+	base string
 }
 
 func (a *adapter) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	// Existing hosts only implement listings scoped to the configured base.
+	if base == "" {
+		base = a.base
+	}
 	prs, err := a.fc.ListOpenPRs(ctx, owner, repo, base)
 	if err != nil {
 		return nil, err
@@ -262,11 +274,20 @@ func (a *adapter) ListReviews(ctx context.Context, owner, repo string, index int
 }
 
 func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error) {
-	p, err := a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	var p BranchProtection
+	var checks []string
+	var err error
+	if fc, ok := a.fc.(BranchProtectionWithChecks); ok {
+		p, checks, err = fc.ProtectedBranchWithChecks(ctx, owner, repo, branch)
+	} else {
+		p, err = a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	}
 	if err != nil {
 		return forge.BranchProtection{}, err
 	}
 	return forge.BranchProtection{
+		EnableStatusCheck:             len(checks) > 0,
+		StatusCheckContexts:           checks,
 		RequiredApprovals:             p.RequiredApprovals,
 		EnableApprovalsWhitelist:      p.EnableApprovalsWhitelist,
 		BlockOnRejectedReviews:        p.BlockOnRejectedReviews,
@@ -358,10 +379,11 @@ type stagerAdapter struct {
 	st Stager
 }
 
-func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	refs2 := make([]MergedRef, len(refs))
 	for i, r := range refs {
 		refs2[i] = MergedRef{PR: r.PR, Ref: r.Ref}
 	}
-	return s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	sha, conflict, err := s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	return gitops.Staging{SHA: sha}, conflict, err
 }
