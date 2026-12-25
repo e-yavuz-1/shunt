@@ -207,6 +207,25 @@ func TestPostgresAcquireLeaseExpiredHolderCanBeTakenOver(t *testing.T) {
 	}
 }
 
+func TestPostgresRenewLeaseIfHolder(t *testing.T) {
+	db := &fakeDB{rows: []fakeRow{leaseRow(), {err: sql.ErrNoRows}, {err: sql.ErrConnDone}}}
+	store := &Store{db: db, leaseTbl: "shunt_queue_leases_ns"}
+	key := checkpoint.QueueKey{Owner: "octo", Repo: "app", Base: "main"}
+	for i := range 3 {
+		ok, err := store.RenewLeaseIfHolder(t.Context(), key, "a", time.Minute)
+		if ok != (i == 0) || (err != nil) != (i == 2) {
+			t.Fatalf("renewal %d: held=%t error=%v", i, ok, err)
+		}
+	}
+	q := db.queries[0]
+	if !strings.Contains(q.query, "UPDATE shunt_queue_leases_ns") ||
+		!strings.Contains(q.query, "WHERE owner = $1 AND repo = $2 AND base = $3 AND holder_id = $4") ||
+		strings.Contains(q.query, "expires_at <=") ||
+		!reflect.DeepEqual(q.args, []any{"octo", "app", "main", "a", int64(60_000_000)}) {
+		t.Fatalf("unexpected conditional renewal: %#v", q)
+	}
+}
+
 func leaseRow() fakeRow {
 	return fakeRow{scan: func(dest ...any) error {
 		*dest[0].(*time.Time) = time.Date(2026, 6, 22, 21, 30, 0, 0, time.UTC)
