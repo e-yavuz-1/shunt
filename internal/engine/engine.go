@@ -319,6 +319,8 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Count shared heads across the whole repository before limiting admission.
+	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	var nums []int
 	for _, p := range prs {
 		if p.Base.Ref != e.cfg.Base || p.Head.Sha == "" || heads[p.Head.Sha] != 1 {
@@ -367,11 +369,10 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 		}
 		if ok {
 			nums = append(nums, p.Number)
+			if len(nums) == e.cfg.MaxBatch {
+				break
+			}
 		}
-	}
-	sort.Ints(nums)
-	if e.cfg.MaxBatch > 0 && len(nums) > e.cfg.MaxBatch {
-		nums = nums[:e.cfg.MaxBatch]
 	}
 	return nums, nil
 }
