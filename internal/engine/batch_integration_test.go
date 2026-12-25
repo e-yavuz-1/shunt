@@ -57,8 +57,32 @@ func TestNativeBatchIntegration(t *testing.T) {
 		if err != nil || !found || status.Status != "pending" {
 			t.Fatalf("PR #%d missing pending status: %v", n, err)
 		}
+		if i == 0 {
+			for range 51 {
+				if err := fc.Comment(ctx, owner, repo, n, "Timeline entry"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 		if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, cfg.MergeStyle, heads[i]); err != nil {
 			t.Fatalf("schedule PR #%d: %v", n, err)
+		}
+		if i == 0 {
+			if ok, err := fc.AutomergeScheduled(ctx, owner, repo, n); err != nil || !ok {
+				t.Fatalf("late schedule: %v %v", ok, err)
+			}
+			if ok, err := fc.CancelAutomerge(ctx, owner, repo, n); err != nil || !ok {
+				t.Fatalf("cancel: %v %v", ok, err)
+			}
+			if ok, err := fc.AutomergeScheduled(ctx, owner, repo, n); err != nil || ok {
+				t.Fatalf("late cancellation: %v %v", ok, err)
+			}
+			if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, cfg.MergeStyle, heads[i]); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := fc.AutomergeScheduled(ctx, owner, repo, n); err != nil || !ok {
+				t.Fatalf("late reschedule: %v %v", ok, err)
+			}
 		}
 	}
 	for {
