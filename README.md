@@ -220,6 +220,10 @@ Use `staging_branch` and `staging_sha` to follow a test attempt and `pr` and
 `head_sha` to follow a release. Set `SHUNT_LOG_LEVEL=debug` to see unscheduled
 PRs during admission. Webhook wake logs carry the forge event in `webhook_event`
 and use `event=webhook_received`.
+Each `batch_requeued` record identifies the original staging attempt.
+When a PR is rejected, `bounced` reports whether the forge cancelled a
+schedule (`cancelled=true`) or found none. If cancellation fails, look for
+`cancel_failed` and check the schedule on the forge.
 
 Metrics are process-local and
 restart when the process restarts; queue-age and time-in-queue observations
