@@ -193,13 +193,14 @@ func TestOfferQueue(t *testing.T){
 func TestPostgresLeaderTransfer(t *testing.T) {
 	const ttl = 2*time.Second
 	m:=newMock(-1,2)
+	repo:="takeover"
 	node:=func(id string)*Engine {
 		db,err:=sql.Open("pgx",os.Getenv("TEST_DSN"))
 		if err!=nil{t.Fatal(err)}
 		t.Cleanup(func(){db.Close()})
 		store:=postgres.New(db,"")
 		if err:=store.ApplyMigrations(t.Context());err!=nil{t.Fatal(err)}
-		return New(Config{Owner:"example",Repo:"takeover",Base:"main",StatusCtx:"merge-queue",
+		return New(Config{Owner:"example",Repo:repo,Base:"main",StatusCtx:"merge-queue",
 			StagingBranch:"mq/main/staging",Lease:store,LeaseTTL:ttl,LeaseHolderID:id,Checkpoint:store},m,m)
 	}
 	first,second:=node("first"),node("second")
@@ -220,5 +221,16 @@ func TestPostgresLeaderTransfer(t *testing.T) {
 	m.advanceNative()
 	tick(second)
 	if fmt.Sprint(m.merged)!="[2]" || fmt.Sprint(m.staged)!="[[2] [2]]" {t.Fatalf("after takeover: merged %v staged %v",m.merged,m.staged)}
+	repo="returning"
+	m=newMock(2,1,2)
+	a,b:=node("a"),node("b")
+	tick(a)
+	time.Sleep(ttl+100*time.Millisecond)
+	tick(b)
+	tick(b)
+	time.Sleep(ttl+100*time.Millisecond)
+	tick(a)
+	if fmt.Sprint(m.staged)!="[[1 2] [1 2] [1]]" {t.Fatalf("returning leader missed split: %v",m.staged)}
+	t.Log("returning leader loaded split after A to B to A")
 	t.Log("lease expired, standby restored checkpoint and merged once, former leader inactive")
 }

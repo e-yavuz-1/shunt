@@ -78,7 +78,7 @@ func TestReviewStaleFailure(t *testing.T){
 
 func TestReviewStatusPage(t *testing.T){
  srv:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
- if r.URL.Query().Get("page")=="1" {w.Header().Set("Link",`<?page=2>; rel="next"`);fmt.Fprint(w,`[{"id":2,"context":"other","status":"success"}]`)}else{fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)}
+ if r.URL.Query().Get("page")=="1" {w.Header().Set("Link",`<?page=2>; rel="next"`);fmt.Fprint(w,`[{"id":2,"context":"other","status":"success"}]`)}else if r.URL.Query().Get("page")=="2"{fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)}else{fmt.Fprint(w,"[]")}
  }))
  defer srv.Close()
  _,found,err:=forge.New(srv.URL,"token").LatestCommitStatus(t.Context(),"o","r","tip","ci")
