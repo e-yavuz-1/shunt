@@ -90,15 +90,19 @@ type Review struct {
 // BranchProtection is the subset of a base-branch protection rule the
 // admission gate needs. Absent fields mean the rule does not gate on them.
 type BranchProtection struct {
-	EnableStatusCheck   bool     `json:"enable_status_check"`
-	StatusCheckContexts []string `json:"status_check_contexts"`
-
 	RequiredApprovals             int64 `json:"required_approvals"`
 	EnableApprovalsWhitelist      bool  `json:"enable_approvals_whitelist"`
 	BlockOnRejectedReviews        bool  `json:"block_on_rejected_reviews"`
 	BlockOnOfficialReviewRequests bool  `json:"block_on_official_review_requests"`
 	IgnoreStaleApprovals          bool  `json:"ignore_stale_approvals"`
 	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
+}
+
+// BranchProtectionWithChecks optionally replaces ForgeClient.ProtectedBranch.
+// Return the same review policy and the exact required status names in one
+// lookup. An empty list disables status checks.
+type BranchProtectionWithChecks interface {
+	ProtectedBranchWithChecks(ctx context.Context, owner, repo, branch string) (BranchProtection, []string, error)
 }
 
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
@@ -270,13 +274,20 @@ func (a *adapter) ListReviews(ctx context.Context, owner, repo string, index int
 }
 
 func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error) {
-	p, err := a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	var p BranchProtection
+	var checks []string
+	var err error
+	if fc, ok := a.fc.(BranchProtectionWithChecks); ok {
+		p, checks, err = fc.ProtectedBranchWithChecks(ctx, owner, repo, branch)
+	} else {
+		p, err = a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	}
 	if err != nil {
 		return forge.BranchProtection{}, err
 	}
 	return forge.BranchProtection{
-		EnableStatusCheck:             p.EnableStatusCheck,
-		StatusCheckContexts:           p.StatusCheckContexts,
+		EnableStatusCheck:             len(checks) > 0,
+		StatusCheckContexts:           checks,
 		RequiredApprovals:             p.RequiredApprovals,
 		EnableApprovalsWhitelist:      p.EnableApprovalsWhitelist,
 		BlockOnRejectedReviews:        p.BlockOnRejectedReviews,

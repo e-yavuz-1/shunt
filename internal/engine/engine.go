@@ -751,6 +751,11 @@ func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, e
 // merge has not completed by the deadline it returns unresolved and the next
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
 func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merged int, err error) {
+	requeue := func(reason string, prs []forge.PullRequest) (bool, int, error) {
+		e.requeueActiveRemainder(a, "requeued after "+reason, prs)
+		e.cleanupBatch(ctx, a)
+		return true, merged, nil
+	}
 	for len(a.prs) > 0 {
 		var err error
 		ctx, err = e.renewWindow(ctx)
@@ -771,24 +776,18 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		if current.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(staged.Number, "dropped")
-			e.requeueActiveRemainder(a, "requeued after PR retargeted", a.prs[1:])
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("PR retargeted", a.prs[1:])
 		}
 		if current.State != "open" {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
-			e.requeueActiveRemainder(a, "requeued after an earlier PR left the batch", a.prs[1:])
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("an earlier PR left the batch", a.prs[1:])
 		}
 		if a.rejecting {
 			if _, err := e.bounce(ctx, staged.Number, staged.Head.Sha,
 				"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL); err != nil {
 				return false, merged, err
 			}
-			e.requeueActiveRemainder(a, "requeued after an earlier PR failed to merge", a.prs[1:])
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("an earlier PR failed to merge", a.prs[1:])
 		}
 		if current.Head.Sha != staged.Head.Sha {
 			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
@@ -809,9 +808,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				a.debugURL,
 				true,
 			)
-			e.requeueActiveRemainder(a, "requeued after PR head changed", a.prs)
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("PR head changed", a.prs)
 		}
 
 		queued, err := e.queueEligibility(ctx, current)
@@ -820,9 +817,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		if !queued {
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("auto-merge was cancelled", a.prs)
 		}
 
 		status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
@@ -849,9 +844,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 			if !state.Scheduled {
 				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-				e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
-				e.cleanupBatch(ctx, a)
-				return true, merged, nil
+				return requeue("auto-merge was cancelled", a.prs)
 			}
 			e.batchLogger(a).Error("native auto-merge timed out", "event", "merge_timeout", "pr", staged.Number, "head_sha", staged.Head.Sha)
 			if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
@@ -886,9 +879,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 					true,
 					false,
 				)
-				e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
-				e.cleanupBatch(ctx, a)
-				return true, merged, nil
+				return requeue("auto-merge was cancelled", a.prs)
 			}
 			// The forge has had a full nativeMergeTimeout to complete the
 			// scheduled merge and has not. A PR whose merge repeatedly times
@@ -946,9 +937,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		switch verdict {
 		case "success":
 		case "failure", "cancelled", "error":
-			e.requeueActiveRemainder(a, "requeued after staging result changed", a.prs)
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("staging result changed", a.prs)
 		default:
 			return false, merged, nil
 		}
@@ -985,9 +974,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		if !state.Scheduled {
 			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder(a, "requeued after auto-merge was cancelled", a.prs)
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("auto-merge was cancelled", a.prs)
 		}
 		gate, err := e.admissionGate(ctx)
 		if err != nil {
@@ -997,9 +984,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		} else if blocked {
 			e.skipLand(ctx, staged, current, reason, len(a.prs) > 1, a.debugURL, true)
-			e.requeueActiveRemainder(a, "requeued after an earlier PR was blocked", a.prs[1:])
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
+			return requeue("an earlier PR was blocked", a.prs[1:])
 		}
 		// A second PR can start sharing the head during the final review checks.
 		if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {

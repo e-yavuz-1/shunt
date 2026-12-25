@@ -530,14 +530,20 @@ func TestUpsertCommentWhenPaginationIsIgnored(t *testing.T) {
 	for _, tc := range []struct {
 		size    int
 		counted bool
+		badID   bool
 	}{
-		{issuePageLimit, true},
-		{issuePageLimit + 1, true},
-		{issuePageLimit + 1, false},
+		{issuePageLimit, true, false},
+		{issuePageLimit + 1, true, false},
+		{issuePageLimit + 1, false, false},
+		{1, true, true}, // missing ID
+		{2, true, true}, // duplicate ID
 	} {
 		comments := make([]IssueComment, tc.size)
 		for i := range comments {
 			comments[i].ID = int64(i + 1)
+		}
+		if tc.badID {
+			comments[tc.size-1].ID--
 		}
 		if tc.counted {
 			comments[tc.size-1].Body = "marker"
@@ -558,7 +564,7 @@ func TestUpsertCommentWhenPaginationIsIgnored(t *testing.T) {
 		}))
 		defer srv.Close()
 		err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 7, "marker", "", "marker")
-		if (err == nil) != tc.counted {
+		if (err == nil) != (tc.counted && !tc.badID) {
 			t.Errorf("size %d, counted %t: %v", tc.size, tc.counted, err)
 		}
 	}
