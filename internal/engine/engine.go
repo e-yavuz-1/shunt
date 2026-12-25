@@ -731,6 +731,15 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
+		if a.rejecting {
+			if _, err := e.bounce(ctx, staged.Number, staged.Head.Sha,
+				"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL); err != nil {
+				return false, merged, err
+			}
+			e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
 		if current.Head.Sha != staged.Head.Sha {
 			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
 			if err != nil {
@@ -755,15 +764,6 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return true, merged, nil
 		}
 
-		if a.rejecting {
-			if _, err := e.bounce(ctx, staged.Number, staged.Head.Sha,
-				"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL); err != nil {
-				return false, merged, err
-			}
-			e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
-			e.cleanupBatch(ctx, a)
-			return true, merged, nil
-		}
 		queued, err := e.queueEligibility(ctx, current)
 		if err != nil {
 			return false, merged, err
