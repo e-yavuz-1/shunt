@@ -459,7 +459,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State != "open" || pr.Merged {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || pr.Head.Sha == "" {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -723,6 +723,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			merged++
 			continue
 		}
+		if current.Base.Ref != e.cfg.Base {
+			e.observeQueueExit(staged.Number, "dropped")
+			e.requeueActiveRemainder("requeued after PR retargeted", a.prs[1:])
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
 		if current.State != "open" {
 			e.skipLand(ctx, staged, current, fmt.Sprintf("state changed to %q", current.State), len(a.prs) > 1, a.debugURL, false)
 			e.requeueActiveRemainder("requeued after an earlier PR left the batch", a.prs[1:])
@@ -773,7 +779,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if current.Merged {
 				continue
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				continue
 			}
 			state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -884,7 +890,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if current.Merged {
 			continue
 		}
-		if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 			continue
 		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -952,7 +958,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				// Merged — continue to the next PR in the batch.
 				break
 			}
-			if current.State != "open" || current.Head.Sha != staged.Head.Sha {
+			if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
 				// PR left the mergeable state while we waited; the
 				// next tick's preflight will requeue it.
 				return false, merged, nil

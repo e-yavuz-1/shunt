@@ -242,19 +242,64 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
 	var prs []PullRequest
-	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?state=open&limit=50", repoPath(owner, repo)), nil, &prs); err != nil {
-		return nil, err
-	}
-	if base == "" {
-		return prs, nil
-	}
-	var out []PullRequest
-	for _, p := range prs {
-		if p.Base.Ref == base {
-			out = append(out, p)
+	seen := make(map[int]bool)
+	total := -1
+	var more bool
+	for page := 1; ; page++ {
+		path := fmt.Sprintf("/repos/%s/pulls?state=open&limit=%d&page=%d", repoPath(owner, repo), issuePageLimit, page)
+		var header http.Header
+		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
+		if err != nil {
+			return nil, err
 		}
+		next := hasNext(header)
+		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
+			n, err := strconv.Atoi(counts[0])
+			if err != nil || len(counts) != 1 || n < 0 || total >= 0 && n != total {
+				return nil, errors.New("inconsistent open PR count")
+			}
+			total = n
+			if page == 1 {
+				prs = make([]PullRequest, 0, min(n, 1024))
+			}
+		}
+		batch := make([]PullRequest, 0, issuePageLimit)
+		if err := json.Unmarshal(data, &batch); err != nil || batch == nil {
+			return nil, errors.New("invalid open PR page")
+		}
+		if len(batch) == 0 {
+			if more || next || total >= 0 && len(seen) != total {
+				return nil, errors.New("incomplete open PR listing")
+			}
+			return prs, nil
+		}
+		for _, p := range batch {
+			if p.Number <= 0 || seen[p.Number] {
+				return nil, errors.New("incomplete or duplicate open PR")
+			}
+			if p.Head.Sha == "" {
+				detail, err := c.GetPR(ctx, owner, repo, p.Number)
+				if err != nil {
+					return nil, err
+				}
+				if detail.Number != p.Number || detail.State != "open" || detail.Merged || detail.Head.Sha == "" {
+					return nil, errors.New("cannot verify open PR head")
+				}
+				p = detail
+			}
+			seen[p.Number] = true
+			if base == "" || p.Base.Ref == base {
+				prs = append(prs, p)
+			}
+		}
+		if total >= 0 && len(seen) >= total {
+			if next || len(seen) != total {
+				return nil, errors.New("inconsistent open PR count")
+			}
+			return prs, nil
+		}
+		more = next
 	}
-	return out, nil
 }
 
 // GetPR fetches a single pull request.

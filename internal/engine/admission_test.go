@@ -86,3 +86,39 @@ func TestRejectedRestoreRequiresFreshAdmission(t *testing.T) {
 		t.Fatalf("merges after readmission: %v", m.merged)
 	}
 }
+
+func TestRetargetedRetryAndRelease(t *testing.T) {
+	for _, stage := range []bool{false, true} {
+		m := newMock(-1, 1)
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+		e.enqueue([]int{1})
+		if stage {
+			drive(e, 1)
+		}
+		m.prs[1].Base.Ref = "stable"
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !stage && len(m.staged) > 0 || len(m.nativePending) > 0 || m.bounced[1] {
+			t.Fatal("retargeted PR was processed under the old branch policy")
+		}
+	}
+}
+
+func TestConfirmMissingPRBeyondPageCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			fmt.Fprint(w, `[{"number":1,"head":{"sha":"a"},"base":{"ref":"main"}}]`)
+		case "2":
+			fmt.Fprint(w, `[{"number":2,"head":{"sha":"b"},"base":{"ref":"main"}}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	prs, err := forge.New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "main")
+	if err != nil || len(prs) != 2 || prs[1].Number != 2 {
+		t.Fatalf("incomplete confirmation: %v, %v", prs, err)
+	}
+}
