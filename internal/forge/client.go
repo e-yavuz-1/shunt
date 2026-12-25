@@ -643,8 +643,10 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 		if err != nil {
 			return nil, err
 		}
+		// Both forges can return null past the last timeline page.
+		// The continuation and count checks below still apply.
 		var batch []T
-		if err := json.Unmarshal(data, &batch); err != nil || batch == nil {
+		if err := json.Unmarshal(data, &batch); err != nil || batch == nil && !timeline {
 			return nil, errors.New("invalid issue page")
 		}
 		if counts := header.Values("X-Total-Count"); len(counts) > 0 {
