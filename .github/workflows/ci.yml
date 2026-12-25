@@ -1,4 +1,4 @@
-name: ci
+name: Queue comparison
 on:
   workflow_dispatch:
 
@@ -6,370 +6,59 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  measure:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [352589fd1c0519a3f9364f87a6357c9fbed0d420]
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test-only
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      GOMAXPROCS: "2"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ matrix.ref }}
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Check regressions
+      - name: Compile identical fixtures
         run: |
-          git apply - <<'PATCH'
-          diff --git a/internal/engine/release_identity_test.go b/internal/engine/release_identity_test.go
-          new file mode 100644
-          index 0000000..fcfc1f5
-          --- /dev/null
-          +++ b/internal/engine/release_identity_test.go
-          @@ -0,0 +1,63 @@
-          +package engine
-          +
-          +import (
-          +	"testing"
-          +	"time"
-          +)
-          +
-          +func TestReleaseFollowsTestedPR(t *testing.T) {
-          +	for _, mode := range []string{"moved", "shared", "rescheduled", "foreign"} {
-          +		t.Run(mode, func(t *testing.T) {
-          +			m := newMock(-1, 1)
-          +			e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
-          +			now := time.Now()
-          +			e.now = func() time.Time { return now }
-          +			for range 2 {
-          +				if err := e.Reconcile(t.Context()); err != nil {
-          +					t.Fatal(err)
-          +				}
-          +			}
-          +			if m.latestStatus[1].Status != "success" {
-          +				t.Fatal("missing release")
-          +			}
-          +			if mode == "rescheduled" {
-          +				e.mergeStrikes["head-1"] = mergeStrikeCap - 1
-          +				now = now.Add(nativeMergeTimeout + time.Second)
-          +				m.automergeAt[1] = m.nextEventTime()
-          +			} else {
-          +				m.addPR(2)
-          +				m.prs[2].Base.Ref = "other"
-          +				m.prs[2].Head.Sha = "head-1"
-          +				m.latestStatus[2] = m.latestStatus[1]
-          +				if mode != "shared" {
-          +					m.prs[1].Head.Sha = "new"
-          +				}
-          +				if mode == "foreign" {
-          +					status := m.latestStatus[2]
-          +					status.Description = "independent"
-          +					m.latestStatus[2] = status
-          +				}
-          +			}
-          +			if err := e.Reconcile(t.Context()); err != nil {
-          +				t.Fatal(err)
-          +			}
-          +			if mode == "rescheduled" {
-          +				if !m.scheduleLive[1] || m.bounced[1] {
-          +					t.Fatal("cancelled a replacement schedule")
-          +				}
-          +			} else if (m.latestStatus[2].Status == "success") != (mode == "foreign") {
-          +				t.Fatalf("unexpected inherited status: %+v", m.latestStatus[2])
-          +			}
-          +		})
-          +	}
-          +}
-          +
-          +func TestReplacementBeforeGateFailure(t *testing.T) {
-          +	m := newMock(1, 1)
-          +	e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
-          +	drive(e, 1)
-          +	m.automergeAt[1] = m.nextEventTime()
-          +	if err := e.Reconcile(t.Context()); err != nil || !m.scheduleLive[1] || m.bounced[1] {
-          +		t.Fatalf("replacement cancelled: %v %v", m.calls, err)
-          +	}
-          +}
-          diff --git a/internal/engine/release_lease_test.go b/internal/engine/release_lease_test.go
-          new file mode 100644
-          index 0000000..ba72cb6
-          --- /dev/null
-          +++ b/internal/engine/release_lease_test.go
-          @@ -0,0 +1,35 @@
-          +package engine
-          +
-          +import (
-          +	"context"
-          +	"testing"
-          +	"time"
-          +
-          +	"github.com/rbtr/shunt/internal/forge"
-          +)
-          +
-          +type slowRelease struct{ *mock }
-          +
-          +func (m slowRelease) AutomergeState(ctx context.Context, owner, repo string, n int) (forge.AutomergeState, error) {
-          +	select {
-          +	case <-ctx.Done():
-          +		return forge.AutomergeState{}, ctx.Err()
-          +	case <-time.After(150 * time.Millisecond):
-          +		return m.mock.AutomergeState(ctx, owner, repo, n)
-          +	}
-          +}
-          +
-          +func TestLeaseDuringRelease(t *testing.T) {
-          +	for _, lose := range []bool{false, true} {
-          +		m := newMock(-1, 1)
-          +		lease := &scanLease{}
-          +		e := New(Config{Base: "main", StatusCtx: "queue", Lease: lease, LeaseTTL: 500 * time.Millisecond}, m, m)
-          +		drive(e, 1)
-          +		e.fc = slowRelease{m}
-          +		lease.calls, lease.lose = 0, lose
-          +		err := e.Reconcile(t.Context())
-          +		if lease.calls < 2 || lose && len(m.statuses) != 0 || !lose && (err != nil || m.nativePending[1] == "") {
-          +			t.Fatalf("lose=%t attempts=%d statuses=%v err=%v", lose, lease.calls, m.statuses, err)
-          +		}
-          +	}
-          +}
-          diff --git a/internal/engine/timeout_resume_test.go b/internal/engine/timeout_resume_test.go
-          new file mode 100644
-          index 0000000..144718c
-          --- /dev/null
-          +++ b/internal/engine/timeout_resume_test.go
-          @@ -0,0 +1,65 @@
-          +package engine
-          +
-          +import (
-          +	"context"
-          +	"testing"
-          +	"time"
-          +
-          +	"github.com/rbtr/shunt/internal/forge"
-          +)
-          +
-          +type timeoutForge struct {
-          +	*mock
-          +	fault    string
-          +	restores int
-          +}
-          +
-          +func (f *timeoutForge) AutomergeState(ctx context.Context, owner, repo string, n int) (forge.AutomergeState, error) {
-          +	if f.fault == "timeline" && f.latestStatus[n].Status == "error" {
-          +		f.fault = ""
-          +		return forge.AutomergeState{}, forge.ErrUnavailable
-          +	}
-          +	return f.mock.AutomergeState(ctx, owner, repo, n)
-          +}
-          +
-          +func (f *timeoutForge) ScheduleAutomerge(ctx context.Context, owner, repo string, n int, style, head string) (forge.ScheduleAutomergeResult, error) {
-          +	f.restores++
-          +	if f.fault == "listing" {
-          +		f.listErr = forge.ErrUnavailable
-          +	}
-          +	return f.mock.ScheduleAutomerge(ctx, owner, repo, n, style, head)
-          +}
-          +
-          +func TestTimeoutResume(t *testing.T) {
-          +	for _, fault := range []string{"timeline", "listing", "pending"} {
-          +		t.Run(fault, func(t *testing.T) {
-          +			f := &timeoutForge{mock: newMock(-1, 1)}
-          +			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, f, f)
-          +			now := time.Now()
-          +			e.now = func() time.Time { return now }
-          +			for range 2 {
-          +				if err := e.Reconcile(t.Context()); err != nil {
-          +					t.Fatal(err)
-          +				}
-          +			}
-          +			now = now.Add(nativeMergeTimeout + time.Second)
-          +			f.fault = fault
-          +			if fault == "pending" {
-          +				f.failStatusState, f.failStatusCount = "pending", 1
-          +			}
-          +			// Reconcile defers ErrUnavailable to the next tick.
-          +			if err := e.Reconcile(t.Context()); (err != nil) != (fault == "pending") || f.latestStatus[1].Status != "error" {
-          +				t.Fatalf("expected interrupted timeout, got %v, %v", err, f.statuses)
-          +			}
-          +			f.listErr = nil
-          +			for range 2 {
-          +				if err := e.Reconcile(t.Context()); err != nil {
-          +					t.Fatal(err)
-          +				}
-          +			}
-          +			if len(f.staged) != 2 || f.restores != 1 || e.mergeStrikes["head-1"] != 1 || f.latestStatus[1].Status == "success" {
-          +				t.Fatalf("expected one recovery and fresh staging, got %v, %v, %v", f.staged, f.calls, e.mergeStrikes)
-          +			}
-          +		})
-          +	}
-          +}
-          diff --git a/internal/gitops/staging_test.go b/internal/gitops/staging_test.go
-          new file mode 100644
-          index 0000000..4cdc3e7
-          --- /dev/null
-          +++ b/internal/gitops/staging_test.go
-          @@ -0,0 +1,89 @@
-          +package gitops
-          +
-          +import (
-          +	"os"
-          +	"os/exec"
-          +	"path/filepath"
-          +	"strings"
-          +	"testing"
-          +)
-          +
-          +func TestBuildStagingVerifiesFetchedHeadAndClassifiesFailures(t *testing.T) {
-          +	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-          +	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-          +	t.Setenv("GIT_CONFIG_COUNT", "0")
-          +	repo := t.TempDir()
-          +	git := func(args ...string) string {
-          +		t.Helper()
-          +		cmd := exec.CommandContext(t.Context(), "git", args...)
-          +		cmd.Dir = repo
-          +		out, err := cmd.CombinedOutput()
-          +		if err != nil {
-          +			t.Fatalf("git %v: %v: %s", args, err, out)
-          +		}
-          +		return strings.TrimSpace(string(out))
-          +	}
-          +	commit := func(file, value string) string {
-          +		t.Helper()
-          +		if err := os.WriteFile(filepath.Join(repo, file), []byte(value+"\n"), 0o600); err != nil {
-          +			t.Fatal(err)
-          +		}
-          +		git("add", file)
-          +		git("commit", "-m", value)
-          +		return git("rev-parse", "HEAD")
-          +	}
-          +
-          +	git("init", "-b", "main")
-          +	git("config", "user.name", "Test")
-          +	git("config", "user.email", "test@example.invalid")
-          +	root := commit("shared", "original")
-          +	git("checkout", "-b", "feature")
-          +	head := commit("addition", "clean")
-          +	git("update-ref", "refs/pull/7/head", head)
-          +	git("checkout", "-b", "conflicting", root)
-          +	conflict := commit("shared", "change")
-          +	git("update-ref", "refs/pull/8/head", conflict)
-          +	git("checkout", "main")
-          +	base := commit("shared", "base")
-          +
-          +	stager := NewStager(repo, "", "", "Test", "test@example.invalid")
-          +	clean := MergedRef{PR: 7, Ref: "refs/pull/7/head", Head: head}
-          +	stage, culprit, err := stager.BuildStaging(t.Context(), "main", "mq/valid", []MergedRef{clean})
-          +	if err != nil || culprit != 0 || stage.Base != base || stage.SHA != git("rev-parse", "mq/valid") {
-          +		t.Fatalf("valid staging: %+v, culprit %d, err %v", stage, culprit, err)
-          +	}
-          +	if got := git("rev-list", "--parents", "-1", stage.SHA); got != stage.SHA+" "+base+" "+head {
-          +		t.Fatalf("unexpected staging parents: %s", got)
-          +	}
-          +
-          +	for _, tc := range []struct {
-          +		name    string
-          +		ref     MergedRef
-          +		culprit int
-          +		message string
-          +	}{
-          +		{"changed", MergedRef{PR: 7, Ref: clean.Ref, Head: root}, 0, "cannot verify staged head"},
-          +		{"missing", MergedRef{PR: 9, Ref: "refs/pull/9/head", Head: head}, 0, "fetch pr 9"},
-          +		{"conflict", MergedRef{PR: 8, Ref: "refs/pull/8/head", Head: conflict}, 8, "merge pr 8 conflict"},
-          +		{"signing", clean, 0, "merge pr 7"},
-          +	} {
-          +		t.Run(tc.name, func(t *testing.T) {
-          +			if tc.name == "signing" {
-          +				// Fail a clean merge at commit creation, with no unmerged paths.
-          +				t.Setenv("GIT_CONFIG_COUNT", "2")
-          +				t.Setenv("GIT_CONFIG_KEY_0", "commit.gpgSign")
-          +				t.Setenv("GIT_CONFIG_VALUE_0", "true")
-          +				t.Setenv("GIT_CONFIG_KEY_1", "gpg.program")
-          +				t.Setenv("GIT_CONFIG_VALUE_1", filepath.Join(repo, "missing-signer"))
-          +			}
-          +			branch := "mq/" + tc.name
-          +			stage, culprit, err := stager.BuildStaging(t.Context(), "main", branch, []MergedRef{tc.ref})
-          +			if err == nil || !strings.Contains(err.Error(), tc.message) || culprit != tc.culprit || stage != (Staging{}) {
-          +				t.Fatalf("stage %+v, culprit %d, err %v", stage, culprit, err)
-          +			}
-          +			if got := git("branch", "--list", branch); got != "" {
-          +				t.Fatalf("failed staging pushed %s", got)
-          +			}
-          +		})
-          +	}
-          +}
-          diff --git a/internal/engine/timeout_log_test.go b/internal/engine/timeout_log_test.go
-          new file mode 100644
-          index 0000000..bebd886
-          --- /dev/null
-          +++ b/internal/engine/timeout_log_test.go
-          @@ -0,0 +1,25 @@
-          +package engine
-          +
-          +import (
-          +	"log/slog"
-          +	"strings"
-          +	"testing"
-          +	"time"
-          +
-          +	"github.com/rbtr/shunt/internal/forge"
-          +)
-          +
-          +func TestOneTimeoutPerRelease(t *testing.T) {
-          +	m := newMock(-1, 1)
-          +	var log strings.Builder
-          +	e := New(Config{Base: "main", StatusCtx: "queue", Logger: slog.New(slog.NewJSONHandler(&log, nil))}, m, m)
-          +	drive(e, 1)
-          +	m.addPR(2)
-          +	m.prs[2].Head.Sha = m.prs[1].Head.Sha
-          +	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
-          +	m.latestStatus[2] = m.latestStatus[1]
-          +	drive(e, 2)
-          +	if strings.Count(log.String(), `"event":"merge_timeout"`) != 1 {
-          +		t.Fatal(log.String())
-          +	}
-          +}
-          diff --git a/internal/forge/short_comments_test.go b/internal/forge/short_comments_test.go
-          new file mode 100644
-          index 0000000..68f3dd7
-          --- /dev/null
-          +++ b/internal/forge/short_comments_test.go
-          @@ -0,0 +1,35 @@
-          +package forge
-          +
-          +import (
-          +	"fmt"
-          +	"net/http"
-          +	"net/http/httptest"
-          +	"testing"
-          +)
-          +
-          +func TestCommentPageCapWithoutHeaders(t *testing.T) {
-          +	var patched bool
-          +	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-          +		if r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/issues/comments/2" {
-          +			patched = true
-          +			return
-          +		}
-          +		if r.Method != http.MethodGet {
-          +			t.Errorf("unexpected write %s", r.Method)
-          +			return
-          +		}
-          +		switch r.URL.Query().Get("page") {
-          +		case "1":
-          +			fmt.Fprint(w, `[{"id":1,"body":"first"}]`)
-          +		case "2":
-          +			fmt.Fprint(w, `[{"id":2,"body":"marker","user":{"login":"bot"}}]`)
-          +		default:
-          +			fmt.Fprint(w, "[]")
-          +		}
-          +	}))
-          +	err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 1, "marker", "bot", "marker updated")
-          +	srv.Close()
-          +	if err != nil || !patched {
-          +		t.Fatalf("patch=%t err=%v", patched, err)
-          +	}
-          +}
-          PATCH
-          go test ./internal/engine ./internal/forge ./internal/gitops -count=1 -v -run 'Test(ReleaseFollows|ReplacementBefore|LeaseDuringRelease|TimeoutResume|OneTimeoutPer|CommentPageCap|BuildStagingVerifies)'
+          for rev in before after; do
+            ref=352589fd1c0519a3f9364f87a6357c9fbed0d420
+            if [[ "$rev" == after ]]; then ref=0feac35d04ff27ee12b140a1042e258f85889907; fi
+            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
+            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
+            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
+          done
+      - name: Verify regression cases
+        run: |
+          git show HEAD:review.go.txt > "$RUNNER_TEMP/after/internal/engine/acceptance_test.go"
+          (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/acceptance_test.go && go test ./internal/engine -run '^TestReview' -v -count=1)
+      - name: Verify lease expiry and takeover with two engines
+        env:
+          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
+        run: '"$RUNNER_TEMP/after.test" -test.run "^TestPostgresLeaderTransfer$" -test.v -test.timeout 30s'
+      - name: Check default rate and lease with PostgreSQL
+        env:
+          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
+          PROFILE: lease
+        run: '"$RUNNER_TEMP/after.test" -test.run "^TestOfferQueue$" -test.timeout 5m'
+      - name: Compare workloads in alternating order
+        if: ${{ !cancelled() }}
+        run: |
+          failed=0
+          for order in "before after" "after before" "before after"; do
+            for profile in busy large legacy limited slow filtered counted; do
+              for rev in $order; do
+                echo "$rev $profile"
+                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
+              done
+            done
+          done
+          exit "$failed"

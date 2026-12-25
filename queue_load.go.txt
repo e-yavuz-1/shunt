@@ -232,5 +232,14 @@ func TestPostgresLeaderTransfer(t *testing.T) {
 	tick(a)
 	if fmt.Sprint(m.staged)!="[[1 2] [1 2] [1]]" {t.Fatalf("returning leader missed split: %v",m.staged)}
 	t.Log("returning leader loaded split after A to B to A")
+	repo="pollgap"
+	m=newMock(-1,1)
+	m.runStatus="running"
+	single:=node("only")
+	tick(single)
+	time.Sleep(ttl+100*time.Millisecond)
+	tick(single)
+	if len(m.staged)!=1||len(single.active)!=1{t.Fatalf("same holder restaged: %v",m.staged)}
+	t.Log("same holder resumed active test after expiry")
 	t.Log("lease expired, standby restored checkpoint and merged once, former leader inactive")
 }
