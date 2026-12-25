@@ -722,7 +722,7 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 			return nil, errors.New("incomplete issue pagination")
 		}
 		// Some comment endpoints return the entire list regardless of page.
-		if len(batch) == 0 || len(rows) == total || comments && total < 0 && !next && len(batch) != issuePageLimit {
+		if len(batch) == 0 || len(rows) == total || comments && total < 0 && !next && len(batch) < issuePageLimit {
 			return rows, nil
 		}
 		more = next

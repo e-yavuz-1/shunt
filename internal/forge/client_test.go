@@ -527,48 +527,40 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 }
 
 func TestUpsertCommentWhenPaginationIsIgnored(t *testing.T) {
-	for _, size := range []int{issuePageLimit, issuePageLimit + 1} {
-		comments := make([]IssueComment, size)
+	for _, tc := range []struct {
+		size    int
+		counted bool
+	}{
+		{issuePageLimit, true},
+		{issuePageLimit + 1, true},
+		{issuePageLimit + 1, false},
+	} {
+		comments := make([]IssueComment, tc.size)
 		for i := range comments {
 			comments[i].ID = int64(i + 1)
 		}
-		comments[size-1].Body = "<!-- result --> done"
+		if tc.counted {
+			comments[tc.size-1].Body = "marker"
+		}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet || r.URL.Query().Get("page") != "1" {
+			page := r.URL.Query().Get("page")
+			if r.Method != http.MethodGet || page != "1" && (tc.counted || page != "2") {
 				t.Errorf("unexpected %s %s", r.Method, r.URL)
 				http.NotFound(w, r)
 				return
 			}
-			w.Header().Set("X-Total-Count", strconv.Itoa(size))
+			if tc.counted {
+				w.Header().Set("X-Total-Count", strconv.Itoa(tc.size))
+			}
 			if err := json.NewEncoder(w).Encode(comments); err != nil {
 				t.Error(err)
 			}
 		}))
 		defer srv.Close()
-		if err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 7, "<!-- result -->", "", comments[size-1].Body); err != nil {
-			t.Errorf("size %d: %v", size, err)
+		err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 7, "marker", "", "marker")
+		if (err == nil) != tc.counted {
+			t.Errorf("size %d, counted %t: %v", tc.size, tc.counted, err)
 		}
-	}
-}
-
-func TestUpsertCommentRejectsRepeatedUncountedPage(t *testing.T) {
-	comments := make([]IssueComment, issuePageLimit+1)
-	for i := range comments {
-		comments[i].ID = int64(i + 1)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Query().Get("page") == "3" {
-			t.Errorf("unexpected %s %s", r.Method, r.URL)
-			http.NotFound(w, r)
-			return
-		}
-		if err := json.NewEncoder(w).Encode(comments); err != nil {
-			t.Error(err)
-		}
-	}))
-	defer srv.Close()
-	if err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 7, "marker", "", "marker"); err == nil {
-		t.Fatal("accepted an overlapping page")
 	}
 }
 
