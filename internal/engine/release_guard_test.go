@@ -92,3 +92,24 @@ func TestExistingLandingClaimAvoidsDuplicateWrite(t *testing.T) {
 		t.Fatalf("expected only the release, got %s", got)
 	}
 }
+
+type unorderedPRs struct{ *mock }
+
+func (m unorderedPRs) ListOpenPRs(context.Context, string, string, string) ([]forge.PullRequest, error) {
+	return []forge.PullRequest{*m.prs[3], *m.prs[2], *m.prs[1], *m.prs[4]}, nil
+}
+
+func TestBatchCapLimitsAdmissionWork(t *testing.T) {
+	m := newMock(-1, 1, 2, 3, 4)
+	m.prs[4].Head.Sha = m.prs[1].Head.Sha
+	m.prs[4].Base.Ref = "other"
+	m.beforeAutomergeState = func(n int) {
+		if n != 2 {
+			t.Errorf("unexpected admission lookup for PR #%d", n)
+		}
+	}
+	e := New(Config{Base: "main", MaxBatch: 1}, unorderedPRs{m}, m)
+	if ready, err := e.readyNumbers(t.Context()); err != nil || fmt.Sprint(ready) != "[2]" {
+		t.Fatalf("ready = %v, err = %v", ready, err)
+	}
+}
