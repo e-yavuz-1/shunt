@@ -235,10 +235,10 @@ may require a fresh schedule.
 
 Before retrying cancellation, shunt checks that the same schedule is still
 active. The built-in client compares timeline event IDs. Embedded clients
-supply the transition time. If another PR shares a released head at timeout,
-shunt keeps the batch active without changing the shared status. Recovery
-resumes once that head is unique. A forge can still change between the last
-read and the write.
+supply the transition time. If a timeout involves a shared head with
+no recorded release in this attempt, shunt leaves the status untouched
+until the head is unique. A forge can still change between the last read
+and the write.
 
 Separately, a PR whose scheduled native merge still does not complete within
 `nativeMergeTimeout` (5 minutes) accumulates a strike keyed by its head SHA.
