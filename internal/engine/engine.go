@@ -809,7 +809,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			// mergeStrikeCap consecutive timeouts, bounce it instead of
 			// re-queueing it forever.
 			if e.strikeMergeFailure(staged) {
-				e.batchLogger(a).Warn("PR bounced: native merge repeatedly did not complete", "event", "merge_recovery_exhausted", "head_sha", staged.Head.Sha, "pr", staged.Number, "head", short(staged.Head.Sha))
+				e.batchLogger(a).Warn("native merge recovery limit reached", "event", "merge_recovery_exhausted", "head_sha", staged.Head.Sha, "pr", staged.Number, "head", short(staged.Head.Sha))
 				e.requeueActiveRemainder(a, "requeued after an earlier PR failed to merge", a.prs[1:])
 				e.cleanupBatch(ctx, a)
 				e.bounce(ctx, staged.Number, staged.Head.Sha,
