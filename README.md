@@ -122,6 +122,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`); renewed at each tick and between PRs on long scans. A work window lasts at most half the TTL. |
 | `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
 | `SHUNT_PUBLIC_URL` | = `SHUNT_INSTANCE` | Base URL for the links written into PR comments (set when the bot reaches the forge over an internal URL) |
+| `SHUNT_LOG_LEVEL` | `info` | Minimum JSON log level (`debug`, `info`, `warn`, or `error`). Invalid levels stop startup. |
 | `SHUNT_LISTEN` | `:8080` | Address for the `/healthz`, `/metrics`, `/status`, and `/webhook` endpoints |
 | `SHUNT_WEBHOOK_URL` | — | Public URL Forgejo/Gitea should call, usually `https://shunt.example.com/webhook`. When set, shunt creates/updates a repository webhook for each managed repo. |
 | `SHUNT_WEBHOOK_SECRET` | — | Optional shared secret for Forgejo/Gitea HMAC-SHA256 webhook signature validation |
@@ -212,7 +213,19 @@ Forgejo/Gitea events and wakes reconciliation promptly.
 - `shunt_reconcile_seconds` — histogram of per-queue `Reconcile` call duration.
 
 Logs are structured JSON on stdout, with stable fields such as `component`,
-`owner`, `repo`, and `base` where they apply. Metrics are process-local and
+`owner`, `repo`, and `base` where they apply. Filter queue records by `event`
+(e.g. `pr_blocked`, `checkpoint_restored`, `staged`, `gate_success`, `bisected`,
+`batch_requeued`, `merge_released`, `merge_timeout`, `merge_restored`, or `landed`).
+Use `staging_branch` and `staging_sha` to follow a test attempt and `pr` and
+`head_sha` to follow a release. Set `SHUNT_LOG_LEVEL=debug` to see unscheduled
+PRs during admission. Webhook wake logs carry the forge event in `webhook_event`
+and use `event=webhook_received`.
+Each `batch_requeued` record identifies the original staging attempt.
+When a PR is rejected, `bounced` reports whether the forge cancelled a
+schedule (`cancelled=true`) or found none. If cancellation fails, look for
+`cancel_failed` and check the schedule on the forge.
+
+Metrics are process-local and
 restart when the process restarts; queue-age and time-in-queue observations
 start when the current process first sees a PR, and persisted history remains
 a roadmap item. Forge API rate limiting and health circuits are also
