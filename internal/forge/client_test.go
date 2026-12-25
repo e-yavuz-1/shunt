@@ -177,10 +177,8 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
-		case "3":
-			fmt.Fprint(w, "[]")
 		default:
-			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
 		}
 	}))
 	defer srv.Close()
