@@ -23,7 +23,7 @@ jobs:
         run: |
           for rev in before after; do
             ref=460bbfd5054a3770b236465e5fa01bb242e5a998
-            if [[ "$rev" == after ]]; then ref=3865a4d29d4b8c8b90ab098bfd1e855908339b69; fi
+            if [[ "$rev" == after ]]; then ref=6ee7667a04106b0a0f4af6cb1a1148be86739351; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
