@@ -112,10 +112,31 @@ func newLeaseHolderID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+func newLogger(w io.Writer) (*slog.Logger, error) {
+	level := slog.LevelInfo
+	var err error
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SHUNT_LOG_LEVEL"))) {
+	case "", "info":
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		err = errors.New("SHUNT_LOG_LEVEL must be debug, info, warn, or error")
+	}
+	// Keep a working JSON logger for startup errors.
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), err
+}
+
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	baseLogger := slog.Default()
+	baseLogger, err := newLogger(os.Stdout)
+	slog.SetDefault(baseLogger)
 	logger := baseLogger.With("component", "main")
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -418,7 +439,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !webhookWakes(event) {
-		c.logger().Debug("webhook ignored", "event", event)
+		c.logger().Debug("webhook ignored", "event", "webhook_ignored")
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte("ignored\n"))
 		return
@@ -428,7 +449,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Wake()
-	c.logger().Info("webhook wake requested", "event", event)
+	c.logger().Info("webhook wake requested", "event", "webhook_received", "webhook_event", event)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("wake\n"))
 }

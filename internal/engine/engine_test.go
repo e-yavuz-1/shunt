@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strings"
@@ -2229,6 +2231,117 @@ func assertNoLand(t *testing.T, m *mock) {
 	}
 	if got := fmt.Sprint(m.merged); got != "[]" {
 		t.Errorf("merged = %s, want []", got)
+	}
+}
+
+func TestRequeueLogIdentifiesStagingAttempt(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1, 2)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	drive(e, 1)
+	a := e.active[0]
+	m.prs[1].State = "closed"
+	drive(e, 1)
+	for line := range strings.Lines(logs.String()) {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["event"] == "batch_requeued" {
+			if record["staging_sha"] != a.stagingSHA || record["staging_branch"] != a.stagingBranch {
+				t.Errorf("wrong attempt: %s", line)
+			}
+			return
+		}
+	}
+	t.Fatal("missing batch_requeued event")
+}
+
+type failedCancelForge struct{ *mock }
+
+func (failedCancelForge) CancelAutomerge(context.Context, string, string, int) (bool, error) {
+	return false, forge.ErrUnavailable
+}
+
+func TestRecoveryLogDoesNotClaimBounceAfterHeadChange(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1)
+	m.failNativeMerge = 1
+	now := time.Now()
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	e.now = func() time.Time { return now }
+	drive(e, 2)
+	e.mergeStrikes[m.prs[1].Head.Sha] = mergeStrikeCap - 1
+	now = now.Add(nativeMergeTimeout + time.Second)
+	m.beforeGetPR = func(n int) {
+		if m.latestStatus[n].Status == "error" {
+			m.prs[n].Head.Sha = "new-head"
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `"event":"merge_recovery_exhausted"`) ||
+		!strings.Contains(logs.String(), `"event":"pr_requeued"`) || strings.Contains(logs.String(), "PR bounced") {
+		t.Fatalf("expected recovery exhaustion and requeue without a bounce: %s", logs.String())
+	}
+}
+
+func TestBounceLogDistinguishesFailedCancellation(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, failedCancelForge{m}, m)
+	e.bounce(t.Context(), 1, "head-1", "gate failed", "failure", "")
+	if !strings.Contains(logs.String(), `"event":"cancel_failed"`) ||
+		!strings.Contains(logs.String(), `"head_sha":"head-1"`) || strings.Contains(logs.String(), `"event":"bounced"`) {
+		t.Errorf("ambiguous cancellation: %s", logs.String())
+	}
+}
+
+func TestQueueEvents(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(2, 1, 2)
+	cfg := Config{
+		Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)), Checkpoint: &memoryCheckpointStore{},
+	}
+	if err := New(cfg, m, m).Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	drive(New(cfg, m, m), 12)
+
+	seen := map[string]bool{}
+	for line := range strings.Lines(logs.String()) {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		event, _ := record["event"].(string)
+		if event == "" || record["owner"] != "o" || record["repo"] != "r" || record["base"] != "main" {
+			t.Errorf("incomplete queue event: %s", line)
+		}
+		switch event {
+		case "checkpoint_restored":
+			if record["saved_active"] != float64(1) || record["saved_pending"] != float64(0) {
+				t.Errorf("wrong checkpoint counts: %s", line)
+			}
+		case "staged", "bisected", "merge_released", "landed":
+			if record["staging_sha"] == nil || record["staging_branch"] == nil {
+				t.Errorf("missing batch identity: %s", line)
+			}
+		}
+		if (event == "merge_released" || event == "landed") && record["head_sha"] != "head-1" {
+			t.Errorf("wrong merged head: %s", line)
+		}
+		seen[event] = true
+	}
+	for _, event := range []string{"checkpoint_restored", "staged", "bisected", "merge_released", "landed", "bounced"} {
+		if !seen[event] {
+			t.Errorf("missing %s", event)
+		}
 	}
 }
 

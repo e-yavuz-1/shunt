@@ -740,13 +740,16 @@ func (c *Client) SetCommitStatus(ctx context.Context, owner, repo, sha, statusCo
 }
 
 func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, index int, style, headSHA string) (ScheduleAutomergeResult, error) {
-	_, _, err := c.request(ctx, http.MethodPost,
+	_, status, err := c.request(ctx, http.MethodPost,
 		fmt.Sprintf("/repos/%s/pulls/%d/merge", repoPath(owner, repo), index),
 		map[string]any{
 			"Do":                        style,
 			"head_commit_id":            headSHA,
 			"merge_when_checks_succeed": true,
 		})
+	if status == http.StatusUnprocessableEntity {
+		return ScheduleAutomergeResult{Eligible: false}, nil
+	}
 	if err != nil {
 		var statusErr *httpStatusError
 		if errors.As(err, &statusErr) && statusErr.status == http.StatusConflict &&
@@ -755,7 +758,6 @@ func (c *Client) ScheduleAutomerge(ctx context.Context, owner, repo string, inde
 			// This is a valid eligibility signal.
 			return ScheduleAutomergeResult{Eligible: true}, nil
 		}
-		// Other errors (422, network, auth) — pass through.
 		return ScheduleAutomergeResult{Eligible: false}, err
 	}
 	// 201 Created — schedule accepted.
@@ -772,6 +774,7 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int)
 // or infer a live schedule from a truncated timeline.
 func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) int64) ([]T, error) {
 	timeline := strings.HasSuffix(path, "/timeline")
+	comments := strings.HasSuffix(path, "/comments")
 	if strings.Contains(path, "?") {
 		path += "&"
 	} else {
@@ -827,7 +830,8 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 			total >= 0 && (len(rows) > total || next && len(rows) == total) {
 			return nil, errors.New("incomplete issue pagination")
 		}
-		if len(batch) == 0 || len(rows) == total {
+		// Some comment endpoints return the entire list regardless of page.
+		if len(batch) == 0 || len(rows) == total || comments && total < 0 && !next && len(batch) < issuePageLimit {
 			return rows, nil
 		}
 		more = next
@@ -876,7 +880,8 @@ func (c *Client) Comment(ctx context.Context, owner, repo string, index int, bod
 }
 
 func (c *Client) UpsertComment(ctx context.Context, owner, repo string, index int, marker, botUser, body string) error {
-	comments, err := c.listIssueComments(ctx, owner, repo, index)
+	path := fmt.Sprintf("/repos/%s/issues/%d/comments", repoPath(owner, repo), index)
+	comments, err := issuePages(ctx, c, path, func(c IssueComment) int64 { return c.ID })
 	if err != nil {
 		return err
 	}
@@ -899,21 +904,6 @@ func (c *Client) UpsertComment(ctx context.Context, owner, repo string, index in
 		return nil
 	}
 	return c.do(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/issues/comments/%d", repoPath(owner, repo), existing.ID), map[string]string{"body": body}, nil)
-}
-
-func (c *Client) listIssueComments(ctx context.Context, owner, repo string, index int) ([]IssueComment, error) {
-	var out []IssueComment
-	for page := 1; ; page++ {
-		var comments []IssueComment
-		path := fmt.Sprintf("/repos/%s/issues/%d/comments?limit=%d&page=%d", repoPath(owner, repo), index, issuePageLimit, page)
-		if err := c.do(ctx, http.MethodGet, path, nil, &comments); err != nil {
-			return nil, err
-		}
-		out = append(out, comments...)
-		if len(comments) < issuePageLimit {
-			return out, nil
-		}
-	}
 }
 
 func repoPath(owner, repo string) string {
