@@ -622,7 +622,8 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		attempt int
 		number  int
 		name    string
-		job     string
+		htmlURL string
+		target  string
 	}
 	var out []workflowRun
 	seen := make(map[identity]int)
@@ -655,11 +656,11 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 			if row.ID == 0 {
 				key.number, key.name = cmp.Or(row.IndexInRepo, row.RunNumber), row.WorkflowID
 				if kind == "tasks" {
-					key.job = cmp.Or(row.HTMLURL, row.TargetURL)
+					key.htmlURL, key.target = row.HTMLURL, row.TargetURL
 				}
 			}
 			// A job without its own ID may cross a page boundary only
-			// when its link distinguishes it from earlier jobs of that run.
+			// when its links distinguish it from earlier jobs of that run.
 			if prev := seen[key]; prev != 0 && (prev != page || kind == "runs" || row.ID != 0) {
 				return nil, errors.New("overlapping Actions pages")
 			}
