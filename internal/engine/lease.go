@@ -48,6 +48,7 @@ func (e *Engine) renewWindow(ctx context.Context) (context.Context, error) {
 		return w.work, w.work.Err()
 	}
 	next, cancel := context.WithTimeout(w.parent, e.cfg.LeaseTTL/2)
+	leaseUntil := e.now().Add(e.cfg.LeaseTTL)
 	held, err := e.cfg.Lease.AcquireLease(w.work, e.queueKey(), e.cfg.LeaseHolderID, e.cfg.LeaseTTL)
 	if err != nil || !held || w.work.Err() != nil || !time.Now().Before(until) {
 		e.leaseHeld = false
@@ -58,6 +59,7 @@ func (e *Engine) renewWindow(ctx context.Context) (context.Context, error) {
 		}
 		return w.work, err
 	}
+	e.leaseUntil = leaseUntil
 	w.cancel()
 	w.work, w.cancel = next, cancel
 	return next, nil

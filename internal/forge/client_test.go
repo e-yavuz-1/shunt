@@ -302,7 +302,7 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AutomergeState: %v", err)
 	}
-	if state.Scheduled || !state.UpdatedAt.Equal(cancelledAt) {
+	if state.Scheduled || state.EventID != 51 || !state.UpdatedAt.Equal(cancelledAt) {
 		t.Fatalf("state = %#v, want latest cancellation", state)
 	}
 }
@@ -367,6 +367,8 @@ func TestLatestCommitStatusPaginates(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+		case "3":
+			fmt.Fprint(w, "[]")
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
