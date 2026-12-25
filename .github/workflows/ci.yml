@@ -1,4 +1,4 @@
-name: Queue comparison
+name: Revision upgrade
 on:
   workflow_dispatch:
 
@@ -6,59 +6,46 @@ permissions:
   contents: read
 
 jobs:
-  measure:
+  upgrade:
+    if: github.event.repository.fork
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: test-only
-        ports:
-          - 5432:5432
-        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
-    env:
-      GOMAXPROCS: "2"
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
+          ref: 6021d8c57f08234afa5e5c6e76758b66057bb71d
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Compile identical fixtures
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: eebb53b43578a6cbbbff20de15f0cf30f3588a43 # v0.13.0-r3
+          persist-credentials: false
+          path: previous
+      - name: Rehearse checkpoint and hold upgrade and rollback
         run: |
-          for rev in before after; do
-            ref=4605a6fb93ce7dbccfb05879e22d4276f58f6311
-            if [[ "$rev" == after ]]; then ref=42f378279672a949acd84ad0e33ff14950b10e22; fi
-            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
-            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
-            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
-          done
-      - name: Verify regression cases
-        run: |
-          git show HEAD:review.go.txt > "$RUNNER_TEMP/after/internal/engine/acceptance_test.go"
-          (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/acceptance_test.go && go test ./internal/engine -run '^TestReview' -v -count=1)
-      - name: Verify lease expiry and takeover with two engines
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestPostgresLeaderTransfer$" -test.v -test.timeout 30s'
-      - name: Check default rate and lease with PostgreSQL
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-          PROFILE: lease
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestOfferQueue$" -test.timeout 5m'
-      - name: Compare workloads in alternating order
-        if: ${{ !cancelled() }}
-        run: |
-          failed=0
-          for order in "before after" "after before" "before after"; do
-            for profile in busy large legacy limited slow filtered counted; do
-              for rev in $order; do
-                echo "$rev $profile"
-                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
-              done
-            done
-          done
-          exit "$failed"
+          set -euo pipefail
+          cp internal/engine/upgrade_test.go previous/internal/engine/
+          go test -c ./internal/engine -o "$RUNNER_TEMP/current"
+          (cd previous && go test -c ./internal/engine -o "$RUNNER_TEMP/previous")
+          cd "$RUNNER_TEMP"
+          mkdir local
+          export SHUNT_TEST_DIR="$PWD/local"
+          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
+          cp -a local backup
+          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
+          cp -a backup restored
+          SHUNT_TEST_DIR="$PWD/restored" SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
+          unset SHUNT_TEST_DIR
+          pg_virtualenv bash -euo pipefail <<'SCRIPT'
+          export SHUNT_TEST_POSTGRES=1
+          createdb original
+          export PGDATABASE=original
+          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
+          pg_dump -Fc -f backup.dump
+          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
+          createdb restored
+          pg_restore -d restored backup.dump
+          PGDATABASE=restored SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
+          SCRIPT
