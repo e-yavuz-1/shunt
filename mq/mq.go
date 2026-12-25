@@ -173,7 +173,7 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 		eCfg.BisectFanout = 1
 	}
 
-	return &Engine{e: engine.New(eCfg, &adapter{fc}, &stagerAdapter{st})}
+	return &Engine{e: engine.New(eCfg, &adapter{fc: fc, base: eCfg.Base}, &stagerAdapter{st})}
 }
 
 // mqLogger returns the configured engine logger, defaulting to slog.Default
@@ -229,10 +229,15 @@ type Stager interface {
 
 // adapter wraps a mq.ForgeClient to satisfy engine.ForgeAPI.
 type adapter struct {
-	fc ForgeClient
+	fc   ForgeClient
+	base string
 }
 
 func (a *adapter) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	// Existing hosts only implement listings scoped to the configured base.
+	if base == "" {
+		base = a.base
+	}
 	prs, err := a.fc.ListOpenPRs(ctx, owner, repo, base)
 	if err != nil {
 		return nil, err
@@ -374,10 +379,11 @@ type stagerAdapter struct {
 	st Stager
 }
 
-func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	refs2 := make([]MergedRef, len(refs))
 	for i, r := range refs {
 		refs2[i] = MergedRef{PR: r.PR, Ref: r.Ref}
 	}
-	return s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	sha, conflict, err := s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	return gitops.Staging{SHA: sha}, conflict, err
 }
