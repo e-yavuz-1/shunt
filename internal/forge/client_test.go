@@ -551,6 +551,27 @@ func TestUpsertCommentWhenPaginationIsIgnored(t *testing.T) {
 	}
 }
 
+func TestUpsertCommentRejectsRepeatedUncountedPage(t *testing.T) {
+	comments := make([]IssueComment, issuePageLimit+1)
+	for i := range comments {
+		comments[i].ID = int64(i + 1)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("page") == "3" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(comments); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	if err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 7, "marker", "", "marker"); err == nil {
+		t.Fatal("accepted an overlapping page")
+	}
+}
+
 func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 	var patched map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
