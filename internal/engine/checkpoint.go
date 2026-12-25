@@ -698,6 +698,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		}
 	} else {
 		e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "format_version", snapshot.FormatVersion,
+			"saved_active", len(snapshot.Active), "saved_pending", len(snapshot.Pending),
 			"active_batches", len(e.active), "pending_batches", len(e.pending), "trees", len(e.trees), "outbox_events", len(e.outbox))
 	}
 	return nil

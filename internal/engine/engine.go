@@ -102,6 +102,7 @@ type activeBatch struct {
 	releaseTree        string // tested prefix for the first PR, not proof of release
 	releasedPR         int
 	releasedAt         time.Time
+	timeoutLogged      bool
 	phase              string    // "waiting_gate", "waiting_merge", or "bisecting"
 	phaseSince         time.Time // when the current phase started
 	missingGateRetries int
@@ -2167,7 +2168,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		}
 		if released {
 			recovery := e.batchLogger(a).With("pr", staged.Number, "head_sha", staged.Head.Sha)
-			recovery.Warn("native auto-merge timed out", "event", "merge_timeout", "timeout_ms", nativeMergeTimeout.Milliseconds())
+			if !a.timeoutLogged {
+				recovery.Warn("native auto-merge timed out", "event", "merge_timeout", "timeout_ms", nativeMergeTimeout.Milliseconds())
+				a.timeoutLogged = true
+			}
 			failed := func(operation string, err error) {
 				recovery.Error("native merge recovery failed", "event", "merge_recovery_failed", "operation", operation, "error", logging.Error(err))
 			}
@@ -2426,6 +2430,7 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	a.prs = a.prs[1:]
 	a.releaseTree = ""
 	a.releasedPR = 0
+	a.timeoutLogged = false
 	a.releasedAt = time.Time{}
 	return true, nil
 }

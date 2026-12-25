@@ -180,6 +180,7 @@ func TestQueuedLabelFollowsReleaseOwnership(t *testing.T) {
 		case "/api/v1/repos/o/r/branch_protections":
 			fmt.Fprint(w, "[]")
 		case "/api/v1/repos/o/r/commits/a/statuses":
+			w.Header().Set("X-Total-Count", "1")
 			fmt.Fprintf(w, `[{"context":"queue","status":"success","description":%q,"target_url":"other"}]`, landingSuccessDescription)
 		case "/api/v1/repos/o/r/labels":
 			fmt.Fprint(w, `[{"id":1,"name":"waiting"}]`)
