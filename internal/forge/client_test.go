@@ -610,6 +610,8 @@ func TestRunTargetURLFallsBackToTargetURL(t *testing.T) {
 
 func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 	t.Helper()
+	total := len(payload.WorkflowRuns)
+	payload.TotalCount = &total
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
 			w.WriteHeader(http.StatusNotFound)
@@ -628,6 +630,8 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 
 func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasksResponse) *Client {
 	t.Helper()
+	runCount, taskCount := len(runs.WorkflowRuns), len(tasks.WorkflowRuns)
+	runs.TotalCount, tasks.TotalCount = &runCount, &taskCount
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
@@ -661,7 +665,7 @@ func newRunStatusPagedDualEndpointClient(t *testing.T, runs []runsResponse, task
 			}
 			idx := pageNum - 1
 			if idx < 0 || idx >= len(runs) {
-				if err := json.NewEncoder(w).Encode(runsResponse{}); err != nil {
+				if err := json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{}}); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -691,15 +695,17 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		page := r.URL.Query().Get("page")
-		index := 0
-		if page == "2" {
-			index = 1
+		page, err := strconv.Atoi(r.URL.Query().Get("page"))
+		if err != nil || page < 1 || page > len(pages)+1 {
+			t.Errorf("unexpected page %d", page)
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+			return
 		}
-		if index >= len(pages) {
-			t.Fatalf("unexpected page %s", page)
+		if page > len(pages) {
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+			return
 		}
-		if err := json.NewEncoder(w).Encode(pages[index]); err != nil {
+		if err := json.NewEncoder(w).Encode(pages[page-1]); err != nil {
 			t.Fatal(err)
 		}
 	}))
