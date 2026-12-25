@@ -80,6 +80,9 @@ func TestRejectedRestoreRequiresFreshAdmission(t *testing.T) {
 		t.Fatalf("staged after restore rejection: %v", m.staged)
 	}
 	m.scheduleRejected = false
+	// An operator schedules the PR again after fixing the rejection.
+	m.scheduleLive[1] = true
+	m.automergeAt[1] = m.nextEventTime()
 	m.failNativeMerge = 0
 	drive(e, 3)
 	if fmt.Sprint(m.merged) != "[1]" {
