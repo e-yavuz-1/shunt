@@ -60,12 +60,23 @@ func TestNativeBatchIntegration(t *testing.T) {
 		if err != nil || !found || status.Status != "pending" {
 			t.Fatalf("PR #%d missing pending status: %v", n, err)
 		}
-		if i == 0 {
-			for range 51 {
+		if i < 2 {
+			const marker = "<!-- probe -->"
+			for range 49 + i {
 				if err := fc.Comment(ctx, owner, repo, n, "Timeline entry"); err != nil {
 					t.Fatal(err)
 				}
 			}
+			if err := fc.Comment(ctx, owner, repo, n, marker); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := fc.UpsertComment(ctx, owner, repo, n, marker, owner, marker+" updated"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seen := make(map[int64]bool)
+			updates := 0
 			for page := 1; page <= 2; page++ {
 				path := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues/%d/comments?limit=50&page=%d", instance, owner, repo, n, page)
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
@@ -83,18 +94,24 @@ func TestNativeBatchIntegration(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				for _, comment := range comments {
+					if !seen[comment.ID] && comment.Body == marker+" updated" {
+						updates++
+					}
+					seen[comment.ID] = true
+				}
 				t.Logf("comment page %d: rows=%d total=%q link=%t", page, len(comments), resp.Header.Get("X-Total-Count"), resp.Header.Get("Link") != "")
 			}
-			probe, stop := context.WithTimeout(ctx, 5*time.Second)
-			defer stop()
-			if err := fc.UpsertComment(probe, owner, repo, n, "<!-- probe -->", owner, "<!-- probe --> result"); err != nil {
-				t.Fatal(err)
+			rows := len(seen)
+			if rows != 50+i || updates != 1 {
+				t.Fatalf("PR #%d: %d comments, %d updated markers", n, rows, updates)
 			}
+			t.Logf("PR #%d: %d comments, one updated marker after two upserts", n, rows)
 		}
 		if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, cfg.MergeStyle, heads[i]); err != nil {
 			t.Fatalf("schedule PR #%d: %v", n, err)
 		}
-		if i == 0 {
+		if i == 1 {
 			if ok, err := fc.AutomergeScheduled(ctx, owner, repo, n); err != nil || !ok {
 				t.Fatalf("late schedule: %v %v", ok, err)
 			}
