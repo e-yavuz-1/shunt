@@ -2536,7 +2536,7 @@ func TestNativeMergeLogs(t *testing.T) {
 		{"merged", "", "merge_released,landed"},
 		{"restored", "", "merge_released,merge_timeout,merge_restored"},
 		{"limit", "", "merge_released,merge_timeout,merge_recovery_exhausted"},
-		{"error", "block", "merge_released,merge_timeout,merge_recovery_failed"},
+		{"error", "block", "merge_released,merge_timeout,merge_recovery_failed,merge_restored"},
 		{"rejected", "schedule", "merge_released,merge_timeout,merge_recovery_failed"},
 		{"pending", "pending", "merge_released,merge_timeout,merge_recovery_failed"},
 	} {
@@ -2559,6 +2559,11 @@ func TestNativeMergeLogs(t *testing.T) {
 			}
 			if err := e.Reconcile(t.Context()); (err != nil) != (tc.operation != "") {
 				t.Fatalf("unexpected recovery result: %v", err)
+			}
+			if tc.operation == "block" {
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			var events []string
