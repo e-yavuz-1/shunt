@@ -1540,10 +1540,30 @@ func TestMissingAdvertisedTimelinePage(t *testing.T) {
 			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
 			return
 		}
+		w.Header().Set("X-Total-Count", "0")
 		fmt.Fprint(w, "null")
 	}))
 	defer srv.Close()
 	if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
 		t.Fatalf("accepted incomplete timeline: %+v, %v", state, err)
+	}
+}
+
+func TestTimelineTotalFirstReportedOnLaterPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			w.Header().Set("X-Total-Count", "1")
+			fmt.Fprint(w, `[{"id":1,"type":"comment"}]`)
+		case "2":
+			w.Header().Set("X-Total-Count", "3")
+			fmt.Fprint(w, `[{"id":2,"type":"pull_scheduled_merge"}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
+		t.Fatalf("accepted truncated timeline: %+v, %v", state, err)
 	}
 }

@@ -597,14 +597,28 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 	var lastAt time.Time
 	var header http.Header
 	read, total := 0, -1
-	var continuation bool
+	var continuation, counted bool
 	next := pagesWithHeaders[[]timelineComment](ctx, c, fmt.Sprintf("/repos/%s/issues/%d/timeline", repoPath(owner, repo), index), issuePageLimit, &header)
 	for {
 		comments, err := next()
 		if err != nil {
 			return AutomergeState{}, err
 		}
-		if comments == nil {
+		// Forgejo may report the page length as the total. Only a larger
+		// count establishes a collection size. Otherwise probe the next page.
+		count, countErr := strconv.Atoi(header.Get("X-Total-Count"))
+		counts := header.Values("X-Total-Count")
+		if len(counts) > 0 && (len(counts) != 1 || countErr != nil || count < len(comments)) {
+			return AutomergeState{}, errors.New("invalid timeline count")
+		}
+		if read == 0 {
+			counted = len(counts) == 1
+		}
+		if total < 0 && count > len(comments) {
+			total = count
+		}
+		// Some forges return null past the end of a counted timeline.
+		if comments == nil && (read == 0 || !counted || len(counts) == 0 || count != 0 && count != read) {
 			return AutomergeState{}, errors.New("missing timeline page")
 		}
 		for _, comment := range comments {
@@ -624,14 +638,8 @@ func (c *Client) ScheduleForBase(ctx context.Context, owner, repo, base string, 
 				latest = comment
 			}
 		}
-		// Forgejo can return null past the last page. A short page alone
-		// proves nothing because filtering happens after pagination.
-		count, err := strconv.Atoi(header.Get("X-Total-Count"))
-		if err == nil && len(header.Values("X-Total-Count")) == 1 && read == 0 {
-			total = count
-		}
 		read += len(comments)
-		if total >= 0 && (err != nil || len(header.Values("X-Total-Count")) != 1 || count != total || read > total) {
+		if total >= 0 && (count != total || read > total) {
 			return AutomergeState{}, errors.New("inconsistent timeline count")
 		}
 		more := hasNext(header)
