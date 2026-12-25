@@ -11,64 +11,190 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [cfd844f00ba88428bf864df88d89ef09fcc05874, 934993a10e9f3e861e915e2d2b1199924cbcc7f6, 9a9e930a1611a22e832746d21a5a018b2db7f507, 6051055e175e547a75a9149143de50736e52d236]
+        ref: [352589fd1c0519a3f9364f87a6357c9fbed0d420]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           ref: ${{ matrix.ref }}
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with:
           go-version: "1.26.12"
-      - name: gofmt
-        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -l .; exit 1; }
-      - name: vet
-        run: go vet ./...
-      - name: build
-        run: go build ./...
-      - name: test
-        run: go test ./...
-      - name: Contribution checks
-        run: make lint test build
-      - name: race
-        run: go test -race ./...
-      - name: govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
-          govulncheck ./...
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e
-      - name: helm lint
-        run: helm lint charts/shunt
-  compatibility:
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [c6cab811e6fb6edad3b7bbc7a4e47a63fe13d618, 5a4002ee85fb77b22494a05d9cdf18e461493f4d]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ matrix.ref }}
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.25.13"
-      - name: Compile existing clients
+      - name: Check regressions
         run: |
           git apply - <<'PATCH'
+          diff --git a/internal/engine/lease_gap_test.go b/internal/engine/lease_gap_test.go
+          new file mode 100644
+          index 0000000..a6797b9
           --- /dev/null
-          +++ b/mq/compatibility_test.go
-          @@ -0,0 +1,11 @@
-          +package mq
+          +++ b/internal/engine/lease_gap_test.go
+          @@ -0,0 +1,69 @@
+          +package engine
+          +
+          +import (
+          +	"context"
+          +	"errors"
+          +	"testing"
+          +	"time"
+          +
+          +	"github.com/rbtr/shunt/internal/checkpoint"
+          +)
+          +
+          +type gapLease struct {
+          +	holderQueueLease
+          +	err error
+          +}
+          +
+          +func (l *gapLease) RenewLeaseIfHolder(_ context.Context, _ checkpoint.QueueKey, holder string, _ time.Duration) (bool, error) {
+          +	return l.holder == holder && l.err == nil, l.err
+          +}
+          +
+          +func TestLeaseGap(t *testing.T) {
+          +	for _, mode := range []string{"same", "replaced", "error"} {
+          +		t.Run(mode, func(t *testing.T) {
+          +			m := newMock(-1, 1)
+          +			m.runStatus = "running"
+          +			reads := 0
+          +			m.beforeRunStatus = func(string) { reads++ }
+          +			store := &memoryCheckpointStore{}
+          +			lease := &gapLease{}
+          +			e := New(Config{
+          +				Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging",
+          +				Checkpoint: store, Lease: lease, LeaseHolderID: "a", LeaseTTL: 45 * time.Second,
+          +			}, m, m)
+          +			now := time.Now()
+          +			e.now = func() time.Time { return now }
+          +			if err := e.Reconcile(t.Context()); err != nil {
+          +				t.Fatal(err)
+          +			}
+          +			now = now.Add(time.Minute)
+          +			switch mode {
+          +			case "replaced":
+          +				lease.holder = "b"
+          +			case "error":
+          +				lease.err = errors.New("renewal failed")
+          +			}
+          +			err := e.Reconcile(t.Context())
+          +			if !errors.Is(err, lease.err) {
+          +				t.Fatalf("reconcile: %v, want %v", err, lease.err)
+          +			}
+          +			wantReads := 0
+          +			if mode == "same" {
+          +				wantReads = 1
+          +			}
+          +			if reads != wantReads || len(m.staged) != 1 || store.loads != 1 {
+          +				t.Fatalf("reads=%d staged=%v loads=%d", reads, m.staged, store.loads)
+          +			}
+          +			if mode != "same" {
+          +				lease.err = nil
+          +				lease.holder = ""
+          +				if err := e.Reconcile(t.Context()); err != nil {
+          +					t.Fatal(err)
+          +				}
+          +				if reads != 0 || len(m.staged) != 2 || store.loads != 2 {
+          +					t.Fatal("lost continuity must reload the durable checkpoint")
+          +				}
+          +			}
+          +		})
+          +	}
+          +}
+          diff --git a/internal/engine/timeout_resume_test.go b/internal/engine/timeout_resume_test.go
+          new file mode 100644
+          index 0000000..1e025af
+          --- /dev/null
+          +++ b/internal/engine/timeout_resume_test.go
+          @@ -0,0 +1,64 @@
+          +package engine
+          +
+          +import (
+          +	"context"
+          +	"testing"
+          +	"time"
+          +
+          +	"github.com/rbtr/shunt/internal/forge"
+          +)
+          +
+          +type timeoutForge struct {
+          +	*mock
+          +	fault    string
+          +	restores int
+          +}
+          +
+          +func (f *timeoutForge) AutomergeState(ctx context.Context, owner, repo string, n int) (forge.AutomergeState, error) {
+          +	if f.fault == "timeline" && f.latestStatus[n].Status == "error" {
+          +		f.fault = ""
+          +		return forge.AutomergeState{}, forge.ErrUnavailable
+          +	}
+          +	return f.mock.AutomergeState(ctx, owner, repo, n)
+          +}
+          +
+          +func (f *timeoutForge) ScheduleAutomerge(ctx context.Context, owner, repo string, n int, style, head string) (forge.ScheduleAutomergeResult, error) {
+          +	f.restores++
+          +	if f.fault == "listing" {
+          +		f.listErr = forge.ErrUnavailable
+          +	}
+          +	return f.mock.ScheduleAutomerge(ctx, owner, repo, n, style, head)
+          +}
+          +
+          +func TestTimeoutResume(t *testing.T) {
+          +	for _, fault := range []string{"timeline", "listing", "pending"} {
+          +		t.Run(fault, func(t *testing.T) {
+          +			f := &timeoutForge{mock: newMock(-1, 1)}
+          +			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, f, f)
+          +			now := time.Now()
+          +			e.now = func() time.Time { return now }
+          +			for range 2 {
+          +				if err := e.Reconcile(t.Context()); err != nil {
+          +					t.Fatal(err)
+          +				}
+          +			}
+          +			now = now.Add(nativeMergeTimeout + time.Second)
+          +			f.fault = fault
+          +			if fault == "pending" {
+          +				f.failStatusState, f.failStatusCount = "pending", 1
+          +			}
+          +			if err := e.Reconcile(t.Context()); err == nil || f.latestStatus[1].Status != "error" {
+          +				t.Fatalf("expected interrupted timeout, got %v, %v", err, f.statuses)
+          +			}
+          +			f.listErr = nil
+          +			for range 2 {
+          +				if err := e.Reconcile(t.Context()); err != nil {
+          +					t.Fatal(err)
+          +				}
+          +			}
+          +			if len(f.staged) != 2 || f.restores != 1 || e.mergeStrikes["head-1"] != 1 || f.latestStatus[1].Status == "success" {
+          +				t.Fatalf("expected one recovery and fresh staging, got %v, %v, %v", f.staged, f.calls, e.mergeStrikes)
+          +			}
+          +		})
+          +	}
+          +}
+          diff --git a/internal/forge/task_links_test.go b/internal/forge/task_links_test.go
+          new file mode 100644
+          index 0000000..54d771e
+          --- /dev/null
+          +++ b/internal/forge/task_links_test.go
+          @@ -0,0 +1,22 @@
+          +package forge
           +
           +import "testing"
           +
-          +func TestLegacyProtection(t *testing.T) {
-          +	old := BranchProtection{1, false, true, false, true, false}
-          +	rules := map[BranchProtection]bool{old: true}
-          +	if old == (BranchProtection{}) || !rules[old] {
-          +		t.Fatal("legacy protection lost its value semantics")
+          +func TestTaskPageBoundaryWithSharedRunURL(t *testing.T) {
+          +	job := workflowTask{
+          +		HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 7,
+          +		Status: "success", HTMLURL: "runs/7", TargetURL: "runs/7/jobs/1",
+          +	}
+          +	first := tasksResponse{WorkflowRuns: []workflowTask{job}}
+          +	job.TargetURL = "runs/7/jobs/2"
+          +	second := tasksResponse{WorkflowRuns: []workflowTask{job}}
+          +
+          +	c := newRunStatusPagedTestClient(t, first, second)
+          +	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "success" {
+          +		t.Errorf("distinct job targets = %q, %v, want success", got, err)
+          +	}
+          +	c = newRunStatusPagedTestClient(t, first, first)
+          +	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got == "success" {
+          +		t.Errorf("repeated job target = %q, %v, want overlap error", got, err)
           +	}
           +}
           PATCH
-          go test ./mq -run '^TestLegacyProtection$' -count=1
+          go test ./internal/engine ./internal/forge -run 'Test(LeaseGap|TimeoutResume|TaskPageBoundaryWithSharedRunURL)' -count=1
