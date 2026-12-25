@@ -76,6 +76,7 @@ func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 	case parts[0]=="branch_protections":
 		fmt.Fprint(w,`{"enable_status_check":true,"status_check_contexts":["merge-queue","ci"]}`)
 	case parts[0]=="commits":
+		w.Header().Set("X-Total-Count","1")
 		fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)
 	case parts[0]=="branches" && r.Method=="GET":
 		fmt.Fprintf(w,`{"commit":{"id":%q}}`,f.tip)
@@ -83,10 +84,12 @@ func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 		fmt.Fprint(w,"[]")
 	case path=="actions/runs":
 		f.actions++
+		history:=f.history
+		if os.Getenv("PROFILE")=="filtered" && r.URL.Query().Get("head_sha")=="stage" {history=1}
 		if f.fault && f.faults<len(f.stages) && start==0 {f.faults++;w.WriteHeader(503);return}
-		if f.total {fmt.Fprintf(w,`{"total_count":%d,`,f.history)} else {fmt.Fprint(w,"{")}
+		if f.total {fmt.Fprintf(w,`{"total_count":%d,`,history)} else {fmt.Fprint(w,"{")}
 		fmt.Fprint(w,`"workflow_runs":[`)
-		for i:=start;i<min(start+limit,f.history);i++ {
+		for i:=start;i<min(start+limit,history);i++ {
 			if i>start {fmt.Fprint(w,",")}
 			head,branch:="other","old"
 			if i==0 {head,branch="stage",f.branch}
@@ -125,7 +128,7 @@ func TestOfferQueue(t *testing.T){
 	cfg:=forge.DefaultConfig()
 	cfg.RatePerSecond,cfg.RateBurst=1000000,1000000
 	switch mode{
-	case "large":count,f.eligible,f.history=300,100,500
+	case "large","filtered":count,f.eligible,f.history=300,100,500
 	case "legacy":f.total,f.limit,f.history=false,20,120
 	case "slow": f.slow,f.fault=true,true
 	case "limited":cfg.RatePerSecond,cfg.RateBurst=500,4

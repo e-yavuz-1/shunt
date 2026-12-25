@@ -14,18 +14,34 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 16
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Exercise release boundaries
+      - name: Compile identical fixtures
         run: |
-          git worktree add --detach "$RUNNER_TEMP/before" a0b9c20c8aa14f318dd0c41701876c79019b5f6f
-          git show HEAD:review.go.txt > "$RUNNER_TEMP/before/internal/engine/acceptance_test.go"
-          (cd "$RUNNER_TEMP/before" && go test ./internal/engine -run '^TestReview' -v -count=1) || echo "Baseline failed"
-          git worktree add --detach "$RUNNER_TEMP/current" 460bbfd5054a3770b236465e5fa01bb242e5a998
-          git show HEAD:review.go.txt > "$RUNNER_TEMP/current/internal/engine/acceptance_test.go"
-          cd "$RUNNER_TEMP/current"
-          gofmt -w internal/engine/acceptance_test.go
-          go test ./internal/engine -run '^TestReview' -v -count=1
+          for rev in before after; do
+            ref=460bbfd5054a3770b236465e5fa01bb242e5a998
+            if [[ "$rev" == after ]]; then ref=3865a4d29d4b8c8b90ab098bfd1e855908339b69; fi
+            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
+            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
+            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
+          done
+      - name: Verify regression cases
+        run: |
+          git show HEAD:review.go.txt > "$RUNNER_TEMP/after/internal/engine/acceptance_test.go"
+          (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/acceptance_test.go && go test ./internal/engine -run '^TestReview' -v -count=1)
+      - name: Compare workloads in alternating order
+        if: ${{ !cancelled() }}
+        run: |
+          failed=0
+          for order in "before after" "after before" "before after"; do
+            for profile in busy large legacy limited slow filtered; do
+              for rev in $order; do
+                echo "$rev $profile"
+                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
+              done
+            done
+          done
+          exit "$failed"
