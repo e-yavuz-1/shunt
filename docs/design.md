@@ -32,7 +32,7 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    API object does not expose a pending "merge when checks succeed". Instead the
    issue timeline (`GET /repos/{o}/{r}/issues/{n}/timeline`) contains
    `pull_scheduled_merge` / `pull_cancel_scheduled_merge` events. shunt scans all
-   pages and uses the latest transition. A newer terminal `merge-queue` status
+   pages, including short pages, and uses the latest transition. A newer terminal `merge-queue` status
    invalidates an orphaned schedule event left behind by a failed native merge.
 
 2. **A fast-forward does NOT auto-mark PRs merged.** Pushing the base branch to
@@ -87,9 +87,10 @@ releases keep the historical process-local state.
 
 When Postgres is configured, each `(owner, repo, base)` must first acquire its
 durable queue lease before loading a checkpoint or calling the forge. The lease
-is renewed once per `Reconcile()` call, and that call receives a deadline at
-half the configured lease TTL so no holder keeps mutating after its lease can
-expire. A replica that cannot acquire it does nothing for that queue; one that
+is renewed at the start of each reconcile and between PRs when a quarter of
+the TTL has elapsed. Each work window ends at half the TTL. A renewal must
+finish within the previous window or the worker stops. A single slow request
+or Git operation still has to fit in the remaining window. A replica that cannot acquire it does nothing for that queue; one that
 takes it over drops process-local queue and comment caches, then reloads the
 durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not

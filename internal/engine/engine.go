@@ -133,6 +133,7 @@ type Engine struct {
 	checkpointExists bool
 	leaseHeld        bool
 	durableLease     bool
+	window           *leaseWindow
 }
 
 func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
@@ -167,9 +168,13 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
 	if e.durableLease {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
-		defer cancel()
+		e.window = &leaseWindow{parent: ctx}
+		ctx, e.window.cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
+		e.window.work = ctx
+		defer func() {
+			e.window.cancel()
+			e.window = nil
+		}()
 	}
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
@@ -207,18 +212,20 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		return err
 	}
 	resolved, err := e.checkActive(ctx)
+	ctx = e.currentWindow(ctx)
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
 		for len(e.active) < e.activeLimit() {
 			var started bool
 			started, err = e.startNext(ctx)
+			ctx = e.currentWindow(ctx)
 			if err != nil || !started {
 				break
 			}
 		}
 	}
-	if err := e.reconcileContextErr(ctx); err != nil {
-		return err
+	if ctxErr := e.reconcileContextErr(ctx); ctxErr != nil {
+		return errors.Join(err, ctxErr)
 	}
 	if checkpointErr := e.saveCheckpoint(ctx); checkpointErr != nil {
 		if err != nil {
@@ -317,6 +324,10 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	for _, p := range prs {
 		// Quick check: if the PR is not scheduled, it was likely a bounced
 		// or cancelled PR — skip without the admission gate.
+		ctx, err = e.renewWindow(ctx)
+		if err != nil {
+			return nil, err
+		}
 		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
 		if err != nil {
 			return nil, err
@@ -438,6 +449,10 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 	var out []forge.PullRequest
 	var open map[int]bool
 	for _, n := range nums {
+		ctx, err = e.renewWindow(ctx)
+		if err != nil {
+			return nil, err
+		}
 		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
 		if errors.Is(err, forge.ErrNotFound) {
 			// Confirm missing PRs with at most one listing per candidate.
@@ -504,6 +519,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 		ready, err := e.readyNumbers(ctx)
+		ctx = e.currentWindow(ctx)
 		if err != nil {
 			return false, err
 		}
@@ -527,6 +543,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	}
 	cand := e.pending[0]
 	prs, err := e.resolve(ctx, cand)
+	ctx = e.currentWindow(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -591,6 +608,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
 		if a.outcome == "" {
 			changed, err := e.requeueActiveIfHeadChanged(ctx, a)
+			ctx = e.currentWindow(ctx)
 			if err != nil {
 				return false, err
 			}
@@ -604,6 +622,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			switch status {
 			case "success", "failure", "cancelled", "error":
 				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
+				ctx = e.currentWindow(ctx)
 				if err != nil {
 					return false, err
 				}
@@ -612,6 +631,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				debugURL := e.debugURL(ctx, a)
 				changed, err = e.requeueActiveIfHeadChanged(ctx, a)
+				ctx = e.currentWindow(ctx)
 				if err != nil {
 					return false, err
 				}
@@ -671,6 +691,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 
 func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
 	changed, err := e.activeHeadChanged(ctx, a)
+	ctx = e.currentWindow(ctx)
 	if err != nil || !changed {
 		return changed, err
 	}
@@ -680,6 +701,11 @@ func (e *Engine) requeueActiveIfHeadChanged(ctx context.Context, a *activeBatch)
 
 func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, error) {
 	for _, staged := range a.prs {
+		var err error
+		ctx, err = e.renewWindow(ctx)
+		if err != nil {
+			return false, err
+		}
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, err
@@ -702,6 +728,11 @@ func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, e
 // tick re-checks (nativeMergeTimeout recovery still applies across ticks).
 func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merged int, err error) {
 	for len(a.prs) > 0 {
+		var err error
+		ctx, err = e.renewWindow(ctx)
+		if err != nil {
+			return false, merged, err
+		}
 		staged := a.prs[0]
 		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
