@@ -397,10 +397,9 @@ func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch stri
 		for _, run := range latest {
 			rows = append(rows, run)
 		}
-		if target := gateTarget(rows); target != "" {
-			return target, nil
-		}
-	} else if !errors.Is(err, ErrNotFound) {
+		return gateTarget(rows), nil
+	}
+	if !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
 	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
@@ -584,6 +583,7 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 	}
 	var out []workflowRun
 	seen := make(map[identity]int)
+	byID := make(map[int64]int)
 	total, read := -1, 0
 	var more bool
 	filter := ""
@@ -623,6 +623,12 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 			seen[key] = page
 			if (row.HeadSHA != "" || row.CommitSHA != "") && row.HeadSHA != sha && row.CommitSHA != sha ||
 				branch != "" && (row.HeadBranch != "" || row.PrettyRef != "") && row.HeadBranch != branch && row.PrettyRef != branch {
+				if row.ID != 0 {
+					if i, ok := byID[row.ID]; ok && i >= 0 {
+						return nil, errors.New("conflicting Actions head")
+					}
+					byID[row.ID] = -1
+				}
 				continue
 			}
 			head, ref := row.HeadSHA, row.HeadBranch
@@ -631,9 +637,27 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 					return nil, err
 				}
 				head, ref = row.CommitSHA, row.PrettyRef
+			} else if row.CommitSHA != "" && row.CommitSHA != head ||
+				row.PrettyRef != "" && row.PrettyRef != ref ||
+				row.IndexInRepo != 0 && row.IndexInRepo != row.RunNumber {
+				return nil, errors.New("conflicting task identity")
 			}
 			if head != sha || branch != "" && ref != branch {
 				return nil, errors.New("incomplete staging identity")
+			}
+			// Attempts of one ID must describe the same workflow run.
+			if row.ID != 0 {
+				if i, ok := byID[row.ID]; ok {
+					if i < 0 {
+						return nil, errors.New("conflicting Actions head")
+					}
+					prev := out[i]
+					if row.WorkflowID != prev.WorkflowID || row.IndexInRepo != prev.IndexInRepo || row.RunNumber != prev.RunNumber ||
+						cmp.Or(row.Event, row.TriggerEvent) != cmp.Or(prev.Event, prev.TriggerEvent) {
+						return nil, errors.New("inconsistent Actions identity across attempts")
+					}
+				}
+				byID[row.ID] = len(out)
 			}
 			out = append(out, row)
 		}
@@ -653,7 +677,7 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		}
 		next := hasNext(header)
 		if len(body.WorkflowRuns) == 0 {
-			if more || next || total > read || read > 0 && body.WorkflowRuns == nil {
+			if more || next || total >= 0 && total != read || read > 0 && body.WorkflowRuns == nil {
 				return nil, errors.New("incomplete Actions page")
 			}
 			return out, nil
