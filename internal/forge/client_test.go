@@ -1490,3 +1490,60 @@ func TestStageBusyChecksAllPages(t *testing.T) {
 		t.Fatalf("missed running workflow: %v %v", busy, err)
 	}
 }
+
+func TestTimelinePageLocalCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  string
+		last   string
+		queued bool
+	}{
+		{"late schedule", "comment", "pull_scheduled_merge", true},
+		{"rescheduled", "pull_cancel_scheduled_merge", "pull_scheduled_merge", true},
+		{"cancelled", "pull_scheduled_merge", "pull_cancel_scheduled_merge", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var events []timelineComment
+				switch r.URL.Query().Get("page") {
+				case "1":
+					for i := 1; i <= issuePageLimit; i++ {
+						events = append(events, timelineComment{ID: int64(i), Type: "comment"})
+					}
+					events[10].Type = tc.first
+				case "2":
+					events = []timelineComment{{ID: 51, Type: "comment"}, {ID: 52, Type: tc.last}, {ID: 53, Type: "comment"}}
+				default:
+					if tc.queued {
+						events = []timelineComment{}
+					}
+				}
+				w.Header().Set("X-Total-Count", strconv.Itoa(len(events)))
+				if err := json.NewEncoder(w).Encode(events); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+			state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1)
+			if err != nil || state.Scheduled != tc.queued {
+				t.Fatalf("scheduled = %v, want %v, err = %v", state.Scheduled, tc.queued, err)
+			}
+		})
+	}
+}
+
+func TestMissingAdvertisedTimelinePage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			w.Header().Set("Link", `<?page=2>; rel="next"`)
+			w.Header().Set("X-Total-Count", "1")
+			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+			return
+		}
+		fmt.Fprint(w, "null")
+	}))
+	defer srv.Close()
+	if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
+		t.Fatalf("accepted incomplete timeline: %+v, %v", state, err)
+	}
+}
