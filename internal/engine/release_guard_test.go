@@ -86,7 +86,7 @@ func TestExistingLandingClaimAvoidsDuplicateWrite(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
 	drive(e, 1)
-	m.latestStatus[1] = forge.CommitStatus{Status: "pending", Description: landingClaimDescription}
+	m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "pending", Description: landingClaimDescription}
 	drive(e, 1)
 	if got := fmt.Sprint(m.statuses); got != "[head-1:success]" {
 		t.Fatalf("expected only the release, got %s", got)
