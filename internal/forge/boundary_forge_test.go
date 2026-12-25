@@ -40,7 +40,7 @@ func TestGiteaGateEvidence(t *testing.T) {
 }
 
 func TestBoundaryPages(t *testing.T) {
-	for _, mode := range []string{"timeline", "reviews", "review-count", "legacy", "links"} {
+	for _, mode := range []string{"timeline", "reviews", "review-count", "review-short", "legacy", "links"} {
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				page := r.URL.Query().Get("page")
@@ -55,10 +55,10 @@ func TestBoundaryPages(t *testing.T) {
 					default:
 						fmt.Fprint(w, "[]")
 					}
-				case "reviews", "review-count":
+				case "reviews", "review-count", "review-short":
 					if mode == "review-count" {
 						w.Header().Set("X-Total-Count", "2")
-					} else if page == "1" {
+					} else if mode == "reviews" && page == "1" {
 						w.Header().Set("Link", `<?page=2>; rel="next"`)
 					}
 					switch page {
@@ -94,7 +94,7 @@ func TestBoundaryPages(t *testing.T) {
 				if err == nil && state.Scheduled {
 					t.Error("missed withdrawal under strict pagination")
 				}
-			case "reviews", "review-count":
+			case "reviews", "review-count", "review-short":
 				rows, err := c.ListReviews(t.Context(), "o", "r", 1)
 				if err != nil || len(rows) != 2 || rows[1].State != "REQUEST_CHANGES" {
 					t.Errorf("missed rejection: %v, %v", rows, err)
@@ -190,6 +190,7 @@ func TestOpenListingReusesSupportedPageSize(t *testing.T) {
 
 func TestStatusWithoutIDIsNotAbsent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "1")
 		fmt.Fprint(w, `[{"context":"gate","status":"pending"}]`)
 	}))
 	defer server.Close()
@@ -200,13 +201,13 @@ func TestStatusWithoutIDIsNotAbsent(t *testing.T) {
 }
 
 func TestCommitStatusShortPages(t *testing.T) {
-	for _, mode := range []string{"next", "total"} {
+	for _, mode := range []string{"next", "total", "short"} {
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				page := r.URL.Query().Get("page")
 				if mode == "total" {
 					w.Header().Set("X-Total-Count", "2")
-				} else if page == "1" {
+				} else if mode == "next" && page == "1" {
 					w.Header().Set("Link", `<?page=2>; rel="next"`)
 				}
 				switch page {
