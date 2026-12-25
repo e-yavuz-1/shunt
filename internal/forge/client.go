@@ -1181,7 +1181,9 @@ func listPages[T any](ctx context.Context, c *Client, path string) ([]T, error) 
 		if more || len(all) < total {
 			continue
 		}
-		if c.lastPage(len(batch), issuePageLimit) {
+		// Some forges return every issue comment regardless of page or limit.
+		if c.lastPage(len(batch), issuePageLimit) ||
+			!c.cfg.StrictPagination && len(all) == total && strings.HasSuffix(path, "/comments") {
 			return all, nil
 		}
 	}
@@ -1342,7 +1344,12 @@ func (c *Client) UpsertComment(ctx context.Context, owner, repo string, index in
 		return err
 	}
 	var existing IssueComment
+	seen := make(map[int64]bool, len(comments))
 	for _, comment := range comments {
+		if comment.ID <= 0 || seen[comment.ID] {
+			return errors.New("missing or duplicate comment ID")
+		}
+		seen[comment.ID] = true
 		if !strings.Contains(comment.Body, marker) {
 			continue
 		}

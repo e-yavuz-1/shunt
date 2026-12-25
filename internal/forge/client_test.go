@@ -815,6 +815,55 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 	}
 }
 
+func TestCountedCommentPages(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		size   int
+		strict bool
+		next   bool
+		badID  int64
+	}{
+		{"full", 50, false, false, -1},
+		{"oversized", 51, false, false, -1},
+		{"strict probe", 50, true, false, -1},
+		{"conflicting link", 50, false, true, -1},
+		{"missing ID", 2, false, false, 0},
+		{"duplicate ID", 2, false, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := make([]IssueComment, tc.size)
+			for i := range rows {
+				rows[i].ID = int64(i + 1)
+			}
+			if tc.badID >= 0 {
+				rows[tc.size-1].ID = tc.badID
+			} else {
+				rows[tc.size-1].Body = "marker"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected write: %s", r.Method)
+				}
+				w.Header().Set("X-Total-Count", strconv.Itoa(tc.size))
+				if tc.next {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+				}
+				if err := json.NewEncoder(w).Encode(rows); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "token")
+			c.cfg.StrictPagination = tc.strict
+			c.limiter = newTokenBucket(100, 100)
+			err := c.UpsertComment(t.Context(), "o", "r", 1, "marker", "", "marker")
+			if (err != nil) != (tc.strict || tc.next || tc.badID >= 0) {
+				t.Fatalf("unexpected comment result: %v", err)
+			}
+		})
+	}
+}
+
 func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 	var patched map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
