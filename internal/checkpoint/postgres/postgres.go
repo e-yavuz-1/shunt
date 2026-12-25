@@ -114,6 +114,30 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 // nil when another holder has an unexpired lease. A holder can renew its own
 // lease, and a different holder can take over after expiry.
 func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error) {
+	return p.writeLease(ctx, key, holderID, ttl, `
+INSERT INTO %[1]s (owner, repo, base, holder_id, expires_at)
+VALUES ($1, $2, $3, $4, now() + $5 * interval '1 microsecond')
+ON CONFLICT (owner, repo, base) DO UPDATE SET
+    holder_id = EXCLUDED.holder_id,
+    expires_at = EXCLUDED.expires_at
+WHERE %[1]s.holder_id = EXCLUDED.holder_id
+   OR %[1]s.expires_at <= now()
+RETURNING expires_at
+`)
+}
+
+// RenewLeaseIfHolder atomically extends even an expired lease if the row
+// still belongs to this replica. A missing or replaced row returns false.
+func (p *Store) RenewLeaseIfHolder(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration) (bool, error) {
+	return p.writeLease(ctx, key, holderID, ttl, `
+UPDATE %s
+SET expires_at = now() + $5 * interval '1 microsecond'
+WHERE owner = $1 AND repo = $2 AND base = $3 AND holder_id = $4
+RETURNING expires_at
+`)
+}
+
+func (p *Store) writeLease(ctx context.Context, key checkpoint.QueueKey, holderID string, ttl time.Duration, query string) (bool, error) {
 	if err := p.ready(); err != nil {
 		return false, err
 	}
@@ -128,16 +152,7 @@ func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holde
 	}
 
 	var expiresAt time.Time
-	err := p.db.QueryRowContext(ctx, fmt.Sprintf(`
-INSERT INTO %s (owner, repo, base, holder_id, expires_at)
-VALUES ($1, $2, $3, $4, now() + $5 * interval '1 microsecond')
-ON CONFLICT (owner, repo, base) DO UPDATE SET
-    holder_id = EXCLUDED.holder_id,
-    expires_at = EXCLUDED.expires_at
-WHERE %s.holder_id = EXCLUDED.holder_id
-   OR %s.expires_at <= now()
-RETURNING expires_at
-`, p.leaseTbl, p.leaseTbl, p.leaseTbl), key.Owner, key.Repo, key.Base, holderID, ttl.Microseconds()).Scan(&expiresAt)
+	err := p.db.QueryRowContext(ctx, fmt.Sprintf(query, p.leaseTbl), key.Owner, key.Repo, key.Base, holderID, ttl.Microseconds()).Scan(&expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
