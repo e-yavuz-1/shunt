@@ -1,4 +1,4 @@
-name: Queue comparison
+name: ci
 on:
   workflow_dispatch:
 
@@ -6,59 +6,69 @@ permissions:
   contents: read
 
 jobs:
-  measure:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: test-only
-        ports:
-          - 5432:5432
-        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
-    env:
-      GOMAXPROCS: "2"
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [535fbd6a3be3e28807152e446f86c5ad0a5c5486, 9c80fedee602c9afe28b7663bcde0781ae7f5860, 47c672785d0ec8812fce9b34ffd5e3691e0e655b, 95c48ecc758de07d0bb7f62e8ced2da4084c6b3a]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
+          ref: ${{ matrix.ref }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Compile identical fixtures
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -l .; exit 1; }
+      - name: vet
+        run: go vet ./...
+      - name: build
+        run: go build ./...
+      - name: test
+        run: go test ./...
+      - name: Contribution checks
+        run: make lint test build
+      - name: race
+        run: go test -race ./...
+      - name: govulncheck
         run: |
-          for rev in before after; do
-            ref=352589fd1c0519a3f9364f87a6357c9fbed0d420
-            if [[ "$rev" == after ]]; then ref=0feac35d04ff27ee12b140a1042e258f85889907; fi
-            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
-            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
-            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
-          done
-      - name: Verify regression cases
+          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
+          govulncheck ./...
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e
+      - name: helm lint
+        run: helm lint charts/shunt
+  compatibility:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [ca20a7a6bc399218d1f6ee6c4694350534e3fdef, ba8632d2a8f46f3ddeed7f5648b9c3cfe2573d34]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.25.13"
+      - name: Compile existing clients
         run: |
-          git show HEAD:review.go.txt > "$RUNNER_TEMP/after/internal/engine/acceptance_test.go"
-          (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/acceptance_test.go && go test ./internal/engine -run '^TestReview' -v -count=1)
-      - name: Verify lease expiry and takeover with two engines
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestPostgresLeaderTransfer$" -test.v -test.timeout 30s'
-      - name: Check default rate and lease with PostgreSQL
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-          PROFILE: lease
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestOfferQueue$" -test.timeout 5m'
-      - name: Compare workloads in alternating order
-        if: ${{ !cancelled() }}
-        run: |
-          failed=0
-          for order in "before after" "after before" "before after"; do
-            for profile in busy large legacy limited slow filtered counted; do
-              for rev in $order; do
-                echo "$rev $profile"
-                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
-              done
-            done
-          done
-          exit "$failed"
+          git apply - <<'PATCH'
+          --- /dev/null
+          +++ b/mq/compatibility_test.go
+          @@ -0,0 +1,11 @@
+          +package mq
+          +
+          +import "testing"
+          +
+          +func TestLegacyProtection(t *testing.T) {
+          +	old := BranchProtection{1, false, true, false, true, false}
+          +	rules := map[BranchProtection]bool{old: true}
+          +	if old == (BranchProtection{}) || !rules[old] {
+          +		t.Fatal("legacy protection lost its value semantics")
+          +	}
+          +}
+          PATCH
+          go test ./mq -run '^TestLegacyProtection$' -count=1
