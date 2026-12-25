@@ -92,7 +92,7 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `[{"state":"APPROVED","official":true,"dismissed":false,"stale":true},{"state":"REQUEST_CHANGES","official":true},{"state":"COMMENT","official":false}]`)
+		fmt.Fprint(w, `[{"id":1,"state":"APPROVED","official":true,"dismissed":false,"stale":true},{"id":2,"state":"REQUEST_CHANGES","official":true},{"id":3,"state":"COMMENT","official":false}]`)
 	}))
 	defer srv.Close()
 
@@ -104,10 +104,10 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	if len(reviews) != 3 {
 		t.Fatalf("reviews = %d, want 3", len(reviews))
 	}
-	if reviews[0] != (Review{State: "APPROVED", Official: true, Stale: true}) {
+	if reviews[0] != (Review{ID: 1, State: "APPROVED", Official: true, Stale: true}) {
 		t.Fatalf("review[0] = %+v", reviews[0])
 	}
-	if reviews[1] != (Review{State: "REQUEST_CHANGES", Official: true}) {
+	if reviews[1] != (Review{ID: 2, State: "REQUEST_CHANGES", Official: true}) {
 		t.Fatalf("review[1] = %+v", reviews[1])
 	}
 }
@@ -161,6 +161,9 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 		case "1":
 			w.Header().Set("Link", `<?page=2>; rel="next"`)
 			comments := make([]timelineComment, 20)
+			for i := range comments {
+				comments[i].ID = int64(i + 1)
+			}
 			comments[0] = timelineComment{ID: 1, Type: "pull_scheduled_merge", CreatedAt: scheduledAt}
 			if err := json.NewEncoder(w).Encode(comments); err != nil {
 				t.Fatal(err)
