@@ -148,7 +148,7 @@ func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext st
 	}
 	return forge.CommitStatus{}, false, nil
 }
-func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, _ string) error {
+func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, target string) error {
 	if state == m.failStatusState && m.failStatusCount > 0 {
 		m.failStatusCount--
 		return fmt.Errorf("set %s status", state)
@@ -161,6 +161,7 @@ func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, stat
 				ID:          m.eventSeq,
 				Status:      state,
 				Description: desc,
+				TargetURL:   target,
 				Context:     statusContext,
 				CreatedAt:   m.nextEventTime(),
 			}
@@ -283,7 +284,7 @@ func (m *mock) advanceNative() {
 	}
 }
 
-func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	var nums []int
 	for _, r := range refs {
 		nums = append(nums, r.PR)
@@ -292,11 +293,11 @@ func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []g
 	m.stagingBranches = append(m.stagingBranches, stagingBranch)
 	baseMerged := m.conflictBasePR > 0 && m.prs[m.conflictBasePR].Merged
 	if idx := indexOfNum(nums, m.conflictPR); idx > 0 || (idx == 0 && (m.conflictFirst || baseMerged)) {
-		return "", m.conflictPR, fmt.Errorf("staging conflict")
+		return gitops.Staging{}, m.conflictPR, fmt.Errorf("staging conflict")
 	}
 	sha := fmt.Sprintf("stage-%v", nums)
 	m.batchOf[sha] = nums
-	return sha, 0, nil
+	return gitops.Staging{SHA: sha}, 0, nil
 }
 
 func drive(e *Engine, n int) {
@@ -1368,7 +1369,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	// The branch name is recorded by the mock at staging time; assert the
 	// full call sequence with the exact branch so the delete is pinned to
 	// its position in the recovery path.
-	wantCalls := fmt.Sprintf("[status:pending status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
+	wantCalls := fmt.Sprintf("[status:pending status:success status:error schedule:1 status:pending delete:%s]", m.stagingBranches[0])
 	if got := fmt.Sprint(m.calls); got != wantCalls {
 		t.Fatalf("recovery calls = %s, want %s", got, wantCalls)
 	}
@@ -1383,7 +1384,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	}
 }
 
-func TestNativeMergeTimeoutRequeuesBeforeRestoreStatusFailure(t *testing.T) {
+func TestNativeMergeTimeoutResumesBeforeRequeue(t *testing.T) {
 	m := newMock(-1, 1)
 	m.failNativeMerge = 1
 	now := time.Now()
@@ -1404,23 +1405,29 @@ func TestNativeMergeTimeoutRequeuesBeforeRestoreStatusFailure(t *testing.T) {
 		t.Fatal("expected restored pending status failure")
 	}
 
-	if got := fmt.Sprint(e.pending); got != "[[1]]" {
-		t.Fatalf("pending = %s, want timed-out PR queued before restore completes", got)
+	if len(e.pending) != 0 {
+		t.Fatalf("pending = %v, want no candidate before restore completes", e.pending)
 	}
-	if len(e.active) != 0 {
-		t.Fatalf("active batches = %d, want old passing batch discarded", len(e.active))
+	if len(e.active) != 1 || e.active[0].recovery == nil || !e.active[0].recovery.restored {
+		t.Fatal("lost the restored schedule after the pending write failed")
 	}
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
 		t.Fatalf("statuses = %s, want no second success from the old batch", got)
 	}
 
 	if err := e.Reconcile(context.Background()); err != nil {
+		t.Fatalf("resume partial recovery: %v", err)
+	}
+	if got := fmt.Sprint(e.pending); got != "[[1]]" || len(e.active) != 0 {
+		t.Fatalf("pending = %s, active = %d, want fresh candidate only", got, len(e.active))
+	}
+	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("restage after partial recovery: %v", err)
 	}
 	if got := fmt.Sprint(m.staged); got != "[[1] [1]]" {
 		t.Fatalf("staged = %s, want a fresh run after partial recovery", got)
 	}
-	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
+	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error head-1:pending]" {
 		t.Fatalf("statuses after restage = %s, want no release before the fresh gate resolves", got)
 	}
 }
@@ -1839,6 +1846,132 @@ func TestLandSkipsClosedOrMergedPR(t *testing.T) {
 				t.Errorf("calls = %s, want staging branch %s deleted on skip", got, m.stagingBranches[0])
 			}
 		})
+	}
+}
+
+func TestRetargetDuringGateRefresh(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	reads := 0
+	m.beforeRunStatus = func(string) {
+		reads++
+		if reads == 2 {
+			m.prs[1].Base.Ref = "stable"
+		}
+	}
+	drive(e, 2)
+	if reads != 2 || len(m.merged) != 0 {
+		t.Fatalf("gate reads %d, merged %v", reads, m.merged)
+	}
+}
+
+func TestGateChangesBetweenReleases(t *testing.T) {
+	for _, status := range []string{"running", "failure"} {
+		t.Run(status, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+			drive(e, 2)
+			if fmt.Sprint(m.merged) != "[1]" {
+				t.Fatalf("expected one native merge, got %v", m.merged)
+			}
+			m.runStatus = status
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.nativePending) != 0 || m.bounced[2] {
+				t.Fatalf("stale gate released or rejected PR 2: %v %v", m.nativePending, m.bounced)
+			}
+			m.runStatus = "success"
+			drive(e, 4)
+			if fmt.Sprint(m.merged) != "[1 2]" {
+				t.Fatalf("queue did not recover: %v", m.merged)
+			}
+		})
+	}
+}
+
+func TestBounceNeedsCurrentTarget(t *testing.T) {
+	for _, mode := range []string{"retarget", "unavailable"} {
+		m := newMock(-1, 1)
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+		if mode == "retarget" {
+			m.prs[1].Base.Ref = "stable"
+		} else {
+			m.getPRErrors[1] = 1
+		}
+		if bounced, _ := e.bounce(t.Context(), 1, "head-1", "failure", "error", ""); bounced || m.bounced[1] || len(m.statuses) != 0 {
+			t.Errorf("rejected an unverified PR after %s", mode)
+		}
+	}
+}
+
+func TestUnexpectedMergeRestagesRemainder(t *testing.T) {
+	for _, scenario := range []string{"external", "old success", "different head", "different base"} {
+		t.Run(scenario, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+			tick := func() {
+				t.Helper()
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tick() // stage both PRs
+			switch scenario {
+			case "old success":
+				m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription}
+			case "different head":
+				tick() // release PR 1
+				m.prs[1].Head.Sha = "changed"
+			case "different base":
+				tick()
+				m.prs[1].Base.Ref = "other"
+			}
+			m.prs[1].State = "closed"
+			m.prs[1].Merged = true
+			tick()
+			if _, ok := m.nativePending[2]; ok {
+				t.Fatal("released PR 2 on an unverified prefix")
+			}
+			if strings.Contains(strings.Join(m.comments[1], "\n"), "Landed via merge queue") {
+				t.Fatal("claimed an unexpected merge")
+			}
+			tick()
+			if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
+				t.Fatalf("staged = %s, want fresh test of PR 2", got)
+			}
+		})
+	}
+}
+
+func TestNativeLandingRechecksBaseAfterClaim(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	m.beforeGetPR = func(n int) {
+		if m.latestStatus[n].Description == landingClaimDescription {
+			m.prs[n].Base.Ref = "other"
+		}
+	}
+	drive(e, 2)
+	if len(m.merged) != 0 || m.prs[1].Base.Ref != "other" {
+		t.Fatalf("merged = %v after retarget to %q", m.merged, m.prs[1].Base.Ref)
+	}
+}
+
+func TestNativeLandingBlocksSharedHead(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.addPR(2)
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	m.prs[2].Base.Ref = "other"
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.nativePending) != 0 {
+		t.Fatalf("released a shared commit: %v", m.nativePending)
 	}
 }
 
@@ -2681,10 +2814,10 @@ type contextBlockingStager struct {
 	hasDeadline bool
 }
 
-func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (string, int, error) {
+func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (gitops.Staging, int, error) {
 	s.deadline, s.hasDeadline = ctx.Deadline()
 	<-ctx.Done()
-	return "", 0, ctx.Err()
+	return gitops.Staging{}, 0, ctx.Err()
 }
 
 type deadlineSaveCheckpointStore struct{}

@@ -165,10 +165,34 @@ of `1` preserves serial bisection. Every staging attempt uses a fresh immutable
 branch such as `mq/main/staging-<timestamp>-<sequence>`, so the gate workflow must
 keep matching `mq/**`.
 
-`land` releases only the first remaining PR. Once the forge reports it merged,
-shunt advances to the next PR. A later PR never receives a successful queue
-status while an earlier one is unresolved. Terminal outcomes are also written
-back to source PRs:
+`land` releases only the first remaining PR. A commit status applies to every
+PR sharing that head, even across target branches. Shunt skips shared heads
+at admission and checks all open PRs again before publishing success.
+If another PR inherits a released head, the built-in client marks its own
+success pending on the next check. It matches the queue context, successful
+result, description and staging URL before writing. This also applies when
+loading a saved active batch. A forge that merges before the next check
+cannot be stopped by polling. Use distinct heads for independent releases.
+The built-in client checks every branch. Embedded `mq.ForgeClient` hosts
+continue to list PRs for the configured base only.
+
+A merge advances the batch only when Shunt released that PR in this attempt
+and the forge reports the tested head and target branch. The built-in Git
+stager also pins the fetched heads and records the starting commit. Each
+native merge must have that commit (or the preceding native merge) as its
+first parent. Before granting success, shunt rechecks the staging result and
+the built-in client reads the current base tip. A pending rerun waits. A
+superseded success or changed base sends the remaining PRs through staging
+again. These reads and the forge's merge are not atomic. Protect the target
+branch against out-of-band changes.
+
+An unexpected merge or missing parent evidence sends the rest
+back for a fresh test. This can happen with multi-commit rebases.
+A failed fetch is retried without treating the PR as a merge conflict. Hosts
+using the public `mq.Stager` interface supply only the staging tip, so the
+first-parent check does not apply there.
+
+Terminal outcomes are also written back to source PRs:
 
 - landed PRs get a durable outcome comment with the staging commit/run link;
 - bounced PRs get auto-merge cancelled, a source-head `failure` status for gate
@@ -203,6 +227,18 @@ pending until the target can be verified.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
+
+During release, shunt renews its lease between validation steps. After a
+partial timeout recovery, the active worker retries the interrupted step
+without granting success again. On restart an unresolved terminal status
+may require a fresh schedule.
+
+Before retrying cancellation, shunt checks that the same schedule is still
+active. The built-in client compares timeline event IDs. Embedded clients
+supply the transition time. If a timeout involves a shared head with
+no recorded release in this attempt, shunt leaves the status untouched
+until the head is unique. A forge can still change between the last read
+and the write.
 
 Separately, a PR whose scheduled native merge still does not complete within
 `nativeMergeTimeout` (5 minutes) accumulates a strike keyed by its head SHA.
