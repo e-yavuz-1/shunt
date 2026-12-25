@@ -35,6 +35,7 @@ type Policy struct {
 	StaleWorkflows     string
 	RequeueCancelled   bool
 	VerifyMergeTrees   bool
+	builtInForge       bool
 }
 
 // QueueLabels lists the label names configured for each PR state.
@@ -259,6 +260,7 @@ type outboxEntry struct {
 const outboxMaxAttempts = 7
 
 func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
+	_, cfg.Policy.builtInForge = fc.(*forge.Client)
 	durableLease := cfg.Lease != nil
 	if cfg.Lease == nil {
 		cfg.Lease = alwaysHeldLease{}
@@ -619,8 +621,15 @@ func (e *Engine) schedule(ctx context.Context, number int) (forge.AutomergeState
 	return e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, number)
 }
 
+func sameSchedule(a, b forge.AutomergeState) bool {
+	if a.EventID != 0 || b.EventID != 0 {
+		return a.EventID == b.EventID
+	}
+	return a.UpdatedAt.Equal(b.UpdatedAt)
+}
+
 func (p Policy) guardHeads() bool {
-	return p.Holds != nil || p.ExternalMerger || p.RejectBouncedHeads
+	return p.builtInForge || p.Holds != nil || p.ExternalMerger || p.RejectBouncedHeads
 }
 
 // Commit statuses are shared across target branches. A zero owner means
@@ -729,6 +738,7 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 			continue
 		}
 		delete(e.supersededHeads, p.Number)
+		p.Schedule = state
 		ready = append(ready, p)
 		if e.cfg.MaxBatch > 0 && len(ready) == e.cfg.MaxBatch {
 			if q := e.labels; q != nil && q.scan.prs != nil && q.scan.unscheduled != nil {
@@ -936,7 +946,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if len(e.holds.Manual) > 0 && e.holds.Manual[n] != pr.Head.Sha {
 			continue
 		}
-		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || e.holds.Match(n, pr.Head.Sha).Held {
+		if pr.State != "open" || pr.Merged || pr.Head.Sha == "" || pr.Base.Ref != e.cfg.Base || e.holds.Match(n, pr.Head.Sha).Held {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -974,6 +984,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
+		pr.Schedule = state
 		out = append(out, pr)
 	}
 	return out, nil
@@ -1482,7 +1493,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					}
 					e.cleanupBatch(ctx, a)
 					for _, staged := range a.prs {
-						e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no terminal CI result after 3 retries", "error", "")
+						e.bounceScheduled(ctx, staged.Schedule, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "no terminal CI result after 3 retries", "error", "")
 					}
 					e.batchLogger(a).Error("staging batch abandoned after missing gate retries", "event", "staging_abandoned", "prs", numbersOf(a.prs))
 					return true, nil
@@ -1812,7 +1823,7 @@ func (e *Engine) handleMergeCancellation(ctx context.Context, a *activeBatch, re
 		logger.Warn("auto-merge repeatedly cancelled", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 		e.requeue(logger, "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 		e.cleanupBatch(ctx, a)
-		e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
+		e.bounceScheduled(ctx, staged.Schedule, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 		return
 	}
 	e.skipLand(ctx, a, "auto-merge is no longer scheduled")
@@ -1844,6 +1855,27 @@ func (e *Engine) holdTrees(a *activeBatch, event, reason string, fields ...any) 
 	e.treeHold = fmt.Sprintf("%s: PR #%d: %s", event, a.prs[0].Number, reason)
 	e.batchLogger(a).With("event", event, "pr", a.prs[0].Number, "reason", reason).Error("queue held", fields...)
 	return errors.New(e.treeHold)
+}
+
+// A second PR can inherit a commit-wide success after release. Only
+// withdraw a grant linked to this staging attempt, never a legacy status.
+func (e *Engine) withdrawShared(ctx context.Context, staged forge.PullRequest, stage string) (bool, error) {
+	if !e.cfg.Policy.guardHeads() {
+		return false, nil
+	}
+	if unique, err := e.uniqueHead(ctx, staged, true); err != nil || unique {
+		return false, err
+	}
+	return true, e.withdrawGrant(ctx, staged, stage)
+}
+
+func (e *Engine) withdrawGrant(ctx context.Context, staged forge.PullRequest, stage string) error {
+	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
+	if err != nil || !ok || !isLandingSuccess(status) || stage == "" || status.TargetURL != e.commitURL(stage) {
+		return err
+	}
+	return e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx,
+		"pending", "merge queue: release superseded", status.TargetURL)
 }
 
 // uniqueHead checks all targets because commit statuses apply to the SHA.
@@ -1947,6 +1979,12 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 				merged++
 				continue
 			}
+			if inherited, err := e.withdrawShared(ctx, staged, a.stagingSHA); err != nil {
+				return false, merged, err
+			} else if inherited {
+				e.requeueChangedActive(ctx, a)
+				return true, merged, nil
+			}
 		}
 		if gate.logger == nil || scan {
 			protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
@@ -2042,6 +2080,21 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			e.handleMergeCancellation(ctx, a, "auto-merge was cancelled before landing")
 			return true, merged, nil
 		}
+		replaced := func() (bool, int, error) {
+			if released {
+				if err := e.withdrawGrant(ctx, staged, a.stagingSHA); err != nil {
+					return false, merged, err
+				}
+			}
+			delete(e.mergeStrikes, staged.Number)
+			e.requeue(e.batchLogger(a), "schedule changed", numbersOf(a.prs))
+			e.markBatchSuperseded(a, "schedule changed")
+			e.cleanupBatch(ctx, a)
+			return true, merged, nil
+		}
+		if staged.Schedule.Scheduled && !sameSchedule(staged.Schedule, schedule) {
+			return replaced()
+		}
 
 		if gateErr == nil && !blocked && e.cfg.Policy.Dependencies {
 			reason, gateErr = dependencyBlocker(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, current)
@@ -2108,6 +2161,9 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 				e.handleMergeCancellation(ctx, a, reason)
 				return true, merged, nil
 			}
+			if !sameSchedule(schedule, state) {
+				return replaced()
+			}
 		}
 		if released {
 			recovery := e.batchLogger(a).With("pr", staged.Number, "head_sha", staged.Head.Sha)
@@ -2129,12 +2185,15 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 				failed("check_schedule", err)
 				return false, merged, err
 			}
+			if state.Scheduled && !sameSchedule(schedule, state) {
+				return replaced()
+			}
 			if !state.ForHead(staged.Head.Sha) {
 				if e.strikeMergeFailure(staged) {
 					e.batchLogger(a).Warn("auto-merge repeatedly cancelled during recovery", "event", "merge_cancelled", "pr", staged.Number, "head", short(staged.Head.Sha), "head_sha", staged.Head.Sha)
 					e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 					e.cleanupBatch(ctx, a)
-					e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
+					e.bounceScheduled(ctx, staged.Schedule, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha, "auto-merge was repeatedly cancelled before the merge completed", "error", a.debugURL)
 					return true, merged, nil
 				}
 				recovery.Info("PR skipped during native merge recovery", "event", "pr_skipped", "reason", "auto-merge is no longer scheduled")
@@ -2163,7 +2222,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 				recovery.Warn("native merge retry limit reached", "event", "merge_recovery_exhausted", "head", short(staged.Head.Sha), "limit", mergeStrikeCap)
 				e.requeue(e.batchLogger(a), "requeued after an earlier PR failed to merge", numbersOf(a.prs[1:]))
 				e.cleanupBatch(ctx, a)
-				e.bounceFrom(ctx, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha,
+				e.bounceScheduled(ctx, staged.Schedule, a.runID, a.stagingBranch, staged.Number, staged.Head.Sha,
 					"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL)
 				return true, merged, nil
 			}
@@ -2333,6 +2392,11 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	released, err := e.releasedByShunt(ctx, a, staged)
 	if err != nil {
 		return false, err
+	}
+	if released {
+		if _, err := e.withdrawShared(ctx, staged, a.stagingSHA); err != nil {
+			return false, err
+		}
 	}
 	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
 	verified := released && sameHead
@@ -2556,7 +2620,7 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 		if e.trees[runID] != nil {
 			e.markLineage(runID, path, nil, nums[1:])
 		}
-		e.bounce(ctx, runID, conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
+		e.bounceScheduled(ctx, prs[idx].Schedule, runID, "", conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
 			e.history.plan(id, "conflict", 2, rest)
@@ -2693,7 +2757,7 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 				tree.cursor++
 				return true, nil
 			}
-			e.bounceFrom(ctx, leaf.batch.runID, leaf.batch.stagingBranch, staged.Number, staged.Head.Sha,
+			e.bounceScheduled(ctx, staged.Schedule, leaf.batch.runID, leaf.batch.stagingBranch, staged.Number, staged.Head.Sha,
 				fmt.Sprintf("merge-queue gate **%s**", leaf.outcome), gateOutcomeStatus(leaf.outcome), leaf.batch.debugURL)
 		}
 		tree.cursor++
@@ -2746,7 +2810,7 @@ func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status stri
 		if held {
 			return true, nil
 		}
-		bounced := e.bounceFrom(ctx, a.runID, a.stagingBranch, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
+		bounced := e.bounceScheduled(ctx, a.prs[0].Schedule, a.runID, a.stagingBranch, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
 		return bounced, nil
 	}
 	mid := len(nums) / 2
@@ -2802,6 +2866,10 @@ func (e *Engine) bounce(ctx context.Context, runID string, num int, expectedHead
 // resulting Transition, when the caller has one (every caller does, except
 // the missing-gate-retries path which has already torn its batch down).
 func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
+	return e.bounceScheduled(ctx, forge.AutomergeState{}, runID, stagingBranch, num, expectedHeadSHA, reason, statusState, debugURL)
+}
+
+func (e *Engine) bounceScheduled(ctx context.Context, expected forge.AutomergeState, runID, stagingBranch string, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num)
 	if err == nil {
 		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
@@ -2830,11 +2898,16 @@ func (e *Engine) bounceFrom(ctx context.Context, runID, stagingBranch string, nu
 	}
 	if err == nil {
 		var scheduled bool
-		if e.cfg.Policy.ExternalMerger {
+		if e.cfg.Policy.ExternalMerger || expected.Scheduled {
 			var state forge.AutomergeState
 			state, err = e.schedule(ctx, num)
 			scheduled = state.ForHead(pr.Head.Sha)
-		} else {
+			if err == nil && expected.Scheduled && !sameSchedule(expected, state) {
+				delete(e.mergeStrikes, num)
+				return false
+			}
+		}
+		if err == nil && !e.cfg.Policy.ExternalMerger {
 			scheduled, err = e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
 		}
 		if err == nil && !scheduled {
