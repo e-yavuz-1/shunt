@@ -132,7 +132,7 @@ func TestTasksIgnoreOlderAttempts(t *testing.T) {
 
 func TestGateShortPages(t *testing.T) {
 	const first = `{"workflow_runs":[{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"workflow_id":"ci","status":"success"}]}`
-	for _, mode := range []string{"no count", "header", "ignored filter", "repeat", "missing next", "missing page"} {
+	for _, mode := range []string{"no count", "header", "ignored filter", "unfiltered without count", "repeat", "missing next", "missing page"} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Query().Get("head_sha") != "tip" {
@@ -143,7 +143,7 @@ func TestGateShortPages(t *testing.T) {
 				}
 				switch r.URL.Query().Get("page") {
 				case "1":
-					if mode == "ignored filter" {
+					if mode == "ignored filter" || mode == "unfiltered without count" {
 						fmt.Fprint(w, `{"workflow_runs":[{"commit_sha":"other","prettyref":"stage","index_in_repo":3,"workflow_id":"build","status":"success"}]}`)
 						return
 					}
@@ -163,7 +163,7 @@ func TestGateShortPages(t *testing.T) {
 						fmt.Fprint(w, `{"workflow_runs":[{"commit_sha":"tip","prettyref":"stage","index_in_repo":2,"workflow_id":"build","status":"failure"}]}`)
 					}
 				default:
-					if mode != "no count" || r.URL.Query().Get("page") != "3" {
+					if (mode != "no count" && mode != "unfiltered without count") || r.URL.Query().Get("page") != "3" {
 						t.Error("unexpected page")
 					}
 					fmt.Fprint(w, `{"workflow_runs":[]}`)
