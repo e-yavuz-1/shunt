@@ -2131,6 +2131,10 @@ func TestQueueEvents(t *testing.T) {
 			t.Errorf("incomplete queue event: %s", line)
 		}
 		switch event {
+		case "checkpoint_restored":
+			if record["active"] != float64(1) || record["pending"] != float64(0) {
+				t.Errorf("wrong checkpoint counts: %s", line)
+			}
 		case "staged", "bisected", "merge_released", "landed":
 			if record["staging_sha"] == nil || record["staging_branch"] == nil {
 				t.Errorf("missing batch identity: %s", line)
