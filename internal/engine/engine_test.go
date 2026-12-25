@@ -1816,7 +1816,8 @@ func TestCheckpointLogEvents(t *testing.T) {
 		events = append(events, fmt.Sprint(event, " ", entry["level"]))
 		switch event {
 		case "checkpoint_restored":
-			if entry["active_batches"] != float64(1) || entry["pending_batches"] != float64(0) {
+			if entry["active_batches"] != float64(1) || entry["pending_batches"] != float64(0) ||
+				entry["saved_active"] != float64(1) || entry["saved_pending"] != float64(0) {
 				t.Error("wrong restored batch counts")
 			}
 		case "checkpoint_failed":
