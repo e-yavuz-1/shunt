@@ -25,10 +25,10 @@ jobs:
           git apply - <<'PATCH'
           diff --git a/internal/engine/rejection_test.go b/internal/engine/rejection_test.go
           new file mode 100644
-          index 0000000..e91475d
+          index 0000000..de32796
           --- /dev/null
           +++ b/internal/engine/rejection_test.go
-          @@ -0,0 +1,85 @@
+          @@ -0,0 +1,89 @@
           +package engine
           +
           +import (
@@ -102,7 +102,11 @@ jobs:
           +	now := time.Now()
           +	e.now = func() time.Time { return now }
           +	e.mergeStrikes["head-1"] = mergeStrikeCap - 1
-          +	drive(e, 2)
+          +	for range 2 {
+          +		if err := e.Reconcile(t.Context()); err != nil {
+          +			t.Fatal(err)
+          +		}
+          +	}
           +	now = now.Add(nativeMergeTimeout + time.Second)
           +	m.beforeAutomergeState = func(int) {
           +		if m.latestStatus[1].Status == "error" {
@@ -110,7 +114,7 @@ jobs:
           +			m.beforeAutomergeState = nil
           +		}
           +	}
-          +	if err := e.Reconcile(t.Context()); err != nil || !m.scheduleLive[1] || m.bounced[1] {
+          +	if err := e.Reconcile(t.Context()); err != nil || m.beforeAutomergeState != nil || !m.scheduleLive[1] || m.bounced[1] {
           +		t.Fatalf("replacement schedule lost during timeout: %v %v", err, m.calls)
           +	}
           +}
