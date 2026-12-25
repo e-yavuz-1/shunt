@@ -33,6 +33,20 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if snapshot.Key != e.queueKey() {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
+	// A release may have reached the forge before the next checkpoint.
+	if len(snapshot.Active) > 0 {
+		open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+		if err != nil {
+			return err
+		}
+		for _, batch := range snapshot.Active {
+			for _, pr := range batch.PRs {
+				if _, err := e.checkOpenRelease(ctx, open, pr.Number, pr.HeadSHA, batch.StagingSHA); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	e.applySnapshot(snapshot)
 	e.checkpointLoaded = true
 	e.checkpointExists = true

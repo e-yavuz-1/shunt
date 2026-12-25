@@ -148,7 +148,7 @@ func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext st
 	}
 	return forge.CommitStatus{}, false, nil
 }
-func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, _ string) error {
+func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, target string) error {
 	if state == m.failStatusState && m.failStatusCount > 0 {
 		m.failStatusCount--
 		return fmt.Errorf("set %s status", state)
@@ -161,6 +161,7 @@ func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, stat
 				ID:          m.eventSeq,
 				Status:      state,
 				Description: desc,
+				TargetURL:   target,
 				Context:     statusContext,
 				CreatedAt:   m.nextEventTime(),
 			}
@@ -1368,7 +1369,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	// The branch name is recorded by the mock at staging time; assert the
 	// full call sequence with the exact branch so the delete is pinned to
 	// its position in the recovery path.
-	wantCalls := fmt.Sprintf("[status:pending status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
+	wantCalls := fmt.Sprintf("[status:pending status:success status:error schedule:1 status:pending delete:%s]", m.stagingBranches[0])
 	if got := fmt.Sprint(m.calls); got != wantCalls {
 		t.Fatalf("recovery calls = %s, want %s", got, wantCalls)
 	}
@@ -1383,7 +1384,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	}
 }
 
-func TestNativeMergeTimeoutRequeuesBeforeRestoreStatusFailure(t *testing.T) {
+func TestNativeMergeTimeoutResumesBeforeRequeue(t *testing.T) {
 	m := newMock(-1, 1)
 	m.failNativeMerge = 1
 	now := time.Now()
@@ -1404,23 +1405,29 @@ func TestNativeMergeTimeoutRequeuesBeforeRestoreStatusFailure(t *testing.T) {
 		t.Fatal("expected restored pending status failure")
 	}
 
-	if got := fmt.Sprint(e.pending); got != "[[1]]" {
-		t.Fatalf("pending = %s, want timed-out PR queued before restore completes", got)
+	if len(e.pending) != 0 {
+		t.Fatalf("pending = %v, want no candidate before restore completes", e.pending)
 	}
-	if len(e.active) != 0 {
-		t.Fatalf("active batches = %d, want old passing batch discarded", len(e.active))
+	if len(e.active) != 1 || e.active[0].recovery == nil || !e.active[0].recovery.restored {
+		t.Fatal("lost the restored schedule after the pending write failed")
 	}
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
 		t.Fatalf("statuses = %s, want no second success from the old batch", got)
 	}
 
 	if err := e.Reconcile(context.Background()); err != nil {
+		t.Fatalf("resume partial recovery: %v", err)
+	}
+	if got := fmt.Sprint(e.pending); got != "[[1]]" || len(e.active) != 0 {
+		t.Fatalf("pending = %s, active = %d, want fresh candidate only", got, len(e.active))
+	}
+	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("restage after partial recovery: %v", err)
 	}
 	if got := fmt.Sprint(m.staged); got != "[[1] [1]]" {
 		t.Fatalf("staged = %s, want a fresh run after partial recovery", got)
 	}
-	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
+	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error head-1:pending]" {
 		t.Fatalf("statuses after restage = %s, want no release before the fresh gate resolves", got)
 	}
 }
