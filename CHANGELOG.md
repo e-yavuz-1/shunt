@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Webhook wake logs now use `event=webhook_received`. Update filters such as
+  `event=push` to `webhook_event=push` before upgrading. Ignored webhooks no
+  longer log the incoming event name.
+- Forge HTTP errors report the method, path and status without the response
+  body. Checkpoint restore logs use `saved_active` and `saved_pending` to
+  distinguish persisted counts from the resumed queue.
+- Result comments no longer stall a batch when the forge returns all 50 or
+  more comments on every page with a matching total.
 - Shunt checks required commit statuses before staging and native release.
   Embedded clients can opt in through `mq.BranchProtectionWithChecks`.
 
