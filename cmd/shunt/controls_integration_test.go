@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,6 +183,29 @@ func TestHoldImportPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := owner.store.Dispatch(t.Context(), q, func() { t.Error("dispatched abandoned command") }); err != nil {
+		t.Fatal(err)
+	}
+
+	// A legacy sender replaces an expired slot without touching last_seen.
+	legacy := op.Command
+	legacy.ID, legacy.Action = "legacy", "invalid"
+	payload, _ := json.Marshal(hold.Event{Actor: "operator", Command: legacy})
+	if _, err := pg.db.ExecContext(t.Context(), `UPDATE shunt_control_requests SET request=$2,
+		expires=clock_timestamp()+interval '25 seconds' WHERE queue=$1`, queue, payload); err != nil {
+		t.Fatal(err)
+	}
+	busy := httptest.NewRecorder()
+	probe, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	standby.route(probe, busy, q, "operator", op.Command)
+	if busy.Code != 503 || !strings.Contains(busy.Body.String(), "queue_busy") {
+		t.Fatalf("legacy request replaced: %s", busy.Body)
+	}
+	dispatched := false
+	if err := owner.store.Dispatch(t.Context(), q, func() { dispatched = true }); err != nil || !dispatched {
+		t.Fatalf("legacy request skipped: %v", err)
+	}
+	if _, err := pg.db.ExecContext(t.Context(), `UPDATE shunt_control_requests SET expires=clock_timestamp() WHERE queue=$1`, queue); err != nil {
 		t.Fatal(err)
 	}
 

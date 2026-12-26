@@ -30,6 +30,12 @@ func TestQueueBlockerMetrics(t *testing.T) {
 	e.treeHold = "merge_tree_mismatch: PR #1"
 	drive(t, e, 1)
 	check("0", "0", "1")
+	e.leaseLost()
+	const lost = `shunt_lease_lost{owner="o",repo="r",base="main"} `
+	assertMetric(t, c, lost+"1")
+	e.observeQueue()
+	assertMetric(t, c, lost+"0")
+	check("0", "0", "1")
 	e.treeHold = ""
 	e.active = []*activeBatch{{phase: "gate_exhausted"}}
 	e.observeQueue()

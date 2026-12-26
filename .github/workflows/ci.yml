@@ -123,6 +123,12 @@ jobs:
             --set image.repository=shunt,image.tag=check,config.instance=http://127.0.0.1:1 \
             --set persistence.enabled=true,config.statePath=/var/lib/shunt/queue.db
           kubectl exec deploy/shunt -- sh -ec 'test -s /var/lib/shunt/queue.db && echo ok >/var/lib/shunt/marker'
+          if helm upgrade shunt charts/shunt --reuse-values --set config.repo=owner/repo --dry-run=server >"$RUNNER_TEMP/upgrade" 2>&1; then
+            echo "upgrade silently changed topic discovery to single-repo mode"
+            exit 1
+          fi
+          grep -F 'choose config.repo or config.topic' "$RUNNER_TEMP/upgrade"
+          helm upgrade shunt charts/shunt --reuse-values --set config.repo=owner/repo,config.topic= --dry-run=server >/dev/null
           kubectl rollout restart deployment/shunt
           kubectl rollout status deployment/shunt --timeout=2m
           kubectl exec deploy/shunt -- sh -ec 'test -s /var/lib/shunt/queue.db && grep -qx ok /var/lib/shunt/marker'
@@ -173,6 +179,8 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
+          grep -F 'stop_grace_period: 30s' examples/docker-compose.yml || failed=1
+          grep -F 'docker run --stop-timeout 30' README.md || failed=1
           chart=charts/shunt
           single=$(helm template test "$chart" --set config.repo=owner/repo,config.listen=:9090)
           [[ "$single" == *SHUNT_REPO* && "$single" != *SHUNT_TOPIC* ]] || failed=1

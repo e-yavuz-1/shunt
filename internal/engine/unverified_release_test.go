@@ -32,12 +32,22 @@ func TestRestartWithoutReleaseEvidence(t *testing.T) {
 		!strings.Contains(logs.String(), "unverified_release") {
 		t.Fatalf("unexpected admission: %v, %s", m.staged, logs.String())
 	}
+	e.cfg.Reports = &Reports{}
+	e.publishReport()
+	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
+	if err != nil || len(rows) != 2 || rows[0].Eligible || !strings.Contains(rows[0].Next, "new commit") {
+		t.Errorf("missing safe recovery instructions: %v, %v", rows, err)
+	}
 	// The staged PR can switch to the outstanding head before requeue.
 	m.prs[1].State = "closed"
 	m.prs[2].Head.Sha = m.prs[1].Head.Sha
 	prs, err := e.resolve(t.Context(), []int{2})
 	if err != nil || len(prs) != 0 || m.latestStatus(2) != grant {
 		t.Fatalf("unexpected requeue: %v, status=%v, err=%v", prs, m.latestStatus(2), err)
+	}
+	m.prs[2].Head.Sha = "fresh"
+	if prs, err := e.resolve(t.Context(), []int{2}); err != nil || len(prs) != 1 {
+		t.Fatalf("fresh head blocked: %v, %v", prs, err)
 	}
 }
 
