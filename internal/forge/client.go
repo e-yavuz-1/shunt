@@ -326,11 +326,6 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
 	prs, err := openPRs[PullRequest](ctx, c, owner, repo)
-	// Native landing can change the count between pages. Discard the entire
-	// scan and check ownership once more, never combining two snapshots.
-	if _, guard := ctx.Value(headCheck{}).(headCheck); guard && errors.Is(err, errOpenCount) {
-		prs, err = openPRs[PullRequest](ctx, c, owner, repo)
-	}
 	if err != nil || base == "" {
 		return prs, err
 	}
@@ -390,6 +385,16 @@ func hasNext(header http.Header) bool {
 const largePRPage = 500
 
 func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
+	prs, err := readOpenPRs[T](ctx, c, owner, repo)
+	// Native landing can change the count between pages. Discard the entire
+	// scan and check ownership once more, never combining two snapshots.
+	if _, guard := ctx.Value(headCheck{}).(headCheck); guard && errors.Is(err, errOpenCount) {
+		prs, err = readOpenPRs[T](ctx, c, owner, repo)
+	}
+	return prs, err
+}
+
+func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
 	path := "/repos/" + repoPath(owner, repo) + "/pulls?state=open"
 	target, guard := ctx.Value(headCheck{}).(headCheck)
 	// Remember only the supported page size. Each check still reads fresh PRs.

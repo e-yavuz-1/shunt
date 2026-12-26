@@ -226,6 +226,8 @@ type Engine struct {
 	bisectOrigins map[int]bool
 
 	lastOpen              int   // admission size hint for batch reads
+	unscheduled           map[int]scheduleMiss
+	scheduleVersion       uint64
 	commentReady          []int // non-nil after an idle or lingering admission this tick
 	queueComments         map[int]string
 	terminalQueueComments map[int]string
@@ -535,6 +537,7 @@ func (e *Engine) acquireLease(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) resetVolatileQueueState() {
+	e.unscheduled = nil
 	e.StopLabels()
 	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil
@@ -661,8 +664,26 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	return e.scanReady(ctx, logger, nil)
 }
 
+type scheduleMiss struct {
+	head           string
+	updated, until time.Time
+}
+
 // Keep all heads for ownership checks, but only read selected histories.
 func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected map[int]string) ([]forge.PullRequest, error) {
+	// Only negative admission reads may be reused. Explicit selections and
+	// release checks always need fresh schedule evidence.
+	previous := e.unscheduled
+	e.unscheduled = nil
+	if selected == nil && e.cfg.Policy.UnscheduledTTL > 0 {
+		if v := e.cfg.Policy.ScheduleVersion; v != nil {
+			if version := v.Load(); version != e.scheduleVersion {
+				previous = nil
+				e.scheduleVersion = version
+			}
+		}
+		e.unscheduled = make(map[int]scheduleMiss, len(previous))
+	}
 	admission := ctx
 	var prs []forge.PullRequest
 	var err error
@@ -754,9 +775,18 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
 		// or cancelled PR — skip without the admission gate.
-		state, err := e.schedule(admission, p.Number)
-		if err != nil {
-			return nil, err
+		var state forge.AutomergeState
+		if miss, ok := previous[p.Number]; ok && e.unscheduled != nil && miss.head == p.Head.Sha &&
+			miss.updated.Equal(p.UpdatedAt) && e.now().Before(miss.until) {
+			e.unscheduled[p.Number] = miss
+		} else {
+			state, err = e.schedule(admission, p.Number)
+			if err != nil {
+				return nil, err
+			}
+			if e.unscheduled != nil && !state.Scheduled && !p.UpdatedAt.IsZero() && p.Head.Sha != "" {
+				e.unscheduled[p.Number] = scheduleMiss{p.Head.Sha, p.UpdatedAt, e.now().Add(e.cfg.Policy.UnscheduledTTL)}
+			}
 		}
 		if !state.ForHead(p.Head.Sha) {
 			if e.labels != nil && e.labels.scan.unscheduled != nil {

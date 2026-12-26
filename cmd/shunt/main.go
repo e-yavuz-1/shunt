@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -277,6 +278,13 @@ func main() {
 		fatal(logger, "bad SHUNT_BISECT_FANOUT")
 	}
 	var policy engine.Policy
+	policy.UnscheduledTTL, err = time.ParseDuration(env("SHUNT_UNSCHEDULED_TTL", "0"))
+	if err != nil || policy.UnscheduledTTL < 0 || policy.UnscheduledTTL > time.Minute {
+		fatal(logger, "bad SHUNT_UNSCHEDULED_TTL: expected a duration between 0 and 1m")
+	}
+	if policy.UnscheduledTTL > 0 {
+		policy.ScheduleVersion = new(atomic.Uint64)
+	}
 	policy.StaleWorkflows = strings.TrimSpace(os.Getenv("SHUNT_CANCEL_STALE_WORKFLOWS"))
 	policy.RequeueCancelled, err = envBool("SHUNT_REQUEUE_CANCELLED", false)
 	if err != nil {
@@ -335,9 +343,10 @@ func main() {
 	}
 	wake := make(chan struct{}, 1)
 	webhook := webhookConfig{
-		Secret: webhookSecret,
-		Wake:   wakeReconcile(wake),
-		Logger: baseLogger.With("component", "webhook"),
+		Version: policy.ScheduleVersion,
+		Secret:  webhookSecret,
+		Wake:    wakeReconcile(wake),
+		Logger:  baseLogger.With("component", "webhook"),
 	}
 
 	webhook.Comments, err = envBool("SHUNT_HOLD_COMMENTS", false)
@@ -629,6 +638,7 @@ func newHTTPMux(metricsCollector *metrics.Collector, webhook webhookConfig) *htt
 }
 
 type webhookConfig struct {
+	Version  *atomic.Uint64
 	Comments bool
 	Controls *controls
 	Secret   string
@@ -671,6 +681,9 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 	if c.Wake == nil {
 		http.Error(w, "webhook wake unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	if c.Version != nil && (event == "auto_merge_pull_request" || event == "pull_request" || event == "pull_request_sync") {
+		c.Version.Add(1)
 	}
 	c.Wake()
 	c.logger().Info("webhook wake requested", "event", "webhook_received", "webhook_event", event)

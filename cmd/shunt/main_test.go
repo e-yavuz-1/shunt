@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -412,12 +413,13 @@ func TestHTTPMuxServesHealthMetricsAndStatus(t *testing.T) {
 }
 
 func TestWebhookWakesForRelevantEvents(t *testing.T) {
-	for _, event := range []string{"push", "pull_request", "pull_request_sync"} {
+	for _, event := range []string{"push", "pull_request", "pull_request_sync", "auto_merge_pull_request"} {
 		t.Run(event, func(t *testing.T) {
 			wakes := 0
 			var logs strings.Builder
 			logger := slog.New(slog.NewJSONHandler(&logs, nil))
-			mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger, Wake: func() { wakes++ }})
+			var version atomic.Uint64
+			mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger, Version: &version, Wake: func() { wakes++ }})
 
 			resp := httptest.NewRecorder()
 			req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{"ref":"refs/heads/main"}`))
@@ -433,6 +435,9 @@ func TestWebhookWakesForRelevantEvents(t *testing.T) {
 			}
 			if resp.Code != 202 {
 				t.Fatalf("/webhook status = %d, want 202", resp.Code)
+			}
+			if (version.Load() == 1) != (event != "push") {
+				t.Errorf("unexpected schedule version %d", version.Load())
 			}
 			if wakes != 1 {
 				t.Fatalf("wakes = %d, want 1", wakes)
