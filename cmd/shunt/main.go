@@ -465,6 +465,7 @@ func main() {
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger,
 	}, fc, st)
+	eng.DiagnoseBaseProtection(ctx)
 	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
 	defer eng.StopLabels()
 	stopIdle := func() {}

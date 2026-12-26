@@ -846,6 +846,17 @@ func (e *Engine) admissionGate(protection forge.BranchProtection, logger *slog.L
 	return admissionGate{pending: e.pendingRejections, superseded: e.supersededHeads, policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
 }
 
+// DiagnoseBaseProtection reports single-repo setup errors at startup. Admission
+// always checks again so administrators can restore protection without a restart.
+func (e *Engine) DiagnoseBaseProtection(ctx context.Context) {
+	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+	if err != nil {
+		e.logger.Warn("Cannot verify base branch protection", "event", "base_protection_unavailable", "error", logging.Error(err))
+		return
+	}
+	_ = e.admissionGate(protection, e.logger).checkProtection()
+}
+
 // A wildcard can be satisfied by other statuses before shunt posts its own.
 // Embedded clients manage their own protection policy.
 func (g admissionGate) checkProtection() error {
