@@ -1162,7 +1162,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	fresh := !e.nextRunnable()
 	if fresh {
 		// Finish the previous manual window after checkpointing its withdrawal.
-		if e.runningBatches() > 0 || e.holds.Drain != nil || len(e.holds.Manual) > 0 {
+		if e.hasRunnableRoot() || e.holds.Drain != nil || len(e.holds.Manual) > 0 {
 			return false, nil
 		}
 		// Discard a scan interrupted by a command. Retry once, then
@@ -1616,7 +1616,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if status == "success" || status == "failure" || status == "error" {
 					// Recheck the base before consuming a manual rerun. Another
 					// batch may still be waiting for the forge to merge.
-					if e.runningBatches() == 0 {
+					if !e.hasRunnableRoot() {
 						a.phase = "waiting_gate"
 						return true, nil
 					}
@@ -3185,6 +3185,14 @@ func (e *Engine) paused(runID string) bool {
 		}
 	}
 	return false
+}
+
+// A speculative sibling can occupy a test slot while waiting for the
+// paused prefix. It cannot release a PR or block that prefix's rerun.
+func (e *Engine) hasRunnableRoot() bool {
+	return slices.ContainsFunc(e.active, func(a *activeBatch) bool {
+		return a.phase != "gate_exhausted" && !e.paused(a.runID)
+	})
 }
 
 func (e *Engine) runningBatches() int {
