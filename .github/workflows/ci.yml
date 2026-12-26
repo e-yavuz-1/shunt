@@ -203,10 +203,11 @@ jobs:
       fail-fast: false
       matrix:
         forge: [forgejo, gitea]
+        scenario: ${{ fromJSON(inputs.extended && inputs.queue_load && '["split","load"]' || inputs.extended && '["split"]' || inputs.queue_load && '["load"]' || '["green"]') }}
     env:
       FORGE: ${{ matrix.forge }}
-      SHUNT_BATCH_LOAD: ${{ inputs.queue_load && 'true' || 'false' }}
-      SHUNT_BATCH_SPLIT: ${{ inputs.extended && 'true' || 'false' }}
+      SHUNT_BATCH_LOAD: ${{ matrix.scenario == 'load' && 'true' || 'false' }}
+      SHUNT_BATCH_SPLIT: ${{ matrix.scenario == 'split' && 'true' || 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -340,8 +341,6 @@ jobs:
 
           load = os.environ["SHUNT_BATCH_LOAD"] == "true"
           split = os.environ["SHUNT_BATCH_SPLIT"] == "true"
-          if load and split:
-              raise SystemExit("Select either queue_load or extended")
           if load:
               workflow = workflow.replace("for i in 1 2 3;", "for i in $(seq 1 $((4 * $(wc -l < /tmp/shunt-gate-attempts))));")
           if split:
