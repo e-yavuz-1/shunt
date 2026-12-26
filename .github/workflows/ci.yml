@@ -86,12 +86,13 @@ jobs:
         with:
           go-version: "1.26.12"
       - name: gofmt
-        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -l .; exit 1; }
+        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -d .; exit 1; }
       - name: vet
         run: go vet ./...
       - name: build
         run: go build ./...
-      - name: Check gate recovery, control shutdown and release evidence
+      - if: ${{ !cancelled() }}
+        name: Check gate recovery, control shutdown and release evidence
         run: go test -count=1 ./cmd/shunt ./internal/engine ./internal/forge ./internal/repoconfig -run '^Test(UnexpectedMergeParentEvent|SharedHeadAdmissionEvent|ExhaustedGateHoldsBatch|ShutdownCancelsPendingRequests|RejectStatusGlobAtStartup|ApplyRejectsInvalidConfigWithoutPartialSettings|CancellationRefreshesStaleEvidence)$'
       - name: test
         run: go test ./...

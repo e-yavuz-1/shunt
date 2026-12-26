@@ -3,6 +3,8 @@ package engine
 import (
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 func TestReleaseFollowsTestedPR(t *testing.T) {
