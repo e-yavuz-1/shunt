@@ -140,11 +140,11 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	}
 	pendingNodes := make([]checkpoint.PendingNodeSnapshot, len(e.pending))
 	for i, candidate := range e.pending {
-		pendingNodes[i] = checkpoint.PendingNodeSnapshot{
-			PRs:   append([]int(nil), candidate...),
-			RunID: e.lineageRunID[candidate[0]],
-			Path:  e.lineage[candidate[0]],
-		}
+		first := candidate[0]
+		pendingNodes[i] = e.gateRetries[first]
+		pendingNodes[i].PRs = append([]int(nil), candidate...)
+		pendingNodes[i].RunID = e.lineageRunID[first]
+		pendingNodes[i].Path = e.lineage[first]
 	}
 	trees := make([]checkpoint.BisectionTreeSnapshot, 0, len(e.trees))
 	for runID, tree := range e.trees {
@@ -234,6 +234,7 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 		ReleasedPR:         a.releasedPR,
 		ReleasedAt:         a.releasedAt,
 		MissingGateRetries: a.missingGateRetries,
+		GateExhausted:      a.phase == "gate_exhausted",
 		RunID:              a.runID,
 		LineagePath:        a.lineagePath,
 		ExactKey:           a.exactKey,
@@ -246,6 +247,10 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 // restoreBatch is the inverse of snapshotBatch: the field mapping only, with
 // the caller supplying the re-fetched PRs.
 func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.PullRequest) *activeBatch {
+	phase := phaseForOutcome(snap.Outcome)
+	if snap.GateExhausted && snap.Outcome == "" {
+		phase = "gate_exhausted"
+	}
 	return &activeBatch{
 		prs:                prs,
 		stagingBranch:      snap.StagingBranch,
@@ -253,7 +258,7 @@ func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.P
 		savedStage:         snap.StagingSHA,
 		baseGen:            snap.BaseGeneration,
 		outcome:            snap.Outcome,
-		phase:              phaseForOutcome(snap.Outcome),
+		phase:              phase,
 		phaseSince:         orNow(snap.PhaseSince, e.now()),
 		releaseTree:        snap.ReleaseTree,
 		releasedPR:         snap.ReleasedPR,
@@ -414,9 +419,10 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 			want = trees[1]
 		}
 	}
-	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), pr, anchor, want); err != nil {
+	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), &pr, anchor, want); err != nil {
 		return err
 	}
+	e.checkParent(pr, anchor)
 	if anchor != "" && pr.MergeParentSHA == anchor {
 		recovery.merged = append(recovery.merged, recoveredMerge{b, pr})
 	}
@@ -463,6 +469,9 @@ func (e *Engine) recoverRelease(ctx context.Context, b *checkpoint.ActiveBatchSn
 		if !pr.Merged {
 			recovery.pending = delivered
 			return nil
+		}
+		if pr.Head.Sha == p.HeadSHA && pr.Base.Ref == e.cfg.Base {
+			e.checkParent(pr, anchor)
 		}
 		if anchor != "" && pr.MergeParentSHA == anchor && pr.Head.Sha == p.HeadSHA && pr.Base.Ref == e.cfg.Base && pr.MergeCommitSHA != "" {
 			recovery.merged = append(recovery.merged, recoveredMerge{delivered, pr})
@@ -620,6 +629,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	e.lineageRunID = map[int]string{}
 	e.rootAnchor = map[string]string{}
 	for _, node := range snapshot.PendingNodes {
+		if node.GateRetries > 0 {
+			e.gateRetries[node.PRs[0]] = node
+		}
 		if node.RunID == "" {
 			continue
 		}

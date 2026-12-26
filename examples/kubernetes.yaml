@@ -34,7 +34,7 @@ spec:
         fsGroup: 65534
       containers:
         - name: shunt
-          image: <your-registry>/shunt:0.8.0
+          image: <your-registry>/shunt:<version>
           env:
             - name: SHUNT_INSTANCE
               value: "https://forge.example.com"

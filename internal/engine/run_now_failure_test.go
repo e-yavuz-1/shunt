@@ -16,19 +16,19 @@ func TestRunNowDeadlineKeepsNormalOrderAndFailurePolicy(t *testing.T) {
 	now := time.Now()
 	e.now = func() time.Time { return now }
 	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
-	drive(e, 1)
+	drive(t, e, 1)
 	c := hold.Command{ID: "once", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
 	if _, err := s.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
 	}
 	m.addPR(1)
 	now = now.Add(e.cfg.BatchLinger)
-	drive(e, 1)
+	drive(t, e, 1)
 	event, err := s.Receipt(q, "alice", c)
 	if err != nil || event.Result != "expired" || fmt.Sprint(m.staged) != "[[1 2]]" {
 		t.Fatalf("deadline result=%q staged=%v err=%v", event.Result, m.staged, err)
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	if fmt.Sprint(e.pending) != "[[1] [2]]" {
 		t.Fatalf("normal isolation lost: %v", e.pending)
 	}
@@ -38,7 +38,7 @@ func TestDrainBeforeRunNowCommit(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
 	e.cfg.BatchLinger = time.Hour
-	drive(e, 1)
+	drive(t, e, 1)
 	c := hold.Command{ID: "start", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
 	request, err := s.Apply(q, "alice", c)
 	if err != nil {
@@ -50,7 +50,7 @@ func TestDrainBeforeRunNowCommit(t *testing.T) {
 	request.Result = "linger_ended"
 	err = s.Finish(request)
 	// Lose the engine before it can write another checkpoint.
-	drive(New(e.cfg, m, m), 2)
+	drive(t, New(e.cfg, m, m), 2)
 	if err != hold.ErrConflict || len(m.staged) != 0 {
 		t.Fatalf("finish=%v staged during drain=%v", err, m.staged)
 	}
@@ -77,18 +77,18 @@ func TestRunNowFailure(t *testing.T) {
 				e.cfg.Checkpoint = &memoryCheckpointStore{}
 			}
 			s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
-			drive(e, 1)
+			drive(t, e, 1)
 			c := hold.Command{ID: "start", Action: "run_now", Scope: "queue", Reason: "test", Window: s.Window(q).ID}
 			if _, err := s.Apply(q, "alice", c); err != nil {
 				t.Fatal(err)
 			}
-			drive(e, 1)
+			drive(t, e, 1)
 			if len(m.staged) != 1 {
 				t.Fatal("manual batch did not start")
 			}
 			if mode == "restart" || mode == "checkpoint" {
 				e = New(e.cfg, m, m)
-				drive(e, 1)
+				drive(t, e, 1)
 			}
 			if mode == "error" {
 				m.runStatus = "error"
@@ -99,7 +99,7 @@ func TestRunNowFailure(t *testing.T) {
 			}
 			builds := len(m.staged)
 			e.cfg.BatchLinger = 0
-			drive(e, 5)
+			drive(t, e, 5)
 			state, err := s.Read(q)
 			if mode == "bisect" {
 				if err != nil || len(state.Holds) != 0 || len(m.staged) <= builds {
@@ -116,7 +116,7 @@ func TestRunNowFailure(t *testing.T) {
 			}
 			m.runStatus, m.runStatusSet = "", false
 			m.addPR(3)
-			drive(e, 5)
+			drive(t, e, 5)
 			if !m.prs[3].Merged {
 				t.Fatal("unrelated work blocked")
 			}
@@ -124,7 +124,7 @@ func TestRunNowFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.conflictPR = 0
-			drive(e, 12)
+			drive(t, e, 12)
 			if !m.bounced[1] {
 				t.Fatal("normal queue inherited manual failure policy")
 			}

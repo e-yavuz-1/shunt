@@ -14,11 +14,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -255,9 +258,16 @@ func main() {
 	botUser := env("SHUNT_BOT_USER", "mq-bot")
 	botEmail := env("SHUNT_BOT_EMAIL", botUser+"@noreply.invalid")
 	statusCtx := env("SHUNT_STATUS_CONTEXT", "merge-queue")
+	if !repoconfig.ValidStatusContext(statusCtx) {
+		fatal(logger, "SHUNT_STATUS_CONTEXT must be a nonempty literal name")
+	}
 	mergeStyle, err := normalizeMergeStyle(env("SHUNT_MERGE_STYLE", "merge"))
 	if err != nil {
 		fatal(logger, "config error", "error", err)
+	}
+	stagingTimeout, err := time.ParseDuration(env("SHUNT_STAGING_TIMEOUT", "15m"))
+	if err != nil || stagingTimeout <= 0 {
+		fatal(logger, "SHUNT_STAGING_TIMEOUT must be a positive duration")
 	}
 	maxBatch, interval, gateTimeout, err := queueLimits()
 	if err != nil {
@@ -272,6 +282,13 @@ func main() {
 		fatal(logger, "bad SHUNT_BISECT_FANOUT")
 	}
 	var policy engine.Policy
+	policy.UnscheduledTTL, err = time.ParseDuration(env("SHUNT_UNSCHEDULED_TTL", "0"))
+	if err != nil || policy.UnscheduledTTL < 0 || policy.UnscheduledTTL > time.Minute {
+		fatal(logger, "bad SHUNT_UNSCHEDULED_TTL: expected a duration between 0 and 1m")
+	}
+	if policy.UnscheduledTTL > 0 {
+		policy.ScheduleVersion = new(atomic.Uint64)
+	}
 	policy.StaleWorkflows = strings.TrimSpace(os.Getenv("SHUNT_CANCEL_STALE_WORKFLOWS"))
 	policy.RequeueCancelled, err = envBool("SHUNT_REQUEUE_CANCELLED", false)
 	if err != nil {
@@ -330,9 +347,10 @@ func main() {
 	}
 	wake := make(chan struct{}, 1)
 	webhook := webhookConfig{
-		Secret: webhookSecret,
-		Wake:   wakeReconcile(wake),
-		Logger: baseLogger.With("component", "webhook"),
+		Version: policy.ScheduleVersion,
+		Secret:  webhookSecret,
+		Wake:    wakeReconcile(wake),
+		Logger:  baseLogger.With("component", "webhook"),
 	}
 
 	webhook.Comments, err = envBool("SHUNT_HOLD_COMMENTS", false)
@@ -381,13 +399,14 @@ func main() {
 			Policy:      policy,
 			Reports:     reports,
 			QueueLabels: &queueLabels,
-			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
+			GateTimeout: gateTimeout, StageTimeout: stagingTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
 			Logger:                  baseLogger,
 			EngineLogger:            baseLogger,
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		})
+		defer mgr.Close()
 		logger.Info("multi-repo mode", "event", "startup", "topic", topic, "interval", interval)
 		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
 			if err := mgr.Refresh(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
@@ -433,6 +452,8 @@ func main() {
 		queueLogger.Info("webhook configured", "event", "webhook_configured")
 	}
 	cloneURL := strings.TrimRight(instance, "/") + "/" + owner + "/" + repo + ".git"
+	st := gitops.NewStager(cloneURL, botUser, token, botUser, botEmail)
+	st.Timeout = stagingTimeout
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
@@ -443,13 +464,18 @@ func main() {
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger,
-	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
+	}, fc, st)
+	eng.DiagnoseBaseProtection(ctx)
 	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
 	defer eng.StopLabels()
+	stopIdle := func() {}
+	defer func() { stopIdle() }()
 	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
+		stopIdle()
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 			queueLogger.Error("reconcile failed", "event", "reconcile_failed", "error", logging.Error(err))
 		}
+		stopIdle = eng.RenewWhileIdle(ctx)
 	}); err != nil {
 		fatal(logger, "daemon failed", "error", logging.Error(err))
 	}
@@ -535,37 +561,75 @@ func configurePostgresDB(db *sql.DB) {
 }
 
 func runDaemon(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler, interval time.Duration, wake <-chan struct{}, reconcile func(context.Context)) error {
-	errc := make(chan error, 2)
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen HTTP: %w", err)
+	}
+	errc := make(chan error, 1)
 	go func() {
-		errc <- serveHealth(ctx, logger.With("component", "http"), addr, handler)
-	}()
-	go func() {
-		errc <- runReconcileLoop(ctx, interval, wake, reconcile)
+		errc <- serveHealth(ctx, logger.With("component", "http"), listener, handler)
+		stop()
 	}()
 
-	err := <-errc
+	// Stop scheduling immediately, but let the current pass checkpoint before
+	// canceling its work. Join both users of the stores before closing them.
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	context.AfterFunc(ctx, func() { time.AfterFunc(20*time.Second, cancel) })
+	err = runReconcileLoop(ctx, interval, wake, func(context.Context) { reconcile(work) })
+	if serverErr := <-errc; serverErr != nil {
+		return serverErr
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
 	return err
 }
 
-func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler) error {
+type serverLifetime struct{}
+
+func serveHealth(ctx context.Context, logger *slog.Logger, listener net.Listener, handler http.Handler) error {
+	ctx, stop := context.WithCancel(ctx)
+	var active sync.RWMutex
 	server := &http.Server{
-		Addr:    addr,
-		Handler: handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      routeTimeout + time.Minute,
+		IdleTimeout:       time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return context.WithValue(ctx, serverLifetime{}, ctx) },
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active.RLock()
+			defer active.RUnlock()
+			if ctx.Err() != nil {
+				http.Error(w, "shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}),
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("HTTP shutdown failed", "event", "http_shutdown_failed", "error", logging.Error(err))
+			// Close interrupts stalled reads. Wait for handlers that may
+			// still be withdrawing a request before closing the stores.
+			_ = server.Close()
+			active.Lock()
+			active.Unlock()
 		}
 	}()
 
-	logger.Info("HTTP listener started", "event", "http_started", "addr", addr)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	logger.Info("HTTP listener started", "event", "http_started", "addr", listener.Addr().String())
+	err := server.Serve(listener)
+	stop()
+	<-done
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", err)
 	}
 	return nil
@@ -590,6 +654,7 @@ func newHTTPMux(metricsCollector *metrics.Collector, webhook webhookConfig) *htt
 }
 
 type webhookConfig struct {
+	Version  *atomic.Uint64
 	Comments bool
 	Controls *controls
 	Secret   string
@@ -620,7 +685,14 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if event == "issue_comment" && c.Comments && c.Controls != nil && c.Secret != "" {
-		c.Controls.comment(r.Context(), w, body)
+		// A verified delivery can outlive the sender, but not daemon shutdown.
+		parent, ok := r.Context().Value(serverLifetime{}).(context.Context)
+		if !ok {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, routeTimeout+30*time.Second)
+		defer cancel()
+		c.Controls.comment(ctx, w, body)
 		return
 	}
 	if !webhookWakes(event) {
@@ -632,6 +704,9 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 	if c.Wake == nil {
 		http.Error(w, "webhook wake unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	if c.Version != nil && (event == "auto_merge_pull_request" || event == "pull_request" || event == "pull_request_sync") {
+		c.Version.Add(1)
 	}
 	c.Wake()
 	c.logger().Info("webhook wake requested", "event", "webhook_received", "webhook_event", event)

@@ -9,9 +9,9 @@ import (
 func TestUndatedForeignSuccessCannotCreditManualMerge(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e := traceEngine(m, 4)
-	drive(e, 1)
+	drive(t, e, 1)
 	a := e.active[0]
-	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other")}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other")}}
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestRetargetAfterRelease(t *testing.T) {
 		m := newMock(-1, 1)
 		cfg := traceEngine(m, 4).cfg
 		e := New(cfg, treeForge{m}, m)
-		drive(e, 2)
+		drive(t, e, 2)
 		if m.nativePending[1] == "" {
 			t.Fatal("expected pending delivery")
 		}
@@ -39,7 +39,7 @@ func TestRetargetAfterRelease(t *testing.T) {
 		if restart {
 			e = New(cfg, treeForge{m}, m)
 		}
-		if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1].Status != "error" {
+		if err := e.Reconcile(t.Context()); err != nil || m.latestStatus(1).Status != "error" {
 			t.Errorf("restart=%t retarget retained success: %v %v", restart, m.statuses, err)
 		}
 	}
@@ -50,10 +50,10 @@ func TestVerifiedReleasePreservesForeignSuccess(t *testing.T) {
 	e := traceEngine(m, 4)
 	e.cfg.Policy.VerifyMergeTrees = true
 	e.st = &treeStager{mock: m}
-	drive(e, 1)
+	drive(t, e, 1)
 	other := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other"), CreatedAt: e.now()}
-	m.latestStatus[1] = other
-	if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1].TargetURL != other.TargetURL || len(m.nativePending) != 0 {
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{other}
+	if err := e.Reconcile(t.Context()); err != nil || m.latestStatus(1).TargetURL != other.TargetURL || len(m.nativePending) != 0 {
 		t.Fatalf("replaced another staging decision: %v %v", m.statuses, err)
 	}
 }
@@ -64,7 +64,7 @@ func TestSharedRejectedHeadDoesNotStarveQueue(t *testing.T) {
 		m.prs[2].Base.Ref, m.prs[2].Head.Sha = "other", m.prs[1].Head.Sha
 		e := traceEngine(m, 4)
 		e.cfg.MaxBatch, e.cfg.Policy = 1, policy
-		drive(e, 5)
+		drive(t, e, 5)
 		if len(m.staged) != 1 || m.staged[0][0] != 3 || !m.prs[3].Merged || !m.scheduleLive[1] {
 			t.Errorf("external=%t staged=%v merged=%v schedules=%v", policy.ExternalMerger, m.staged, m.merged, m.scheduleLive)
 		}

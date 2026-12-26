@@ -11,7 +11,7 @@ fixture, example, log line, and comment as publishable.
 - **Protect private information.** Do not commit or quote secrets, tokens,
   private forge URLs, local filesystem paths, account IDs, private identities, or
   environment-specific operational details. Keep examples generic.
-- **Keep the project dependency-light.** This is a small Go service with no
+- **Keep the project dependency-light.** This is a small Go service with few
   external Go dependencies. Do not add one unless it clearly improves correctness
   or security.
 - **Validate behavior before declaring done.** For code changes run

@@ -25,9 +25,9 @@ func TestCancelledGateWaitsForSibling(t *testing.T) {
 	f := &siblingStage{mock: m, busy: true}
 	e.fc = f
 	m.runStatus = "cancelled"
-	drive(e, 2)
+	drive(t, e, 2)
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 1 || len(e.active) != 1 {
 		t.Fatalf("started replacement with live sibling: %v", m.staged)
 	}
@@ -42,9 +42,9 @@ func TestCancelledGateWaitsForSibling(t *testing.T) {
 		t.Fatalf("lost reservation while sibling status unknown: %v %v", slots, err)
 	}
 	f.err = nil
-	drive(e, 1)
+	drive(t, e, 1)
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 2 || m.stagingBranches[1] == branch {
 		t.Fatalf("expected one replacement after sibling stopped: %v", m.stagingBranches)
 	}
@@ -65,7 +65,7 @@ func checkHeldSibling(t *testing.T, outcome string, observed bool) {
 	f := &siblingStage{mock: m, busy: true}
 	e.fc = f
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 1 || len(m.staged[0]) != 2 {
 		t.Fatalf("expected both PRs in the first attempt: %v", m.staged)
 	}
@@ -81,7 +81,7 @@ func checkHeldSibling(t *testing.T, outcome string, observed bool) {
 		t.Fatal(err)
 	}
 	m.runStatus = outcome
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(m.staged) != 1 {
 		t.Fatalf("retested the unheld PR while a sibling was running: %v", m.staged)
 	}
@@ -90,9 +90,9 @@ func checkHeldSibling(t *testing.T, outcome string, observed bool) {
 		t.Fatalf("lost the live sibling's reservation: %v, %v", slots, err)
 	}
 	f.busy = false
-	drive(e, 1)
+	drive(t, e, 1)
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 2 || len(m.staged[1]) != 1 || m.staged[1][0] != 2 {
 		t.Fatalf("expected only the unheld PR after the sibling stopped: %v", m.staged)
 	}
@@ -106,12 +106,12 @@ func TestSpeculativeFailureRecordsSupersededDecision(t *testing.T) {
 	e.enqueue([]int{1}, []int{2})
 	e.markLineage("run", "r", e.pending...)
 	e.history.plan("root", "split", 2, e.pending[1])
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(e.history.Attempts) != 2 {
 		t.Fatal(e.history.Attempts)
 	}
 	id := e.history.Attempts[1].ID
-	drive(e, 12)
+	drive(t, e, 12)
 	a := e.history.find(id)
 	if a == nil || a.Gate != "failure" || a.Decision != "superseded" || a.Ended.IsZero() {
 		t.Fatalf("discarded speculative attempt: %+v", a)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,16 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func TestMain(m *testing.M) {
+	// Local HTTP fixtures need no production pacing. Tests of rate limits
+	// install their own buckets. Live forge tests keep the normal defaults.
+	if os.Getenv("SHUNT_FORGE_INTEGRATION") != "1" {
+		cfg := testResilienceConfig()
+		processLimiter = newTokenBucket(cfg.RatePerSecond, cfg.RateBurst)
+	}
+	m.Run()
+}
 
 func TestTransientLabelBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -168,12 +179,63 @@ func TestMutationDoesNotRetryServerFailure(t *testing.T) {
 	}
 }
 
+func TestRepositoryFailureDoesNotBlockHealthyQueue(t *testing.T) {
+	var calls atomic.Int32
+	resetProcessLimiter(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/broken/raw/.shunt.yml":
+			calls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/api/healthz":
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v1/repos/o/healthy/pulls":
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
+	c := newTestClient(t, srv.URL, cfg)
+	for range 2 {
+		if _, err := c.ReadFile(t.Context(), "o", "broken", "main", ".shunt.yml"); err == nil {
+			t.Fatal("accepted missing configuration")
+		}
+		if _, err := c.ListOpenPRs(t.Context(), "o", "healthy", ""); err != nil {
+			t.Fatalf("unrelated queue blocked: %v", err)
+		}
+	}
+	if got := int(calls.Load()); got != cfg.RetryAttempts+1 {
+		t.Fatalf("healthy probe reset broken repository backoff: %d calls", got)
+	}
+}
+
+func TestOperatorCannotConsumeLastQueueToken(t *testing.T) {
+	resetProcessLimiter(t)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.RatePerSecond, cfg.RateBurst = 0.01, 2
+	c := newTestClient(t, srv.URL, cfg)
+	c.limiter.tokens = 1
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := c.Operator(ctx, "invalid"); err == nil || calls.Load() != 0 || c.limiter.tokens < 1 {
+		t.Fatalf("operator used queue reserve: calls=%d err=%v", calls.Load(), err)
+	}
+}
+
 func TestCircuitQuietsRequestsProbesAndRecovers(t *testing.T) {
 	resetProcessLimiter(t)
 	cfg := testResilienceConfig()
 	cfg.RetryAttempts = 0
-	cfg.OutageInitial = 20 * time.Millisecond
-	cfg.OutageMax = 40 * time.Millisecond
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
 
 	var mu sync.Mutex
 	apiRequests := 0
@@ -213,7 +275,7 @@ func TestCircuitQuietsRequestsProbesAndRecovers(t *testing.T) {
 		t.Fatalf("quiet ListOpenPRs error = %v, want unavailable", err)
 	}
 
-	time.Sleep(cfg.OutageInitial + 5*time.Millisecond)
+	expireCircuit(client)
 	first := make(chan error, 1)
 	go func() {
 		_, err := client.ListOpenPRs(context.Background(), "o", "r", "")
@@ -425,6 +487,7 @@ func newTestClient(t *testing.T, instanceURL string, cfg Config) *Client {
 func expireCircuit(client *Client) {
 	client.outage.mu.Lock()
 	client.outage.until = time.Now().Add(-time.Millisecond)
+	clear(client.outage.retryRepo)
 	client.outage.backoff = client.cfg.OutageInitial
 	client.outage.mu.Unlock()
 }
@@ -440,6 +503,60 @@ func resetProcessLimiter(t *testing.T) {
 		processLimiter = previous
 		processLimiterMu.Unlock()
 	})
+}
+
+func TestHeadScanDuringMerge(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testHeadScan(t, false) })
+	t.Run("labels", func(t *testing.T) { testHeadScan(t, true) })
+}
+
+func testHeadScan(t *testing.T, labels bool) {
+	for _, mode := range []string{"stable", "shared", "churn"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				call := calls.Add(1)
+				if call > 4 {
+					t.Error("unbounded scan retry")
+					http.Error(w, "unexpected request", 400)
+					return
+				}
+				if r.URL.Query().Get("page") == "1" {
+					total := "3"
+					if call == 3 && mode != "churn" {
+						total = "2"
+					}
+					w.Header().Set("X-Total-Count", total)
+					fmt.Fprint(w, `[{"number":1,"head":{"sha":"tip"}}]`)
+					return
+				}
+				w.Header().Set("X-Total-Count", "2")
+				sha := "other"
+				if call == 4 && mode == "shared" {
+					sha = "tip"
+				}
+				fmt.Fprintf(w, `[{"number":2,"head":{"sha":%q}}]`, sha)
+			}))
+			defer srv.Close()
+			ctx := WithHeadCheck(t.Context(), 1, "tip")
+			var prs []PullRequest
+			var err error
+			client := New(srv.URL, "token")
+			if labels {
+				var rows []LabelPR
+				rows, err = client.OpenLabelPRs(ctx, "o", "r")
+				for _, row := range rows {
+					prs = append(prs, row.PullRequest)
+				}
+			} else {
+				prs, err = client.ListOpenPRs(ctx, "o", "r", "")
+			}
+			if calls.Load() != 4 || mode == "stable" && (err != nil || len(prs) != 1 || prs[0].Number != 1) ||
+				mode == "shared" && !errors.Is(err, ErrSharedHead) || mode == "churn" && (err == nil || len(prs) != 0) {
+				t.Fatalf("calls=%d prs=%v err=%v", calls.Load(), prs, err)
+			}
+		})
+	}
 }
 
 func TestLargeGreenQueuePages(t *testing.T) {
@@ -600,10 +717,10 @@ func TestProbeRespectsRetryAfter(t *testing.T) {
 	expireCircuit(c)
 	before := time.Now()
 	var outage *UnavailableError
-	if err := c.allow(t.Context()); !errors.As(err, &outage) || outage.RetryAt.Before(before.Add(time.Minute)) {
+	if err := c.allow(t.Context(), ""); !errors.As(err, &outage) || outage.RetryAt.Before(before.Add(time.Minute)) {
 		t.Fatalf("probe ignored Retry-After: %v", err)
 	}
-	if err := c.allow(t.Context()); !errors.Is(err, ErrUnavailable) || probes.Load() != 1 {
+	if err := c.allow(t.Context(), ""); !errors.Is(err, ErrUnavailable) || probes.Load() != 1 {
 		t.Fatalf("probed during cooldown: requests=%d err=%v", probes.Load(), err)
 	}
 }

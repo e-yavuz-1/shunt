@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
 )
 
@@ -92,6 +94,19 @@ func TestSharedAttemptIsNotCancelled(t *testing.T) {
 	}
 }
 
+type cleanupLease struct {
+	alwaysHeldLease
+	t *testing.T
+}
+
+func (l cleanupLease) RenewLease(ctx context.Context, _ checkpoint.QueueKey, _ string, _ time.Duration) (bool, error) {
+	// A list, jobs lookup and POST can each wait eleven grants at 2/s.
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < 16*time.Second {
+		l.t.Error("cleanup has no bounded budget for three background requests")
+	}
+	return true, nil
+}
+
 func TestCancelOnlyStaleStagingPush(t *testing.T) {
 	const run = `{"id":1,"workflow_id":"ci.yml","commit_sha":"abc","prettyref":"stage-root-1-r","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"waiting"}`
 	var cancelled atomic.Int32
@@ -125,6 +140,7 @@ func TestCancelOnlyStaleStagingPush(t *testing.T) {
 	}))
 	defer srv.Close()
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", BotUser: "bot", StagingBranch: "stage"}
+	cfg.Lease = cleanupLease{t: t}
 	for _, names := range []string{"", "ci.yml"} {
 		cfg.Policy.StaleWorkflows = names
 		e := New(cfg, forge.New(srv.URL, ""), newMock(-1))

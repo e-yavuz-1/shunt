@@ -1,7 +1,21 @@
 name: ci
 on:
+  workflow_call:
+    inputs:
+      extended:
+        type: boolean
+      queue_load:
+        type: boolean
   workflow_dispatch:
     inputs:
+      profile:
+        description: Compare gate timing and request budgets twice on disposable Gitea
+        type: boolean
+        default: false
+      extended:
+        description: Exercise a failed batch, cancellation, squash and rebase on disposable forges
+        type: boolean
+        default: false
       queue_load:
         description: Exercise 44 scheduled PRs in a queue of 72 on disposable forges
         type: boolean
@@ -18,6 +32,55 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  benchmark:
+    if: inputs.queue_load
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a389702e8fe5afc0558c3d1f978264c37beffbec # v0.13.0-r7
+          path: baseline
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 783e73184e364954966e9533ae54b9b13abc9afb
+          path: previous
+      - name: Compare identical queue and local Git workloads
+        run: |
+          set -euo pipefail
+          for fixture in baseline/internal/engine/*_test.go; do
+            cp "previous/${fixture#baseline/}" "$fixture"
+          done
+          cp internal/manager/{fleet,manager}_test.go previous/internal/manager/
+          for tree in baseline previous; do
+            cp internal/engine/queue_bench_test.go "$tree/internal/engine/"
+            cp internal/gitops/trace_test.go "$tree/internal/gitops/"
+          done
+          for pkg in engine gitops manager; do
+            trees=(baseline previous .)
+            iterations=200
+            if [[ "$pkg" == gitops ]]; then iterations=1; fi
+            if [[ "$pkg" == manager ]]; then trees=(previous .); fi
+            for tree in "${trees[@]}"; do
+              (cd "$tree" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg-$tree")
+            done
+            for round in {1..10}; do
+              for i in "${!trees[@]}"; do
+                index=$i
+                if (( round % 2 == 0 )); then index=$(( ${#trees[@]} - 1 - i )); fi
+                tree=${trees[index]}
+                echo "round=$round tree=$tree pkg=$pkg"
+                /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg-$tree" \
+                  -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging|IdleFleet)$' -test.benchtime="${iterations}x"
+              done
+            done
+          done
+          "$RUNNER_TEMP/engine-." -test.run '^$' -test.bench '^BenchmarkAdmissionHistory$' -test.benchtime=200x -test.count=10
+
   revision:
     needs: build
     if: github.event.repository.fork
@@ -35,6 +98,9 @@ jobs:
           set -euo pipefail
           version=$(<REVISION)
           make build VERSION="$version"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -o "$RUNNER_TEMP/check" ./cmd/shunt
+          done
           test "$(./shunt --version)" = "shunt $version"
           make check-revision TAG="v$version"
           for invalid in "v${version%-r*}" "v$version-extra" "v${version%-r*}-r0"; do
@@ -45,6 +111,21 @@ jobs:
           done
           docker build --build-arg VERSION="$version" -t shunt:check .
           test "$(docker run --network none shunt:check --version)" = "shunt $version"
+      - name: Rehearse a persistent chart restart on an isolated cluster
+        if: inputs.extended
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind-config"
+          kind create cluster --wait 2m
+          kind load docker-image shunt:check
+          kubectl create secret generic shunt-bot --from-literal=token=fixture
+          helm install shunt charts/shunt --wait --timeout 3m \
+            --set image.repository=shunt,image.tag=check,config.instance=http://127.0.0.1:1 \
+            --set persistence.enabled=true,config.statePath=/var/lib/shunt/queue.db
+          kubectl exec deploy/shunt -- sh -ec 'test -s /var/lib/shunt/queue.db && echo ok >/var/lib/shunt/marker'
+          kubectl rollout restart deployment/shunt
+          kubectl rollout status deployment/shunt --timeout=2m
+          kubectl exec deploy/shunt -- sh -ec 'test -s /var/lib/shunt/queue.db && grep -qx ok /var/lib/shunt/marker'
 
   build:
     runs-on: ubuntu-24.04
@@ -54,29 +135,78 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.12"
-      - name: gofmt
-        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -l .; exit 1; }
-      - name: vet
-        run: go vet ./...
-      - name: build
-        run: go build ./...
-      - name: test
-        run: go test ./...
-      - name: Test checkpoint ownership in a temporary PostgreSQL cluster
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v
-      - name: Verify offline hold import into an empty PostgreSQL database
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v
-      - name: Exercise held batches across independent queue engines
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/engine -count=1 -run '^TestHeldBatchTakeoverPostgres$' -v
+      - name: Validate source and build the daemon
+        run: |
+          make lint test build || { gofmt -d .; exit 1; }
+          go build ./...
+      - if: ${{ !cancelled() }}
+        name: Test checkpoint ownership in a temporary PostgreSQL cluster
+        run: |
+          set -eo pipefail
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v | tee "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestLeaseTakeoverPostgres ' "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestHoldTakeoverPostgres ' "$RUNNER_TEMP/results"
+      - if: ${{ !cancelled() }}
+        name: Verify offline hold import into an empty PostgreSQL database
+        run: |
+          set -eo pipefail
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v | tee "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestHoldImportPostgres ' "$RUNNER_TEMP/results"
+      - if: ${{ !cancelled() }}
+        name: Exercise held batches across independent queue engines
+        run: |
+          set -eo pipefail
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/engine -count=1 -run '^TestHeldBatchTakeoverPostgres$' -v | tee "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestHeldBatchTakeoverPostgres ' "$RUNNER_TEMP/results"
       - name: race
         run: go test -race ./...
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
           govulncheck ./...
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - if: ${{ !cancelled() }}
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: helm lint
         run: helm lint charts/shunt
+      - if: ${{ !cancelled() }}
+        name: Check deployment defaults and overrides
+        run: |
+          set -euo pipefail
+          failed=0
+          chart=charts/shunt
+          single=$(helm template test "$chart" --set config.repo=owner/repo,config.listen=:9090)
+          [[ "$single" == *SHUNT_REPO* && "$single" != *SHUNT_TOPIC* ]] || failed=1
+          [[ "$single" == *"containerPort: 9090"* && "$single" == *"targetPort: health"* ]] || failed=1
+          for setting in replicaCount=2 config.listen=:65536 config.listen=:0 config.topic=; do
+            if helm template test "$chart" --set "$setting" >/dev/null; then
+              echo "::error::accepted invalid setting $setting"
+              failed=1
+            fi
+          done
+          version=$(<REVISION)
+          helm template test "$chart" | grep -F "ghcr.io/rbtr/shunt:${version%-r*}" || failed=1
+          grep -Fx "    newTag: ${version%-r*}" deploy/kustomize/base/kustomization.yaml || failed=1
+          make kustomize || failed=1
+          SHUNT_TOKEN=example docker compose -f examples/docker-compose.yml config --format json |
+            jq -e --arg root "$PWD" '.services.shunt.build.context == $root' || failed=1
+          # Compose also loads environment files next to the example.
+          grep -Fx '**/.env' .dockerignore || failed=1
+          grep -Fx '**/.env.*' .dockerignore || failed=1
+          overrides=$(helm template test "$chart" \
+            --set config.unscheduledTtl=30s,config.stagingTimeout=20m \
+            --set config.gateTimeout=2h,config.queueLeaseTtl=1m,config.maxConcurrentReconciles=3 \
+            --set config.forgeRatePerSecond=1.5,config.forgeRateBurst=5,config.forgeRetryAttempts=0 \
+            --set config.forgeRetryInitial=1s,config.forgeRetryMax=3s,config.forgeOutageInitial=5s,config.forgeOutageMax=1m)
+          for pair in UNSCHEDULED_TTL=30s STAGING_TIMEOUT=20m GATE_TIMEOUT=2h QUEUE_LEASE_TTL=1m \
+            MAX_CONCURRENT_RECONCILES=3 FORGE_RATE_PER_SECOND=1.5 \
+            FORGE_RATE_BURST=5 FORGE_RETRY_ATTEMPTS=0 FORGE_RETRY_INITIAL=1s FORGE_RETRY_MAX=3s FORGE_OUTAGE_INITIAL=5s FORGE_OUTAGE_MAX=1m; do
+            [[ "$single" != *"name: SHUNT_${pair%=*}"* ]] || failed=1
+            grep -A1 -F "name: SHUNT_${pair%=*}" <<<"$overrides" | grep -F "value: \"${pair#*=}\"" || {
+              echo "::error::missing or incorrect SHUNT_$pair"
+              failed=1
+            }
+          done
+          exit "$failed"
       - name: Check optional operator controls
         run: |
           set -euo pipefail
@@ -100,6 +230,13 @@ jobs:
 
   upgrade:
     if: github.event.repository.fork
+    strategy:
+      fail-fast: false
+      matrix:
+        previous:
+          - 8b26b64fa77f657b951762f7c27e821e91452c8d # v0.13.0-r2
+          - ed9bc96ac392eaa4a7bcc3223c07f165395bfbee # v0.13.0-r6
+          - a389702e8fe5afc0558c3d1f978264c37beffbec # v0.13.0-r7
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -109,7 +246,7 @@ jobs:
           go-version: "1.26.12"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 8b26b64fa77f657b951762f7c27e821e91452c8d # v0.13.0-r2
+          ref: ${{ matrix.previous }}
           path: previous
       - name: Rehearse checkpoint and hold upgrade and rollback
         run: |
@@ -139,14 +276,16 @@ jobs:
           SCRIPT
 
   forge-integration:
-    needs: build
     strategy:
       fail-fast: false
       matrix:
-        forge: [forgejo, gitea]
+        forge: ${{ fromJSON(inputs.profile && '["gitea"]' || '["forgejo","gitea"]') }}
+        scenario: ${{ fromJSON(inputs.profile && '["r7","load","load-repeat","r7-repeat"]' || github.event_name == 'workflow_dispatch' && inputs.extended && inputs.queue_load && '["split","load","default","r7"]' || inputs.extended && inputs.queue_load && '["split","load","default"]' || inputs.extended && '["split","default"]' || inputs.queue_load && '["load"]' || '["green"]') }}
     env:
       FORGE: ${{ matrix.forge }}
-      SHUNT_BATCH_LOAD: ${{ inputs.queue_load && 'true' || 'false' }}
+      SHUNT_BATCH_DEFAULT: ${{ matrix.scenario == 'default' && 'true' || 'false' }}
+      SHUNT_BATCH_LOAD: ${{ (inputs.profile || matrix.scenario == 'load' || matrix.scenario == 'r7') && 'true' || 'false' }}
+      SHUNT_BATCH_SPLIT: ${{ matrix.scenario == 'split' && 'true' || 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -168,10 +307,8 @@ jobs:
             -e "${prefix}__service__DISABLE_REGISTRATION=true" \
             -e "${prefix}__actions__ENABLED=true" \
             -e "${prefix}__log__LEVEL=Warn" "$image"
-          OWNER_PW=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
-          export OWNER_PW
           python3 - <<'PY'
-          import base64, json, os, subprocess, time, urllib.request
+          import base64, json, os, secrets, subprocess, time, urllib.request
 
           base = "http://127.0.0.1:3000"
           deadline = time.time() + 90
@@ -186,27 +323,22 @@ jobs:
               time.sleep(2)
 
           cid = subprocess.check_output(["docker", "ps", "-q", "--filter", "name=shunt-forge-it"], text=True).strip()
-          print("::add-mask::" + os.environ["OWNER_PW"])
-          try:
-              subprocess.run([
-                  "docker", "exec", "--user", "git", cid, "gitea", "admin", "user", "create",
-                  "--config", "/data/gitea/conf/app.ini",
-                  "--username", "shuntowner", "--password", os.environ["OWNER_PW"],
-                  "--email", "shuntowner@example.com", "--must-change-password=false",
-              ], check=True)
-          except subprocess.CalledProcessError as e:
-              raise SystemExit(f"test user create failed (exit {e.returncode})") from None
-
-          try:
-              out = subprocess.check_output([
-                  "docker", "exec", "--user", "git", cid, "gitea", "admin", "user", "generate-access-token",
-                  "--config", "/data/gitea/conf/app.ini",
-                  "--username", "shuntowner", "--token-name", "shunt-it", "--scopes", "all", "--raw",
-              ], text=True)
-          except subprocess.CalledProcessError as e:
-              raise SystemExit(f"token generate failed (exit {e.returncode})") from None
-          token = [line.strip() for line in out.splitlines() if line.strip()][-1]
-          print("::add-mask::" + token)
+          def fixture_token(name, scopes, create=True):
+              cli = ["docker", "exec", "--user", "git", cid, "gitea", "admin", "user"]
+              args = ["--config", "/data/gitea/conf/app.ini", "--username", name]
+              try:
+                  if create:
+                      password = secrets.token_hex(16)
+                      print("::add-mask::" + password, flush=True)
+                      subprocess.run([*cli, "create", *args, "--password", password,
+                                      "--email", name + "@example.com", "--must-change-password=false"], check=True)
+                  out = subprocess.check_output([*cli, "generate-access-token", *args,
+                                                 "--token-name", "shunt-it" if create else "shunt-scoped", "--scopes", scopes, "--raw"], text=True)
+              except subprocess.CalledProcessError as e:
+                  raise SystemExit(f"test account setup failed (exit {e.returncode})") from None
+              token = [line.strip() for line in out.splitlines() if line.strip()][-1]
+              print("::add-mask::" + token, flush=True)
+              return token
 
           def req(method, path, payload=None, token=None):
               data = json.dumps(payload).encode() if payload is not None else None
@@ -220,6 +352,7 @@ jobs:
               body = resp.read().decode()
               return resp.status, json.loads(body) if body.strip() else None
 
+          token = fixture_token("shuntowner", "all")
           _, owner = req("GET", "/api/v1/user", token=token)
           if owner.get("is_admin") is not False:
               raise SystemExit("expected a non-admin test account")
@@ -253,6 +386,31 @@ jobs:
               "name": repo, "private": True, "auto_init": True, "default_branch": "main",
           }, token=token)
           api = "/api/v1/repos/" + owner["login"] + "/" + repo
+          if os.environ["SHUNT_BATCH_DEFAULT"] == "true":
+              scopes = "read:user,write:repository,write:issue"
+              bot = fixture_token("shuntbot", scopes)
+              _, account = req("GET", "/api/v1/user", token=bot)
+              if account.get("is_admin") is not False or account["id"] == owner["id"]:
+                  raise SystemExit("expected a separate non-admin bot")
+              # Only this fixture needs repository admin for branch protection.
+              req("PUT", api + "/collaborators/shuntbot", {"permission": "admin"}, token)
+              _, managed = req("GET", api, token=bot)
+              if not managed["permissions"]["admin"]:
+                  raise SystemExit("bot cannot manage repository branch protection")
+              # Check the bot's workflow read permission separately from the owner.
+              try:
+                  req("GET", api + "/actions/runs", token=bot)
+              except urllib.error.HTTPError as exc:
+                  # Gitea 1.25.4 requires ownership even for listing workflow runs.
+                  if (os.environ["FORGE"] != "gitea" or exc.code != 403 or
+                          "owner of the repo" not in json.loads(exc.read()).get("message", "")):
+                      raise
+                  print("Gitea requires repository ownership for workflow reads")
+                  account = owner
+                  bot = fixture_token(owner["login"], scopes, create=False)
+                  req("GET", api + "/actions/runs", token=bot)
+              env_lines["SHUNT_BATCH_BOT"] = account["login"]
+              env_lines["SHUNT_BATCH_TOKEN"] = bot
           _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
           key = registration["token"]
           print("::add-mask::" + key, flush=True)
@@ -279,17 +437,23 @@ jobs:
               req("POST", api + "/contents/" + path, body, token)
 
           load = os.environ["SHUNT_BATCH_LOAD"] == "true"
+          split = os.environ["SHUNT_BATCH_SPLIT"] == "true"
           if load:
               workflow = workflow.replace("for i in 1 2 3;", "for i in $(seq 1 $((4 * $(wc -l < /tmp/shunt-gate-attempts))));")
+          if split:
+              # Only the suffix containing changes 2 and 3 should pass.
+              workflow = workflow.replace("for i in 1 2 3;", "for i in 2 3;")
+              workflow += '          if wget -qO- --header="Authorization: token $READ_TOKEN" "$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/raw/change-1?ref=$GITHUB_SHA"; then exit 1; fi\n'
           write_file(f".{forge}/workflows/queue.yml", workflow)
-          for i in range(1, 73 if load else 4):
+          count = 72 if load else 4 if split else 3
+          for i in range(1, count + 1):
               name = "change-" + str(i)
               write_file(name, name, name)
               req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
           if forge == "gitea":
               # Mergeability is computed asynchronously after PR creation.
               deadline = time.monotonic() + 60
-              for i in range(1, 45 if load else 4):
+              for i in range(1, min(count, 44) + 1):
                   while True:
                       _, pr = req("GET", api + "/pulls/" + str(i), token=token)
                       if pr.get("mergeable") is True:
@@ -302,20 +466,60 @@ jobs:
               for k, v in env_lines.items():
                   f.write(f"{k}={v}\n")
           PY
+      - name: Build the daemon for the recovery fixture
+        if: matrix.scenario == 'default'
+        run: go build -o "$RUNNER_TEMP/shunt" ./cmd/shunt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: startsWith(matrix.scenario, 'r7')
+        with:
+          ref: a389702e8fe5afc0558c3d1f978264c37beffbec
+          path: baseline
       - name: Run live Forge integration tests
         run: |
+          set -eo pipefail
+          if [[ "${{ matrix.scenario }}" == r7* ]]; then
+            cp internal/engine/batch_integration_test.go baseline/internal/engine/
+            cd baseline
+          fi
+          if [[ "${{ inputs.profile }}" == true ]]; then
+            python3 "$GITHUB_WORKSPACE/internal/engine/testdata/profile.py"
+            SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 SHUNT_TEST_PROFILE=1 \
+              go test -overlay="$RUNNER_TEMP/profile.json" -timeout=30m ./internal/engine \
+              -run '^TestNativeBatchIntegration$' -count=1 -v | tee "$RUNNER_TEMP/results"
+            grep -q '^--- PASS: TestNativeBatchIntegration ' "$RUNNER_TEMP/results"
+            test "$(grep -c '^visible ' "$RUNNER_TEMP/results")" -eq 11
+            exit 0
+          fi
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
             go test -timeout=30m ./internal/forge ./internal/engine ./cmd/shunt \
-            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v
+            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v | tee "$RUNNER_TEMP/results"
+          for test in ForgeAdmission EngineLiveCleanup NativeBatch HoldControl; do
+            grep -q "^--- PASS: Test${test}Integration " "$RUNNER_TEMP/results"
+          done
       - name: Verify exactly one gate execution per batch
         run: |
           expected=1
           if [[ "$SHUNT_BATCH_LOAD" == true ]]; then expected=11; fi
+          if [[ "$SHUNT_BATCH_SPLIT" == true ]]; then expected=3; fi
           docker exec -e EXPECTED="$expected" shunt-gate sh -ec '
             test "$(wc -l < /tmp/shunt-gate-attempts)" -eq "$EXPECTED"
             test "$(sort -u /tmp/shunt-gate-attempts | wc -l)" -eq "$EXPECTED"
             cat /tmp/shunt-gate-attempts
+            test "$(wc -l < /tmp/shunt-gate-times)" -eq "$EXPECTED"
+            cat /tmp/shunt-gate-times
           '
+      - name: Record provider timestamps after the load test
+        if: env.SHUNT_BATCH_LOAD == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          url = "http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/actions/runs?limit=50"
+          req = urllib.request.Request(url, headers={"Authorization": "token " + os.environ["SHUNT_FORGE_TOKEN"]})
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              for run in json.load(resp)["workflow_runs"]:
+                  print("gate timing", run.get("head_sha") or run.get("commit_sha"),
+                        run.get("started_at"), run.get("completed_at") or run.get("stopped_at"))
+          PY
       - name: Inspect disposable containers on failure
         if: failure()
         run: |
@@ -329,12 +533,15 @@ jobs:
           base = "http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/actions/"
           fields = "id status conclusion event trigger_event run_attempt head_sha commit_sha head_branch prettyref workflow_id run_number index_in_repo".split()
           for path in ("runs", "tasks", "runners"):
-              req = urllib.request.Request(base + path, headers={"Authorization": "token " + os.environ["SHUNT_FORGE_TOKEN"]})
+              req = urllib.request.Request(base + path, headers={"Authorization": "token " + os.environ.get("SHUNT_BATCH_TOKEN", os.environ["SHUNT_FORGE_TOKEN"])})
               try:
                   with urllib.request.urlopen(req, timeout=10) as resp:
                       data = json.load(resp)
               except urllib.error.HTTPError as exc:
                   print(path, exc.code)
+                  continue
+              if isinstance(data, list):
+                  print(path, len(data))
                   continue
               print(path, list(data.keys()), data.get("total_count"))
               if data.get("workflow_runs"):

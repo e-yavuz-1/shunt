@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/hold"
 )
 
@@ -17,7 +18,7 @@ func TestRecoverStaleSuffix(t *testing.T) {
 			store := cfg.Checkpoint.(*memoryCheckpointStore)
 			f := &releaseForge{treeForge: treeForge{m}, store: store}
 			st := &treeStager{mock: m}
-			drive(New(cfg, f, st), 2)
+			drive(t, New(cfg, f, st), 2)
 			if f.at == nil || m.nativePending[1] == "" {
 				t.Fatal("missing release")
 			}
@@ -30,20 +31,20 @@ func TestRecoverStaleSuffix(t *testing.T) {
 			case "withdrawn":
 			case "unsent":
 				store.saved = f.at
-				delete(m.latestStatus, 1)
+				delete(m.prStatuses, m.prs[1].Head.Sha)
 				delete(m.nativePending, 1)
 			case "replaced":
-				status := m.latestStatus[1]
+				status := m.latestStatus(1)
 				status.TargetURL += "/other"
-				m.latestStatus[1] = status
+				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{status}
 			case "shared":
 				m.addPR(3)
 				m.prs[3].Base.Ref = "other"
 				m.prs[3].Head.Sha = m.prs[1].Head.Sha
 				// This grant belongs to a different staging attempt.
-				status := m.latestStatus[1]
+				status := m.latestStatus(1)
 				status.TargetURL += "/other"
-				m.latestStatus[1] = status
+				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{status}
 			default:
 				store.saved = f.at
 				m.advanceNative()
@@ -58,7 +59,7 @@ func TestRecoverStaleSuffix(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "withdrawn" {
-				if m.latestStatus[1].Status != "error" {
+				if m.latestStatus(1).Status != "error" {
 					t.Fatal("success survived withdrawal", m.statuses)
 				}
 				return
@@ -87,7 +88,7 @@ func TestWithdrawnReleaseWithoutTreeVerification(t *testing.T) {
 	m := newMock(-1, 1)
 	cfg := traceEngine(m, 4).cfg
 	f := treeForge{m}
-	drive(New(cfg, f, m), 2)
+	drive(t, New(cfg, f, m), 2)
 	if m.nativePending[1] == "" {
 		t.Fatal("missing release")
 	}
@@ -95,7 +96,7 @@ func TestWithdrawnReleaseWithoutTreeVerification(t *testing.T) {
 	if err := New(cfg, f, m).loadCheckpoint(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if m.latestStatus[1].Status != "error" {
+	if m.latestStatus(1).Status != "error" {
 		t.Fatal("success survived withdrawal", m.statuses)
 	}
 }
@@ -107,7 +108,7 @@ func TestRestoreDeliveredReleaseBeforeHolds(t *testing.T) {
 	cfg.Policy.Holds = controls
 	store := cfg.Checkpoint.(*memoryCheckpointStore)
 	f := &releaseForge{treeForge: treeForge{m}, store: store}
-	drive(New(cfg, f, m), 2)
+	drive(t, New(cfg, f, m), 2)
 	if f.at == nil || m.nativePending[1] == "" {
 		t.Fatal("missing release")
 	}
@@ -120,7 +121,7 @@ func TestRestoreDeliveredReleaseBeforeHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.runStatus = "failure"
-	if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 1 || m.bounced[1] || m.latestStatus[1].Status != "success" {
+	if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 1 || m.bounced[1] || m.latestStatus(1).Status != "success" {
 		t.Fatalf("lost in-flight merge after hold: %v, %v", err, m.statuses)
 	}
 }
@@ -131,16 +132,16 @@ func TestReuseStagedCheckpoint(t *testing.T) {
 	store := cfg.Checkpoint.(*memoryCheckpointStore)
 	f := &releaseForge{treeForge: treeForge{m}, store: store}
 	e := New(cfg, f, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	writes := store.saves
-	drive(e, 1)
+	drive(t, e, 1)
 	if m.nativePending[1] == "" || store.saves != writes+1 {
 		t.Fatalf("expected only the end-of-tick save, writes=%d", store.saves-writes)
 	}
 	m.advanceNative()
 	f.at = nil
 	writes = store.saves
-	drive(e, 1)
+	drive(t, e, 1)
 	if m.nativePending[2] == "" || f.at == nil || store.saves != writes+1 {
 		t.Fatalf("second release: writes=%d", store.saves-writes)
 	}
@@ -149,7 +150,7 @@ func TestReuseStagedCheckpoint(t *testing.T) {
 	if err := New(cfg, f, m).loadCheckpoint(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if m.latestStatus[2].Status != "error" || m.latestStatus[1].Status != "success" {
+	if m.latestStatus(2).Status != "error" || m.latestStatus(1).Status != "success" {
 		t.Fatal("wrong release revoked", m.statuses)
 	}
 }
@@ -159,22 +160,18 @@ func TestWithdrawnReleaseBeforeEndOfTick(t *testing.T) {
 	cfg := traceEngine(m, 4).cfg
 	store := cfg.Checkpoint.(*memoryCheckpointStore)
 	f := &releaseForge{treeForge: treeForge{m}, store: store}
-	drive(New(cfg, f, m), 2)
+	drive(t, New(cfg, f, m), 2)
 	if f.at == nil || m.nativePending[1] == "" {
 		t.Fatal("missing release")
 	}
 	store.saved = f.at
-	// Keep an addressable copy of the old commit after a push.
-	m.addPR(2)
-	m.prs[2].State = "closed"
-	m.prs[2].Head.Sha = m.prs[1].Head.Sha
-	m.latestStatus[2] = m.latestStatus[1]
+	old := m.prs[1].Head.Sha
 	m.prs[1].Head.Sha = "replacement"
 	m.automerge[1], m.scheduleLive[1] = false, false
 	if err := New(cfg, f, m).loadCheckpoint(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if m.latestStatus[2].Status != "error" || m.latestStatus[1].Status != "success" {
+	if statuses := m.prStatuses[old]; len(statuses) == 0 || statuses[0].Status != "error" || m.latestStatus(1).Status != "" {
 		t.Fatal("success survived crash", m.statuses)
 	}
 }
@@ -187,7 +184,7 @@ func TestWithdrawnReleaseRetriesStatus(t *testing.T) {
 			cfg.Policy.VerifyMergeTrees = mode == "restart verified"
 			st := &treeStager{mock: m}
 			e := New(cfg, treeForge{m}, st)
-			drive(e, 2)
+			drive(t, e, 2)
 			if m.nativePending[1] == "" {
 				t.Fatal("missing release")
 			}
@@ -220,7 +217,7 @@ func TestWithdrawnReleaseRetriesStatus(t *testing.T) {
 			if mode == "shared" {
 				want = "success"
 			}
-			if m.latestStatus[1].Status != want {
+			if m.latestStatus(1).Status != want {
 				t.Fatalf("want %s, got %v", want, m.statuses)
 			}
 		})
@@ -233,26 +230,24 @@ func TestWithdrawnReleasePreservesOtherDecisions(t *testing.T) {
 			m := newMock(-1, 1)
 			e, _, _ := holdEngine(t, 0, m)
 			e.fc = treeForge{m}
-			drive(e, 2)
+			drive(t, e, 2)
 			if m.nativePending[1] == "" {
 				t.Fatal("missing release")
 			}
 			m.automerge[1], m.scheduleLive[1] = false, false
-			if mode == "shared" {
+			// Another attempt owns the grant on the original commit.
+			head := m.prs[1].Head.Sha
+			status := m.latestStatus(1)
+			status.TargetURL += "/other"
+			m.prStatuses[head] = []forge.CommitStatus{status}
+			switch mode {
+			case "shared":
 				m.addPR(2)
 				m.prs[2].Base.Ref = "other"
-				m.prs[2].Head.Sha = m.prs[1].Head.Sha
-				// This grant belongs to a different staging attempt.
-				status := m.latestStatus[1]
-				status.TargetURL += "/other"
-				m.latestStatus[1] = status
-			} else {
-				if mode == "push" {
-					m.prs[1].Head.Sha = "replacement"
-				}
-				status := m.latestStatus[1]
-				status.TargetURL += "/other"
-				m.latestStatus[1] = status
+				m.prs[2].Head.Sha = head
+			case "push":
+				m.prs[1].Head.Sha = "replacement"
+				m.prStatuses["replacement"] = []forge.CommitStatus{status}
 			}
 			writes := len(m.statuses)
 			if err := e.Reconcile(t.Context()); err != nil || len(m.statuses) != writes || len(e.active) != 0 {
@@ -266,14 +261,14 @@ func TestTimeoutResumesAfterRevocation(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
 	e.fc = treeForge{m}
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(e.active) != 1 || m.nativePending[1] == "" {
 		t.Fatal("missing release")
 	}
 	// The forge accepted the revocation, but its response was lost.
-	status := m.latestStatus[1]
+	status := m.latestStatus(1)
 	status.Status, status.Description = "error", statusDescription("Merge did not complete")
-	m.latestStatus[1] = status
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{status}
 	e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
 	if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 0 || len(e.pending) != 1 {
 		t.Fatalf("recovery did not finish: %v, %v", err, m.statuses)
@@ -288,7 +283,7 @@ func TestTimeoutPreservesUnownedStatus(t *testing.T) {
 			_, cfg.Policy.Holds, _ = holdEngine(t, 0, m)
 			cfg.Policy.VerifyMergeTrees = mode != "missing URL"
 			e := New(cfg, treeForge{m}, &treeStager{mock: m})
-			drive(e, 2)
+			drive(t, e, 2)
 			if m.nativePending[1] == "" {
 				t.Fatal("missing release")
 			}
@@ -297,16 +292,16 @@ func TestTimeoutPreservesUnownedStatus(t *testing.T) {
 				m.prs[3].Base.Ref = "other"
 				m.prs[3].Head.Sha = m.prs[1].Head.Sha
 				// This grant belongs to a different staging attempt.
-				status := m.latestStatus[1]
+				status := m.latestStatus(1)
 				status.TargetURL += "/other"
-				m.latestStatus[1] = status
+				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{status}
 			} else {
-				status := m.latestStatus[1]
+				status := m.latestStatus(1)
 				status.TargetURL += "/other"
 				if mode == "missing URL" {
 					status.TargetURL = ""
 				}
-				m.latestStatus[1] = status
+				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{status}
 			}
 			e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
 			writes := len(m.statuses)

@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"time"
 )
 
 const askpassScript = `#!/bin/sh
@@ -29,6 +31,7 @@ type Stager struct {
 	gitToken    string
 	authorName  string
 	authorEmail string
+	Timeout     time.Duration // zero uses the default staging deadline
 }
 
 func NewStager(remoteURL, gitUser, gitToken, name, email string) *Stager {
@@ -59,6 +62,18 @@ type gitAuth struct {
 // each attempt. On a merge conflict it returns the offending PR number
 // (conflictPR > 0) with an error.
 func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBranch string, refs []MergedRef) (sha string, conflictPR int, err error) {
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	defer func() {
+		if err != nil && ctx.Err() != nil {
+			conflictPR = 0
+			err = fmt.Errorf("staging: %w: %w", ctx.Err(), err)
+		}
+	}()
 	parent, err := os.MkdirTemp("", "shunt-stage-")
 	if err != nil {
 		return "", 0, err
@@ -80,7 +95,7 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 		return strings.TrimSpace(string(out)), err
 	}
 
-	if out, err := run("clone", "--quiet", "--no-tags", s.remoteURL, dir); err != nil {
+	if out, err := run("clone", "--quiet", "--no-tags", "--no-checkout", "--single-branch", "--branch", base, s.remoteURL, dir); err != nil {
 		return "", 0, fmt.Errorf("clone: %v: %s", err, out)
 	}
 	if _, err := run("config", "user.name", s.authorName); err != nil {
@@ -108,19 +123,11 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 			subject = trace.subject(refs)
 		}
 	}
+	heads, err := fetchHeads(run, refs)
+	if err != nil {
+		return "", 0, err
+	}
 	for i, r := range refs {
-		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
-			return "", 0, fmt.Errorf("fetch pr %d (%s): %w: %s", r.PR, r.Ref, err, out)
-		}
-		if r.ExpectedSHA != "" {
-			got, err := run("rev-parse", "FETCH_HEAD")
-			if err != nil {
-				return "", 0, err
-			}
-			if got != r.ExpectedSHA {
-				return "", 0, fmt.Errorf("PR #%d changed during staging", r.PR)
-			}
-		}
 		message := fmt.Sprintf("mq: merge PR #%d", r.PR)
 		if subject != "" {
 			message = subject
@@ -128,17 +135,41 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 				message = fmt.Sprintf("MQ-%.10s part %d/%d", trace.Batch, i+1, len(refs))
 			}
 		}
-		if out, err := run("merge", "--no-ff", "-m", message, "FETCH_HEAD"); err != nil {
+		if out, err := run("merge", "--no-ff", "-m", message, heads[i]); err != nil {
 			files, checkErr := run("ls-files", "--unmerged")
 			if checkErr == nil && files != "" {
 				return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
 			}
 			return "", 0, fmt.Errorf("merge pr %d: %w: %s", r.PR, err, out)
 		}
+		before := sha
+		sha, err = run("rev-parse", "HEAD")
+		if err != nil {
+			return "", 0, err
+		}
+		// Git skips an ancestor even with --no-ff. Retain one parent
+		// pair per PR so verification can reconstruct the tested prefix.
+		if i > 0 && r.ExpectedSHA != "" && before == sha {
+			if err := os.WriteFile(dir+"/.git/MERGE_HEAD", []byte(r.ExpectedSHA+"\n"), 0600); err != nil {
+				return "", 0, err
+			}
+			if err := os.WriteFile(dir+"/.git/MERGE_MODE", []byte("no-ff"), 0600); err != nil {
+				return "", 0, err
+			}
+			if out, err := run("commit", "--allow-empty", "-m", message); err != nil {
+				return "", 0, fmt.Errorf("record stacked pr %d: %w: %s", r.PR, err, out)
+			}
+			sha, err = run("rev-parse", "HEAD")
+			if err != nil {
+				return "", 0, err
+			}
+		}
 	}
-	sha, err = run("rev-parse", "HEAD")
-	if err != nil {
-		return "", 0, err
+	if len(refs) == 0 {
+		sha, err = run("rev-parse", "HEAD")
+		if err != nil {
+			return "", 0, err
+		}
 	}
 	if trace != nil {
 		if id, err := run("rev-parse", "HEAD^{tree}"); err == nil && id != sha {
@@ -149,6 +180,42 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 		return "", 0, fmt.Errorf("%w: %v: %s", ErrPush, err, out)
 	}
 	return sha, 0, nil
+}
+
+// Fetch into private refs in the disposable clone. Bound argv even when the
+// queue is unlimited and check every pin before running the first merge.
+func fetchHeads(run func(...string) (string, error), refs []MergedRef) ([]string, error) {
+	heads := make([]string, 0, len(refs))
+	for group := range slices.Chunk(refs, 64) {
+		fetch := []string{"fetch", "--quiet", "--no-tags", "origin"}
+		resolve := []string{"rev-parse"}
+		for i, r := range group {
+			if !strings.HasPrefix(r.Ref, "refs/") || len(r.Ref) > 1024 || strings.ContainsAny(r.Ref, ":*\r\n") {
+				return nil, fmt.Errorf("invalid ref for PR #%d", r.PR)
+			}
+			name := fmt.Sprintf("refs/shunt/%d", len(heads)+i)
+			fetch = append(fetch, r.Ref+":"+name)
+			resolve = append(resolve, name)
+		}
+		if out, err := run(fetch...); err != nil {
+			return nil, fmt.Errorf("fetch PR heads: %w: %s", err, out)
+		}
+		out, err := run(resolve...)
+		if err != nil {
+			return nil, err
+		}
+		ids := strings.Fields(out)
+		if len(ids) != len(group) {
+			return nil, errors.New("incomplete PR head list")
+		}
+		for i, r := range group {
+			if r.ExpectedSHA != "" && ids[i] != r.ExpectedSHA {
+				return nil, fmt.Errorf("PR #%d changed during staging", r.PR)
+			}
+		}
+		heads = append(heads, ids...)
+	}
+	return heads, nil
 }
 
 func (s *Stager) auth(parent string) (gitAuth, error) {
@@ -168,9 +235,9 @@ func (s *Stager) auth(parent string) (gitAuth, error) {
 	}, nil
 }
 
-// CommitTrees reads a native commit or a staging chain, oldest first.
-// The first tree precedes the supplied heads. %T reads the tree ID directly from the Git commit object.
-func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
+func (s *Stager) commitLog(ctx context.Context, sha string, n int, formatArg string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	if _, err := hex.DecodeString(sha); err != nil || len(sha) != 40 && len(sha) != 64 {
 		return nil, fmt.Errorf("invalid commit ID")
 	}
@@ -194,11 +261,36 @@ func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([
 		return nil, err
 	}
 	// Include one extra generation to retain the oldest merge's parents.
-	if _, err := run("fetch", "--quiet", "--no-tags", "--filter=tree:0", fmt.Sprintf("--depth=%d", len(heads)+1), s.remoteURL, sha); err != nil {
+	if _, err := run("fetch", "--quiet", "--no-tags", "--filter=tree:0", fmt.Sprintf("--depth=%d", n), s.remoteURL, sha); err != nil {
 		return nil, err
 	}
+	return run("log", "--first-parent", formatArg, fmt.Sprintf("-%d", n), sha)
+}
+
+// NativeCommit reads the first parent and tree together. Raw headers retain
+// the true parents even at a shallow boundary where %P would be empty.
+func (s *Stager) NativeCommit(ctx context.Context, sha string) (parent, tree string, err error) {
+	out, err := s.commitLog(ctx, sha, 1, "--pretty=raw")
+	if err != nil {
+		return "", "", err
+	}
+	lines := strings.SplitN(string(out), "\n", 4)
+	if len(lines) < 3 || lines[0] != "commit "+sha ||
+		!strings.HasPrefix(lines[1], "tree ") || !strings.HasPrefix(lines[2], "parent ") {
+		return "", "", fmt.Errorf("missing native commit headers")
+	}
+	parent, tree = lines[2][7:], lines[1][5:]
+	if len(parent) != len(sha) || len(tree) != len(sha) || tree == sha {
+		return "", "", fmt.Errorf("invalid native commit headers")
+	}
+	return parent, tree, nil
+}
+
+// CommitTrees reads a native commit or a staging chain, oldest first.
+// The first tree precedes the supplied heads. %T reads the tree ID directly from the Git commit object.
+func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
 	n := len(heads) + 1
-	out, err := run("log", "--first-parent", "--format=%H %T %P", fmt.Sprintf("-%d", n), sha)
+	out, err := s.commitLog(ctx, sha, n, "--format=%H %T %P")
 	if err != nil {
 		return nil, err
 	}
@@ -230,8 +322,12 @@ func gitCommand(ctx context.Context, dir string, auth gitAuth, args ...string) *
 	gitArgs = append(gitArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", gitArgs...)
+	isolateGit(cmd)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = dir
 	cmd.Env = append(filteredEnv(),
+		"GIT_HTTP_LOW_SPEED_LIMIT=1",
+		"GIT_HTTP_LOW_SPEED_TIME=60",
 		"GIT_ASKPASS="+auth.askpass,
 		"GIT_TERMINAL_PROMPT=0",
 		"SHUNT_GIT_USER="+auth.user,

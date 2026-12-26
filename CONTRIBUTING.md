@@ -1,6 +1,6 @@
 # Contributing to shunt
 
-Thanks for your interest. shunt is a small, dependency-free Go service that you
+Thanks for your interest. shunt is a small, dependency-light Go service that you
 can read end to end in an afternoon — contributions are very welcome.
 
 ## Project layout
@@ -26,8 +26,7 @@ make lint    # gofmt + go vet (the CI gate)
 
 The Makefile defaults to the patched Go 1.26.12 toolchain. Override
 `GOTOOLCHAIN` only with another release that includes the same security fixes.
-There are **no external dependencies** — please keep it that way unless there's
-a compelling reason.
+Keep dependencies minimal. Explain why any new dependency is necessary.
 
 ## Pull requests
 

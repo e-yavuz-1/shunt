@@ -51,6 +51,7 @@ func TestQueueUpgrade(t *testing.T) {
 	}
 	defer store.Close()
 	cfg.Policy.Holds = store
+	checkActiveUpgrade(t, cfg, phase)
 	m := newMock(-1, 1, 2)
 	e := New(cfg, m, m)
 	if cfg.Lease != nil {
@@ -96,5 +97,39 @@ func TestQueueUpgrade(t *testing.T) {
 	check(err)
 	if !state.Match(2, m.prs[2].Head.Sha).Held {
 		t.Fatal("lost hold during reconcile")
+	}
+}
+
+// Keep a second queue at the boundary between a successful status write
+// and the forge completing the merge. Exercise both upgrade and rollback.
+func checkActiveUpgrade(t *testing.T, cfg Config, phase string) {
+	t.Helper()
+	cfg.Repo = "active"
+	m := newMock(-1, 1, 2)
+	e := New(cfg, m, m)
+	if phase == "seed" {
+		for range 2 {
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if fmt.Sprint(m.staged) != "[[1 2]]" || len(e.active) != 1 || e.active[0].releasedPR != 1 ||
+			len(m.nativePending) != 1 || m.nativePending[1] != m.prs[1].Head.Sha {
+			t.Fatalf("expected first release in flight, staged %v pending %v", m.staged, m.nativePending)
+		}
+		return
+	}
+
+	// Reconstruct the external merge that completed while Shunt was down.
+	m.nativePending[1] = m.prs[1].Head.Sha
+	m.advanceNative()
+	for range 5 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.advanceNative()
+	}
+	if len(m.staged) != 0 || fmt.Sprint(m.merged) != "[1 2]" || fmt.Sprint(m.statuses) != "[head-2:success]" {
+		t.Fatalf("%s: staged %v merged %v statuses %v", phase, m.staged, m.merged, m.statuses)
 	}
 }

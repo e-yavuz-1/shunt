@@ -8,10 +8,14 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +23,56 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestDaemonFinishesCurrentReconcileOnShutdown(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	finished := make(chan error, 1)
+	err := runDaemon(ctx, slog.Default(), "127.0.0.1:0", http.NewServeMux(), time.Hour, nil, func(tick context.Context) {
+		stop()
+		finished <- tick.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("in-flight checkpoint canceled during shutdown: %v", err)
+	}
+}
+
+func TestShutdownCancelsPendingRequests(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	finished := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := r.Context().Value(http.ServerContextKey).(*http.Server)
+		if server.ReadHeaderTimeout <= 0 || server.ReadTimeout <= 0 || server.IdleTimeout <= 0 || server.WriteTimeout <= routeTimeout {
+			t.Error("missing HTTP time limits or insufficient time for routing")
+		}
+		stop()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("handler still waiting after daemon shutdown")
+		}
+	})
+	go func() {
+		finished <- serveHealth(ctx, slog.Default(), listener, handler)
+	}()
+	client := http.Client{Timeout: 4 * time.Second}
+	res, err := client.Get("http://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestRequiredChecks(t *testing.T) {
 	const run = `{"id":42,"workflow_id":"ci.yml","index_in_repo":7,"commit_sha":"abc","prettyref":"stage","event":"push","status":"success"}`
@@ -210,6 +264,62 @@ func TestQueueLimits(t *testing.T) {
 	}
 }
 
+func TestSingleRepoProtectionAtStartup(t *testing.T) {
+	if os.Getenv("SHUNT_TEST_PROTECTION") == "1" {
+		main()
+		return
+	}
+	for _, tc := range []struct {
+		context string
+		event   string
+	}{
+		{"ci", "base_protection_missing"},
+		{"merge-*", "base_protection_missing"},
+		{"merge-queue", ""},
+		{"unreadable", "base_protection_unavailable"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/branch_protections/"):
+				_, _ = io.WriteString(w, `{"enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["mq-bot"]}`)
+			case strings.HasSuffix(r.URL.Path, "/branch_protections") && tc.context != "unreadable":
+				_, _ = io.WriteString(w, `[{"rule_name":"main","enable_status_check":true,"status_check_contexts":["`+tc.context+`"]}]`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSingleRepoProtectionAtStartup$")
+		// Stop the daemon at listen time, after startup diagnostics.
+		cmd.Env = []string{"SHUNT_TEST_PROTECTION=1", "SHUNT_INSTANCE=" + srv.URL, "SHUNT_TOKEN=test", "SHUNT_REPO=o/r", "SHUNT_LISTEN=invalid"}
+		out, _ := cmd.CombinedOutput()
+		srv.Close()
+		before, _, started := strings.Cut(string(out), "single-repo mode")
+		if !started || !strings.Contains(before, tc.event) || (tc.event == "" && strings.Contains(before, "base_protection_")) {
+			t.Errorf("context %q: expected startup diagnostic %q, got %s", tc.context, tc.event, out)
+		}
+	}
+}
+
+func TestRejectStatusGlobAtStartup(t *testing.T) {
+	if os.Getenv("SHUNT_TEST_STATUS_GLOB") == "1" {
+		main()
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRejectStatusGlobAtStartup$")
+	cmd.Env = []string{"SHUNT_TEST_STATUS_GLOB=1", "SHUNT_INSTANCE=https://example.invalid", "SHUNT_TOKEN=test", "SHUNT_STATUS_CONTEXT=*"}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "SHUNT_STATUS_CONTEXT") {
+		t.Fatalf("expected a status context error before queue setup: %v %s", err, out)
+	}
+}
+
+func TestRejectInvalidStagingTimeout(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRejectStatusGlobAtStartup$")
+	cmd.Env = []string{"SHUNT_TEST_STATUS_GLOB=1", "SHUNT_INSTANCE=https://example.invalid", "SHUNT_TOKEN=test", "SHUNT_STAGING_TIMEOUT=0"}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "SHUNT_STAGING_TIMEOUT") {
+		t.Fatalf("expected an invalid timeout error: %v %s", err, out)
+	}
+}
+
 func TestForgeConfigFromEnv(t *testing.T) {
 	for _, name := range []string{
 		"SHUNT_FORGE_RATE_PER_SECOND",
@@ -329,12 +439,13 @@ func TestHTTPMuxServesHealthMetricsAndStatus(t *testing.T) {
 }
 
 func TestWebhookWakesForRelevantEvents(t *testing.T) {
-	for _, event := range []string{"push", "pull_request", "pull_request_sync"} {
+	for _, event := range []string{"push", "pull_request", "pull_request_sync", "auto_merge_pull_request"} {
 		t.Run(event, func(t *testing.T) {
 			wakes := 0
 			var logs strings.Builder
 			logger := slog.New(slog.NewJSONHandler(&logs, nil))
-			mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger, Wake: func() { wakes++ }})
+			var version atomic.Uint64
+			mux := newHTTPMux(metrics.New(), webhookConfig{Logger: logger, Version: &version, Wake: func() { wakes++ }})
 
 			resp := httptest.NewRecorder()
 			req := httptest.NewRequest("POST", "/webhook", strings.NewReader(`{"ref":"refs/heads/main"}`))
@@ -350,6 +461,9 @@ func TestWebhookWakesForRelevantEvents(t *testing.T) {
 			}
 			if resp.Code != 202 {
 				t.Fatalf("/webhook status = %d, want 202", resp.Code)
+			}
+			if (version.Load() == 1) != (event != "push") {
+				t.Errorf("unexpected schedule version %d", version.Load())
 			}
 			if wakes != 1 {
 				t.Fatalf("wakes = %d, want 1", wakes)

@@ -43,6 +43,8 @@ type EffectiveConfig struct {
 
 type queueMetrics struct {
 	TreeHold              string
+	ForgeUnavailable      bool
+	GateExhausted         bool
 	QueueDepth            int
 	ActiveBatch           bool
 	PendingBatches        [][]int
@@ -142,11 +144,12 @@ func (c *Collector) StatusPageHandler() http.Handler {
 	})
 }
 
-// ObserveTreeHold records the reason a green batch is paused.
-func (c *Collector) ObserveTreeHold(labels Labels, reason string) {
+// ObserveBlockers records current queue blockers without exposing reasons as labels.
+func (c *Collector) ObserveBlockers(labels Labels, reason string, unavailable, exhausted bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.ensureLocked(labels).TreeHold = reason
+	q := c.ensureLocked(labels)
+	q.TreeHold, q.ForgeUnavailable, q.GateExhausted = reason, unavailable, exhausted
 }
 
 // ObserveQueue records the current in-memory queue state.
@@ -446,6 +449,13 @@ type snapshotQueue struct {
 	metrics queueMetrics
 }
 
+func boolGauge(on bool) int {
+	if on {
+		return 1
+	}
+	return 0
+}
+
 // WritePrometheus writes a full Prometheus text-format snapshot.
 func (c *Collector) WritePrometheus(w io.Writer) {
 	for _, line := range []string{
@@ -453,6 +463,12 @@ func (c *Collector) WritePrometheus(w io.Writer) {
 		"# TYPE shunt_queue_depth gauge",
 		"# HELP shunt_active_batch Whether a queue currently has a batch under gate test.",
 		"# TYPE shunt_active_batch gauge",
+		"# HELP shunt_forge_unavailable Whether the last queue reconciliation was blocked by forge unavailability.",
+		"# TYPE shunt_forge_unavailable gauge",
+		"# HELP shunt_gate_exhausted Whether any batch is paused after exhausting gate retries.",
+		"# TYPE shunt_gate_exhausted gauge",
+		"# HELP shunt_tree_hold Whether merge tree verification has paused the queue.",
+		"# TYPE shunt_tree_hold gauge",
 		"# HELP shunt_queue_oldest_age_seconds Oldest process-local age of any PR currently known in the in-memory queue.",
 		"# TYPE shunt_queue_oldest_age_seconds gauge",
 		"# HELP shunt_batches_started_total Number of batches staged and sent to the gate.",
@@ -492,11 +508,10 @@ func (c *Collector) WritePrometheus(w io.Writer) {
 	for _, q := range c.snapshot() {
 		labels := labelSet(q.labels)
 		fmt.Fprintf(w, "shunt_queue_depth%s %d\n", labels, q.metrics.QueueDepth)
-		active := 0
-		if q.metrics.ActiveBatch {
-			active = 1
-		}
-		fmt.Fprintf(w, "shunt_active_batch%s %d\n", labels, active)
+		fmt.Fprintf(w, "shunt_active_batch%s %d\n", labels, boolGauge(q.metrics.ActiveBatch))
+		fmt.Fprintf(w, "shunt_forge_unavailable%s %d\n", labels, boolGauge(q.metrics.ForgeUnavailable))
+		fmt.Fprintf(w, "shunt_gate_exhausted%s %d\n", labels, boolGauge(q.metrics.GateExhausted))
+		fmt.Fprintf(w, "shunt_tree_hold%s %d\n", labels, boolGauge(q.metrics.TreeHold != ""))
 		fmt.Fprintf(w, "shunt_queue_oldest_age_seconds%s %s\n", labels, formatFloat(q.metrics.OldestQueueAgeSeconds))
 		fmt.Fprintf(w, "shunt_batches_started_total%s %d\n", labels, q.metrics.BatchesStarted)
 		fmt.Fprintf(w, "shunt_speculative_started_total%s %d\n", labels, q.metrics.SpeculativeStarted)

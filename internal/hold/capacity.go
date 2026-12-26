@@ -131,8 +131,11 @@ func (s *Store) capacity(q Queue, branch, fingerprint string, live map[string]bo
 			}
 		}
 		if branch != "" {
-			if !slices.ContainsFunc(c.Waiting, func(slot capacityEntry) bool { return slot.Queue == q }) {
+			if i := slices.IndexFunc(c.Waiting, func(slot capacityEntry) bool { return slot.Queue == q }); i < 0 {
 				c.Waiting = append(c.Waiting, capacityEntry{q, "", now})
+			} else if now.Sub(c.Waiting[i].At) >= time.Minute {
+				// Slice order determines fairness. Renew without writing every poll.
+				c.Waiting[i].At = now
 			}
 			if len(c.Active) < c.Limit && c.Waiting[0].Queue == q {
 				c.Waiting = c.Waiting[1:]

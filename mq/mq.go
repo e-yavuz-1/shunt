@@ -110,7 +110,10 @@ type BranchProtection struct {
 }
 
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
+// Return TargetURL on both status read paths so the engine can identify
+// and revoke its own release after a timeout or head change.
 type CommitStatus struct {
+	TargetURL   string    `json:"target_url"`
 	ID          int64     `json:"id"`
 	Status      string    `json:"status"`
 	Description string    `json:"description"`
@@ -348,6 +351,7 @@ func (a *adapter) LatestCommitStatus(ctx context.Context, owner, repo, sha, stat
 		return forge.CommitStatus{}, false, err
 	}
 	return forge.CommitStatus{
+		TargetURL:   cs.TargetURL,
 		ID:          cs.ID,
 		Status:      cs.Status,
 		Description: cs.Description,
@@ -364,6 +368,7 @@ func (a *adapter) CommitStatuses(ctx context.Context, owner, repo, sha string) (
 	out := make([]forge.CommitStatus, len(list))
 	for i, cs := range list {
 		out[i] = forge.CommitStatus{
+			TargetURL:   cs.TargetURL,
 			ID:          cs.ID,
 			Status:      cs.Status,
 			Description: cs.Description,

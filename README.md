@@ -33,7 +33,7 @@ instead tests the **entire batch at once** and only pays for bisection when
 something is actually broken:
 
 - **Green path:** N PRs, **1** CI run.
-- **Red path:** ~`log₂(N)` extra runs to isolate the culprit(s).
+- **Red path:** A full binary split of N PRs takes up to 2N−1 runs before retries or base changes.
 
 For a repo that's green most of the time, that's dramatically less CI than
 per-PR or speculative queues — and it lets you move an expensive suite (big
@@ -56,13 +56,16 @@ interval as a backstop):
      wait for the forge's scheduled auto-merge to finish, then release the next.
    - **fail, 1 PR** → bounce it (cancel auto-merge + comment).
    - **fail, >1 PR** → split in half and test sub-batches, up to the configured
-     bisection fan-out. Innocent PRs are **never** bounced.
+     bisection fan-out. A failed test can reflect an infrastructure fault.
+     By default a singleton may also bounce after a cancelled, errored or missing gate.
 
-Branch protection requires the `merge-queue` status on the base branch. shunt
-removes its bot from the base branch's direct-push allow-list and grants it
-direct-push access only to shunt-owned staging branches. Full detail and the
-validated Forgejo mechanics are in
-[`docs/design.md`](docs/design.md).
+**Before upgrading or scheduling PRs** in single-repo mode, require the exact `merge-queue`
+status (or your configured context) on the base branch and restrict direct
+pushes. Topic mode sets up this protection on discovery. In both modes shunt
+checks the effective rule at admission and before release. Missing or disabled
+protection pauses new tests and releases until restored (`base_protection_missing`).
+A wildcard alone is insufficient. Only the forge can prevent an unprotected
+branch from merging scheduled PRs on its own. See [`docs/design.md`](docs/design.md).
 
 ## Quickstart
 
@@ -114,7 +117,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BASE` | `main` | Protected base branch (single-repo mode) |
 | `SHUNT_BOT_USER` | `mq-bot` | Bot username (for git auth + staging-branch push allow-list) |
 | `SHUNT_BOT_EMAIL` | `<bot>@noreply.invalid` | Author email for staging commits |
-| `SHUNT_STATUS_CONTEXT` | `merge-queue` | Required commit-status context |
+| `SHUNT_STATUS_CONTEXT` | `merge-queue` | Required commit-status context. Use a literal name without glob syntax here and in `.shunt.yml` (`status_context`). |
 | `SHUNT_MERGE_STYLE` | `merge` | Fallback method (`merge`, `squash`, or `rebase`) used only if shunt must restore a consumed auto-merge schedule. Normal landing keeps the method selected on the PR. |
 | `SHUNT_MAX_BATCH` | `0` | Cap the initial rollup size (0 = unlimited) |
 | `SHUNT_BATCH_LINGER` | `0` | Optional duration to wait before forming the first batch, allowing more ready PRs to accumulate (0 = disabled) |
@@ -138,8 +141,10 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_MAX_CONCURRENT_RECONCILES` | `1` | Maximum number of managed repos reconciled concurrently within a single poll tick. `1` (the default) preserves serial per-repo behaviour exactly and is safe for all deployments. Values greater than `1` improve throughput when many repos are managed and their reconciles are I/O-bound, but increase peak forge API usage proportionally. |
 | `SHUNT_STATE_PATH` | — | Recommended path to a local bbolt database for durable queue checkpoints. Leave empty for in-memory state. |
 | `SHUNT_POSTGRES_DSN` | — | Supported Postgres DSN for durable queue checkpoints and replica coordination. Do not set it with `SHUNT_STATE_PATH`. Shunt applies migrations at startup. |
-| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`). Long reconciliations renew every third of the lease and stop if renewal fails. |
-| `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
+| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`). Long reconciliations renew every third of the lease and stop if renewal fails. Idle workers retry once and stop renewing after three lease periods without another poll to allow takeover. |
+| `SHUNT_POLL_INTERVAL` | `10s` | Target cadence. Account for topic discovery, a config read per repository and pagination when sizing the API budget. |
+| `SHUNT_UNSCHEDULED_TTL` | `0` | Optional reuse of negative schedule lookups for up to `1m`. A head or update timestamp change or a relevant webhook invalidates the result. Without these signals a new schedule may wait up to this duration plus polling time. Run-now selections and release checks stay fresh. |
+| `SHUNT_STAGING_TIMEOUT` | `15m` | Positive Git staging deadline. Increase it for large repositories or slow transfers. |
 | `SHUNT_REQUIRED_WORKFLOWS` | — | Comma-separated workflow IDs required on every staging push. |
 | `SHUNT_REQUIRED_JOBS` | — | Comma-separated `workflow:job` pairs. Each job also requires its workflow. |
 | `SHUNT_GATE_TIMEOUT` | `0` | Optional deadline per staging attempt (for example `2h`). A nonterminal result at the deadline uses the missing-gate retry policy. Zero leaves running jobs unbounded. |
@@ -171,6 +176,16 @@ Job checks also require the full job array for a run, as in Forgejo 17.
 Shunt fetches jobs only after the run checks pass. Each required name must
 identify exactly one job in the latest attempt. Duplicate names are ambiguous.
 Missing, ambiguous or skipped checks follow the missing-gate retry policy.
+Multi-PR roots and bisection nodes stop after three retries if a gate
+result is missing. Unreadable results at the deadline and requeued
+cancellations share this budget for the same inputs. Checkpoints preserve
+the retry count and exhausted phase. With operator storage,
+inspect the `system:gate` batch hold and unhold it after repairing CI.
+The hold covers the recorded heads only. Without operator storage, the
+`gate_exhausted` phase waits for a rerun on the same staging ref.
+Unrelated work can proceed while that group waits. A new
+head or schedule withdrawal invalidates the old attempt. Missing results
+on a single PR still follow the existing rejection policy.
 A failed, cancelled or errored required job keeps its outcome even when its
 workflow reports success. API errors stop that poll. A read failure at the
 deadline can requeue work without rejecting the PRs. With operator controls
@@ -263,7 +278,11 @@ The Forge client shares its rate limit across the process. It retries only
 never retried automatically. After retries are exhausted, the client quiets
 normal requests until its outage backoff expires, then sends one health probe to
 `/api/healthz` (falling back to authenticated `/api/v1/version` only when the
-health endpoint returns 404). A 429 response starts a separate cooldown, which
+health endpoint returns 404). After a repository-specific 5xx, a request
+outside that repository may trigger an early health probe. Operator token
+lookups use background capacity. Stale workflow cleanup has a 30-second
+budget and can defer cancellation when evidence is unavailable.
+A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
@@ -290,6 +309,14 @@ each `(owner, repo, base)` has one lease holder, and a new holder reloads its
 checkpoint before acting. bbolt and in-memory state are single-process options;
 they do not provide cross-replica coordination.
 
+After a stateless restart, inspect any `unverified_release` before rescheduling.
+A previously granted success can still land independently. Shunt cannot
+attribute or revoke that grant without evidence. A multi-commit rebase can
+also obscure the expected first parent. Shunt rechecks the remaining PRs
+on the new base when it cannot verify ancestry.
+Before downgrading, finish pending conflict decisions or restore a pre-upgrade
+backup. Older readers cannot resume conflict leaves without a staging SHA.
+
 ```yaml
 base: trunk
 status_context: shunt
@@ -310,6 +337,10 @@ Forgejo/Gitea events and wakes reconciliation promptly.
 - `shunt_queue_depth` — PRs currently known in the in-memory queue, including
   active batches and queued bisection candidates.
 - `shunt_active_batch` — `1` while a queue has a staging batch under gate test.
+- `shunt_forge_unavailable` — `1` if forge unavailability blocked the last
+  reconciliation, even when Shunt retries without counting a reconcile error.
+- `shunt_gate_exhausted` — `1` while any batch is paused after exhausting gate retries.
+- `shunt_tree_hold` — `1` while merge tree verification has paused the queue.
 - `shunt_queue_oldest_age_seconds` — process-local age of the oldest PR currently
   known in the in-memory queue.
 - `shunt_batches_started_total`, `shunt_pr_merges_total`,
@@ -342,7 +373,11 @@ Shunt logs `merge_timeout` at warning level before attempting recovery.
 `merge_restored` means the PR is queued for a fresh test.
 `merge_recovery_failed` identifies the failed `operation` (`block`,
 `check_schedule`, `schedule` or `pending`). `merge_recovery_exhausted`
-indicates that the retry limit was reached.
+indicates that the retry limit was reached. Investigate
+`merge_parent_mismatch` immediately. It reports the expected and observed
+first parent of a merge that already happened. Embedded clients must
+return `target_url` on both commit status read paths so Shunt can
+recognize and revoke its release.
 
 Filter by `pr` and `head_sha` to follow admission. `pr_queued` records entry
 into the queue. `pr_blocked` includes the reason and phase (admission,
@@ -386,7 +421,7 @@ The core JSON shape is stable: `active_batches` and `pending_batches` remain
 
 - `active_batch_states` — per-active-batch phase detail:
   `{prs, phase, phase_since}`. Phase is one of `waiting_gate`,
-  `waiting_merge`, or `bisecting`.
+  `waiting_merge`, `bisecting`, or `gate_exhausted`.
 - `linger_since` — RFC3339 timestamp present while the queue is in the
   batch-linger accumulation window; absent otherwise.
 - `config` — safe resolved configuration: `{config_source, base, merge_style,
@@ -427,8 +462,9 @@ or a forge connection. A plain local build reports `dev`.
 A release requires a separate tag push. Check the reviewed commit and CI
 results first. The fork release workflow accepts only the tag matching
 `v` followed by the contents of `REVISION`. The image and chart use the
-same version without the leading `v`. Replace the upstream image and chart
-paths below with the fork registry paths when installing a revision.
+same version without the leading `v`. When installing a fork revision,
+replace the upstream registry paths and version below, including the
+image name and tag in a Kustomize overlay.
 
 ## Deploy
 
@@ -439,10 +475,10 @@ pure-Go git library so staging merges match real Git behavior.
 ```sh
 cp examples/.env.example .env
 $EDITOR .env
-docker run --rm --env-file .env ghcr.io/rbtr/shunt:0.8.0
+docker run --rm --env-file .env ghcr.io/rbtr/shunt:0.13.0
 
 helm install shunt oci://ghcr.io/rbtr/charts/shunt \
-  --version 0.8.0 \
+  --version 0.13.0 \
   --set config.instance=https://forge.example.com \
   --set token.existingSecret=shunt-bot
 
@@ -478,7 +514,12 @@ scoped to the minimum managed repositories and operations. Token models vary, so
 map the token to these permission categories rather than assuming a specific
 scope name:
 
-- read repository, pull request, timeline, commit-status, and workflow-run state;
+- read repository, pull request, timeline, commit-status, and workflow-run state.
+  Verify `GET /repos/{owner}/{repo}/actions/runs` with the bot token before
+  deployment. Gitea 1.25.4 requires repository ownership on this endpoint
+  even for a repository administrator. In the disposable Forgejo 17.0.4
+  fixture a separate repository administrator can list runs. Neither
+  fixture uses a site administrator;
 - discover opted-in repositories by topic in multi-repo mode;
 - manage branch protection for opted-in repositories;
 - create or update the shunt-managed repository webhook when
@@ -637,16 +678,23 @@ splitting for these batches, set `SHUNT_RUN_NOW_FAILURE=bisect` (Helm
 
 ## Merge tree verification
 
+Staging clones only the target branch and fetches the selected PR refs.
+A staging operation has a 15-minute limit. Each Git tree lookup has a
+two-minute limit. Git HTTP transfers below one byte per second for
+60 seconds time out. Retained staging refs still consume server storage.
+
 Set `SHUNT_VERIFY_MERGE_TREES=true` to compare each native merge with its
 tested prefix. Before release Shunt fetches the staging history and base
 commit by ID, checks the staged heads and reads tree IDs directly from Git.
-Shunt fetches the native commit only if its first parent matches the
-expected base. A different parent invalidates the tested prefix, so the
+During native merge polling, Shunt reads the first parent and tree from
+the same Git object. It compares trees only when the first parent matches
+the expected base. A different parent invalidates the tested prefix, so the
 remaining PRs return to the queue. This can happen with a multi-commit
 rebase. Git fetch access by object ID is required because the forge API
 can return a commit ID in the tree field.
 
-A failed lookup (`merge_tree_unavailable`) or a different native tree
+A failed lookup or conflicting first-parent evidence (`merge_tree_unavailable`)
+or a different native tree
 (`merge_tree_mismatch`) holds the queue without splitting or retesting.
 Inspect `tree_hold` in `/status` or `/status.html`. A mismatch includes the PR
 and both trees. A later lookup failure cannot undo an existing merge.

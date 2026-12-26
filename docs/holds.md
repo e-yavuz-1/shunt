@@ -7,9 +7,20 @@ The shared store uses the existing checkpoint pool and queue lease.
 A replica without controls relinquishes a newly acquired queue with active
 shared holds. Upgrade every replica before enabling holds. Older binaries
 cannot enforce this check. After polling, standby replicas can read shared holds and receipts.
-Their batch list is null. Standbys pass authenticated commands through a single PostgreSQL slot per queue (`shunt_control_requests`). Only the queue owner rechecks permissions and applies the command on its next poll. No operator token is stored. Prefer direct routing for poll intervals over 25 seconds. HTTP 503 means busy or unconfirmed. Check the receipt and retry with the same ID. Expired slots are overwritten on reuse. Loss of storage stops
+Their batch list is null. Standbys pass authenticated commands through a single
+PostgreSQL slot per queue (`shunt_control_requests`). Only the queue owner rechecks
+permissions and applies the command on its next poll. No operator token is stored.
+The handoff expires after two minutes. A slot can be reused after 15 seconds
+without a standby heartbeat. Commands already picked up may still commit.
+Route directly to the owner for longer
+passes. A disconnect can race with execution. After a disconnect or HTTP 503,
+check the receipt and retry with the same ID. Expired slots are overwritten on
+reuse. Loss of storage stops
 new staging and native releases until ownership and holds can be read. The database user needs permission to
-create the `shunt_holds` and `shunt_control_requests` tables. Local files cannot be combined with
+create the `shunt_holds` and `shunt_control_requests` tables and add the nullable
+`last_seen` column to the latter. Pause commands during a rolling upgrade or
+rollback. Older requests without a heartbeat retain their original expiry.
+Local files cannot be combined with
 PostgreSQL checkpoints. To migrate an existing hold file, stop the old daemon and all destination
 replicas. Wait for their leases to expire. Set only the destination
 `SHUNT_POSTGRES_DSN` for the command and run
@@ -114,7 +125,15 @@ best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the
 original bot push, branch, SHA and job attempts. Reruns and incomplete job
-lists block cancellation. Up to 64 additional
+lists block cancellation. Shunt allows five seconds from the job request
+to sending the cancellation. If waiting for API capacity exhausts that
+window, Shunt checks the jobs once more before recording intent. If the
+window expires after recording intent, Shunt skips the POST and the
+outcome remains unconfirmed. The forge accepts a run ID without an atomic
+attempt check, so a rerun started between the final check and the forge
+processing the request can still be cancelled.
+
+Up to 64 additional
 requests can wait for a free cancellation slot per queue. Overflow is
 logged. Pending cleanup stops on shutdown or loss of queue ownership. With durable
 checkpoints, outstanding attempts from the last save are checked again on
@@ -151,7 +170,9 @@ The same repository access policy applies. Do not put secrets in reasons.
 Use the same JSON fields as HTTP for other scopes, including
 `/shunt cancel` and `/shunt cancel-hold`. Omit owner, repo, base, pr,
 action and id. The comment ID identifies the request. Editing or deleting
-a comment does not undo an operation.
+a comment does not undo an operation. After signature verification, processing
+continues for up to 150 seconds even if the sender disconnects. Shutdown cancels
+pending requests. Check the `comment:<id>` receipt before retrying a delivery.
 
 Set `SHUNT_HOLD_EVENTS_URL` to a trusted HTTPS receiver and
 `SHUNT_HOLD_EVENTS_SECRET` to a separate signing secret to receive

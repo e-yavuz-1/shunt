@@ -8,12 +8,34 @@ import (
 	"testing"
 )
 
+func TestEnsureBranchProtectionDoesNotShadowRules(t *testing.T) {
+	for _, rules := range []string{`[{"rule_name":"*","required_approvals":2}]`, `[{"rule_name":"[abc]"}]`, `[{}]`, `null`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method != http.MethodGet:
+				t.Errorf("unexpected protection write: %s", r.Method)
+			case r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
+				http.NotFound(w, r)
+			default:
+				_, _ = w.Write([]byte(rules))
+			}
+		}))
+		changed, err := New(srv.URL, "token").EnsureBranchProtection(t.Context(), "o", "r", "main", "merge-queue", "bot")
+		srv.Close()
+		if changed || err == nil {
+			t.Errorf("rules=%s changed=%t err=%v", rules, changed, err)
+		}
+	}
+}
+
 func TestEnsureBranchProtectionCreatesMissingRuleWithoutBotPushAccess(t *testing.T) {
 	var created map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
 			http.NotFound(w, r)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
 			if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
 				t.Fatalf("decode create body: %v", err)

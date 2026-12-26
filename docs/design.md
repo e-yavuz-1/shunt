@@ -91,11 +91,17 @@ for replicas that need a shared queue lease. Without either setting, queue
 state exists only in the process.
 
 A Postgres replica acquires its queue lease before it loads state or calls the
-forge. Each `Reconcile()` call renews the lease. The call ends before half of
-the lease period expires. A replica that does not hold the lease does not act.
+forge. The daemon renews the lease every third of its term during long
+reconciliations and between polls, including time spent visiting other queues.
+Removing a queue stops renewals. Each new poll verifies ownership before acting.
+A replica that does not hold the lease does not act.
 A replica that acquires the lease clears its local queue and comment state. It
 then loads the durable checkpoint. bbolt and in-memory state support one
 process only.
+
+On shutdown, the daemon stops scheduling polls and allows the current pass up
+to 20 seconds to finish and checkpoint before canceling it. Forced termination
+can still interrupt a pass.
 
 Each `Reconcile()` tick advances one step. Ticks are driven by relevant
 Forgejo/Gitea webhooks when available, with `SHUNT_POLL_INTERVAL` as the
@@ -262,10 +268,11 @@ Four ready PRs `[1 2 3 4]`, where `3` is broken:
 
 ```
 test [1 2 3 4]  -> fail  -> bisect [1 2] [3 4]
-test [1 2]      -> pass  -> merge 1, 2
+test [1 2]      -> pass  -> keep result until isolation completes
 test [3 4]      -> fail  -> bisect [3] [4]
-test [3]        -> fail  -> bounce 3            (culprit isolated)
-test [4]        -> pass  -> merge 4
+test [3]        -> fail  -> isolate 3
+test [4]        -> pass
+finalize in order       -> merge 1, 2, bounce 3, merge 4
 ```
 
 `1, 2, 4` land; `3` is bounced with a failed source-head status, auto-merge
@@ -321,9 +328,9 @@ bad PR, bounce it, and land the good PRs.
   the queue from open auto-merge PRs. It may repeat a staging run; a PR already
   released to the forge may finish while shunt restarts.
   With `SHUNT_STATE_PATH`, shunt persists the pending frontier, linger state,
-  bisection counters, and active batch metadata in bbolt. Active batches are
-  re-staged after restore so no additional PR is released from a pre-restart
-  result that may have been invalidated by a base change.
+  bisection counters, and active batch metadata in bbolt. Shunt resumes active
+  batches after validating the saved evidence. Invalidated work is rediscovered
+  against the current base.
 
 ## Observability
 

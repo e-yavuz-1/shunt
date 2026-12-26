@@ -102,24 +102,54 @@ func (r *Reports) Explain(ctx context.Context, key metrics.Labels) ([]Explanatio
 type reportHead struct {
 	sha, outcome string
 	sibling      bool
+	paused       bool
+	exhausted    bool
 }
 
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
-	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), supersededHeads: maps.Clone(e.supersededHeads), lingerSince: e.lingerSince}
+	fc := e.fc
+	if c, ok := fc.(*forge.Client); ok {
+		if e.reportClient == nil {
+			e.reportClient = c.BackgroundClient()
+		}
+		fc = e.reportClient
+	}
+	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), supersededHeads: maps.Clone(e.supersededHeads), lingerSince: e.lingerSince}
 	e.staleMu.Lock()
 	snapshot.staleRuns = maps.Clone(e.staleRuns)
 	e.staleMu.Unlock()
 	order := make(map[int]int)
 	active := make(map[int]reportHead)
+	// Mirror nextRunnable without rotating the live queue.
+	first := make(map[int]bool)
 	var root string
-	if len(e.pending) > 0 && len(e.pending[0]) > 0 {
-		root = e.lineageRunID[e.pending[0][0]]
+	for _, batch := range e.pending {
+		if len(batch) == 0 {
+			continue
+		}
+		id := e.lineageRunID[batch[0]]
+		if e.paused(id) {
+			for _, n := range batch {
+				active[n] = reportHead{paused: true}
+			}
+		} else if len(first) == 0 {
+			root = id
+			for _, n := range batch {
+				first[n] = true
+			}
+		}
 	}
 	for _, a := range e.active {
+		paused := e.paused(a.runID)
 		for _, p := range a.prs {
 			order[p.Number] = len(order) + 1
-			active[p.Number] = reportHead{sha: p.Head.Sha, sibling: e.trees[root] != nil && a.runID == root}
+			active[p.Number] = reportHead{
+				sha:       p.Head.Sha,
+				sibling:   e.trees[root] != nil && a.runID == root,
+				paused:    paused,
+				exhausted: a.phase == "gate_exhausted",
+			}
 		}
 	}
 	// A terminal leaf still belongs to its tree until ordered finalization.
@@ -131,22 +161,22 @@ func (e *Engine) publishReport() {
 			}
 		}
 	}
-	first := make(map[int]bool)
-	for i, batch := range e.pending {
+	for _, batch := range e.pending {
 		for _, n := range batch {
 			order[n] = len(order) + 1
-			first[n] = i == 0
 		}
 	}
+	// A speculative sibling can occupy a slot without blocking a fresh root.
 	running := len(e.active) != 0
+	fresh := len(first) == 0 && !e.hasRunnableRoot() && e.runningBatches() < e.activeLimit()
 	report := func(ctx context.Context, dry bool) (any, error) {
-		return snapshot.explain(ctx, order, active, first, running, dry)
+		return snapshot.explain(ctx, order, active, first, running, fresh, dry)
 	}
 	if store := e.cfg.Policy.Holds; store != nil {
 		store.SetReport(e.holdQueue(), report)
 	}
 	if r := e.cfg.Reports; r != nil {
-		v := view{fc: e.fc, st: e.st, linkBase: e.cfg.PublicURL, report: report}
+		v := view{fc: fc, st: e.st, linkBase: e.cfg.PublicURL, report: report}
 		if e.traceLimit() > 0 {
 			v.trace = e.history.encode()
 		}
@@ -177,7 +207,7 @@ func (e *Engine) publishReport() {
 	}
 }
 
-func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, running, dry bool) (any, error) {
+func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, running, fresh, dry bool) (any, error) {
 	q := e.holdQueue()
 	var state hold.State
 	base := q.Base
@@ -234,6 +264,10 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			row.Code, row.Next = "head_changed", "Wait for the new head to be evaluated"
 		case state.Match(n, sha).Held:
 			row.Code, row.Status, row.Next = "held", head.outcome, "Wait for release of the hold"
+		case head.exhausted:
+			row.Code, row.Next = "gate_exhausted", "Manually rerun the staging gate"
+		case head.paused:
+			row.Code, row.Next = "pending", "Wait for a manual rerun of the paused sibling gate"
 		case head.outcome != "":
 			row.Code, row.Status, row.Next = "finalizing", head.outcome, "Wait for ordered bisection results"
 		case state.Manual[n] != "" && state.Manual[n] != sha:
@@ -251,6 +285,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			}
 			row.Required = gate.requiredContexts()
 			gate.row = &row
+			gate.stateless = e.cfg.Checkpoint == nil && head.sha == ""
 			blocked, reason, err := gate.blocks(ctx, e.fc, q.Owner, q.Repo, p)
 			if err != nil {
 				break
@@ -259,6 +294,8 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Reason, row.Next = "blocked", reason, "Resolve the admission blocker"
 				if reason == rejectedHead {
 					row.Code, row.Next = "rejected", "Push a new commit"
+				} else if reason == unverifiedRelease {
+					row.Next = "Check the prior native merge and queue status before rescheduling"
 				}
 				break
 			}
@@ -273,7 +310,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Next = "pending", "Wait for staging"
 			case state.Drain != nil:
 				row.Code, row.Next = "draining", "Wait for resume"
-			case e.cfg.MaxBatch > 0 && position > e.cfg.MaxBatch || len(order) != 0:
+			case e.cfg.MaxBatch > 0 && position > e.cfg.MaxBatch || !fresh:
 				row.Code, row.Next = "waiting", "Wait for the next batch"
 			case !e.lingerSince.IsZero():
 				row.Code, row.Next = "linger", "Wait for the batch window to end"
@@ -281,7 +318,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Next = "ready", "Wait for admission"
 			}
 		}
-		if row.Code == "unknown" && (first[n] || len(order) == 0 && (e.cfg.MaxBatch <= 0 || position < e.cfg.MaxBatch)) {
+		if row.Code == "unknown" && (first[n] || fresh && (e.cfg.MaxBatch <= 0 || position < e.cfg.MaxBatch)) {
 			uncertain = true
 		}
 		if dry && (row.Code == "ready" || row.Code == "linger" || row.Code == "pending" && first[n]) {
@@ -304,7 +341,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			return out, ctx.Err()
 		}
 	}
-	if len(order) == 0 {
+	if fresh {
 		for _, p := range state.Pending {
 			if p.Action == "run_now" {
 				if selected, _ := e.windowSelection(ctx, p, candidates); len(selected) > 0 {

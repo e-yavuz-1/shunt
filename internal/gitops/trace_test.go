@@ -98,7 +98,7 @@ func BenchmarkTraceSubject(b *testing.B) {
 }
 
 func BenchmarkTraceStaging(b *testing.B) {
-	for _, n := range []int{1, 3, 10} {
+	for _, n := range []int{1, 3, 10, 44} {
 		for _, enabled := range []bool{false, true} {
 			b.Run(fmt.Sprintf("members=%d/trace=%t", n, enabled), func(b *testing.B) {
 				stager, git := traceRepository(b)

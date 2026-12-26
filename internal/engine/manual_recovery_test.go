@@ -27,12 +27,12 @@ func TestRunNowCapacityAndRestart(t *testing.T) {
 					t.Fatal("reservation", err)
 				}
 			}
-			drive(e, 1)
+			drive(t, e, 1)
 			c := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
 			if _, err := s.Apply(q, "operator", c); err != nil {
 				t.Fatal(err)
 			}
-			drive(e, 1)
+			drive(t, e, 1)
 			r, err := s.Receipt(q, "operator", c)
 			if err != nil || r.Members[1] != m.prs[1].Head.Sha {
 				t.Fatal("missing receipt", err, r)
@@ -46,7 +46,7 @@ func TestRunNowCapacityAndRestart(t *testing.T) {
 				if _, err := s.Capacity(other, "", "", map[string]bool{}, time.Now()); err != nil {
 					t.Fatal(err)
 				}
-				drive(e, 1)
+				drive(t, e, 1)
 				if len(m.staged) != 0 {
 					t.Fatalf("accelerated replacement: %v", m.staged)
 				}
@@ -59,7 +59,7 @@ func TestRunNowCapacityAndRestart(t *testing.T) {
 					t.Fatal("expected active attempt")
 				}
 				e.cfg.BatchLinger = 0
-				drive(New(e.cfg, m, m), 1)
+				drive(t, New(e.cfg, m, m), 1)
 				if len(m.staged) != 1 {
 					t.Fatalf("manual restart repeated work: %v", m.staged)
 				}
@@ -69,7 +69,7 @@ func TestRunNowCapacityAndRestart(t *testing.T) {
 					t.Fatalf("expected one exact recovery hold: %+v, %v", state, err)
 				}
 				m.addPR(2)
-				drive(New(e.cfg, m, m), 1)
+				drive(t, New(e.cfg, m, m), 1)
 				if len(m.staged) != 2 || len(m.staged[1]) != 1 || m.staged[1][0] != 2 {
 					t.Fatalf("recovery affected unrelated work: %v", m.staged)
 				}
@@ -113,7 +113,7 @@ func checkLostPushResponse(t *testing.T, mode string) {
 	e.cfg.Checkpoint = store
 	e.st = lostStageResponse{m, store}
 	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
-	drive(e, 1)
+	drive(t, e, 1)
 	cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
 	if _, err := s.Apply(q, "operator", cmd); err != nil {
 		t.Fatal(err)
@@ -135,7 +135,7 @@ func checkLostPushResponse(t *testing.T, mode string) {
 	want := 1
 	if mode == "retry" {
 		e.st = m
-		drive(e, 1)
+		drive(t, e, 1)
 		m.runStatus, m.runStatusSet = "", true
 		e.now = func() time.Time { return time.Now().Add(time.Hour) }
 		e.st = lostStageResponse{m, store}
@@ -182,12 +182,12 @@ func TestRunNowLostSplitPush(t *testing.T) {
 			e.cfg.Checkpoint = &memoryCheckpointStore{}
 			s.RunNowFailure = "bisect"
 			s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
-			drive(e, 1)
+			drive(t, e, 1)
 			cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
 			if _, err := s.Apply(q, "operator", cmd); err != nil {
 				t.Fatal(err)
 			}
-			drive(e, 2)
+			drive(t, e, 2)
 			if len(e.pending) != 2 || len(e.trees) != 1 {
 				t.Fatal("expected two split children")
 			}
@@ -198,7 +198,7 @@ func TestRunNowLostSplitPush(t *testing.T) {
 				e.cfg.BisectFanout = 2
 			}
 			if mode != "initial" && mode != "crash" {
-				drive(e, 1)
+				drive(t, e, 1)
 				m.runStatusSet = true
 				e.now = func() time.Time { return time.Now().Add(time.Hour) }
 			}
@@ -227,7 +227,7 @@ func TestRunNowLostSplitPush(t *testing.T) {
 				e.cfg.BatchLinger = 0
 			}
 			e = New(e.cfg, m, m)
-			drive(e, 8)
+			drive(t, e, 8)
 			state, err := s.Read(q)
 			if parallel {
 				if err != nil || before != 3 || len(m.staged) != before+1 || len(state.Holds) != 2 ||
@@ -252,16 +252,16 @@ func TestRunNowWithdrawalBeforeFreshBatch(t *testing.T) {
 	e, s, q := holdEngine(t, 0, m)
 	e.cfg.BatchLinger, e.cfg.BatchTarget = time.Hour, 2
 	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
-	drive(e, 1)
+	drive(t, e, 1)
 	cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
 	if _, err := s.Apply(q, "operator", cmd); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	m.automerge[1] = false
 	m.addPR(2)
 	m.addPR(3)
-	drive(e, 2)
+	drive(t, e, 2)
 	state, err := s.Read(q)
 	if err != nil || len(m.staged) != 2 || len(m.staged[1]) != 2 || m.staged[1][0] != 2 || m.staged[1][1] != 3 {
 		t.Fatalf("expected fresh batch after withdrawal: %v, %v", m.staged, err)
@@ -283,12 +283,12 @@ func TestRunNowLostPushAfterPartialHold(t *testing.T) {
 	if ok, err := s.Capacity(other, "active", "", map[string]bool{}, time.Now()); !ok || err != nil {
 		t.Fatal("reservation", err)
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	cmd := hold.Command{ID: "now", Action: "run_now", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
 	if _, err := s.Apply(q, "operator", cmd); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	if _, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}); err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestRunNowLostPushAfterPartialHold(t *testing.T) {
 	if _, err := s.Apply(q, "operator", hold.Command{ID: "release", Action: "unhold", Scope: "pr", PR: 1, IfHold: "operator/pause", Reason: "ready"}); err != nil {
 		t.Fatal(err)
 	}
-	drive(New(e.cfg, m, m), 1)
+	drive(t, New(e.cfg, m, m), 1)
 	state, err := s.Read(q)
 	if err != nil || state.Match(1, "head-1").Held || !state.Match(2, "head-2").Held || len(m.staged) != 1 {
 		t.Fatalf("recovery must hold only the pushed head: %v, %v, %v", state.Holds, m.staged, err)
