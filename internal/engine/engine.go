@@ -227,7 +227,7 @@ type Engine struct {
 	// produced by bisection. Checked in startNext to set phase = "bisecting".
 	bisectOrigins map[int]bool
 
-	lastOpen              int   // admission size hint for batch reads
+	lastOpen              int // admission size hint for batch reads
 	unscheduled           map[int]scheduleMiss
 	scheduleVersion       uint64
 	commentReady          []int // non-nil after an idle or lingering admission this tick
