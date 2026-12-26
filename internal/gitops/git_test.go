@@ -76,13 +76,36 @@ func TestStackedStagingTrees(t *testing.T) {
 	git("commit", "--allow-empty", "-m", "second")
 	second := git("rev-parse", "HEAD")
 	refs := []MergedRef{{2, "refs/heads/feature", second}, {1, "refs/heads/first", first}}
+	log := filepath.Join(t.TempDir(), "commands")
+	t.Setenv("GIT_TRACE", log)
 	sha, _, err := stager.BuildStaging(t.Context(), "base", "", "stage", refs)
 	if err != nil {
 		t.Fatal(err)
 	}
+	data, err := os.ReadFile(log)
+	if err != nil || strings.Count(string(data), "built-in: git fetch ") != 1 {
+		t.Errorf("expected a single fetch for both heads: %v", err)
+	}
 	trees, err := stager.CommitTrees(t.Context(), sha, []string{second, first})
 	if err != nil || len(trees) != 3 || trees[2] != trees[1] {
 		t.Fatalf("stacked PR trees = %v, error = %v", trees, err)
+	}
+}
+
+func TestStagingVerifiesAllHeadsBeforeMerge(t *testing.T) {
+	stager, git := traceRepository(t)
+	git("switch", "-c", "feature")
+	git("commit", "--allow-empty", "-m", "first")
+	head := git("rev-parse", "HEAD")
+	refs := []MergedRef{{1, "refs/heads/feature", head}, {2, "refs/heads/base", head}}
+	log := filepath.Join(t.TempDir(), "commands")
+	t.Setenv("GIT_TRACE", log)
+	if _, _, err := stager.BuildStaging(t.Context(), "base", "", "stage", refs); err == nil || !strings.Contains(err.Error(), "PR #2 changed") {
+		t.Fatalf("expected head change: %v", err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil || strings.Contains(string(data), "built-in: git merge ") {
+		t.Fatalf("unexpected merge before head checks: %v", err)
 	}
 }
 

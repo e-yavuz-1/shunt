@@ -281,6 +281,14 @@ func TestRejectStatusGlobAtStartup(t *testing.T) {
 	}
 }
 
+func TestRejectInvalidStagingTimeout(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRejectStatusGlobAtStartup$")
+	cmd.Env = []string{"SHUNT_TEST_STATUS_GLOB=1", "SHUNT_INSTANCE=https://example.invalid", "SHUNT_TOKEN=test", "SHUNT_STAGING_TIMEOUT=0"}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "SHUNT_STAGING_TIMEOUT") {
+		t.Fatalf("expected an invalid timeout error: %v %s", err, out)
+	}
+}
+
 func TestForgeConfigFromEnv(t *testing.T) {
 	for _, name := range []string{
 		"SHUNT_FORGE_RATE_PER_SECOND",
