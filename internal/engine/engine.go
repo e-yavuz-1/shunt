@@ -172,6 +172,7 @@ type Engine struct {
 	manualHeads map[int]string
 
 	holds     hold.State
+	controls  uint64
 	treeHold  string
 	history   journal
 	uncertain *activeBatch // native status write returned an error
@@ -647,8 +648,18 @@ func headOwners(prs []forge.PullRequest) map[string]int {
 	return owners
 }
 
+func (e *Engine) controlsChanged() bool {
+	s := e.cfg.Policy.Holds
+	return s != nil && s.Changes(e.holdQueue()) != e.controls
+}
+
 // readyPRs is read-only. A scheduling request here could undo a user's cancellation.
 func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.PullRequest, error) {
+	return e.scanReady(ctx, logger, nil)
+}
+
+// Keep all heads for ownership checks, but only read selected histories.
+func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected map[int]string) ([]forge.PullRequest, error) {
 	admission := ctx
 	var prs []forge.PullRequest
 	var err error
@@ -715,6 +726,12 @@ func (e *Engine) readyPRs(ctx context.Context, logger *slog.Logger) ([]forge.Pul
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for i, p := range prs {
+		if e.controlsChanged() {
+			return nil, nil
+		}
+		if selected != nil && selected[p.Number] != p.Head.Sha {
+			continue
+		}
 		if owners != nil && owners[p.Head.Sha] != p.Number || p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
 			continue
 		}
@@ -1055,14 +1072,37 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		if len(e.active) > 0 || e.holds.Drain != nil || len(e.holds.Manual) > 0 {
 			return false, nil
 		}
-		prs, err = e.readyPRs(ctx, e.logger.With("phase", "admission"))
-		if err != nil {
-			return false, err
-		}
+		// Discard a scan interrupted by a command. Retry once, then
+		// leave further changes to the next wake rather than spinning.
 		var now bool
-		prs, now, err = e.runNow(ctx, prs)
-		if err != nil {
-			return false, err
+		for attempt := 0; ; attempt++ {
+			var selected map[int]string
+			for _, request := range e.holds.Pending {
+				if request.Action == "run_now" && e.inWindow(request) {
+					selected = request.Members
+					break
+				}
+			}
+			prs, err = e.scanReady(ctx, e.logger.With("phase", "admission"), selected)
+			if err != nil {
+				return false, err
+			}
+			if !e.controlsChanged() {
+				prs, now, err = e.runNow(ctx, prs)
+				if err != nil {
+					return false, err
+				}
+				if now || selected == nil {
+					break
+				}
+				// An expired or denied shortcut cannot define normal queue order.
+			}
+			if attempt != 0 {
+				return false, nil
+			}
+			if err := e.refreshHolds(ctx); err != nil || e.holds.Drain != nil || e.holds.Match(0, "").Held {
+				return false, err
+			}
 		}
 		ready := numbersOf(prs)
 		e.observeReady(ready)
@@ -1075,7 +1115,9 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 					heads[pr.Number] = pr.Head.Sha
 				}
 			}
-			s.SetWindow(e.holdQueue(), heads)
+			if !now && !s.PublishWindow(e.holdQueue(), heads, e.controls) {
+				return false, nil
+			}
 		}
 		if wait {
 			if len(ready) == 0 {

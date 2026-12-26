@@ -229,6 +229,12 @@ shunt run-now '{"owner":"org","repo":"app","base":"main","scope":"queue","id":"s
 For HTTP, POST the same JSON with `"action":"run_now"` to `/api/v1/holds`.
 An empty window ID means there is no waiting batch on this replica. A stale
 window or competing request returns HTTP 409. Reuse the ID for retries.
+A control change interrupts an admission scan between PRs. Shunt retries
+once with fresh state. Further changes wait for the next reconciliation.
+Run now checks all open heads for shared commits but only reads schedule
+history for captured candidates during admission. A request that expires
+during the scan cannot change normal queue order.
+
 The owner rechecks access and normal admission. Only unchanged, eligible
 heads from the observed window can start early. New arrivals wait their turn.
 The receipt records `linger_ended`, `expired` or `forbidden`. Ending a wait

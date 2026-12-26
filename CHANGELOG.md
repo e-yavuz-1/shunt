@@ -82,6 +82,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Refresh waiting windows after hold changes during admission. Process Run now
+  without waiting for unrelated PR histories while retaining shared-head checks.
+
 - Check the latest staging attempt and complete evidence pages before
   accepting a gate. Keep distinct task links across page boundaries.
 - Recheck the schedule before cancelling a PR. Withdraw a shared head's
