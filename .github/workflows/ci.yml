@@ -133,6 +133,7 @@ jobs:
           go-version: "1.26.12"
       - name: Validate source and build the daemon
         run: |
+          go test -v -timeout=45s ./internal/engine ./cmd/shunt ./internal/manager -run '^Test(IdleTopicReads|SingleRepoProtectionAtStartup|RestartWithoutReleaseEvidence|PausedGateReports|ExhaustedGateRerunWithWaitingSibling)$'
           make lint test build || { gofmt -d .; exit 1; }
           go build ./...
       - if: ${{ !cancelled() }}
