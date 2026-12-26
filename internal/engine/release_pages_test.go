@@ -279,7 +279,7 @@ func TestReleasePageCount(t *testing.T) {
 		{"single page", "1", "", 1, true},
 		{"capped", "2", "2", 2, true},
 		{"last page conflict", "2", "2", 2, false},
-		{"changing count", "3", "2", 2, false},
+		{"changing count", "3", "2", 4, false}, // One full retry, then fail closed.
 		{"truncated", "3", "3", 3, false},
 		{"strict truncated", "3", "3", 3, false},
 		{"strict complete", "2", "2", 3, true},

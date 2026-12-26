@@ -441,8 +441,11 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 			}
 		}
 		read := len(seen) + len(batch)
-		if total >= 0 && (!valid || count != total || read > total || len(batch) == 0 && read < total) {
+		if total >= 0 && valid && count != total {
 			return nil, fmt.Errorf("%w: initial=%d current=%d read=%d", errOpenCount, total, count, read)
+		}
+		if total >= 0 && (!valid || read > total || len(batch) == 0 && read < total) {
+			return nil, errors.New("incomplete open pull request listing")
 		}
 		if len(batch) == 0 {
 			if continuation || hasNext(header) {
