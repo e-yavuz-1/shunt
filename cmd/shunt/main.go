@@ -14,11 +14,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -567,9 +569,20 @@ func runDaemon(ctx context.Context, logger *slog.Logger, addr string, handler ht
 }
 
 func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler) error {
+	ctx, stop := context.WithCancel(ctx)
+	var active sync.RWMutex
 	server := &http.Server{
-		Addr:    addr,
-		Handler: handler,
+		Addr:        addr,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active.RLock()
+			defer active.RUnlock()
+			if ctx.Err() != nil {
+				http.Error(w, "shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}),
 	}
 	done := make(chan struct{})
 	go func() {
@@ -579,14 +592,21 @@ func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler 
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("HTTP shutdown failed", "event", "http_shutdown_failed", "error", logging.Error(err))
+			// Close interrupts stalled reads. Wait for handlers that may
+			// still be withdrawing a request before closing the stores.
+			_ = server.Close()
+			active.Lock()
+			active.Unlock()
 		}
 	}()
 
 	logger.Info("HTTP listener started", "event", "http_started", "addr", addr)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err := server.ListenAndServe()
+	stop()
+	<-done
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", err)
 	}
-	<-done
 	return nil
 }
 
