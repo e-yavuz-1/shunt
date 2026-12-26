@@ -417,7 +417,7 @@ func (f *fakeReconciler) Reconcile(ctx context.Context) error {
 
 // newTestManager builds a Manager with no forge client, suitable for
 // white-box lifecycle tests that inject engines directly.
-func newTestManager(t *testing.T, maxConcurrent int) *Manager {
+func newTestManager(t testing.TB, maxConcurrent int) *Manager {
 	t.Helper()
 	return &Manager{
 		logger:        slog.Default(),

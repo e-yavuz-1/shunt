@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +18,7 @@ type fleetStore struct {
 	owner       string
 	expires     time.Time
 	acquired    int
+	lists       int
 	protections int
 	fail        bool
 }
@@ -43,6 +45,7 @@ func (s *fleetStore) RenewLease(ctx context.Context, key checkpoint.QueueKey, ho
 }
 
 func (s *fleetStore) ListOpenPRs(context.Context, string, string, string) ([]forge.PullRequest, error) {
+	s.lists++
 	return nil, nil
 }
 
@@ -108,4 +111,24 @@ func TestIdleRenewalRecoversTransientFailure(t *testing.T) {
 			t.Error("read admission protection without any open PR")
 		}
 	})
+}
+
+func BenchmarkIdleFleet(b *testing.B) {
+	for _, n := range []int{1, 10, 50} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			m := newTestManager(b, 1)
+			defer m.Close()
+			s := new(fleetStore)
+			for i := range n {
+				repo := "repo" + strconv.Itoa(i)
+				cfg := engine.Config{Owner: "o", Repo: repo, Base: "main", Metrics: m.cfg.Metrics}
+				m.engines[repo] = newManagedEngine(engine.New(cfg, s, nil), cfg)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				m.Tick(b.Context())
+			}
+			b.ReportMetric(float64(s.lists+s.protections)/float64(b.N), "reads/op")
+		})
+	}
 }
