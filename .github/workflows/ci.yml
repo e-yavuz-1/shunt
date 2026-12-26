@@ -93,7 +93,7 @@ jobs:
           go-version: "1.26.12"
       - name: Validate source and build the daemon
         run: |
-          go test ./... -run '^Test(StalledFleetAllowsTakeover|IdleRenewalRecoversTransientFailure|ExhaustedGateYieldsToNewWork|TreeConflictWaitsForAcceptedPrefix|AdmissionHistoryBudget|HeadScanDuringMerge|RestartWithoutReleaseEvidence|RebaseTipDoesNotProveDirectParent|QueueBlockerMetrics|SignedHoldComments|ShutdownCancelsPendingRequests|StagingVerifiesAllHeadsBeforeMerge|StackedStagingTrees|RejectInvalidStagingTimeout|ReportUsesSeparateBackgroundClient|CapacityKeepsPollingWaiterInOrder|.*Backoff.*|.*Cooldown.*|.*Resilien.*)$'
+          go test ./... -run '^Test(StalledFleetAllowsTakeover|IdleRenewalRecoversTransientFailure|ExhaustedGateYieldsToNewWork|TreeConflictWaitsForAcceptedPrefix|AdmissionHistoryBudget|HeadScanDuringMerge|RestartWithoutReleaseEvidence|RebaseTipDoesNotProveDirectParent|QueueBlockerMetrics|SignedHoldComments|ShutdownCancelsPendingRequests|StagingVerifiesAllHeadsBeforeMerge|StackedStagingTrees|RejectInvalidStagingTimeout|ReportUsesSeparateBackgroundClient|CapacityKeepsPollingWaiterInOrder|TestRepositoryFailureDoesNotBlockHealthyQueue|RepositoryFailureDoesNotBlockHealthyQueue|.*Backoff.*|.*Cooldown.*|.*Resilien.*)$'
           make lint test build || { gofmt -d .; exit 1; }
           go build ./...
       - if: ${{ !cancelled() }}
@@ -227,9 +227,10 @@ jobs:
       fail-fast: false
       matrix:
         forge: [forgejo, gitea]
-        scenario: ${{ fromJSON(inputs.extended && inputs.queue_load && '["split","load"]' || inputs.extended && '["split"]' || inputs.queue_load && '["load"]' || '["green"]') }}
+        scenario: ${{ fromJSON(inputs.extended && inputs.queue_load && '["split","load","default"]' || inputs.extended && '["split","default"]' || inputs.queue_load && '["load"]' || '["green"]') }}
     env:
       FORGE: ${{ matrix.forge }}
+      SHUNT_BATCH_DEFAULT: ${{ matrix.scenario == 'default' && 'true' || 'false' }}
       SHUNT_BATCH_LOAD: ${{ matrix.scenario == 'load' && 'true' || 'false' }}
       SHUNT_BATCH_SPLIT: ${{ matrix.scenario == 'split' && 'true' || 'false' }}
     runs-on: ubuntu-24.04

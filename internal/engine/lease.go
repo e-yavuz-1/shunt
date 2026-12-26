@@ -37,7 +37,7 @@ func (e *Engine) leaseLost() {
 	if c := e.cfg.Metrics; c != nil {
 		c.ObserveQueueStatus(labels, nil, nil, time.Time{}, nil)
 		c.ObserveQueueAge(labels, 0)
-		c.ObserveTreeHold(labels, "")
+		c.ObserveBlockers(labels, "", false, false)
 	}
 }
 
