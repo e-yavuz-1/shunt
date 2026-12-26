@@ -219,7 +219,7 @@ func checkEngineFrontier(t *testing.T, size int, outcomes map[string]bool, want 
 		return "failure"
 	}
 	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
-	drive(e, 6*size)
+	drive(t, e, 6*size)
 	for i, n := range m.merged {
 		if i >= len(want.accepted) || n != want.accepted[i]+1 {
 			t.Fatalf("merged PRs %v, want indexes %v", m.merged, want.accepted)

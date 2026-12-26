@@ -45,7 +45,7 @@ func TestRestoreLandedBeforeStaleSuffix(t *testing.T) {
 		f := &labelMock{m, make(chan string, 1)}
 		st := &treeStager{mock: m}
 		e := New(cfg, f, st)
-		drive(e, 2)
+		drive(t, e, 2)
 		e.StopLabels()
 		m.advanceNative()
 		if !m.prs[1].Merged {

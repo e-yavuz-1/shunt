@@ -49,7 +49,7 @@ func TestFinalizationRetestsDependentLeaf(t *testing.T) {
 			if _, err := e.finalizeReadyTree(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if m.latestStatus[3].Status == "success" {
+			if m.latestStatus(3).Status == "success" {
 				t.Fatal("released PR 3 using a stale baseline")
 			}
 			for _, group := range e.pending {
@@ -74,7 +74,7 @@ func TestFinalizationVerifiesNativeMergeParent(t *testing.T) {
 	if _, err := e.finalizeReadyTree(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if !m.prs[1].Merged || m.latestStatus[2].Status == "success" || len(e.trees) != 0 {
+	if !m.prs[1].Merged || m.latestStatus(2).Status == "success" || len(e.trees) != 0 {
 		t.Fatalf("unexpected merge parent did not stop finalization: %v", m.statuses)
 	}
 	for _, tr := range e.Transitions() {

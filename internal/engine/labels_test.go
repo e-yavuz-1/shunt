@@ -99,7 +99,7 @@ func TestLandingKeepsTestingUpdatesForLaterPRs(t *testing.T) {
 	defer e.StopLabels()
 	q := e.labels
 	q.running = true // Simulate a worker still busy when the gate passes.
-	drive(e, 2)
+	drive(t, e, 2)
 	if _, ok := m.nativePending[1]; !ok {
 		t.Fatal("first PR was not released")
 	}
@@ -299,14 +299,14 @@ func TestQueueLabelLifecycle(t *testing.T) {
 	e := New(cfg, m, m)
 	now := time.Now()
 	e.now = func() time.Time { return now }
-	drive(e, 1)
+	drive(t, e, 1)
 	m.expect(t, "1  [waiting]")
 	now = now.Add(time.Minute)
-	drive(e, 1)
+	drive(t, e, 1)
 	m.expect(t, "1 head-1 [testing]")
-	drive(e, 1)
+	drive(t, e, 1)
 	m.advanceNative()
-	drive(e, 1)
+	drive(t, e, 1)
 	m.expect(t, "1 head-1 [done]")
 }
 
@@ -317,7 +317,7 @@ func TestSplitReturnsBothHalvesToQueuedLabels(t *testing.T) {
 		QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}},
 	}, m, m)
 	defer e.StopLabels()
-	drive(e, 2)
+	drive(t, e, 2)
 	for _, n := range []int{1, 2} {
 		if got := e.labels.previous[n]; got.sha != "" || fmt.Sprint(got.names) != "[waiting]" {
 			t.Errorf("PR %d after split = %v", n, got)
@@ -333,14 +333,14 @@ func TestTestingLabelsFollowRequeueAndCancellation(t *testing.T) {
 		QueueLabels: &QueueLabels{Queued: []string{"waiting"}, Testing: []string{"testing"}},
 	}, m, m)
 	defer e.StopLabels()
-	drive(e, 1)
+	drive(t, e, 1)
 	m.expect(t, "1 head-1 [testing]")
 	m.prs[1].Head.Sha = "next"
-	drive(e, 1)
+	drive(t, e, 1)
 	// The new head is staged again in the same reconcile.
 	m.expect(t, "1 next [testing]")
 	m.automerge[1] = false
-	drive(e, 1)
+	drive(t, e, 1)
 	m.expect(t, "1  []")
 }
 
@@ -351,12 +351,12 @@ func TestMergedLabelsAfterRestart(t *testing.T) {
 		Checkpoint:  &memoryCheckpointStore{},
 		QueueLabels: &QueueLabels{Merged: []string{"done", "release"}},
 	}
-	drive(New(cfg, m, m), 2)
+	drive(t, New(cfg, m, m), 2)
 	if len(m.updates) != 0 {
 		t.Fatal("green gate labeled the PR before merge confirmation")
 	}
 	m.advanceNative()
-	drive(New(cfg, m, m), 1)
+	drive(t, New(cfg, m, m), 1)
 	m.expect(t, "1 head-1 [done release]")
 }
 
@@ -368,16 +368,16 @@ func TestRestartRetriesUnacknowledgedMergedLabels(t *testing.T) {
 		QueueLabels: &QueueLabels{Merged: []string{"done"}},
 	}
 	e := New(cfg, m, m)
-	drive(e, 2)
+	drive(t, e, 2)
 	m.advanceNative()
-	drive(e, 1)
+	drive(t, e, 1)
 	// The unbuffered write cannot finish before shutdown. The active
 	// batch has already left the queue and cannot prove the merge again.
 	e.StopLabels()
 	restarted := &labelMock{m.mock, make(chan string, 1)}
 	resumed := New(cfg, restarted, restarted)
 	defer resumed.StopLabels()
-	drive(resumed, 1)
+	drive(t, resumed, 1)
 	restarted.expect(t, "1 head-1 [done]")
 }
 
@@ -441,7 +441,7 @@ func TestObsoleteLabelRequestIsCancelled(t *testing.T) {
 			cfg := Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}
 			e := New(cfg, m, m)
 			defer e.StopLabels()
-			drive(e, 1)
+			drive(t, e, 1)
 			var request context.Context
 			select {
 			case request = <-m.started:
@@ -455,7 +455,7 @@ func TestObsoleteLabelRequestIsCancelled(t *testing.T) {
 				m.automerge[1] = false
 				m.runStatus = "running"
 			}
-			drive(e, 1)
+			drive(t, e, 1)
 			if request.Err() == nil {
 				t.Fatal("obsolete testing update still in flight")
 			}
@@ -475,9 +475,9 @@ func TestLabelWorkerDoesNotHoldMerge(t *testing.T) {
 	// An unbuffered channel holds the label request until cancellation.
 	done := make(chan struct{})
 	go func() {
-		drive(e, 2)
+		drive(t, e, 2)
 		m.advanceNative()
-		drive(e, 1)
+		drive(t, e, 1)
 		close(done)
 	}()
 	select {
@@ -681,7 +681,7 @@ func TestSlowTestingLabelDoesNotBlockOtherHeads(t *testing.T) {
 	m := &delayedLabelMock{newMock(-1, 1, 2, 3, 4, 5), make(chan context.Context, 5)}
 	e := New(Config{Base: "main", StagingBranch: "stage", QueueLabels: &QueueLabels{Testing: []string{"testing"}}}, m, m)
 	defer e.StopLabels()
-	drive(e, 1)
+	drive(t, e, 1)
 	var requests []context.Context
 	for range 4 {
 		select {

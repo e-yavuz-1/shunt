@@ -30,7 +30,7 @@ func TestWindowDuringAdmission(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			drive(e, 1)
+			drive(t, e, 1)
 			cmd := hold.Command{Action: "run_now", ID: "start", Scope: "queue", Window: s.Window(q).ID}
 			if mode == "before" {
 				apply(cmd)
@@ -99,7 +99,7 @@ func TestWindowExpiresDuringAdmission(t *testing.T) {
 	now := time.Now()
 	e.now = func() time.Time { return now }
 	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
-	drive(e, 1)
+	drive(t, e, 1)
 	cmd := hold.Command{Action: "run_now", ID: "start", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
 	if _, err := s.Apply(q, "alice", cmd); err != nil {
 		t.Fatal(err)

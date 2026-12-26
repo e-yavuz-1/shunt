@@ -26,7 +26,7 @@ func TestBatchLogEvents(t *testing.T) {
 		Owner: "example", Repo: "project", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
 		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
 	}, m, m)
-	drive(e, 4)
+	drive(t, e, 4)
 
 	var events []string
 	var runID string
@@ -61,7 +61,7 @@ func TestBatchSplitAndRequeueLogs(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", Logger: logger}, m, m)
-	drive(e, 2)
+	drive(t, e, 2)
 	prs := []forge.PullRequest{*m.prs[1], *m.prs[2]}
 	if err := e.handleStagingConflict(t.Context(), "conflict", "r", prs, 2, ""); err != nil {
 		t.Fatal(err)
@@ -134,8 +134,7 @@ type mock struct {
 	automergeAt          map[int]time.Time
 	reviews              map[int][]forge.Review
 	protection           forge.BranchProtection
-	prStatuses           map[int][]forge.CommitStatus
-	latestStatus         map[int]forge.CommitStatus
+	prStatuses           map[string][]forge.CommitStatus
 	nativePending        map[int]string
 	batchOf              map[string][]int // staging sha -> PR numbers
 	badPR                int
@@ -187,9 +186,9 @@ type mock struct {
 func newMock(badPR int, prNums ...int) *mock {
 	m := &mock{
 		prs: map[int]*forge.PullRequest{}, automerge: map[int]bool{}, scheduleLive: map[int]bool{}, automergeAt: map[int]time.Time{},
-		reviews:      map[int][]forge.Review{},
-		prStatuses:   map[int][]forge.CommitStatus{},
-		latestStatus: map[int]forge.CommitStatus{}, nativePending: map[int]string{},
+		reviews:       map[int][]forge.Review{},
+		prStatuses:    map[string][]forge.CommitStatus{},
+		nativePending: map[int]string{},
 		batchOf: map[string][]int{}, badPR: badPR, bounced: map[int]bool{},
 		comments: map[int][]string{}, queueComments: map[int][]string{}, runURLs: map[string]string{},
 		getPRErrors: map[int]int{}, eventSeq: 100,
@@ -259,21 +258,20 @@ func (m *mock) ProtectedBranch(_ context.Context, _, _, _ string) (forge.BranchP
 }
 func (m *mock) CommitStatuses(_ context.Context, _, _, sha string) ([]forge.CommitStatus, error) {
 	m.statusLists++
-	for n, pr := range m.prs {
-		if pr.Head.Sha == sha {
-			return m.prStatuses[n], nil
-		}
+	return m.prStatuses[sha], nil
+}
+
+func (m *mock) latestStatus(n int) forge.CommitStatus {
+	if statuses := m.prStatuses[m.prs[n].Head.Sha]; len(statuses) > 0 {
+		return statuses[0]
 	}
-	return nil, nil
+	return forge.CommitStatus{}
 }
 func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext string) (forge.CommitStatus, bool, error) {
 	m.statusReads++
-	for n, pr := range m.prs {
-		if pr.Head.Sha == sha {
-			status, ok := m.latestStatus[n]
-			if ok && status.Context == statusContext {
-				return status, true, nil
-			}
+	for _, status := range m.prStatuses[sha] {
+		if status.Context == statusContext {
+			return status, true, nil
 		}
 	}
 	return forge.CommitStatus{}, false, nil
@@ -285,18 +283,18 @@ func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, stat
 	}
 	m.statuses = append(m.statuses, sha+":"+state)
 	m.calls = append(m.calls, "status:"+state)
+	m.prStatuses[sha] = append([]forge.CommitStatus{{
+		TargetURL:   target,
+		ID:          m.eventSeq,
+		Status:      state,
+		Description: desc,
+		Context:     statusContext,
+		CreatedAt:   m.nextEventTime(),
+	}}, m.prStatuses[sha]...)
 	for n, pr := range m.prs {
 		if pr.Head.Sha == sha {
 			if state == "pending" && m.cancelOnPending {
 				m.automerge[n] = false
-			}
-			m.latestStatus[n] = forge.CommitStatus{
-				TargetURL:   target,
-				ID:          m.eventSeq,
-				Status:      state,
-				Description: desc,
-				Context:     statusContext,
-				CreatedAt:   m.nextEventTime(),
 			}
 			if state == "success" && m.scheduleLive[n] {
 				m.nativePending[n] = sha
@@ -443,9 +441,12 @@ func (m *mock) BuildStaging(_ context.Context, _, baseAnchor, stagingBranch stri
 	return sha, 0, nil
 }
 
-func drive(e *Engine, n int) {
+func drive(t *testing.T, e *Engine, n int) {
+	t.Helper()
 	for i := 0; i < n; i++ {
-		_ = e.Reconcile(context.Background())
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatalf("reconcile %d/%d: %v", i+1, n, err)
+		}
 		if m, ok := e.fc.(*mock); ok {
 			m.advanceNative()
 		}
@@ -474,7 +475,7 @@ func TestAdmissionLogEvents(t *testing.T) {
 	m := newMock(-1, 1, 2, 3, 4, 5, 6)
 	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"ci/*"}}
 	for n, state := range []string{"pending", "failure", "", "success"} {
-		m.prStatuses[n+1] = []forge.CommitStatus{
+		m.prStatuses[m.prs[n+1].Head.Sha] = []forge.CommitStatus{
 			{Context: "ci/queue", Status: "pending"},
 			{Context: "ci/unit", Status: state, Description: "private detail"},
 		}
@@ -593,7 +594,7 @@ func TestAdmissionBlocksUnsatisfiedRequiredStatusBeforeStaging(t *testing.T) {
 			m := newMock(-1, 1)
 			m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue", "ci"}}
 			if tc.status.Context != "" {
-				m.prStatuses[1] = []forge.CommitStatus{tc.status}
+				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{tc.status}
 			}
 			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 
@@ -1039,7 +1040,7 @@ func TestEngineFrontierWorkedExample(t *testing.T) {
 		return "failure"
 	}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	drive(e, 40)
+	drive(t, e, 40)
 
 	if got := fmt.Sprint(m.staged); got != "[[1 2 3 4 5 6 7] [1 2 3] [1] [1 2] [1 3] [1 4 5 6 7]]" {
 		t.Fatalf("staged = %s\nwant root, ABC, A, A+B, A+C, A+DEFG (ABC reused for A+BC)", got)
@@ -1259,7 +1260,7 @@ func TestSpeculativeFanoutResultSupersededWhenAccumulatorChanges(t *testing.T) {
 		return "failure"
 	}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging", BisectFanout: 2}, m, m)
-	drive(e, 60)
+	drive(t, e, 60)
 
 	sort.Ints(m.merged)
 	if got := fmt.Sprint(m.merged); got != "[2 3]" {
@@ -1295,7 +1296,7 @@ func TestSpeculativeFanoutPromotesOnOptimisticBaseline(t *testing.T) {
 	m := newMock(3, 1, 2, 3, 4) // PR 3 is bad: root fails, [1 2] passes
 	c := metrics.New()
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging", BisectFanout: 2, Metrics: c}, m, m)
-	drive(e, 40)
+	drive(t, e, 40)
 
 	sort.Ints(m.merged)
 	if got := fmt.Sprint(m.merged); got != "[1 2 4]" {
@@ -1574,7 +1575,7 @@ func TestCheckpointRestoresHeldBisectionLeaf(t *testing.T) {
 func TestBisectionIsolatesBadPR(t *testing.T) {
 	m := newMock(3, 1, 2, 3, 4)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	drive(e, 30)
+	drive(t, e, 30)
 
 	sort.Ints(m.merged)
 	if got := fmt.Sprint(m.merged); got != "[1 2 4]" {
@@ -1711,12 +1712,12 @@ func checkCancelledGate(t *testing.T, policy Policy) {
 		m := newMock(-1, nums...)
 		m.runStatus = "cancelled"
 		e := New(Config{Base: "main", StagingBranch: "stage", Policy: policy}, m, m)
-		drive(e, 2)
+		drive(t, e, 2)
 		if len(m.bounced) != 0 || len(e.trees) != 0 || len(e.pending) != 1 || fmt.Sprint(e.pending[0]) != fmt.Sprint(nums) {
 			t.Fatalf("cancelled %v: bounced=%v pending=%v", nums, m.bounced, e.pending)
 		}
 		m.runStatus = "success"
-		drive(e, 5)
+		drive(t, e, 5)
 		if fmt.Sprint(m.merged) != fmt.Sprint(nums) {
 			t.Fatalf("recovery merged %v", m.merged)
 		}
@@ -1737,7 +1738,7 @@ func TestTerminalGateOutcomeStatusState(t *testing.T) {
 			m.runStatus = tc.outcome
 			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 
-			drive(e, 2)
+			drive(t, e, 2)
 
 			if !m.bounced[1] {
 				t.Fatal("PR 1 should have been bounced")
@@ -1775,7 +1776,7 @@ func TestParallelBisectionStartsSplitSubtreesTogether(t *testing.T) {
 		t.Fatalf("active batches = %d, want 2", got)
 	}
 
-	drive(e, 30)
+	drive(t, e, 30)
 	sort.Ints(m.merged)
 	if got := fmt.Sprint(m.merged); got != "[2 3 4]" {
 		t.Errorf("merged = %s, want [2 3 4]", got)
@@ -1883,14 +1884,14 @@ func TestCheckpointRestoresActiveBatchByRestaging(t *testing.T) {
 	if got := fmt.Sprint(m.merged); got != "[]" {
 		t.Fatalf("merged after restage = %s, want []", got)
 	}
-	drive(restarted, 4)
+	drive(t, restarted, 4)
 	if got := fmt.Sprint(m.merged); got != "[1 2]" {
 		t.Errorf("merged after restore = %s, want [1 2]", got)
 	}
 	// The transition outbox keeps the checkpoint alive for a few more ticks so
 	// a dropped final response cannot lose the landed records; it drains and
 	// the checkpoint is then deleted.
-	drive(restarted, outboxMaxAttempts+2)
+	drive(t, restarted, outboxMaxAttempts+2)
 	if !store.deleted {
 		t.Error("empty queue should delete checkpoint once the transition outbox drains")
 	}
@@ -1978,7 +1979,7 @@ func TestCheckpointRestartResumesRemainderAfterReleasedPRMerges(t *testing.T) {
 	if got := fmt.Sprint(m.staged); got != "[[1 2]]" {
 		t.Fatalf("staged = %s, want remaining PR resumed on the same staging branch", got)
 	}
-	drive(restarted, 4)
+	drive(t, restarted, 4)
 	if len(m.staged) != 1 {
 		t.Fatalf("restaged after recovery: %v", m.staged)
 	}
@@ -2007,7 +2008,7 @@ func TestCheckpointRestoresPendingBisectionFrontier(t *testing.T) {
 	}
 
 	restarted := New(cfg, m, m)
-	drive(restarted, 30)
+	drive(t, restarted, 30)
 
 	if got := fmt.Sprint(m.staged); got != "[[1 2 3 4] [1 2] [1 2 3] [1 2 4]]" {
 		t.Errorf("staged after restoring frontier = %s, want cumulative resumed bisection without root rerun", got)
@@ -2025,7 +2026,7 @@ func TestCheckpointRestoresPendingBisectionFrontier(t *testing.T) {
 func TestAllGreenBatchLandsInOneRun(t *testing.T) {
 	m := newMock(-1, 1, 2, 3)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "mq/main/staging"}, m, m)
-	drive(e, 10)
+	drive(t, e, 10)
 
 	sort.Ints(m.merged)
 	if got := fmt.Sprint(m.merged); got != "[1 2 3]" {
@@ -2230,7 +2231,7 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 func TestCompletedRootReleasesAnchor(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage"}, m, m)
-	drive(e, 4)
+	drive(t, e, 4)
 	if !m.prs[1].Merged || len(e.rootAnchor) != 0 {
 		t.Fatalf("merged %v, anchors %v", m.merged, e.rootAnchor)
 	}
@@ -2239,7 +2240,7 @@ func TestCompletedRootReleasesAnchor(t *testing.T) {
 func TestFailedLeafCleanedOnce(t *testing.T) {
 	m := newMock(1, 1, 2)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage"}, m, m)
-	drive(e, 4)
+	drive(t, e, 4)
 	if got := strings.Count(fmt.Sprint(m.calls), "delete:"+m.stagingBranches[1]); got != 1 {
 		t.Fatalf("failed leaf cleanup count = %d", got)
 	}
@@ -2569,7 +2570,7 @@ func TestNativeMergeLogs(t *testing.T) {
 			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Logger: logger}, m, m)
 			now := time.Now()
 			e.now = func() time.Time { return now }
-			drive(e, 2)
+			drive(t, e, 2)
 			now = now.Add(nativeMergeTimeout)
 			m.failStatusState, m.failStatusCount = tc.name, 1
 			m.scheduleRejected = tc.name == "rejected"
@@ -2760,7 +2761,7 @@ func TestNativeMergeTimeoutRechecksCancellationBeforeRestore(t *testing.T) {
 	m.advanceNative()
 	now = now.Add(nativeMergeTimeout + time.Second)
 	m.beforeAutomergeState = func(n int) {
-		status := m.latestStatus[n]
+		status := m.latestStatus(n)
 		if status.Status != "error" || status.Description != statusDescription("Merge did not complete") {
 			return
 		}
@@ -2789,7 +2790,7 @@ func TestGateChangesBetweenReleases(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			m := newMock(-1, 1, 2)
 			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
-			drive(e, 2)
+			drive(t, e, 2)
 			if fmt.Sprint(m.merged) != "[1]" {
 				t.Fatalf("initial merges: %v", m.merged)
 			}
@@ -2806,7 +2807,7 @@ func TestGateChangesBetweenReleases(t *testing.T) {
 				t.Fatalf("pending releases: %v, error: %v", m.nativePending, err)
 			}
 			m.runStatusErr, m.runStatus = nil, "success"
-			drive(e, 5)
+			drive(t, e, 5)
 			if fmt.Sprint(m.merged) != "[1 2]" {
 				t.Fatalf("merges after recovery: %v", m.merged)
 			}
@@ -2823,7 +2824,7 @@ func TestCancellationRequeuesEntireBatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			if phase == "recovery" {
-				m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "success", Description: landingSuccessDescription, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}}
 			}
 			checks := 0
 			m.beforeAutomergeState = func(n int) {
@@ -2879,13 +2880,13 @@ func TestStaleLandingSuccessFromOlderVersionIsRecovered(t *testing.T) {
 	m := newMock(-1, 1)
 	m.scheduleLive[1] = false
 	releasedAt := time.Now().Add(-nativeMergeTimeout - time.Second)
-	m.latestStatus[1] = forge.CommitStatus{
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{
 		ID:          200,
 		Status:      "success",
 		Description: landingSuccessDescription,
 		Context:     "merge-queue",
 		CreatedAt:   releasedAt,
-	}
+	}}
 	now := time.Now()
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", MergeStyle: "squash", StagingBranch: "mq/main/staging"}, m, m)
 	e.now = func() time.Time { return now }
@@ -2909,13 +2910,13 @@ func TestNewerTerminalStatusSuppressesOrphanedScheduleEvent(t *testing.T) {
 	m := newMock(-1, 1)
 	m.automerge[1] = false
 	m.scheduleLive[1] = false
-	m.latestStatus[1] = forge.CommitStatus{
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{
 		ID:          200,
 		Status:      "error",
 		Description: "merge queue: PR rejected",
 		Context:     "merge-queue",
 		CreatedAt:   m.automergeAt[1].Add(time.Second),
-	}
+	}}
 	m.scheduleRejected = true
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 
@@ -2930,13 +2931,13 @@ func TestNewerTerminalStatusSuppressesOrphanedScheduleEvent(t *testing.T) {
 func TestNewerScheduleRestoresQueueAfterTerminalStatus(t *testing.T) {
 	m := newMock(-1, 1)
 	statusTime := m.automergeAt[1].Add(time.Second)
-	m.latestStatus[1] = forge.CommitStatus{
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{
 		ID:          200,
 		Status:      "error",
 		Description: "merge queue: PR rejected",
 		Context:     "merge-queue",
 		CreatedAt:   statusTime,
-	}
+	}}
 	m.automergeAt[1] = statusTime.Add(time.Second)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 
@@ -2953,13 +2954,13 @@ func TestCancellationAfterLandingClaimIsNotRecovered(t *testing.T) {
 	m.automerge[1] = false
 	m.scheduleLive[1] = false
 	m.scheduleRejected = true
-	m.latestStatus[1] = forge.CommitStatus{
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{
 		ID:          200,
 		Status:      "pending",
 		Description: landingClaimDescription,
 		Context:     "merge-queue",
 		CreatedAt:   m.automergeAt[1].Add(time.Second),
-	}
+	}}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 
 	if err := e.Reconcile(context.Background()); err != nil {
@@ -3138,7 +3139,7 @@ func TestRunningGateReadsBatchOnce(t *testing.T) {
 	}
 	m.runStatus = "running"
 	e := New(Config{Base: "main", StagingBranch: "stage"}, m, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	reads := 0
 	m.beforeGetPR = func(int) { reads++ }
 	if err := e.Reconcile(t.Context()); err != nil {
@@ -3148,7 +3149,7 @@ func TestRunningGateReadsBatchOnce(t *testing.T) {
 		t.Fatalf("expected admission and one batch read, got %d lists and %d individual reads", m.listCalls, reads)
 	}
 	m.beforeRunStatus = func(string) { m.prs[88].Head.Sha = "new" }
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 2 {
 		t.Fatal("missed a push during the gate read")
 	}
@@ -3616,7 +3617,7 @@ func TestFailedBounceRechecksMembership(t *testing.T) {
 			t.Fatalf("failed read %v: calls %v, pending %v", failRead, m.calls, e.pending)
 		}
 		m.cancelErr = nil
-		drive(e, 5)
+		drive(t, e, 5)
 		if !m.prs[1].Merged {
 			t.Fatal("PR did not recover after forge error")
 		}
@@ -3628,7 +3629,7 @@ func TestCheckpointRetainsCandidateOnStagingError(t *testing.T) {
 	store := &memoryCheckpointStore{}
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage", Checkpoint: store}
 	e := New(cfg, m, m)
-	drive(e, 2)
+	drive(t, e, 2)
 	m.stageErr = errors.New("push failed")
 	if err := e.Reconcile(t.Context()); !errors.Is(err, m.stageErr) {
 		t.Fatalf("staging error = %v", err)
@@ -3637,7 +3638,7 @@ func TestCheckpointRetainsCandidateOnStagingError(t *testing.T) {
 		t.Fatalf("pending nodes = %+v", store.saved.PendingNodes)
 	}
 	m.stageErr = nil
-	drive(New(cfg, m, m), 12)
+	drive(t, New(cfg, m, m), 12)
 	if !m.bounced[1] || !m.prs[2].Merged {
 		t.Fatalf("merged %v, bounced %v", m.merged, m.bounced)
 	}
@@ -3941,7 +3942,7 @@ func TestHeldGateChangesDuringFinalization(t *testing.T) {
 	if _, err := e.finalizeReadyTree(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(m.merged) != "[1]" || m.latestStatus[2].Status == "success" {
+	if fmt.Sprint(m.merged) != "[1]" || m.latestStatus(2).Status == "success" {
 		t.Fatalf("released a stale prefix: merged=%v statuses=%v", m.merged, m.statuses)
 	}
 }
@@ -4338,7 +4339,7 @@ func (s *memoryCheckpointStore) DeleteQueue(_ context.Context, _ checkpoint.Queu
 func TestStagingBranchNamesEncodeBisectionLineage(t *testing.T) {
 	m := newMock(3, 1, 2, 3, 4)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	drive(e, 30)
+	drive(t, e, 30)
 
 	if len(m.stagingBranches) < 2 {
 		t.Fatalf("expected a bisection, got branches: %v", m.stagingBranches)
@@ -4472,7 +4473,7 @@ func TestAdmissionStatusWildcardNeverSelfBlocksOnShuntStatus(t *testing.T) {
 		EnableStatusCheck:   true,
 		StatusCheckContexts: []string{"*", "merge-queue"},
 	}
-	m.prStatuses[1] = []forge.CommitStatus{
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{
 		{Context: "merge-queue", Status: "error"},
 		{Context: "ci / unit", Status: "success"},
 	}
@@ -4519,9 +4520,9 @@ func TestAdmissionStatusCheckGateBlocksUnreadyHeads(t *testing.T) {
 	for _, n := range []int{1, 2, 3, 4} {
 		m.reviews[n] = []forge.Review{{State: "APPROVED", Official: true}}
 	}
-	m.prStatuses[1] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "success"}}
-	m.prStatuses[2] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "failure"}}
-	m.prStatuses[3] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "pending"}}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "success"}}
+	m.prStatuses[m.prs[2].Head.Sha] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "failure"}}
+	m.prStatuses[m.prs[3].Head.Sha] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "pending"}}
 	// PR 4 has no pre-commit status yet.
 
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
@@ -4543,15 +4544,15 @@ func TestResolveDropsRequeuedPRBlockedByAdmissionGate(t *testing.T) {
 		{
 			name: "failing required status",
 			bad: func(m *mock) {
-				m.prStatuses[1] = []forge.CommitStatus{{Context: "ci / unit", Status: "failure"}}
-				m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
+				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "ci / unit", Status: "failure"}}
+				m.prStatuses[m.prs[2].Head.Sha] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
 			},
 		},
 		{
 			name: "dismissed approval",
 			bad: func(m *mock) {
 				m.reviews[1] = nil
-				m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
+				m.prStatuses[m.prs[2].Head.Sha] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
 			},
 		},
 	}
@@ -4565,8 +4566,8 @@ func TestResolveDropsRequeuedPRBlockedByAdmissionGate(t *testing.T) {
 			}
 			m.reviews[1] = []forge.Review{{State: "APPROVED", Official: true}}
 			m.reviews[2] = []forge.Review{{State: "APPROVED", Official: true}}
-			m.prStatuses[1] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-			m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
+			m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
+			m.prStatuses[m.prs[2].Head.Sha] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
 			tc.bad(m)
 
 			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
@@ -4613,8 +4614,8 @@ func TestLandSkipsPRThatBecameBlockedAndLandsRemainder(t *testing.T) {
 	}
 	m.reviews[1] = []forge.Review{{State: "APPROVED", Official: true}}
 	m.reviews[2] = []forge.Review{{State: "APPROVED", Official: true}}
-	m.prStatuses[1] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-	m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
+	m.prStatuses[m.prs[2].Head.Sha] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
 
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 	if err := e.Reconcile(context.Background()); err != nil {
@@ -4627,9 +4628,10 @@ func TestLandSkipsPRThatBecameBlockedAndLandsRemainder(t *testing.T) {
 	// While staging is running, PR 1's approval is dismissed even though a stale
 	// merge-queue success from an earlier run still sits on its head.
 	m.reviews[1] = nil
-	m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription}
+	sha := m.prs[1].Head.Sha
+	m.prStatuses[sha] = append([]forge.CommitStatus{{Context: "merge-queue", Status: "success", Description: landingSuccessDescription}}, m.prStatuses[sha]...)
 
-	drive(e, 5)
+	drive(t, e, 5)
 	if m.prs[1].Merged {
 		t.Fatalf("PR 1 merged despite dismissed approval")
 	}
@@ -4652,7 +4654,7 @@ func TestLandSkipsPRThatBecameBlockedAndLandsRemainder(t *testing.T) {
 	}
 
 	// Later ticks must not stage PR 1 while it stays unapproved.
-	drive(e, 5)
+	drive(t, e, 5)
 	if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
 		t.Fatalf("staged after extra ticks = %s, want no new batch containing blocked PR 1", got)
 	}
@@ -4697,7 +4699,7 @@ func TestGateReadDeadline(t *testing.T) {
 	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", GateTimeout: time.Minute}, m, m)
 	now := time.Now()
 	e.now = func() time.Time { return now }
-	drive(e, 1)
+	drive(t, e, 1)
 	m.runStatusErr = errors.New("cannot read gate")
 	if err := e.Reconcile(t.Context()); !errors.Is(err, m.runStatusErr) || len(e.active) != 1 {
 		t.Fatalf("early read error: %v, active=%d", err, len(e.active))
@@ -4707,7 +4709,7 @@ func TestGateReadDeadline(t *testing.T) {
 		t.Fatalf("expired gate: %v, active=%d pending=%v", err, len(e.active), e.pending)
 	}
 	m.runStatusErr = nil
-	drive(e, 4)
+	drive(t, e, 4)
 	if len(m.staged) != 2 || len(m.merged) != 1 {
 		t.Fatalf("attempts=%v merged=%v", m.staged, m.merged)
 	}
@@ -4811,7 +4813,7 @@ func TestFreshReleaseChecksScheduleOnceAfterGate(t *testing.T) {
 	for _, cancel := range []bool{false, true} {
 		m := newMock(-1, 1, 2)
 		e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
-		drive(e, 1)
+		drive(t, e, 1)
 		checks := 0
 		m.beforeAutomergeState = func(n int) {
 			checks++

@@ -152,12 +152,12 @@ func TestSpeculativeConflictWaitsForEarlierGate(t *testing.T) {
 	e.trees["run"] = &bisectionTree{results: map[string]string{}, gateSHAs: map[string]string{}}
 	e.enqueue([]int{1}, []int{2})
 	e.markLineage("run", "r", e.pending...)
-	drive(e, 3)
+	drive(t, e, 3)
 	if !m.automerge[2] || len(m.staged) != 2 || len(e.pending) != 1 {
 		t.Fatalf("pending %v, staged %v, bounced %v", e.pending, m.staged, m.bounced)
 	}
 	m.runStatus = ""
-	drive(e, 12)
+	drive(t, e, 12)
 	if !m.bounced[1] || !m.prs[2].Merged {
 		t.Fatalf("merged %v, bounced %v", m.merged, m.bounced)
 	}
@@ -170,7 +170,7 @@ func TestBisectionPollChecksHeadsBeforeAndAfterGate(t *testing.T) {
 		m.addPR(n)
 	}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "stage"}, m, m)
-	drive(e, 3) // fail the root and stage the left half
+	drive(t, e, 3) // fail the root and stage the left half
 	if len(e.active) != 1 || len(e.active[0].prs) != size {
 		t.Fatal("expected one active half")
 	}

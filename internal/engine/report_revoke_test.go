@@ -81,7 +81,7 @@ func TestOperatorReportRetirement(t *testing.T) {
 func TestExplainReplacementHeadPosition(t *testing.T) {
 	m := newMock(-1, 1)
 	e := traceEngine(m, 1)
-	drive(e, 1)
+	drive(t, e, 1)
 	m.prs[1].Head.Sha = "replacement"
 	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
 	if err != nil || len(rows) != 1 || rows[0].Code != "head_changed" || rows[0].Position != 0 {
