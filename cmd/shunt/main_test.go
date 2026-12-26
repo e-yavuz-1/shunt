@@ -264,6 +264,42 @@ func TestQueueLimits(t *testing.T) {
 	}
 }
 
+func TestSingleRepoProtectionAtStartup(t *testing.T) {
+	if os.Getenv("SHUNT_TEST_PROTECTION") == "1" {
+		main()
+		return
+	}
+	for _, tc := range []struct {
+		context string
+		event   string
+	}{
+		{"ci", "base_protection_missing"},
+		{"merge-*", "base_protection_missing"},
+		{"merge-queue", ""},
+		{"unreadable", "base_protection_unavailable"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.Path, "/branch_protections/"):
+				_, _ = io.WriteString(w, `{"enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["mq-bot"]}`)
+			case strings.HasSuffix(r.URL.Path, "/branch_protections") && tc.context != "unreadable":
+				_, _ = io.WriteString(w, `[{"rule_name":"main","enable_status_check":true,"status_check_contexts":["`+tc.context+`"]}]`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSingleRepoProtectionAtStartup$")
+		// Stop the daemon at listen time, after startup diagnostics.
+		cmd.Env = []string{"SHUNT_TEST_PROTECTION=1", "SHUNT_INSTANCE=" + srv.URL, "SHUNT_TOKEN=test", "SHUNT_REPO=o/r", "SHUNT_LISTEN=invalid"}
+		out, _ := cmd.CombinedOutput()
+		srv.Close()
+		before, _, started := strings.Cut(string(out), "single-repo mode")
+		if !started || !strings.Contains(before, tc.event) || (tc.event == "" && strings.Contains(before, "base_protection_")) {
+			t.Errorf("context %q: expected startup diagnostic %q, got %s", tc.context, tc.event, out)
+		}
+	}
+}
+
 func TestRejectStatusGlobAtStartup(t *testing.T) {
 	if os.Getenv("SHUNT_TEST_STATUS_GLOB") == "1" {
 		main()
