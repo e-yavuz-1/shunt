@@ -136,6 +136,9 @@ jobs:
           make kustomize || failed=1
           SHUNT_TOKEN=example docker compose -f examples/docker-compose.yml config --format json |
             jq -e --arg root "$PWD" '.services.shunt.build.context == $root' || failed=1
+          # Compose also loads environment files next to the example.
+          grep -Fx '**/.env' .dockerignore || failed=1
+          grep -Fx '**/.env.*' .dockerignore || failed=1
           overrides=$(helm template test "$chart" \
             --set config.unscheduledTtl=30s,config.stagingTimeout=20m \
             --set config.gateTimeout=2h,config.queueLeaseTtl=1m,config.maxConcurrentReconciles=3 \
