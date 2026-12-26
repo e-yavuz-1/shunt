@@ -1,12 +1,90 @@
 package gitops
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestGitCancellationClosesInheritedPipes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const script = "#!/bin/sh\nsleep 6 &\necho ready >started\nwait\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := gitCommand(ctx, dir, gitAuth{}, "fetch")
+	done := make(chan error, 1)
+	go func() {
+		_, err := cmd.CombinedOutput()
+		done <- err
+	}()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("git exited before cancellation: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled fetch succeeded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("git helper still holds the output pipe")
+	}
+}
+
+func TestStagingSkipsUnrelatedBranches(t *testing.T) {
+	stager, git := traceRepository(t)
+	git("switch", "-c", "stale")
+	git("commit", "--allow-empty", "-m", "unrelated")
+	stale := git("rev-parse", "HEAD")
+	stager.remoteURL = "file://" + stager.remoteURL
+	trace := filepath.Join(t.TempDir(), "packets")
+	t.Setenv("GIT_TRACE_PACKET", trace)
+	if _, _, err := stager.BuildStaging(t.Context(), "base", "", "stage", nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil || !strings.Contains(string(data), "want ") || strings.Contains(string(data), "want "+stale) {
+		t.Fatalf("expected only the base branch to be fetched: %v", err)
+	}
+}
+
+func TestStackedStagingTrees(t *testing.T) {
+	stager, git := traceRepository(t)
+	git("switch", "-c", "feature")
+	git("commit", "--allow-empty", "-m", "first")
+	first := git("rev-parse", "HEAD")
+	git("branch", "first")
+	git("commit", "--allow-empty", "-m", "second")
+	second := git("rev-parse", "HEAD")
+	refs := []MergedRef{{2, "refs/heads/feature", second}, {1, "refs/heads/first", first}}
+	sha, _, err := stager.BuildStaging(t.Context(), "base", "", "stage", refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trees, err := stager.CommitTrees(t.Context(), sha, []string{second, first})
+	if err != nil || len(trees) != 3 || trees[2] != trees[1] {
+		t.Fatalf("stacked PR trees = %v, error = %v", trees, err)
+	}
+}
 
 func TestStagingSigningFailureIsNotAConflict(t *testing.T) {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
