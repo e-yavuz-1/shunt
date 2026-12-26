@@ -1578,6 +1578,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				gateCtx = forge.WithRunTime(ctx, &runtime)
 			}
+			var target forge.RunTarget
+			gateCtx = forge.WithRunTarget(gateCtx, &target)
 			status, err := e.runStatus(gateCtx, a)
 			timedOut := a.phase != "gate_exhausted" && e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
 			if err != nil {
@@ -1755,8 +1757,8 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					"prs", numbersOf(prs), "stagingBranch", branch, "attempt", a.missingGateRetries+1, "retry", a.missingGateRetries)
 				return true, nil
 			case "success", "failure", "cancelled", "error":
-				// A push can race either lookup. Check the batch once after both.
-				debugURL := e.debugURL(ctx, a)
+				// A push can race the gate or an adapter's fallback lookup.
+				debugURL := e.debugURL(ctx, a, target, status)
 				var first *releaseChecks
 				if status == "success" && len(a.prs) > 1 && e.cfg.Policy.guardHeads() &&
 					e.trees[a.runID] == nil && e.readyToResolve(a) {
@@ -4405,10 +4407,12 @@ func (e *Engine) commitURL(sha string) string {
 	return fmt.Sprintf("%s/%s/%s/commit/%s", base, e.cfg.Owner, e.cfg.Repo, sha)
 }
 
-func (e *Engine) debugURL(ctx context.Context, a *activeBatch) string {
-	targetURL, err := e.fc.RunTargetURL(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
-	if err != nil {
-		if !errors.Is(err, forge.ErrUnavailable) {
+func (e *Engine) debugURL(ctx context.Context, a *activeBatch, target forge.RunTarget, status string) string {
+	targetURL, observed := target.URL(status)
+	if !observed {
+		var err error
+		targetURL, err = e.fc.RunTargetURL(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+		if err != nil && !errors.Is(err, forge.ErrUnavailable) {
 			e.batchLogger(a).Warn("run target lookup failed", "event", "run_target_lookup_failed", "sha", short(a.stagingSHA), "error", logging.Error(err))
 		}
 	}

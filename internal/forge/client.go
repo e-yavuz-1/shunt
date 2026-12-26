@@ -763,39 +763,64 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 
 	var statuses []string
-	for _, task := range latestTasks(tasks, sha, branch) {
+	latest := latestTasks(tasks, sha, branch)
+	if target, ok := ctx.Value(targetKey{}).(*RunTarget); ok {
+		target.tasks = latest
+	}
+	for _, task := range latest {
 		statuses = append(statuses, task.Status)
 	}
 	return gateStatus(statuses), nil
 }
 
+type targetKey struct{}
+
+// RunTarget captures only the rows selected by a single RunStatus call.
+type RunTarget struct {
+	runs  map[string]workflowRun
+	tasks []workflowRun
+}
+
+func WithRunTarget(ctx context.Context, target *RunTarget) context.Context {
+	return context.WithValue(ctx, targetKey{}, target)
+}
+
 // RunTargetURL links to the workflow explaining the gate verdict.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
 	runs, err := gateRows(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
+	var target RunTarget
 	if err == nil {
-		latest := latestRuns(runs, sha, branch)
-		rows := make([]workflowRun, 0, len(latest))
-		for _, run := range latest {
-			rows = append(rows, run)
+		target.runs = latestRuns(runs, sha, branch)
+	} else if errors.Is(err, ErrNotFound) {
+		tasks, err := gateRows(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
+		if err != nil {
+			return "", err
 		}
-		return gateTarget(rows), nil
-	}
-	if !errors.Is(err, ErrNotFound) {
+		target.tasks = latestTasks(tasks, sha, branch)
+	} else {
 		return "", err
 	}
-	tasks, err := gateRows(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
-	if err != nil {
-		return "", err
-	}
-	return gateTarget(latestTasks(tasks, sha, branch)), nil
+	url, _ := target.URL("")
+	return url, nil
 }
 
-func gateTarget(rows []workflowRun) string {
-	statuses := make([]string, 0, len(rows))
-	for _, row := range rows {
-		statuses = append(statuses, row.Status)
+// URL distinguishes a verdict without a link from an adapter that did not
+// supply rows. Only the latter needs a separate lookup.
+func (t RunTarget) URL(verdict string) (string, bool) {
+	rows := t.tasks
+	if t.runs != nil {
+		rows = make([]workflowRun, 0, len(t.runs))
+		for _, run := range t.runs {
+			rows = append(rows, run)
+		}
 	}
-	verdict := gateStatus(statuses)
+	if verdict == "" {
+		statuses := make([]string, 0, len(rows))
+		for _, row := range rows {
+			statuses = append(statuses, row.Status)
+		}
+		verdict = gateStatus(statuses)
+	}
 	var number int
 	var target string
 	for _, row := range rows {
@@ -804,7 +829,7 @@ func gateTarget(rows []workflowRun) string {
 			number, target = n, cmp.Or(row.HTMLURL, row.TargetURL)
 		}
 	}
-	return target
+	return target, rows != nil
 }
 
 func latestTasks(tasks []workflowRun, sha, branch string) []workflowRun {
@@ -1695,6 +1720,9 @@ func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
 }
 
 func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	if target, ok := ctx.Value(targetKey{}).(*RunTarget); ok {
+		target.runs = runs
+	}
 	collectEvidence(ctx, runs)
 	d, _ := ctx.Value(timingKey{}).(*time.Duration)
 	if d == nil {
