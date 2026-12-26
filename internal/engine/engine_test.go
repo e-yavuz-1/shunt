@@ -3092,7 +3092,11 @@ func TestPendingEligibilityReads(t *testing.T) {
 			e.cfg.Policy.RejectBouncedHeads = true
 			now := time.Now()
 			e.now = func() time.Time { return now }
-			drive(t, e, 2) // Stage and complete the first pending check.
+			if action == "expiry" {
+				m.runStatus, m.runStatusSet = "", true // No run visible on the first poll.
+			}
+			drive(t, e, 2)
+			m.runStatus = "running"
 			rules := &countedRules{mock: m}
 			e.fc = rules
 			reads := 0
