@@ -393,6 +393,9 @@ jobs:
               for k, v in env_lines.items():
                   f.write(f"{k}={v}\n")
           PY
+      - name: Build the daemon for the recovery fixture
+        if: matrix.scenario == 'default'
+        run: go build -o "$RUNNER_TEMP/shunt" ./cmd/shunt
       - name: Run live Forge integration tests
         run: |
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \

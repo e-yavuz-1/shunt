@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -86,7 +88,9 @@ func TestNativeBatchIntegration(t *testing.T) {
 			t.Fatalf("schedule PR #%d: %v", n, err)
 		}
 	}
-	if split {
+	if os.Getenv("SHUNT_BATCH_DEFAULT") == "true" {
+		verifyDaemon(t, ctx, cfg, token, want)
+	} else if split {
 		if ok, err := fc.CancelAutomerge(ctx, owner, repo, 4); err != nil || !ok {
 			t.Fatalf("cancel PR #4: removed=%v err=%v", ok, err)
 		}
@@ -116,6 +120,62 @@ func TestNativeBatchIntegration(t *testing.T) {
 			t.Fatalf("unexpected remaining PRs: %d, %v", len(open), err)
 		}
 	}
+}
+
+// Stop the real daemon after the staging gate passes. Its replacement must
+// recover the active batch from disk and land it without staging another run.
+func verifyDaemon(t *testing.T, ctx context.Context, cfg Config, token string, want []int) {
+	t.Helper()
+	dir := t.TempDir()
+	binary := filepath.Join(liveCleanupEnv(t, "RUNNER_TEMP"), "shunt")
+	for _, restart := range []bool{false, true} {
+		cmd := exec.CommandContext(ctx, binary)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "SHUNT_LISTEN=127.0.0.1:0",
+			"SHUNT_STATE_PATH=" + filepath.Join(dir, "queue.db"), "SHUNT_INSTANCE=" + cfg.InstanceURL,
+			"SHUNT_TOKEN=" + token, "SHUNT_REPO=" + cfg.Owner + "/" + cfg.Repo, "SHUNT_BOT_USER=" + cfg.BotUser,
+		}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var landed []int
+		var restored, stopped bool
+		logs := json.NewDecoder(out)
+		for {
+			var entry struct {
+				Event  string
+				PR     int
+				PRs    []int
+				Active int `json:"active_batches"`
+			}
+			if err := logs.Decode(&entry); err != nil {
+				break
+			}
+			t.Logf("daemon restart=%t event=%s", restart, entry.Event)
+			switch entry.Event {
+			case "checkpoint_restored":
+				restored = entry.Active == 1
+			case "gate_success":
+				if !restart && slices.Equal(entry.PRs, want) {
+					stopped = cmd.Process.Kill() == nil
+				}
+			case "landed":
+				landed = append(landed, entry.PR)
+				if restart && len(landed) == len(want) {
+					stopped = cmd.Process.Signal(os.Interrupt) == nil
+				}
+			}
+		}
+		err = cmd.Wait()
+		if !stopped || restart && (err != nil || !restored || !slices.Equal(landed, want)) {
+			t.Fatalf("daemon restart=%t restored=%t landed=%v: %v", restart, restored, landed, err)
+		}
+	}
+	t.Logf("restored active batch, native merges %v", want)
 }
 
 // The fixture fails any staging commit containing change 1. PR 4 was
