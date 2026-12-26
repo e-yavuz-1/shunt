@@ -749,6 +749,7 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 		return nil, err
 	}
 	gate := e.admissionGate(protection, logger)
+	gate.stateless = e.cfg.Checkpoint == nil
 	if err := gate.checkProtection(); err != nil {
 		return nil, err
 	}
@@ -832,6 +833,7 @@ type admissionGate struct {
 	// A release also needs the status to detect an outstanding native merge.
 	release *forge.CommitStatus
 
+	stateless  bool
 	pending    map[string]string
 	superseded map[int]string
 	policy     Policy
@@ -910,7 +912,8 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 	}
 	guard := g.policy.RejectBouncedHeads || g.policy.ExternalMerger
 	deferred := g.release == nil && headSHA != "" && g.superseded[num] == headSHA
-	if g.release != nil || guard || deferred {
+	stateless := g.stateless && g.policy.builtInForge && g.statusCtx != ""
+	if g.release != nil || guard || deferred || stateless {
 		var status forge.CommitStatus
 		var ok bool
 		if len(contexts) == 0 {
@@ -931,6 +934,11 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		}
 		if ok && deferred && isLandingSuccess(status) {
 			return blocked(supersededHead, g.statusCtx, status.Status)
+		}
+		// Without a checkpoint a prior grant may still trigger a native
+		// merge. Neither stage over it nor assume we own it and revoke it.
+		if ok && stateless && isLandingSuccess(status) {
+			return blocked("unverified_release", g.statusCtx, status.Status)
 		}
 		if ok && guard && isRejection(status) {
 			return blocked(rejectedHead, "", "")
@@ -2532,7 +2540,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 
 func (e *Engine) checkParent(pr forge.PullRequest, expected string) {
 	if expected != "" && pr.MergeParentSHA != "" && pr.MergeParentSHA != expected {
-		e.logger.Error("native merge did not use the tested base", "event", "merge_parent_mismatch",
+		e.logger.Error("cannot verify direct parent of native merge", "event", "merge_parent_mismatch", "verification", "unverified",
 			"pr", pr.Number, "head_sha", pr.Head.Sha, "merge_sha", pr.MergeCommitSHA,
 			"expected_parent", expected, "actual_parent", pr.MergeParentSHA)
 	}

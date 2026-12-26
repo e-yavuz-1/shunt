@@ -258,6 +258,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			}
 			row.Required = gate.requiredContexts()
 			gate.row = &row
+			gate.stateless = e.cfg.Checkpoint == nil && head.sha == ""
 			blocked, reason, err := gate.blocks(ctx, e.fc, q.Owner, q.Repo, p)
 			if err != nil {
 				break
@@ -266,6 +267,8 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Reason, row.Next = "blocked", reason, "Resolve the admission blocker"
 				if reason == rejectedHead {
 					row.Code, row.Next = "rejected", "Push a new commit"
+				} else if reason == "unverified_release" {
+					row.Next = "Check the prior native merge and queue status before rescheduling"
 				}
 				break
 			}
