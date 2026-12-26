@@ -117,6 +117,9 @@ func TestQueueRemovalLogsOnlySafeContext(t *testing.T) {
 	}
 }
 
+// Preserve the production timing for live tests before shortening unit tests.
+var liveMergeGrace, liveMergePoll = nativeMergeGrace, nativeMergePoll
+
 // Shrink the native-merge grace window to zero so tests drive merges
 // explicitly with advanceNative() between Reconcile calls, as before the
 // in-tick grace wait existed. Tests that exercise the wait path set a

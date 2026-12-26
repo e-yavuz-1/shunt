@@ -24,6 +24,9 @@ func TestNativeBatchIntegration(t *testing.T) {
 	if repo == "" || os.Getenv("SHUNT_FORGE_INTEGRATION") != "1" || os.Getenv("SHUNT_FORGE_LIVE_WRITE") != "1" {
 		t.Skip("requires the disposable batch fixture")
 	}
+	grace, poll := nativeMergeGrace, nativeMergePoll
+	t.Cleanup(func() { nativeMergeGrace, nativeMergePoll = grace, poll })
+	nativeMergeGrace, nativeMergePoll = liveMergeGrace, liveMergePoll
 	if nativeMergeGrace != 30*time.Second || nativeMergePoll != time.Second {
 		t.Errorf("expected production native merge timing, got grace=%v poll=%v", nativeMergeGrace, nativeMergePoll)
 	}
