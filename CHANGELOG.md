@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Preserve existing wildcard review rules during onboarding. Check single-repo
+  protection at startup and leave unverified auto-merge grants to the operator.
+- Allow other groups to progress when a gate exhausts its retries. Preserve
+  ordered conflict decisions across restarts. Drain before downgrading or
+  restore a pre-upgrade backup.
+- Fetch staging heads together and configure the deadline with
+  `SHUNT_STAGING_TIMEOUT`. Opt into negative schedule caching with
+  `SHUNT_UNSCHEDULED_TTL` (off by default).
+- Bound idle lease renewals, retain per-repository cooldowns and reclaim
+  abandoned control slots. PostgreSQL routing adds a nullable last_seen column.
 - Validate the literal queue check on the target branch during admission
   and release. Keep the branch rule enabled on the forge.
 - Preserve release links in the public Go adapter. Keep lease renewals

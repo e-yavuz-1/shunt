@@ -268,10 +268,11 @@ Four ready PRs `[1 2 3 4]`, where `3` is broken:
 
 ```
 test [1 2 3 4]  -> fail  -> bisect [1 2] [3 4]
-test [1 2]      -> pass  -> merge 1, 2
+test [1 2]      -> pass  -> keep result until isolation completes
 test [3 4]      -> fail  -> bisect [3] [4]
-test [3]        -> fail  -> bounce 3            (culprit isolated)
-test [4]        -> pass  -> merge 4
+test [3]        -> fail  -> isolate 3
+test [4]        -> pass
+finalize in order       -> merge 1, 2, bounce 3, merge 4
 ```
 
 `1, 2, 4` land; `3` is bounced with a failed source-head status, auto-merge
@@ -327,9 +328,9 @@ bad PR, bounce it, and land the good PRs.
   the queue from open auto-merge PRs. It may repeat a staging run; a PR already
   released to the forge may finish while shunt restarts.
   With `SHUNT_STATE_PATH`, shunt persists the pending frontier, linger state,
-  bisection counters, and active batch metadata in bbolt. Active batches are
-  re-staged after restore so no additional PR is released from a pre-restart
-  result that may have been invalidated by a base change.
+  bisection counters, and active batch metadata in bbolt. Shunt resumes active
+  batches after validating the saved evidence. Invalidated work is rediscovered
+  against the current base.
 
 ## Observability
 

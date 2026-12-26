@@ -33,7 +33,7 @@ instead tests the **entire batch at once** and only pays for bisection when
 something is actually broken:
 
 - **Green path:** N PRs, **1** CI run.
-- **Red path:** ~`log₂(N)` extra runs to isolate the culprit(s).
+- **Red path:** A full binary split of N PRs takes up to 2N−1 runs before retries or base changes.
 
 For a repo that's green most of the time, that's dramatically less CI than
 per-PR or speculative queues — and it lets you move an expensive suite (big
@@ -56,9 +56,10 @@ interval as a backstop):
      wait for the forge's scheduled auto-merge to finish, then release the next.
    - **fail, 1 PR** → bounce it (cancel auto-merge + comment).
    - **fail, >1 PR** → split in half and test sub-batches, up to the configured
-     bisection fan-out. Innocent PRs are **never** bounced.
+     bisection fan-out. A failed test can reflect an infrastructure fault.
+     By default a singleton may also bounce after a cancelled, errored or missing gate.
 
-Before scheduling PRs in single-repo mode, require the exact `merge-queue`
+**Before upgrading or scheduling PRs** in single-repo mode, require the exact `merge-queue`
 status (or your configured context) on the base branch and restrict direct
 pushes. Topic mode sets up this protection on discovery. In both modes shunt
 checks the effective rule at admission and before release. Missing or disabled
@@ -140,8 +141,10 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_MAX_CONCURRENT_RECONCILES` | `1` | Maximum number of managed repos reconciled concurrently within a single poll tick. `1` (the default) preserves serial per-repo behaviour exactly and is safe for all deployments. Values greater than `1` improve throughput when many repos are managed and their reconciles are I/O-bound, but increase peak forge API usage proportionally. |
 | `SHUNT_STATE_PATH` | — | Recommended path to a local bbolt database for durable queue checkpoints. Leave empty for in-memory state. |
 | `SHUNT_POSTGRES_DSN` | — | Supported Postgres DSN for durable queue checkpoints and replica coordination. Do not set it with `SHUNT_STATE_PATH`. Shunt applies migrations at startup. |
-| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`). Long reconciliations renew every third of the lease and stop if renewal fails. |
-| `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
+| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`). Long reconciliations renew every third of the lease and stop if renewal fails. Idle workers retry once and stop renewing after three lease periods without another poll to allow takeover. |
+| `SHUNT_POLL_INTERVAL` | `10s` | Target cadence. Account for topic discovery, a config read per repository and pagination when sizing the API budget. |
+| `SHUNT_UNSCHEDULED_TTL` | `0` | Optional reuse of negative schedule lookups for up to `1m`. A head or update timestamp change or a relevant webhook invalidates the result. Without these signals a new schedule may wait up to this duration plus polling time. Run-now selections and release checks stay fresh. |
+| `SHUNT_STAGING_TIMEOUT` | `15m` | Positive Git staging deadline. Increase it for large repositories or slow transfers. |
 | `SHUNT_REQUIRED_WORKFLOWS` | — | Comma-separated workflow IDs required on every staging push. |
 | `SHUNT_REQUIRED_JOBS` | — | Comma-separated `workflow:job` pairs. Each job also requires its workflow. |
 | `SHUNT_GATE_TIMEOUT` | `0` | Optional deadline per staging attempt (for example `2h`). A nonterminal result at the deadline uses the missing-gate retry policy. Zero leaves running jobs unbounded. |
@@ -179,7 +182,8 @@ cancellations share this budget for the same inputs. Checkpoints preserve
 the retry count and exhausted phase. With operator storage,
 inspect the `system:gate` batch hold and unhold it after repairing CI.
 The hold covers the recorded heads only. Without operator storage, the
-`gate_exhausted` phase waits for a rerun on the same staging ref. A new
+`gate_exhausted` phase waits for a rerun on the same staging ref.
+Unrelated work can proceed while that group waits. A new
 head or schedule withdrawal invalidates the old attempt. Missing results
 on a single PR still follow the existing rejection policy.
 A failed, cancelled or errored required job keeps its outcome even when its
@@ -305,6 +309,14 @@ each `(owner, repo, base)` has one lease holder, and a new holder reloads its
 checkpoint before acting. bbolt and in-memory state are single-process options;
 they do not provide cross-replica coordination.
 
+After a stateless restart, inspect any `unverified_release` before rescheduling.
+A previously granted success can still land independently. Shunt cannot
+attribute or revoke that grant without evidence. A multi-commit rebase can
+also obscure the expected first parent. Shunt rechecks the remaining PRs
+on the new base when it cannot verify ancestry.
+Before downgrading, finish pending conflict decisions or restore a pre-upgrade
+backup. Older readers cannot resume conflict leaves without a staging SHA.
+
 ```yaml
 base: trunk
 status_context: shunt
@@ -409,7 +421,7 @@ The core JSON shape is stable: `active_batches` and `pending_batches` remain
 
 - `active_batch_states` — per-active-batch phase detail:
   `{prs, phase, phase_since}`. Phase is one of `waiting_gate`,
-  `waiting_merge`, or `bisecting`.
+  `waiting_merge`, `bisecting`, or `gate_exhausted`.
 - `linger_since` — RFC3339 timestamp present while the queue is in the
   batch-linger accumulation window; absent otherwise.
 - `config` — safe resolved configuration: `{config_source, base, merge_style,
