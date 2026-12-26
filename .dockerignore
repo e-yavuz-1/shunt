@@ -1,7 +1,7 @@
 .git
 .github
-.env
-.env.*
+**/.env
+**/.env.*
 *.pem
 *.key
 *.crt

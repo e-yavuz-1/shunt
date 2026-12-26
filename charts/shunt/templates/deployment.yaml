@@ -219,6 +219,14 @@ spec:
               value: {{ .Values.config.logLevel | quote }}
             - name: SHUNT_POLL_INTERVAL
               value: {{ .Values.config.pollInterval | quote }}
+            {{- range $key := list "gateTimeout" "stagingTimeout" "unscheduledTtl" "queueLeaseTtl" "maxConcurrentReconciles"
+                "forgeRatePerSecond" "forgeRateBurst" "forgeRetryAttempts" "forgeRetryInitial" "forgeRetryMax" "forgeOutageInitial" "forgeOutageMax" }}
+            {{- $value := index $.Values.config $key }}
+            {{- if ne $value nil }}
+            - name: SHUNT_{{ $key | snakecase | upper }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.config.publicUrl }}
             - name: SHUNT_PUBLIC_URL
               value: {{ .Values.config.publicUrl | quote }}

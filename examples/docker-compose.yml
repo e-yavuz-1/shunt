@@ -1,6 +1,6 @@
 services:
   shunt:
-    build: .
+    build: ..
     image: shunt:dev
     restart: unless-stopped
     environment:

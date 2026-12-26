@@ -49,9 +49,23 @@ config:
   queuedLabels: ""
   testingLabels: ""
   mergedLabels: ""
+  # For local checkpoints, enable persistence and use /var/lib/shunt/queue.db.
   statePath: ""
   logLevel: "info"
   pollInterval: "10s"
+  # Omit overrides to inherit the application defaults shown below.
+  # gateTimeout: "0"
+  # stagingTimeout: "15m"
+  # unscheduledTtl: "0"
+  # queueLeaseTtl: "45s"
+  # maxConcurrentReconciles: 1
+  # forgeRatePerSecond: 2
+  # forgeRateBurst: 4
+  # forgeRetryAttempts: 3
+  # forgeRetryInitial: "250ms"
+  # forgeRetryMax: "2s"
+  # forgeOutageInitial: "15s"
+  # forgeOutageMax: "5m"
   listen: ":8080"
   webhookUrl: ""
 
