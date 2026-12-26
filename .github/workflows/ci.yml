@@ -23,6 +23,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  benchmark:
+    if: inputs.queue_load
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a389702e8fe5afc0558c3d1f978264c37beffbec # v0.13.0-r7
+          path: baseline
+      - name: Compare identical queue and local Git workloads
+        run: |
+          set -euo pipefail
+          cp internal/engine/queue_bench_test.go baseline/internal/engine/
+          for tree in baseline .; do
+            for pkg in engine gitops; do
+              echo "$tree $pkg"
+              (cd "$tree" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg")
+              /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg" \
+                -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging)$' -test.benchtime=3x -test.count=3
+            done
+          done
+
   revision:
     needs: build
     if: github.event.repository.fork
