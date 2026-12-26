@@ -391,6 +391,13 @@ jobs:
               _, managed = req("GET", api, token=bot)
               if not managed["permissions"]["admin"]:
                   raise SystemExit("bot cannot manage repository branch protection")
+              # Check the bot's workflow read permission separately from the owner.
+              try:
+                  req("GET", api + "/actions/runs", token=bot)
+              except urllib.error.HTTPError as exc:
+                  import re
+                  scopes = re.findall(r"\b(?:read|write):[a-z_]+", exc.read().decode())
+                  raise SystemExit(f"bot workflow access: HTTP {exc.code}, required scopes {scopes}") from None
               env_lines["SHUNT_BATCH_BOT"] = account["login"]
               env_lines["SHUNT_BATCH_TOKEN"] = bot
           _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
@@ -492,7 +499,7 @@ jobs:
           base = "http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/actions/"
           fields = "id status conclusion event trigger_event run_attempt head_sha commit_sha head_branch prettyref workflow_id run_number index_in_repo".split()
           for path in ("runs", "tasks", "runners"):
-              req = urllib.request.Request(base + path, headers={"Authorization": "token " + os.environ["SHUNT_FORGE_TOKEN"]})
+              req = urllib.request.Request(base + path, headers={"Authorization": "token " + os.environ.get("SHUNT_BATCH_TOKEN", os.environ["SHUNT_FORGE_TOKEN"])})
               try:
                   with urllib.request.urlopen(req, timeout=10) as resp:
                       data = json.load(resp)

@@ -155,6 +155,7 @@ func verifyDaemon(t *testing.T, ctx context.Context, cfg Config, token string, w
 		for {
 			var entry struct {
 				Event  string
+				Error  string
 				PR     int
 				PRs    []int
 				Active int `json:"active_batches"`
@@ -162,7 +163,7 @@ func verifyDaemon(t *testing.T, ctx context.Context, cfg Config, token string, w
 			if err := logs.Decode(&entry); err != nil {
 				break
 			}
-			t.Logf("daemon restart=%t event=%s", restart, entry.Event)
+			t.Logf("daemon restart=%t event=%s error=%s", restart, entry.Event, entry.Error)
 			switch entry.Event {
 			case "checkpoint_restored":
 				restored = entry.Active == 1
