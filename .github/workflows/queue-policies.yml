@@ -223,7 +223,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: a92f2f85a06a5a77b3ea30fbdd9428e5aebb8868
+          ref: 015fd58ab39bb41f2848deea05087eb841a04ad7
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -404,7 +404,7 @@ jobs:
       - name: Measure client requests and queue test process
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = a92f2f85a06a5a77b3ea30fbdd9428e5aebb8868
+          test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7
           python3 internal/engine/testdata/profile.py
           python3 - <<'PY'
           import json, os
