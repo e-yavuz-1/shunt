@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"log/slog"
 	"testing"
 )
 
@@ -20,7 +21,7 @@ func BenchmarkGreenQueue(b *testing.B) {
 				}
 				reads := 0
 				m.beforeAutomergeState = func(int) { reads++ }
-				e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", MaxBatch: 4}, m, m)
+				e := New(Config{Logger: slog.New(slog.DiscardHandler), Base: "main", StatusCtx: "queue", StagingBranch: "stage", MaxBatch: 4}, m, m)
 				for i := 0; i < 4*scheduled && len(m.merged) < scheduled; i++ {
 					if err := e.Reconcile(b.Context()); err != nil {
 						b.Fatal(err)
