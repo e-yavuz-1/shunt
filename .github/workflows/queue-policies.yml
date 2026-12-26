@@ -881,6 +881,7 @@ jobs:
         trial: [1, 2, 3, 4]
     env:
       FORGE: ${{ matrix.forge }}
+      COMPLETE: ${{ matrix.trial == 1 }}
       ORDER: ABC
       REV: B
       SAMPLE_RATE: '20'
@@ -897,7 +898,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: efd1df0c9b471b7ea7be73030c8d34d0d08caf4c
+          ref: 88d28bb205b68db2c07ea267aff68a4c4711a8e6
           path: B
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -1092,7 +1093,7 @@ jobs:
           set -euo pipefail
           cd "$REV"
           echo "sample $REV $SAMPLE_RATE $(git rev-parse HEAD)"
-          if [[ "$REV" = A ]]; then test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7; else test "$(git rev-parse HEAD)" = efd1df0c9b471b7ea7be73030c8d34d0d08caf4c; fi
+          if [[ "$REV" = A ]]; then test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7; else test "$(git rev-parse HEAD)" = 88d28bb205b68db2c07ea267aff68a4c4711a8e6; fi
           python3 internal/engine/testdata/profile.py
           python3 - <<'PY'
           import json, os
@@ -1141,7 +1142,7 @@ jobs:
           }
           ''')
           patch('internal/engine/batch_integration_test.go', 'if os.Getenv("SHUNT_BATCH_DEFAULT") == "true" {', '''
-          if count == 44 { return }
+          if count == 44 && os.Getenv("COMPLETE") != "true" { return }
           if os.Getenv("SHUNT_BATCH_DEFAULT") == "true" {''')
           (tmp/'profile.json').write_text(json.dumps({'Replace':overlay}))
           PY
@@ -1155,6 +1156,13 @@ jobs:
           grep -q '^--- PASS: TestNativeBatchIntegration ' "$RUNNER_TEMP/results"
           test "$(grep -c '^response ' "$RUNNER_TEMP/results")" -gt 0
           test "$(grep -c '^bucket ' "$RUNNER_TEMP/results")" -eq 1
+      - name: Check 11 distinct gates on the complete run
+        if: matrix.trial == 1
+        run: |
+          docker exec shunt-gate sh -ec '
+            test "$(wc -l < /tmp/shunt-gate-attempts)" -eq 11
+            test "$(sort -u /tmp/shunt-gate-attempts | wc -l)" -eq 11
+          '
       - &state405
         name: Snapshot the first PR after scheduling
         if: failure() && env.SHUNT_FORGE_TOKEN != '' && !cancelled()
@@ -1173,11 +1181,5 @@ jobs:
           PY
       - &stop405
         name: Stop disposable fixture
-        if: always()
-        run: docker rm -f shunt-gate shunt-forge-it || true
-      - *setup405
-      - *probe405
-      - *state405
-      - name: Stop second fixture
         if: always()
         run: docker rm -f shunt-gate shunt-forge-it || true
