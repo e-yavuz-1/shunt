@@ -3093,13 +3093,15 @@ func TestPendingEligibilityReads(t *testing.T) {
 			now := time.Now()
 			e.now = func() time.Time { return now }
 			drive(t, e, 2) // Stage and complete the first pending check.
+			rules := &countedRules{mock: m}
+			e.fc = rules
 			reads := 0
 			m.beforeAutomergeState = func(int) { reads++ }
 			m.statusReads = 0
 			now = now.Add(time.Second)
 			drive(t, e, 1)
-			if reads != 0 || m.statusReads != 0 {
-				t.Errorf("repeated schedule/status reads: %d/%d", reads, m.statusReads)
+			if reads != 0 || m.statusReads != 0 || rules.reads != 0 {
+				t.Errorf("repeated schedule/status/rule reads: %d/%d/%d", reads, m.statusReads, rules.reads)
 			}
 			if action == "push" {
 				m.prs[4].Head.Sha = "new-head"
