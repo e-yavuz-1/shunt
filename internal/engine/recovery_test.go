@@ -9,6 +9,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -92,6 +93,77 @@ func TestVerifiedReleaseScan(t *testing.T) {
 			}
 			if mode == "stable" && m.listCalls != 2 {
 				t.Fatalf("got %d scans, want admission and one after Git verification", m.listCalls)
+			}
+		})
+	}
+}
+
+func TestDeferredVerifiedRelease(t *testing.T) {
+	for _, mode := range []string{"stable", "cancel", "gate", "suffix", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 3, 4, 5, 6)
+			st := changingTrees{&treeStager{mock: m}, func() {
+				switch mode {
+				case "cancel":
+					m.automerge[3], m.scheduleLive[3] = false, false
+				case "gate":
+					m.runStatus = "failure"
+				case "suffix":
+					m.prs[6].Head.Sha = "changed"
+				case "shared":
+					m.addPR(7)
+					m.prs[7].Head.Sha = m.prs[3].Head.Sha
+				}
+			}}
+			e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue",
+				Policy: Policy{RejectBouncedHeads: true, VerifyMergeTrees: true}}, treeForge{m}, st)
+			drive(t, e, 1)
+			e.pending = [][]int{{1}}
+			if _, err := e.checkActive(t.Context()); err != nil || st.reads != 0 || e.active[0].outcome != "success" {
+				t.Fatalf("expected deferred green batch, reads=%d err=%v", st.reads, err)
+			}
+			e.pending = nil
+			if _, err := e.checkActive(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if st.reads != 2 || (m.nativePending[3] != "") != (mode == "stable") {
+				t.Fatalf("tree reads=%d releases=%v", st.reads, m.nativePending)
+			}
+		})
+	}
+}
+
+func TestGitNativeMergeEvidence(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	base := gitOutput(t, dir, "rev-parse", "HEAD")
+	git(t, dir, "commit", "--allow-empty", "-m", "native")
+	tip := gitOutput(t, dir, "rev-parse", "HEAD")
+	tree := gitOutput(t, dir, "rev-parse", "HEAD^{tree}")
+	for _, mode := range []string{"match", "wrong parent", "wrong tree", "root"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+			drive(t, e, 1)
+			e.cfg.Policy.VerifyMergeTrees = true
+			e.st = gitops.NewStager("file://"+dir, "", "", "", "")
+			a := e.active[0]
+			a.releasedPR, a.testedTrees = 1, map[int]string{1: tree}
+			e.rootAnchor[a.runID] = base
+			pr := *m.prs[1]
+			pr.Merged, pr.MergeCommitSHA = true, tip
+			switch mode {
+			case "wrong parent":
+				e.rootAnchor[a.runID] = tip
+			case "wrong tree":
+				a.testedTrees[1] = "different"
+			case "root":
+				pr.MergeCommitSHA = base
+			}
+			ok, err := e.confirmMerge(t.Context(), a.runID, a, pr)
+			hold := mode == "wrong tree" || mode == "root"
+			if ok != (mode == "match") || (err != nil) != hold || (e.treeHold != "") != hold {
+				t.Fatalf("confirmed=%v hold=%q err=%v", ok, e.treeHold, err)
 			}
 		})
 	}
