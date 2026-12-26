@@ -9,7 +9,7 @@ import (
 )
 
 func TestMeasureWindow(t *testing.T) {
-	for _, mode := range []string{"before", "during", "unhold"} {
+	for _, mode := range []string{"idle", "during", "unhold"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1)
 			for n := 1; n <= 200; n++ {
@@ -41,9 +41,10 @@ func TestMeasureWindow(t *testing.T) {
 			m.beforeAutomergeState = func(n int) {
 				time.Sleep(2*time.Millisecond)
 				reads++
-				if reads != 5 || mode == "before" {
+				if reads != 180 || mode == "idle" {
 					return
 				}
+				start = time.Now()
 				switch mode {
 				case "unhold":
 					apply(hold.Command{Action: "unhold", ID: "resume", Scope: "batch", Batch: "failed", IfHold: "system:run-now/failed"})
@@ -63,13 +64,15 @@ func TestMeasureWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			ticks := 1
-			if len(m.staged) == 0 && (mode != "unhold" || len(s.Window(q).Members) != 20) {
+			if mode != "idle" && len(m.staged) == 0 && (mode != "unhold" || len(s.Window(q).Members) != 20) {
 				ticks++
 				if err := e.Reconcile(t.Context()); err != nil { t.Fatal(err) }
 			}
 			t.Logf("MEASURE %s %d %d %d %d %d", mode, ticks, reads, m.listCalls, m.statusReads, time.Since(start).Microseconds())
 			window := s.Window(q)
 			switch mode {
+			case "idle":
+				if len(window.Members) != 20 || len(m.staged) != 0 { t.Fatal("unexpected admission") }
 			case "unhold":
 				if len(window.Members) != 20 || window.Members[1] != "head-1" {
 					t.Errorf("stale hold: %v", window.Members)
