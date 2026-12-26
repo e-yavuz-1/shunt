@@ -52,6 +52,10 @@ func TestShutdownCancelsPendingRequests(t *testing.T) {
 	defer stop()
 	finished := make(chan error, 1)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := r.Context().Value(http.ServerContextKey).(*http.Server)
+		if server.ReadHeaderTimeout <= 0 || server.ReadTimeout <= 0 || server.IdleTimeout <= 0 || server.WriteTimeout <= routeTimeout {
+			t.Error("missing HTTP time limits or insufficient time for routing")
+		}
 		stop()
 		select {
 		case <-r.Context().Done():

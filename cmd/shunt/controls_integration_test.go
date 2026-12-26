@@ -172,6 +172,23 @@ func TestHoldImportPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a crashed sender without sleeping through the handoff timeout.
+	if _, err := pg.db.ExecContext(t.Context(), `ALTER TABLE shunt_control_requests
+		ADD COLUMN IF NOT EXISTS last_seen timestamptz`); err != nil {
+		t.Fatal(err)
+	}
+	queue, _ := json.Marshal(q)
+	abandoned := op.Command
+	abandoned.ID = "abandoned"
+	data, _ := json.Marshal(hold.Event{Actor: "operator", Command: abandoned})
+	if _, err := pg.db.ExecContext(t.Context(), `INSERT INTO shunt_control_requests (queue, request, expires, last_seen)
+		VALUES ($1, $2, clock_timestamp()+interval '90 seconds', clock_timestamp()-interval '20 seconds')`, queue, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.store.Dispatch(t.Context(), q, func() { t.Error("dispatched abandoned command") }); err != nil {
+		t.Fatal(err)
+	}
+
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

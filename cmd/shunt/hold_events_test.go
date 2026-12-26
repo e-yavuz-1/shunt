@@ -18,8 +18,12 @@ import (
 )
 
 func TestSignedHoldComments(t *testing.T) {
+	delivery, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/pulls/7" {
+			// The sender times out while Shunt looks up the target PR.
+			disconnect()
 			fmt.Fprint(w, `{"number":7,"base":{"ref":"main"}}`)
 			return
 		}
@@ -39,6 +43,9 @@ func TestSignedHoldComments(t *testing.T) {
 		t.Helper()
 		body := fmt.Sprintf(`{"action":"created","repository":{"full_name":"o/r"},"issue":{"number":7,"pull_request":{}},"comment":{"id":%d,"body":%q,"user":{"login":%q}},"sender":{"login":%q}}`, id, command, actor, actor)
 		r := httptest.NewRequest("POST", "/webhook", strings.NewReader(body))
+		if id == 12 {
+			r = r.WithContext(delivery)
+		}
 		r.Header.Set("X-Forgejo-Event", "issue_comment")
 		if signed {
 			r.Header.Set("X-Forgejo-Signature", webhookSignature(hook.Secret, body))
@@ -51,8 +58,8 @@ func TestSignedHoldComments(t *testing.T) {
 	}
 	cmd := `/shunt hold {"scope":"pr","reason":"review"}`
 	send("operator", cmd, 10, false, 401)
-	send("reader", cmd, 11, true, 403)
 	send("operator", cmd, 12, true, 200)
+	send("reader", cmd, 11, true, 403)
 	send("operator", cmd, 12, true, 200)
 	send("operator", `/shunt unhold {"scope":"pr","reason":"late"}`, 9, true, 409)
 	state, _ := s.Read(q)
