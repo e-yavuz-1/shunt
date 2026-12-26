@@ -71,7 +71,8 @@ func TestRequeuedPrefixCannotEvictReleasedPR(t *testing.T) {
 	}
 }
 
-func TestExhaustedGateRerunWithWaitingSibling(t *testing.T) {
+func exhaustedGateWithWaitingSibling(t *testing.T) (*Engine, *mock, *bisectionTree) {
+	t.Helper()
 	m := newMock(-1, 1, 2)
 	m.runStatusSet = true
 	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue", BisectFanout: 2}, m, m)
@@ -88,6 +89,11 @@ func TestExhaustedGateRerunWithWaitingSibling(t *testing.T) {
 	if len(e.active) != 2 || e.active[0].phase != "gate_exhausted" || e.active[1].outcome != "" {
 		t.Fatal("expected an exhausted first child and a waiting sibling")
 	}
+	return e, m, tree
+}
+
+func TestExhaustedGateRerunWithWaitingSibling(t *testing.T) {
+	e, m, tree := exhaustedGateWithWaitingSibling(t)
 	// The later child needs the earlier result before it can retry.
 	m.runStatusSet = false
 	m.gateOracle = func(batch []int) string {

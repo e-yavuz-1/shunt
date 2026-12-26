@@ -6,6 +6,37 @@ import (
 	"testing"
 )
 
+func TestPausedGatePreviewWithWaitingSibling(t *testing.T) {
+	e, m, _ := exhaustedGateWithWaitingSibling(t)
+	e.cfg.MaxBatch = 1
+	e.cfg.Reports = &Reports{}
+	m.addPR(3)
+	previewFor := func(slots int) preview {
+		t.Helper()
+		e.cfg.BisectFanout = slots
+		e.publishReport()
+		raw, _ := e.cfg.Reports.queues.Load(e.metricLabels())
+		result, err := raw.(view).report(t.Context(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.(preview)
+	}
+	if out := previewFor(1); len(out.Batch) != 0 {
+		t.Errorf("full queue: %+v", out)
+	}
+	out := previewFor(2)
+	before := len(m.staged)
+	drive(t, e, 1)
+	if len(m.staged) != before+1 || !slices.Equal(m.staged[before], []int{3}) {
+		t.Fatalf("expected PR 3 in the free slot, staged %v", m.staged)
+	}
+	if !slices.Equal(out.Batch, m.staged[before]) || len(out.Rows) != 3 || out.Rows[1].Position != 0 ||
+		out.Rows[2].Code != "ready" || out.Rows[2].Position != 1 {
+		t.Errorf("preview disagrees with staging: %+v", out)
+	}
+}
+
 func TestPausedGateReports(t *testing.T) {
 	m := newMock(1, 1, 2)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue", Reports: &Reports{}}, m, m)
