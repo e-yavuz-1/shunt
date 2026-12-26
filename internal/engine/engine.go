@@ -4043,14 +4043,20 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus, error) {
 	states := map[int]string{}
 	for _, cand := range e.pending {
+		paused := len(cand) > 0 && e.paused(e.lineageRunID[cand[0]])
 		for _, num := range cand {
 			states[num] = e.queuedState(num)
+			if paused {
+				states[num] = "waiting for a manual rerun of the paused sibling gate"
+			}
 		}
 	}
 	activeSummary := e.activeSummary()
 	for _, a := range e.active {
 		state := "testing in active batch"
-		if a.outcome != "" {
+		if a.phase == "gate_exhausted" {
+			state = "gate retries exhausted; manually rerun the staging gate"
+		} else if a.outcome != "" {
 			state = "gate " + a.outcome + "; resolving"
 			if !e.readyToResolve(a) {
 				state = "gate " + a.outcome + "; waiting for earlier queue entry"
@@ -4060,7 +4066,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 		for _, pr := range a.prs {
 			prState := state
-			if a.outcome == "" {
+			if a.outcome == "" && a.phase != "gate_exhausted" {
 				if requeueState, ok := e.requeueStates[pr.Number]; ok {
 					prState = requeueState + "; testing in active batch"
 				}
@@ -4082,7 +4088,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 			}
 		}
 	}
-	if len(states) == 0 && len(e.trees) == 0 {
+	if e.commentReady != nil || len(states) == 0 && len(e.trees) == 0 {
 		ready := e.commentReady
 		if ready == nil {
 			prs, err := e.readyPRs(ctx, slog.New(slog.DiscardHandler))
@@ -4251,7 +4257,9 @@ func (e *Engine) activeSummary() string {
 	parts := make([]string, 0, len(e.active))
 	for _, a := range e.active {
 		state := "running"
-		if a.outcome != "" {
+		if a.phase == "gate_exhausted" {
+			state = "paused"
+		} else if a.outcome != "" {
 			state = a.outcome
 		}
 		parts = append(parts, fmt.Sprintf("%s on `%s` (`%s`, %s)", formatPRNums(numbersOf(a.prs)), a.stagingBranch, short(a.stagingSHA), state))
