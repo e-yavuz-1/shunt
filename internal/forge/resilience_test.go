@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,16 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func TestMain(m *testing.M) {
+	// Local HTTP fixtures need no production pacing. Tests of rate limits
+	// install their own buckets. Live forge tests keep the normal defaults.
+	if os.Getenv("SHUNT_FORGE_INTEGRATION") != "1" {
+		cfg := testResilienceConfig()
+		processLimiter = newTokenBucket(cfg.RatePerSecond, cfg.RateBurst)
+	}
+	m.Run()
+}
 
 func TestTransientLabelBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
