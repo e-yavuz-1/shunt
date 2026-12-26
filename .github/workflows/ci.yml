@@ -107,6 +107,21 @@ jobs:
           done
           docker build --build-arg VERSION="$version" -t shunt:check .
           test "$(docker run --network none shunt:check --version)" = "shunt $version"
+      - name: Rehearse a persistent chart restart on an isolated cluster
+        if: inputs.extended
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kind-config"
+          kind create cluster --wait 2m
+          kind load docker-image shunt:check
+          kubectl create secret generic shunt-bot --from-literal=token=fixture
+          helm install shunt charts/shunt --wait --timeout 3m \
+            --set image.repository=shunt,image.tag=check,config.instance=http://127.0.0.1:1 \
+            --set persistence.enabled=true,config.statePath=/var/lib/shunt/queue.db
+          kubectl exec deploy/shunt -- sh -ec 'test -s /var/lib/shunt/queue.db && echo ok >/var/lib/shunt/marker'
+          kubectl rollout restart deployment/shunt
+          kubectl rollout status deployment/shunt --timeout=2m
+          kubectl exec deploy/shunt -- sh -ec 'test -s /var/lib/shunt/queue.db && grep -qx ok /var/lib/shunt/marker'
 
   build:
     runs-on: ubuntu-24.04
@@ -118,7 +133,6 @@ jobs:
           go-version: "1.26.12"
       - name: Validate source and build the daemon
         run: |
-          go test ./... -run '^Test(StalledFleetAllowsTakeover|IdleRenewalRecoversTransientFailure|ExhaustedGateYieldsToNewWork|TreeConflictWaitsForAcceptedPrefix|AdmissionHistoryBudget|HeadScanDuringMerge|RestartWithoutReleaseEvidence|RebaseTipDoesNotProveDirectParent|QueueBlockerMetrics|SignedHoldComments|ShutdownCancelsPendingRequests|StagingVerifiesAllHeadsBeforeMerge|StackedStagingTrees|RejectInvalidStagingTimeout|ReportUsesSeparateBackgroundClient|CapacityKeepsPollingWaiterInOrder|TestRepositoryFailureDoesNotBlockHealthyQueue|RepositoryFailureDoesNotBlockHealthyQueue|.*Backoff.*|.*Cooldown.*|.*Resilien.*)$'
           make lint test build || { gofmt -d .; exit 1; }
           go build ./...
       - if: ${{ !cancelled() }}
