@@ -173,8 +173,10 @@ Job checks also require the full job array for a run, as in Forgejo 17.
 Shunt fetches jobs only after the run checks pass. Each required name must
 identify exactly one job in the latest attempt. Duplicate names are ambiguous.
 Missing, ambiguous or skipped checks follow the missing-gate retry policy.
-A multi-PR root with no gate result stops after three retries. Requeued
-cancellations share this budget for the same inputs. With operator storage,
+Multi-PR roots and bisection nodes stop after three retries if a gate
+result is missing. Unreadable results at the deadline and requeued
+cancellations share this budget for the same inputs. Checkpoints preserve
+the retry count and exhausted phase. With operator storage,
 inspect the `system:gate` batch hold and unhold it after repairing CI.
 The hold covers the recorded heads only. Without operator storage, the
 `gate_exhausted` phase waits for a rerun on the same staging ref. A new
