@@ -115,11 +115,13 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 		if out, err := run("fetch", "--quiet", "origin", r.Ref); err != nil {
 			return "", 0, fmt.Errorf("fetch pr %d (%s): %w: %s", r.PR, r.Ref, err, out)
 		}
+		var got, before string
 		if r.ExpectedSHA != "" {
-			got, err := run("rev-parse", "FETCH_HEAD")
+			ids, err := run("rev-parse", "FETCH_HEAD", "HEAD")
 			if err != nil {
 				return "", 0, err
 			}
+			got, before, _ = strings.Cut(ids, "\n")
 			if got != r.ExpectedSHA {
 				return "", 0, fmt.Errorf("PR #%d changed during staging", r.PR)
 			}
@@ -137,6 +139,25 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 				return "", r.PR, fmt.Errorf("merge pr %d conflict: %s", r.PR, out)
 			}
 			return "", 0, fmt.Errorf("merge pr %d: %w: %s", r.PR, err, out)
+		}
+		if i > 0 && before != "" {
+			after, err := run("rev-parse", "HEAD")
+			if err != nil {
+				return "", 0, err
+			}
+			// Git skips an ancestor even with --no-ff. Retain one parent
+			// pair per PR so verification can reconstruct the tested prefix.
+			if before == after {
+				if err := os.WriteFile(dir+"/.git/MERGE_HEAD", []byte(r.ExpectedSHA+"\n"), 0600); err != nil {
+					return "", 0, err
+				}
+				if err := os.WriteFile(dir+"/.git/MERGE_MODE", []byte("no-ff"), 0600); err != nil {
+					return "", 0, err
+				}
+				if out, err := run("commit", "--allow-empty", "-m", message); err != nil {
+					return "", 0, fmt.Errorf("record stacked pr %d: %w: %s", r.PR, err, out)
+				}
+			}
 		}
 	}
 	sha, err = run("rev-parse", "HEAD")
