@@ -216,6 +216,8 @@ type Engine struct {
 	// to verified merge commits, never to an arbitrary observed tip.
 	rootAnchor map[string]string
 
+	reportClient *forge.Client
+
 	staleMu     sync.Mutex
 	staleClient *forge.Client
 	staleRuns   map[string]staleRequest

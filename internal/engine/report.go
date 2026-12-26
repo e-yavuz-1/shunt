@@ -106,7 +106,14 @@ type reportHead struct {
 
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
 func (e *Engine) publishReport() {
-	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: e.fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), supersededHeads: maps.Clone(e.supersededHeads), lingerSince: e.lingerSince}
+	fc := e.fc
+	if c, ok := fc.(*forge.Client); ok {
+		if e.reportClient == nil {
+			e.reportClient = c.BackgroundClient()
+		}
+		fc = e.reportClient
+	}
+	snapshot := &Engine{treeHold: e.treeHold, cfg: e.cfg, fc: fc, now: e.now, pendingRejections: maps.Clone(e.pendingRejections), supersededHeads: maps.Clone(e.supersededHeads), lingerSince: e.lingerSince}
 	e.staleMu.Lock()
 	snapshot.staleRuns = maps.Clone(e.staleRuns)
 	e.staleMu.Unlock()
@@ -146,7 +153,7 @@ func (e *Engine) publishReport() {
 		store.SetReport(e.holdQueue(), report)
 	}
 	if r := e.cfg.Reports; r != nil {
-		v := view{fc: e.fc, st: e.st, linkBase: e.cfg.PublicURL, report: report}
+		v := view{fc: fc, st: e.st, linkBase: e.cfg.PublicURL, report: report}
 		if e.traceLimit() > 0 {
 			v.trace = e.history.encode()
 		}
