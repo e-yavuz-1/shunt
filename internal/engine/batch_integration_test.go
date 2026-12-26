@@ -69,13 +69,28 @@ func TestNativeBatchIntegration(t *testing.T) {
 	for i := range want {
 		want[i] = i + 1
 	}
+	ready, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
 	var heads []string
 	for _, n := range want {
 		pr, err := fc.GetPR(ctx, owner, repo, n)
-		if err != nil || pr.Merged || pr.Head.Sha == "" {
+		if err != nil || pr.State != "open" || pr.Merged || pr.Head.Sha == "" {
 			t.Fatalf("open PR #%d: %v", n, err)
 		}
-		heads = append(heads, pr.Head.Sha)
+		// Installing branch protection makes Gitea recompute mergeability.
+		head := pr.Head.Sha
+		for os.Getenv("FORGE") == "gitea" && (pr.Mergeable == nil || !*pr.Mergeable) {
+			select {
+			case <-ready.Done():
+				t.Fatalf("PR #%d not mergeable after branch protection: %v", n, ready.Err())
+			case <-time.After(time.Second):
+			}
+			pr, err = fc.GetPR(ready, owner, repo, n)
+			if err != nil || pr.State != "open" || pr.Merged || pr.Head.Sha != head {
+				t.Fatalf("recheck PR #%d at %s: %v", n, head, err)
+			}
+		}
+		heads = append(heads, head)
 		if err := fc.SetCommitStatus(ctx, owner, repo, pr.Head.Sha, cfg.StatusCtx, "pending", "Waiting for the queue", ""); err != nil {
 			t.Fatal(err)
 		}
