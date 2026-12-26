@@ -1370,7 +1370,13 @@ func (c *Client) ProtectedBranch(ctx context.Context, owner, repo, branch string
 	if err := c.do(ctx, http.MethodGet, path, nil, &rules); err != nil {
 		return BranchProtection{}, err
 	}
+	if rules == nil {
+		return BranchProtection{}, errors.New("missing branch protection rules")
+	}
 	for _, p := range rules {
+		if p.RuleName == "" {
+			return BranchProtection{}, errors.New("missing branch protection rule name")
+		}
 		ok, err := matchBranchRule(p.RuleName, branch)
 		if err != nil {
 			return BranchProtection{}, err

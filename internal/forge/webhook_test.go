@@ -9,7 +9,7 @@ import (
 )
 
 func TestEnsureBranchProtectionDoesNotShadowRules(t *testing.T) {
-	for _, rules := range []string{`[{"rule_name":"*","required_approvals":2}]`, `[{"rule_name":"[abc]"}]`, `null`} {
+	for _, rules := range []string{`[{"rule_name":"*","required_approvals":2}]`, `[{"rule_name":"[abc]"}]`, `[{}]`, `null`} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method != http.MethodGet:
