@@ -93,6 +93,7 @@ jobs:
           go-version: "1.26.12"
       - name: Validate source and build the daemon
         run: |
+          go test ./internal/engine -run '^Test(GateDeadlineExhaustionSurvivesRestart|MissingGatePauseDoesNotStrandRoot|WithdrawnReleasePreservesOtherDecisions)$'
           make lint test build || { gofmt -d .; exit 1; }
           go build ./...
       - if: ${{ !cancelled() }}
