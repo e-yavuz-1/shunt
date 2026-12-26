@@ -4807,6 +4807,10 @@ func (l *renewableLease) ListOpenPRs(ctx context.Context, owner, repo, base stri
 }
 
 func TestSlowScanRenewsLease(t *testing.T) {
+	synctest.Test(t, testSlowScanRenewsLease)
+}
+
+func testSlowScanRenewsLease(t *testing.T) {
 	for _, keep := range []bool{true, false} {
 		l := &renewableLease{mock: newMock(-1, 1), renewed: make(chan struct{}, 1), keep: keep}
 		e := New(Config{Owner: "o", Repo: "r", Base: "main", Lease: l, LeaseHolderID: "one", LeaseTTL: 150 * time.Millisecond}, l, l)
