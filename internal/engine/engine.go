@@ -2604,12 +2604,15 @@ func (e *Engine) checkParent(pr forge.PullRequest, expected string) {
 
 func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current *forge.PullRequest, expected, want string) error {
 	var tree string
-	if st, ok := e.st.(*gitops.Stager); ok && current.MergeParentSHA == "" {
-		var err error
-		current.MergeParentSHA, tree, err = st.NativeCommit(ctx, current.MergeCommitSHA)
+	if st, ok := e.st.(*gitops.Stager); ok {
+		parent, id, err := st.NativeCommit(ctx, current.MergeCommitSHA)
 		if err != nil {
 			return e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge with Git")
 		}
+		if current.MergeParentSHA != "" && current.MergeParentSHA != parent {
+			return e.holdTrees(a, "merge_tree_unavailable", "forge and Git disagree on the native merge first parent")
+		}
+		current.MergeParentSHA, tree = parent, id
 	}
 	if current.MergeParentSHA == "" {
 		return e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")

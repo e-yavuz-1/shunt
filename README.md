@@ -693,7 +693,8 @@ remaining PRs return to the queue. This can happen with a multi-commit
 rebase. Git fetch access by object ID is required because the forge API
 can return a commit ID in the tree field.
 
-A failed lookup (`merge_tree_unavailable`) or a different native tree
+A failed lookup or conflicting first-parent evidence (`merge_tree_unavailable`)
+or a different native tree
 (`merge_tree_mismatch`) holds the queue without splitting or retesting.
 Inspect `tree_hold` in `/status` or `/status.html`. A mismatch includes the PR
 and both trees. A later lookup failure cannot undo an existing merge.
