@@ -3083,6 +3083,46 @@ func TestActiveBatchRestacksChangedHeadOnGateError(t *testing.T) {
 	}
 }
 
+func TestPendingEligibilityReads(t *testing.T) {
+	for _, action := range []string{"expiry", "push", "success", "failure"} {
+		t.Run(action, func(t *testing.T) {
+			m := newMock(-1, 1, 2, 3, 4)
+			m.runStatus = "running"
+			e := traceEngine(m, 4)
+			e.cfg.Policy.RejectBouncedHeads = true
+			now := time.Now()
+			e.now = func() time.Time { return now }
+			drive(t, e, 2) // Stage and complete the first pending check.
+			reads := 0
+			m.beforeAutomergeState = func(int) { reads++ }
+			m.statusReads = 0
+			now = now.Add(time.Second)
+			drive(t, e, 1)
+			if reads != 0 || m.statusReads != 0 {
+				t.Errorf("repeated schedule/status reads: %d/%d", reads, m.statusReads)
+			}
+			if action == "push" {
+				m.prs[4].Head.Sha = "new-head"
+				drive(t, e, 1)
+				if len(e.active) > 0 && e.active[0].prs[3].Head.Sha != "new-head" {
+					t.Fatal("kept a stale batch")
+				}
+				return
+			}
+			m.automerge[4] = false
+			if action == "expiry" {
+				now = now.Add(4 * time.Second)
+			} else {
+				m.runStatus = action
+			}
+			drive(t, e, 1)
+			if len(e.active) != 0 || len(m.nativePending) != 0 || len(m.bounced) != 0 || len(m.staged) != 1 {
+				t.Fatal("acted on a batch containing a cancelled PR")
+			}
+		})
+	}
+}
+
 func TestActiveBatchDiscardsCancelledPR(t *testing.T) {
 	m := newMock(-1, 1)
 	m.runStatus = "running"
