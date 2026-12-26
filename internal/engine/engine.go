@@ -757,7 +757,13 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
 		e.labels.scan.unscheduled = make(map[int]string)
 	}
-	reserved := e.reservedPRs()
+	var reserved map[int]bool
+	for _, a := range e.active {
+		if a.phase == "gate_exhausted" {
+			reserved = e.reservedPRs()
+			break
+		}
+	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for i, p := range prs {
 		if reserved[p.Number] {
