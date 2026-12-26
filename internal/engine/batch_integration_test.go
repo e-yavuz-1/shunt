@@ -89,7 +89,8 @@ func TestNativeBatchIntegration(t *testing.T) {
 		}
 	}
 	if os.Getenv("SHUNT_BATCH_DEFAULT") == "true" {
-		verifyDaemon(t, ctx, cfg, token, want)
+		cfg.BotUser = liveCleanupEnv(t, "SHUNT_BATCH_BOT")
+		verifyDaemon(t, ctx, cfg, liveCleanupEnv(t, "SHUNT_BATCH_TOKEN"), want)
 	} else if split {
 		if ok, err := fc.CancelAutomerge(ctx, owner, repo, 4); err != nil || !ok {
 			t.Fatalf("cancel PR #4: removed=%v err=%v", ok, err)
