@@ -256,6 +256,51 @@ func updateWaitingBranch(t *testing.T, ctx context.Context, cfg Config, n int) {
 	}
 }
 
+// Observe only the disposable Gitea fixture. Keep these reads separate from
+// the queue's rate limiter and report the last negative and first positive read.
+func observeGate(ctx context.Context, sha string) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	url := "http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/actions/runs?head_sha=" + sha
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "token "+os.Getenv("SHUNT_FORGE_TOKEN"))
+	var last int64
+	for n := 1; ; n++ {
+		start := time.Now().UnixMilli()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return
+		}
+		var page struct {
+			Runs []struct {
+				Head       string `json:"head_sha"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"workflow_runs"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&page)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			return
+		}
+		for _, run := range page.Runs {
+			if run.Head == sha && run.Status == "completed" && run.Conclusion == "success" {
+				fmt.Printf("visible %s %d %d %d\n", sha, last, time.Now().UnixMilli(), n)
+				return
+			}
+		}
+		last = start
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
+}
+
 func verifyBatch(t *testing.T, ctx context.Context, e *Engine, want []int, batch int) {
 	t.Helper()
 	cfg := e.cfg
@@ -278,6 +323,10 @@ func verifyBatch(t *testing.T, ctx context.Context, e *Engine, want []int, batch
 				}
 				staged, branch = e.active[0].stagingSHA, tr.StagingBranch
 				t.Logf("batch %d: staged after %v", batch, time.Since(start))
+				if os.Getenv("SHUNT_TEST_PROFILE") == "1" && cfg.InstanceURL == "http://127.0.0.1:3000" &&
+					cfg.Owner == "shuntowner" && cfg.Repo == "shunt-batch" {
+					go observeGate(ctx, staged)
+				}
 				if cfg.MaxBatch > 0 {
 					updateWaitingBranch(t, ctx, cfg, 44+batch)
 				}

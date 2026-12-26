@@ -8,6 +8,10 @@ on:
         type: boolean
   workflow_dispatch:
     inputs:
+      profile:
+        description: Compare gate timing and request budgets twice on disposable Gitea
+        type: boolean
+        default: false
       extended:
         description: Exercise a failed batch, cancellation, squash and rebase on disposable forges
         type: boolean
@@ -275,12 +279,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        forge: [forgejo, gitea]
-        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.extended && inputs.queue_load && '["split","load","default","r7"]' || inputs.extended && inputs.queue_load && '["split","load","default"]' || inputs.extended && '["split","default"]' || inputs.queue_load && '["load"]' || '["green"]') }}
+        forge: ${{ fromJSON(inputs.profile && '["gitea"]' || '["forgejo","gitea"]') }}
+        scenario: ${{ fromJSON(inputs.profile && '["r7","load","load-repeat","r7-repeat"]' || github.event_name == 'workflow_dispatch' && inputs.extended && inputs.queue_load && '["split","load","default","r7"]' || inputs.extended && inputs.queue_load && '["split","load","default"]' || inputs.extended && '["split","default"]' || inputs.queue_load && '["load"]' || '["green"]') }}
     env:
       FORGE: ${{ matrix.forge }}
       SHUNT_BATCH_DEFAULT: ${{ matrix.scenario == 'default' && 'true' || 'false' }}
-      SHUNT_BATCH_LOAD: ${{ (matrix.scenario == 'load' || matrix.scenario == 'r7') && 'true' || 'false' }}
+      SHUNT_BATCH_LOAD: ${{ (inputs.profile || matrix.scenario == 'load' || matrix.scenario == 'r7') && 'true' || 'false' }}
       SHUNT_BATCH_SPLIT: ${{ matrix.scenario == 'split' && 'true' || 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -466,16 +470,25 @@ jobs:
         if: matrix.scenario == 'default'
         run: go build -o "$RUNNER_TEMP/shunt" ./cmd/shunt
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: matrix.scenario == 'r7'
+        if: startsWith(matrix.scenario, 'r7')
         with:
           ref: a389702e8fe5afc0558c3d1f978264c37beffbec
           path: baseline
       - name: Run live Forge integration tests
         run: |
           set -eo pipefail
-          if [[ "${{ matrix.scenario }}" == r7 ]]; then
+          if [[ "${{ matrix.scenario }}" == r7* ]]; then
             cp internal/engine/batch_integration_test.go baseline/internal/engine/
             cd baseline
+          fi
+          if [[ "${{ inputs.profile }}" == true ]]; then
+            python3 "$GITHUB_WORKSPACE/internal/engine/testdata/profile.py"
+            SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 SHUNT_TEST_PROFILE=1 \
+              go test -overlay="$RUNNER_TEMP/profile.json" -timeout=30m ./internal/engine \
+              -run '^TestNativeBatchIntegration$' -count=1 -v | tee "$RUNNER_TEMP/results"
+            grep -q '^--- PASS: TestNativeBatchIntegration ' "$RUNNER_TEMP/results"
+            test "$(grep -c '^visible ' "$RUNNER_TEMP/results")" -eq 11
+            exit 0
           fi
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
             go test -timeout=30m ./internal/forge ./internal/engine ./cmd/shunt \
