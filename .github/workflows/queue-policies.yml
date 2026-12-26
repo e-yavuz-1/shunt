@@ -529,7 +529,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: bb282ed695a3ed3d887b9d66591d990d9983d6e5
+          ref: efd1df0c9b471b7ea7be73030c8d34d0d08caf4c
           path: B
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -735,7 +735,7 @@ jobs:
           set -euo pipefail
           cd "$REV"
           echo "sample $REV $SAMPLE_RATE $(git rev-parse HEAD)"
-          if [[ "$REV" = A ]]; then test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7; else test "$(git rev-parse HEAD)" = bb282ed695a3ed3d887b9d66591d990d9983d6e5; fi
+          if [[ "$REV" = A ]]; then test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7; else test "$(git rev-parse HEAD)" = efd1df0c9b471b7ea7be73030c8d34d0d08caf4c; fi
           python3 internal/engine/testdata/profile.py
           python3 - <<'PY'
           import json, os
