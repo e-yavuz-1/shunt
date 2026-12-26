@@ -1758,6 +1758,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				a.traceID = id
 				a.stagingBranch, a.stagingSHA = branch, sha
 				a.phase, a.phaseSince = "waiting_gate", e.now()
+				a.nextEligibility = time.Time{}
 				a.exactKey, a.speculative = key, speculative
 				a.missingGateRetries++
 				e.recordStaged(a)
@@ -1812,12 +1813,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					})
 				}
 			default: // running, waiting, blocked -> keep waiting
-				now := e.now()
-				quick := now.Before(a.nextEligibility)
-				changed, err := e.refreshActive(ctx, a, quick)
-				if !quick && err == nil && !changed {
-					a.nextEligibility = now.Add(5 * time.Second)
-				}
+				changed, err := e.refreshActive(ctx, a, e.now().Before(a.nextEligibility))
 				if err != nil {
 					return false, err
 				}
@@ -1968,6 +1964,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 
 func (e *Engine) refreshActive(ctx context.Context, a *activeBatch, quick bool) (bool, error) {
 	a.eligibilityDue = true
+	start := e.now()
 	var gate admissionGate
 	if !quick {
 		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
@@ -2014,6 +2011,9 @@ func (e *Engine) refreshActive(ctx context.Context, a *activeBatch, quick bool) 
 		}
 	}
 	a.eligibilityDue = quick
+	if !quick {
+		a.nextEligibility = start.Add(5 * time.Second)
+	}
 	return false, nil
 }
 
