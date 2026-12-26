@@ -143,7 +143,7 @@ func TestGitNativeMergeEvidence(t *testing.T) {
 	git(t, dir, "merge", "--no-ff", "-m", "native", "feature")
 	tip := gitOutput(t, dir, "rev-parse", "HEAD")
 	tree := gitOutput(t, dir, "rev-parse", "HEAD^{tree}")
-	for _, mode := range []string{"match", "wrong parent", "wrong tree", "root"} {
+	for _, mode := range []string{"match", "wrong parent", "wrong tree", "root", "recovery with conflicting parent"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
@@ -162,6 +162,17 @@ func TestGitNativeMergeEvidence(t *testing.T) {
 				a.testedTrees[1] = "different"
 			case "root":
 				pr.MergeCommitSHA = base
+			case "recovery with conflicting parent":
+				pr.MergeParentSHA = gitOutput(t, dir, "rev-parse", "HEAD^2")
+				m.prs[1] = &pr
+				b := &checkpoint.ActiveBatchSnapshot{ReleasedPR: 1, ReleaseTree: tree,
+					PRs: []checkpoint.PullRequestSnapshot{{Number: 1, HeadSHA: pr.Head.Sha}}}
+				var recovery releaseRecovery
+				err := e.recoverTreeRelease(t.Context(), b, pr.MergeParentSHA, &recovery)
+				if err == nil || len(recovery.merged) != 0 || !strings.Contains(e.treeHold, "parent") {
+					t.Fatalf("conflicting parent credited: merged=%d hold=%q err=%v", len(recovery.merged), e.treeHold, err)
+				}
+				return
 			}
 			ok, err := e.confirmMerge(t.Context(), a.runID, a, pr)
 			hold := mode == "wrong tree" || mode == "root"
