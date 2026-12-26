@@ -439,7 +439,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		resolved, err = true, nil
 	}
 	// A requeued prefix cannot preempt an outstanding native merge.
-	if err == nil && !resolved && !slices.ContainsFunc(e.active, func(a *activeBatch) bool { return a.releasedPR != 0 }) {
+	if err == nil && !resolved && e.outstandingRelease() == nil {
 		e.freeSlotForEarlierPending(ctx)
 		for e.runningBatches() < e.activeLimit() {
 			var started bool
@@ -3357,11 +3357,18 @@ func (e *Engine) enqueueWithState(state string, cands ...[]int) {
 	e.enqueue(cands...)
 }
 
-func (e *Engine) readyToResolve(a *activeBatch) bool {
-	for _, other := range e.active {
-		if other.releasedPR != 0 {
-			return other == a
+func (e *Engine) outstandingRelease() *activeBatch {
+	for _, a := range e.active {
+		if a.releasedPR != 0 {
+			return a
 		}
+	}
+	return nil
+}
+
+func (e *Engine) readyToResolve(a *activeBatch) bool {
+	if released := e.outstandingRelease(); released != nil {
+		return released == a
 	}
 	first := firstPR(a.prs)
 	for _, cand := range e.pending {
