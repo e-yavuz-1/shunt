@@ -224,6 +224,70 @@ bisect_fanout: 2
 	}
 }
 
+func TestIdleTopicReads(t *testing.T) {
+	for _, n := range []int{1, 10, 50} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			var searches, configs, protections, pulls atomic.Int64
+			repos := make([]map[string]any, n)
+			for i := range repos {
+				repos[i] = map[string]any{"name": "r" + strconv.Itoa(i), "owner": map[string]string{"login": "o"}, "default_branch": "main"}
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected write: %s %s", r.Method, r.URL.Path)
+				}
+				switch path := r.URL.Path; {
+				case path == "/api/v1/repos/search":
+					searches.Add(1)
+					page := repos
+					if r.URL.Query().Get("page") == "2" {
+						page = repos[:0]
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": page})
+				case strings.HasSuffix(path, "/raw/.shunt.yml"):
+					configs.Add(1)
+					http.NotFound(w, r)
+				case strings.HasSuffix(path, "/branch_protections/main"):
+					protections.Add(1)
+					_ = json.NewEncoder(w).Encode(forge.BranchProtection{EnablePush: true, EnablePushWhitelist: true,
+						EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}})
+				case strings.HasSuffix(path, "/branch_protections/mq/main/staging*"):
+					protections.Add(1)
+					writeSatisfiedStagingProtection(t, w, r)
+				case strings.HasSuffix(path, "/pulls"):
+					pulls.Add(1)
+					_, _ = w.Write([]byte("[]"))
+				default:
+					t.Errorf("unexpected path: %s", path)
+				}
+			}))
+			defer srv.Close()
+			cfg := forge.DefaultConfig()
+			cfg.RatePerSecond, cfg.RateBurst = 1000, 1000
+			fc, err := forge.NewWithConfig(srv.URL, "token", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := New(fc, Config{Topic: "queue", StatusCtx: "queue", BotUser: "bot", InstanceURL: srv.URL, Metrics: metrics.New()})
+			defer m.Close()
+			for range 3 {
+				if err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				m.Tick(t.Context())
+			}
+			t.Logf("3 cycles: search=%d config=%d protection=%d pulls=%d", searches.Load(), configs.Load(), protections.Load(), pulls.Load())
+			wantSearches := int64(3)
+			if n == 50 {
+				wantSearches *= 2 // full page plus terminal empty page
+			}
+			if searches.Load() != wantSearches || len(m.engines) != n || configs.Load() != int64(3*n) || pulls.Load() != int64(3*n) || protections.Load() != int64(2*n) {
+				t.Error("unexpected discovery or idle reconciliation cost")
+			}
+		})
+	}
+}
+
 func TestRefreshUsesDefaultsWhenRepoConfigMissing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Fmain%2Fstaging%2A" {
