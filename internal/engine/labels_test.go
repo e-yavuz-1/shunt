@@ -417,7 +417,7 @@ func TestRenewalLossCancelsLabelsUntilReacquisition(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("label request did not start")
 	}
-	ctx, stop := e.keepLease(t.Context(), lease)
+	ctx, stop := e.keepLease(t.Context(), lease, false)
 	select {
 	case <-ctx.Done():
 	case <-time.After(time.Second):

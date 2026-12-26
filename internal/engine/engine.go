@@ -322,16 +322,12 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	held, err := e.acquireLease(ctx)
 	if !held || err != nil {
-		if e.cfg.Reports != nil {
-			e.cfg.Reports.Forget(e.metricLabels())
-		}
-		e.StopLabels()
+		e.leaseLost()
 	}
 	if err != nil {
 		if e.cfg.Metrics != nil {
 			e.cfg.Metrics.IncReconcileError(e.metricLabels())
 		}
-		e.observeQueue()
 		return err
 	}
 	if !held {
@@ -342,7 +338,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if renewable {
 		var stop func()
-		ctx, stop = e.keepLease(parent, renewer)
+		ctx, stop = e.keepLease(parent, renewer, false)
 		defer stop()
 	}
 	// Record reconcile duration only for the instance that holds the lease,
@@ -713,6 +709,9 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 			}
 		}
 		e.supersededHeads = live
+	}
+	if len(prs) == 0 {
+		return nil, nil
 	}
 	var owners map[string]int
 	if e.cfg.Policy.guardHeads() {
