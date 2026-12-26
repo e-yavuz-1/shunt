@@ -509,7 +509,7 @@ jobs:
   paired:
     if: inputs.rate == 'paired'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         forge: [forgejo, gitea]
         trial: ['ABC', 'CBA']
@@ -723,7 +723,7 @@ jobs:
           for limit in (50, 100):
               _, rows = req("GET", api + f"/pulls?state=open&limit={limit}&page=1", token=token)
               print("page probe", limit, len(rows))
-              assert len(rows) in (50, min(limit, 72))
+              assert len(rows) == min(limit, 72, int(os.getenv('PAGE_CAP', '50')))
           env_lines["SHUNT_BATCH_REPO"] = repo
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in env_lines.items():
@@ -811,6 +811,7 @@ jobs:
         if: failure()
         run: |
           docker inspect --format '{{.State.Status}}' shunt-forge-it || true
+          docker logs shunt-forge-it 2>&1 | grep -Ec '405|locked|timeout' || true
           docker inspect --format '{{.State.Status}}' shunt-gate || true
           docker exec shunt-gate sh -c 'wc -l /tmp/shunt-gate-attempts' || true
           python3 - <<'PY'
