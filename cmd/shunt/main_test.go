@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -223,6 +225,18 @@ func TestQueueLimits(t *testing.T) {
 	t.Setenv("SHUNT_GATE_TIMEOUT", "-1s")
 	if _, _, _, err := queueLimits(); err == nil {
 		t.Fatal("accepted negative gate timeout")
+	}
+}
+
+func TestRejectStatusGlobAtStartup(t *testing.T) {
+	if os.Getenv("SHUNT_TEST_STATUS_GLOB") == "1" {
+		main()
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRejectStatusGlobAtStartup$")
+	cmd.Env = []string{"SHUNT_TEST_STATUS_GLOB=1", "SHUNT_INSTANCE=https://example.invalid", "SHUNT_TOKEN=test", "SHUNT_STATUS_CONTEXT=*"}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "SHUNT_STATUS_CONTEXT") {
+		t.Fatalf("expected a status context error before queue setup: %v %s", err, out)
 	}
 }
 
