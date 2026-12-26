@@ -45,10 +45,6 @@ func TestShutdownCancelsPendingRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	finished := make(chan error, 1)
@@ -65,20 +61,14 @@ func TestShutdownCancelsPendingRequests(t *testing.T) {
 		}
 	})
 	go func() {
-		finished <- serveHealth(ctx, slog.Default(), addr, handler)
+		finished <- serveHealth(ctx, slog.Default(), listener, handler)
 	}()
 	client := http.Client{Timeout: 4 * time.Second}
-	for {
-		res, err := client.Get("http://" + addr)
-		if err == nil {
-			res.Body.Close()
-			break
-		}
-		if ctx.Err() != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	res, err := client.Get("http://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
 	}
+	res.Body.Close()
 	if err := <-finished; err != nil {
 		t.Fatal(err)
 	}

@@ -18,7 +18,8 @@ func (h *controls) enableRouting(db *sql.DB) error {
 	defer cancel()
 	_, err := db.ExecContext(ctx, hold.SchemaLock+`CREATE TABLE IF NOT EXISTS shunt_control_requests (
 		queue bytea PRIMARY KEY, request bytea NOT NULL, expires timestamptz NOT NULL,
-		code integer, response bytea)`)
+		code integer, response bytea);
+		ALTER TABLE shunt_control_requests ADD COLUMN IF NOT EXISTS last_seen timestamptz`)
 	if err == nil {
 		h.db = db
 		h.store.Dispatch = h.dispatch
@@ -33,10 +34,10 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 	defer cancel()
 	key, _ := json.Marshal(q)
 	data, _ := json.Marshal(hold.Event{Actor: actor, Command: c, At: time.Now().UTC()})
-	result, err := h.db.ExecContext(ctx, `INSERT INTO shunt_control_requests (queue, request, expires)
-		VALUES ($1, $2, clock_timestamp()+make_interval(secs => $3))
-		ON CONFLICT (queue) DO UPDATE SET request=$2, expires=excluded.expires, code=NULL, response=NULL
-		WHERE shunt_control_requests.expires<=clock_timestamp()`, key, data, routeTimeout.Seconds())
+	result, err := h.db.ExecContext(ctx, `INSERT INTO shunt_control_requests AS slot (queue, request, expires, last_seen)
+		VALUES ($1, $2, clock_timestamp()+make_interval(secs => $3), clock_timestamp())
+		ON CONFLICT (queue) DO UPDATE SET request=$2, expires=excluded.expires, last_seen=excluded.last_seen, code=NULL, response=NULL
+		WHERE slot.expires<=clock_timestamp() OR slot.last_seen<clock_timestamp()-interval '15 seconds'`, key, data, routeTimeout.Seconds())
 	if err != nil {
 		respond(w, 503, "state_unavailable")
 		return
@@ -54,7 +55,13 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 		case <-tick.C:
 			var code int
 			var body json.RawMessage
-			err = h.db.QueryRowContext(ctx, `DELETE FROM shunt_control_requests
+			// Refresh a live sender on its existing poll, without extending
+			// the command deadline or reviving an abandoned request.
+			err = h.db.QueryRowContext(ctx, `WITH heartbeat AS (
+				UPDATE shunt_control_requests SET last_seen=clock_timestamp()
+				WHERE queue=$1 AND request=$2 AND code IS NULL AND expires>clock_timestamp()
+				AND last_seen BETWEEN clock_timestamp()-interval '15 seconds' AND clock_timestamp()-interval '5 seconds'
+			) DELETE FROM shunt_control_requests
 				WHERE queue=$1 AND request=$2 AND code IS NOT NULL RETURNING code, response`, key, data).Scan(&code, &body)
 			if err == nil {
 				respond(w, code, body)
@@ -82,7 +89,8 @@ func (h *controls) dispatch(ctx context.Context, q hold.Queue, publish func()) e
 	var data []byte
 	var ttl float64
 	err := h.db.QueryRowContext(ctx, `SELECT request, EXTRACT(EPOCH FROM expires-clock_timestamp())
-		FROM shunt_control_requests WHERE queue=$1 AND code IS NULL AND expires>clock_timestamp()`, key).Scan(&data, &ttl)
+		FROM shunt_control_requests WHERE queue=$1 AND code IS NULL AND expires>clock_timestamp()
+		AND (last_seen IS NULL OR last_seen>=clock_timestamp()-interval '15 seconds')`, key).Scan(&data, &ttl)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

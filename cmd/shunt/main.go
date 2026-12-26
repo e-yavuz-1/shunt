@@ -562,9 +562,13 @@ func configurePostgresDB(db *sql.DB) {
 func runDaemon(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler, interval time.Duration, wake <-chan struct{}, reconcile func(context.Context)) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen HTTP: %w", err)
+	}
 	errc := make(chan error, 1)
 	go func() {
-		errc <- serveHealth(ctx, logger.With("component", "http"), addr, handler)
+		errc <- serveHealth(ctx, logger.With("component", "http"), listener, handler)
 		stop()
 	}()
 
@@ -573,7 +577,7 @@ func runDaemon(ctx context.Context, logger *slog.Logger, addr string, handler ht
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	context.AfterFunc(ctx, func() { time.AfterFunc(20*time.Second, cancel) })
-	err := runReconcileLoop(ctx, interval, wake, func(context.Context) { reconcile(work) })
+	err = runReconcileLoop(ctx, interval, wake, func(context.Context) { reconcile(work) })
 	if serverErr := <-errc; serverErr != nil {
 		return serverErr
 	}
@@ -583,12 +587,17 @@ func runDaemon(ctx context.Context, logger *slog.Logger, addr string, handler ht
 	return err
 }
 
-func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler) error {
+type serverLifetime struct{}
+
+func serveHealth(ctx context.Context, logger *slog.Logger, listener net.Listener, handler http.Handler) error {
 	ctx, stop := context.WithCancel(ctx)
 	var active sync.RWMutex
 	server := &http.Server{
-		Addr:        addr,
-		BaseContext: func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      routeTimeout + time.Minute,
+		IdleTimeout:       time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return context.WithValue(ctx, serverLifetime{}, ctx) },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			active.RLock()
 			defer active.RUnlock()
@@ -615,8 +624,8 @@ func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler 
 		}
 	}()
 
-	logger.Info("HTTP listener started", "event", "http_started", "addr", addr)
-	err := server.ListenAndServe()
+	logger.Info("HTTP listener started", "event", "http_started", "addr", listener.Addr().String())
+	err := server.Serve(listener)
 	stop()
 	<-done
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -675,7 +684,14 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if event == "issue_comment" && c.Comments && c.Controls != nil && c.Secret != "" {
-		c.Controls.comment(r.Context(), w, body)
+		// A verified delivery can outlive the sender, but not daemon shutdown.
+		parent, ok := r.Context().Value(serverLifetime{}).(context.Context)
+		if !ok {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, routeTimeout+30*time.Second)
+		defer cancel()
+		c.Controls.comment(ctx, w, body)
 		return
 	}
 	if !webhookWakes(event) {

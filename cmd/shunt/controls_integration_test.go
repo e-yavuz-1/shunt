@@ -173,10 +173,6 @@ func TestHoldImportPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate a crashed sender without sleeping through the handoff timeout.
-	if _, err := pg.db.ExecContext(t.Context(), `ALTER TABLE shunt_control_requests
-		ADD COLUMN IF NOT EXISTS last_seen timestamptz`); err != nil {
-		t.Fatal(err)
-	}
 	queue, _ := json.Marshal(q)
 	abandoned := op.Command
 	abandoned.ID = "abandoned"
@@ -204,8 +200,9 @@ func TestHoldImportPostgres(t *testing.T) {
 				// Model a slow pass without sleeping through a full lease period.
 				var valid bool
 				err := pg.db.QueryRowContext(t.Context(), `UPDATE shunt_control_requests
-					SET expires=expires-interval '45 seconds' WHERE code IS NULL
-					RETURNING expires>clock_timestamp()`).Scan(&valid)
+					SET expires=expires-interval '45 seconds', last_seen=clock_timestamp()-interval '7 seconds'
+					WHERE queue=$1 AND request<>$2 AND code IS NULL
+					RETURNING expires>clock_timestamp()`, queue, data).Scan(&valid)
 				if err == sql.ErrNoRows {
 					continue
 				}
@@ -213,6 +210,14 @@ func TestHoldImportPostgres(t *testing.T) {
 					t.Errorf("command expired before owner poll: %v", err)
 				}
 				aged = true
+			}
+			var renewed bool
+			if err := pg.db.QueryRowContext(t.Context(), `SELECT last_seen>clock_timestamp()-interval '5 seconds'
+				FROM shunt_control_requests WHERE queue=$1`, queue).Scan(&renewed); err != nil && err != sql.ErrNoRows {
+				t.Fatal(err)
+			}
+			if !renewed {
+				continue
 			}
 			if err := owner.store.Dispatch(t.Context(), q, func() {
 				owner.store.Publish(q, map[string]hold.Batch{})
