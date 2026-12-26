@@ -32,9 +32,6 @@ func TestExhaustedGateYieldsToNewWork(t *testing.T) {
 		e = New(cfg, m, m)
 		e.now = func() time.Time { return now }
 		drive(t, e, 1)
-		if len(m.merged) > 0 {
-			break
-		}
 	}
 	if fmt.Sprint(m.merged) != "[3]" || len(m.staged) != 2+missingGateMaxRetries || len(m.bounced) != 0 {
 		t.Fatalf("after restart: merged=%v staged=%v bounced=%v", m.merged, m.staged, m.bounced)

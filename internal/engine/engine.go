@@ -436,7 +436,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	}
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
-		for len(e.active) < e.activeLimit() {
+		for e.runningBatches() < e.activeLimit() {
 			var started bool
 			started, err = e.startNext(ctx)
 			if err != nil || !started {
@@ -733,8 +733,12 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
 		e.labels.scan.unscheduled = make(map[int]string)
 	}
+	reserved := e.reservedPRs()
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	for i, p := range prs {
+		if reserved[p.Number] {
+			continue
+		}
 		if e.controlsChanged() {
 			return nil, nil
 		}
@@ -1097,10 +1101,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 	}
 	var prs []forge.PullRequest
 	var err error
-	fresh := len(e.pending) == 0
+	fresh := !e.nextRunnable()
 	if fresh {
 		// Finish the previous manual window after checkpointing its withdrawal.
-		if len(e.active) > 0 || e.holds.Drain != nil || len(e.holds.Manual) > 0 {
+		if e.runningBatches() > 0 || e.holds.Drain != nil || len(e.holds.Manual) > 0 {
 			return false, nil
 		}
 		// Discard a scan interrupted by a command. Retry once, then
@@ -1166,6 +1170,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			}
 		}
 		e.enqueue(ready)
+		e.nextRunnable()
 		for _, pr := range prs {
 			e.logger.Info("PR added to merge queue", "event", "pr_queued", "pr", pr.Number, "head_sha", pr.Head.Sha)
 		}
@@ -1524,6 +1529,10 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						return false, headErr
 					}
 				}
+				if a.phase == "gate_exhausted" && ctx.Err() == nil {
+					e.batchLogger(a).Warn("unable to read paused gate", "error", logging.Error(err))
+					continue
+				}
 				if timedOut && ctx.Err() == nil && (e.cfg.Policy.Holds != nil || e.cfg.Policy.StaleWorkflows != "") {
 					if busy, lookupErr := e.stageBusy(ctx, a.stagingBranch, a.stagingSHA); busy || lookupErr != nil {
 						return false, errors.Join(err, lookupErr)
@@ -1545,7 +1554,16 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					continue
 				}
 			}
-			if a.phase == "gate_exhausted" && (status == "" || status == "cancelled") {
+			if a.phase == "gate_exhausted" {
+				if status == "success" || status == "failure" || status == "error" {
+					// Recheck the base before consuming a manual rerun. Another
+					// batch may still be waiting for the forge to merge.
+					if e.runningBatches() == 0 {
+						a.phase = "waiting_gate"
+						return true, nil
+					}
+					continue
+				}
 				if changed, err := e.invalidateStaleActive(ctx, a); changed || err != nil {
 					return changed, err
 				}
@@ -3069,6 +3087,61 @@ func (e *Engine) bounceScheduled(ctx context.Context, expected forge.AutomergeSt
 	return true
 }
 
+// A paused gate keeps its staging ref and the rest of its bisection tree.
+// Exclude these PRs from fresh admission without recording a queue exit.
+func (e *Engine) reservedPRs() map[int]bool {
+	reserved := make(map[int]bool)
+	for _, a := range e.active {
+		for _, pr := range a.prs {
+			reserved[pr.Number] = true
+		}
+	}
+	for _, tree := range e.trees {
+		for _, leaf := range tree.held[tree.cursor:] {
+			for _, pr := range leaf.batch.prs {
+				reserved[pr.Number] = true
+			}
+		}
+	}
+	for _, cand := range e.pending {
+		for _, n := range cand {
+			reserved[n] = true
+		}
+	}
+	return reserved
+}
+
+func (e *Engine) paused(runID string) bool {
+	for _, a := range e.active {
+		if a.runID == runID && a.phase == "gate_exhausted" {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) runningBatches() int {
+	n := 0
+	for _, a := range e.active {
+		if a.phase != "gate_exhausted" && (a.outcome == "" || !e.paused(a.runID)) {
+			n++
+		}
+	}
+	return n
+}
+
+// Keep paused siblings in the checkpoint, outside the runnable frontier.
+func (e *Engine) nextRunnable() bool {
+	for i, cand := range e.pending {
+		if !e.paused(e.lineageRunID[cand[0]]) {
+			copy(e.pending[1:i+1], e.pending[:i])
+			e.pending[0] = cand
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) activeLimit() int {
 	if e.cfg.BisectFanout > 0 {
 		return e.cfg.BisectFanout
@@ -3211,12 +3284,12 @@ func (e *Engine) enqueueWithState(state string, cands ...[]int) {
 func (e *Engine) readyToResolve(a *activeBatch) bool {
 	first := firstPR(a.prs)
 	for _, cand := range e.pending {
-		if len(cand) > 0 && cand[0] < first {
+		if len(cand) > 0 && cand[0] < first && !e.paused(e.lineageRunID[cand[0]]) {
 			return false
 		}
 	}
 	for _, other := range e.active {
-		if other != a && firstPR(other.prs) < first {
+		if other != a && firstPR(other.prs) < first && (other.runID == a.runID || !e.paused(other.runID)) {
 			return false
 		}
 	}
@@ -3241,7 +3314,7 @@ func (e *Engine) requeuedTreeNode(ctx context.Context, a *activeBatch, reason, s
 }
 
 func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
-	if len(e.pending) == 0 || len(e.active) < e.activeLimit() {
+	if e.runningBatches() < e.activeLimit() || !e.nextRunnable() {
 		return
 	}
 	earliestPending := e.pending[0][0]
@@ -3250,7 +3323,7 @@ func (e *Engine) freeSlotForEarlierPending(ctx context.Context) {
 	for i, a := range e.active {
 		// A live bisection node must finish; do not evict it for a
 		// newly-arrived earlier candidate.
-		if _, inTree := e.trees[a.runID]; inTree && a.runID != "" {
+		if _, inTree := e.trees[a.runID]; a.phase == "gate_exhausted" || inTree && a.runID != "" {
 			continue
 		}
 		if first := firstPR(a.prs); first > earliestPending && first > latest {
@@ -3343,7 +3416,7 @@ func (e *Engine) supersedeSpeculative(ctx context.Context, a *activeBatch) {
 
 func (e *Engine) requeueStaleActives(ctx context.Context) {
 	for _, a := range append([]*activeBatch(nil), e.active...) {
-		if a.baseGen != e.baseGen {
+		if a.baseGen != e.baseGen && !e.paused(a.runID) {
 			e.requeueStaleActive(ctx, a)
 		}
 	}
@@ -3374,6 +3447,9 @@ func (e *Engine) invalidateAdvancedRoots(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	for runID := range testing {
+		if e.paused(runID) {
+			continue
+		}
 		anchor := e.rootAnchor[runID]
 		if anchor == "" || anchor == head {
 			continue
@@ -4117,7 +4193,7 @@ func (e *Engine) markQueued(nums ...int) {
 }
 
 func (e *Engine) observeReady(nums []int) {
-	ready := make(map[int]bool, len(nums))
+	ready := e.reservedPRs()
 	for _, n := range nums {
 		ready[n] = true
 	}
