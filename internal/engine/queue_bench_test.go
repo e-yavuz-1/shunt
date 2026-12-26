@@ -19,9 +19,12 @@ func BenchmarkGreenQueue(b *testing.B) {
 					m.addPR(i)
 					m.automerge[i] = i <= scheduled
 				}
+				m.protection.EnableStatusCheck = true
+				m.protection.StatusCheckContexts = []string{"queue"}
 				reads := 0
 				m.beforeAutomergeState = func(int) { reads++ }
 				e := New(Config{Logger: slog.New(slog.DiscardHandler), Base: "main", StatusCtx: "queue", StagingBranch: "stage", MaxBatch: 4}, m, m)
+				e.cfg.Policy.builtInForge = true
 				for i := 0; i < 4*scheduled && len(m.merged) < scheduled; i++ {
 					if err := e.Reconcile(b.Context()); err != nil {
 						b.Fatal(err)

@@ -188,6 +188,7 @@ func updateWaitingBranch(t *testing.T, ctx context.Context, cfg Config, n int) {
 func verifyBatch(t *testing.T, ctx context.Context, e *Engine, want []int, batch int) {
 	t.Helper()
 	cfg := e.cfg
+	start := time.Now()
 	var staged, branch string
 	var landed []int
 	gates := 0
@@ -205,6 +206,7 @@ func verifyBatch(t *testing.T, ctx context.Context, e *Engine, want []int, batch
 					t.Fatalf("unexpected staging: %+v", tr)
 				}
 				staged, branch = e.active[0].stagingSHA, tr.StagingBranch
+				t.Logf("batch %d: staged after %v", batch, time.Since(start))
 				if cfg.MaxBatch > 0 {
 					updateWaitingBranch(t, ctx, cfg, 44+batch)
 				}
@@ -231,6 +233,7 @@ func verifyBatch(t *testing.T, ctx context.Context, e *Engine, want []int, batch
 			}
 		}
 	}
+	t.Logf("batch %d: observed %d merges after %v", batch, len(landed), time.Since(start))
 	if !slices.Equal(landed, want) || e.stagingSeq != batch || len(e.pending)+len(e.active) != 0 {
 		t.Fatalf("landed %v, attempts %d", landed, e.stagingSeq)
 	}
