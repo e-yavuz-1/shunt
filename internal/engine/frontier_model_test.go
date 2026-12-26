@@ -198,6 +198,43 @@ func assertFrontierInvariants(t *testing.T, size int, outcomes map[string]bool, 
 	}
 }
 
+func checkEngineFrontier(t *testing.T, size int, outcomes map[string]bool, want frontierResult) {
+	t.Helper()
+	m := newMock(-1)
+	for n := 1; n <= size; n++ {
+		m.addPR(n)
+	}
+	m.gateOracle = func(batch []int) string {
+		indexes := make([]int, len(batch))
+		for i, n := range batch {
+			indexes[i] = n - 1
+		}
+		pass, ok := outcomes[frontierKeyOf(indexes)]
+		if !ok {
+			t.Fatalf("unexpected gate for %v, outcomes=%v", batch, outcomes)
+		}
+		if pass {
+			return "success"
+		}
+		return "failure"
+	}
+	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+	drive(e, 6*size)
+	for i, n := range m.merged {
+		if i >= len(want.accepted) || n != want.accepted[i]+1 {
+			t.Fatalf("merged PRs %v, want indexes %v", m.merged, want.accepted)
+		}
+	}
+	if len(m.merged) != len(want.accepted) || len(m.staged) != len(outcomes) {
+		t.Fatalf("merged=%v staged=%v, want indexes %v and %d gates", m.merged, m.staged, want.accepted, len(outcomes))
+	}
+	for _, n := range want.rejected {
+		if !m.bounced[n+1] {
+			t.Fatalf("missing rejection for PR %d", n+1)
+		}
+	}
+}
+
 // TestFrontierModelExhaustive walks every deterministic Boolean-oracle path for
 // n = 1..7 and checks the invariants plus the CI-run bounds from the design.
 func TestFrontierModelExhaustive(t *testing.T) {
@@ -223,6 +260,7 @@ func TestFrontierModelExhaustive(t *testing.T) {
 				continue
 			}
 			assertFrontierInvariants(t, size, outcomes, r)
+			checkEngineFrontier(t, size, outcomes, r)
 			completed = append(completed, r)
 		}
 

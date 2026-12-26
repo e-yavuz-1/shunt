@@ -452,6 +452,24 @@ func drive(e *Engine, n int) {
 	}
 }
 
+func TestMockStatusesFollowCommit(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	sha := m.prs[1].Head.Sha
+	if err := m.SetCommitStatus(t.Context(), "", "", sha, "queue", "pending", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	m.prs[1].Head.Sha = "new"
+	m.prs[2].Head.Sha = sha
+	got, _, _ := m.LatestCommitStatus(t.Context(), "", "", sha, "queue")
+	all, _ := m.CommitStatuses(t.Context(), "", "", sha)
+	if got.Status != "pending" || len(all) != 1 || all[0] != got {
+		t.Fatalf("latest=%+v list=%+v", got, all)
+	}
+	if _, ok, _ := m.LatestCommitStatus(t.Context(), "", "", "new", "queue"); ok {
+		t.Fatal("new head inherited a status")
+	}
+}
+
 func TestAdmissionLogEvents(t *testing.T) {
 	m := newMock(-1, 1, 2, 3, 4, 5, 6)
 	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"ci/*"}}
