@@ -267,7 +267,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				row.Code, row.Reason, row.Next = "blocked", reason, "Resolve the admission blocker"
 				if reason == rejectedHead {
 					row.Code, row.Next = "rejected", "Push a new commit"
-				} else if reason == "unverified_release" {
+				} else if reason == unverifiedRelease {
 					row.Next = "Check the prior native merge and queue status before rescheduling"
 				}
 				break

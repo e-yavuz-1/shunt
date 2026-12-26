@@ -955,7 +955,7 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		// Without a checkpoint a prior grant may still trigger a native
 		// merge. Neither stage over it nor assume we own it and revoke it.
 		if ok && stateless && isLandingSuccess(status) {
-			return blocked("unverified_release", g.statusCtx, status.Status)
+			return blocked(unverifiedRelease, g.statusCtx, status.Status)
 		}
 		if ok && guard && isRejection(status) {
 			return blocked(rejectedHead, "", "")
@@ -1045,6 +1045,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		return nil, err
 	}
 	gate := e.admissionGate(protection, e.logger.With("phase", "requeue"))
+	gate.stateless = e.cfg.Checkpoint == nil
 	var owners map[string]int
 	var out []forge.PullRequest
 	for _, n := range nums {
@@ -1083,7 +1084,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if blocked, reason, err := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, pr); err != nil {
 			return nil, err
 		} else if blocked {
-			if reason == rejectedHead || reason == supersededHead {
+			if reason == rejectedHead || reason == supersededHead || reason == unverifiedRelease {
 				e.observeQueueExit(n, "dropped")
 				continue
 			}
@@ -4220,6 +4221,7 @@ func terminalCommentBody(title, detail, debugURL string) string {
 
 const rejectedHead = "merge queue: PR rejected"
 const supersededHead = "another staging release still owns this head"
+const unverifiedRelease = "unverified_release"
 
 func statusDescription(title string) string {
 	switch title {
