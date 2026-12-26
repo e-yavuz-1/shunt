@@ -325,6 +325,11 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
 	prs, err := openPRs[PullRequest](ctx, c, owner, repo)
+	// Native landing can change the count between pages. Discard the entire
+	// scan and check ownership once more, never combining two snapshots.
+	if _, guard := ctx.Value(headCheck{}).(headCheck); guard && errors.Is(err, errOpenCount) {
+		prs, err = openPRs[PullRequest](ctx, c, owner, repo)
+	}
 	if err != nil || base == "" {
 		return prs, err
 	}
@@ -357,6 +362,7 @@ func WithHeadCheck(ctx context.Context, number int, sha string) context.Context 
 }
 
 var ErrSharedHead = errors.New("forge: another open pull request shares the head")
+var errOpenCount = errors.New("inconsistent open pull request count")
 
 func (pr PullRequest) head() (int, string) { return pr.Number, pr.Head.Sha }
 
@@ -436,7 +442,7 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 		}
 		read := len(seen) + len(batch)
 		if total >= 0 && (!valid || count != total || read > total || len(batch) == 0 && read < total) {
-			return nil, errors.New("inconsistent open pull request count")
+			return nil, fmt.Errorf("%w: initial=%d current=%d read=%d", errOpenCount, total, count, read)
 		}
 		if len(batch) == 0 {
 			if continuation || hasNext(header) {
