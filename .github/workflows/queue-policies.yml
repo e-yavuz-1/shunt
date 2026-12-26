@@ -5,7 +5,7 @@ on:
       rate:
         type: choice
         default: 'off'
-        options: ['off', '2', '5', '10', '20', 'paired']
+        options: ['off', '2', '5', '10', '20', 'paired', 'diagnose']
       compare:
         type: boolean
         default: false
@@ -206,7 +206,7 @@ jobs:
           done
 
   rate:
-    if: inputs.rate != 'off' && inputs.rate != '' && inputs.rate != 'paired'
+    if: inputs.rate != 'off' && inputs.rate != '' && inputs.rate != 'paired' && inputs.rate != 'diagnose'
     strategy:
       fail-fast: true
       matrix:
@@ -871,3 +871,304 @@ jobs:
         run: echo "PAGE_CAP=100" >> "$GITHUB_ENV"
       - *step0
       - *step5
+
+  diagnose:
+    if: inputs.rate == 'diagnose'
+    strategy:
+      fail-fast: false
+      matrix:
+        forge: [gitea]
+        trial: [1, 2, 3, 4]
+    env:
+      FORGE: ${{ matrix.forge }}
+      ORDER: ABC
+      REV: B
+      SAMPLE_RATE: '20'
+      SHUNT_BATCH_LOAD: 'true'
+      SHUNT_BATCH_DEFAULT: 'false'
+      SHUNT_BATCH_SPLIT: 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 015fd58ab39bb41f2848deea05087eb841a04ad7
+          path: A
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: efd1df0c9b471b7ea7be73030c8d34d0d08caf4c
+          path: B
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
+          cache-dependency-path: B/go.sum
+      - &setup405
+        name: Start disposable forge and create repository and token
+        run: |
+          set -euo pipefail
+          if [[ "${PAGE_CAP:-50}" = 100 && "$ORDER" != ABC ]]; then exit 0; fi
+          cd "$REV"
+          image=code.forgejo.org/forgejo/forgejo:17.0.4@sha256:e48e91547a2d7dcfc32e667d27a5b168e3e38d08e8d242dcfdc3d945d725ea66
+          if [[ "$FORGE" == gitea ]]; then image=docker.io/gitea/gitea:1.25.4@sha256:17d18218be2dad1f8ed402a4f906989505c90ab8b66ee9befcecfb5d470133e7; fi
+          prefix=${FORGE^^}
+          docker run -d --name shunt-forge-it -p 127.0.0.1:3000:3000 \
+            -e INSTALL_LOCK=true \
+            -e "${prefix}__database__DB_TYPE=sqlite3" \
+            -e "${prefix}__security__INSTALL_LOCK=true" \
+            -e "${prefix}__server__ROOT_URL=http://127.0.0.1:3000/" \
+            -e "${prefix}__service__DISABLE_REGISTRATION=true" \
+            -e "${prefix}__actions__ENABLED=true" \
+            -e "${prefix}__api__MAX_RESPONSE_ITEMS=${PAGE_CAP:-50}" \
+            -e "${prefix}__log__LEVEL=Warn" "$image"
+          python3 - <<'PY'
+          import base64, json, os, secrets, subprocess, time, urllib.request
+
+          base = "http://127.0.0.1:3000"
+          deadline = time.time() + 90
+          while True:
+              try:
+                  if urllib.request.urlopen(base + "/api/healthz", timeout=5).status == 200:
+                      break
+              except Exception:
+                  pass
+              if time.time() > deadline:
+                  raise SystemExit("Forgejo did not become healthy within 90s")
+              time.sleep(2)
+
+          cid = subprocess.check_output(["docker", "ps", "-q", "--filter", "name=shunt-forge-it"], text=True).strip()
+          def fixture_token(name, scopes, create=True):
+              cli = ["docker", "exec", "--user", "git", cid, "gitea", "admin", "user"]
+              args = ["--config", "/data/gitea/conf/app.ini", "--username", name]
+              try:
+                  if create:
+                      password = secrets.token_hex(16)
+                      print("::add-mask::" + password, flush=True)
+                      subprocess.run([*cli, "create", *args, "--password", password,
+                                      "--email", name + "@example.com", "--must-change-password=false"], check=True)
+                  out = subprocess.check_output([*cli, "generate-access-token", *args,
+                                                 "--token-name", "shunt-it" if create else "shunt-scoped", "--scopes", scopes, "--raw"], text=True)
+              except subprocess.CalledProcessError as e:
+                  raise SystemExit(f"test account setup failed (exit {e.returncode})") from None
+              token = [line.strip() for line in out.splitlines() if line.strip()][-1]
+              print("::add-mask::" + token, flush=True)
+              return token
+
+          def req(method, path, payload=None, token=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              headers = {}
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              if token is not None:
+                  headers["Authorization"] = "token " + token
+              r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+              resp = urllib.request.urlopen(r, timeout=20)
+              body = resp.read().decode()
+              return resp.status, json.loads(body) if body.strip() else None
+
+          token = fixture_token("shuntowner", "all")
+          _, owner = req("GET", "/api/v1/user", token=token)
+          if owner.get("is_admin") is not False:
+              raise SystemExit("expected a non-admin test account")
+          status, _ = req("POST", "/api/v1/user/repos", {
+              "name": "shunt-live-int", "private": True, "auto_init": True, "default_branch": "main",
+          }, token=token)
+          if status not in (201, 202):
+              raise SystemExit(f"repo create failed: status={status}")
+
+          for _ in range(20):
+              try:
+                  s, b = req("GET", "/api/v1/repos/shuntowner/shunt-live-int/branches/main", token=token)
+                  if s == 200 and b and b.get("commit", {}).get("id"):
+                      break
+              except Exception:
+                  pass
+              time.sleep(1)
+          else:
+              raise SystemExit("initialized main branch was not readable")
+
+          env_lines = {
+              "SHUNT_FORGE_INSTANCE": base,
+              "SHUNT_FORGE_TOKEN": token,
+              "SHUNT_FORGE_OWNER": "shuntowner",
+              "SHUNT_FORGE_REPO": "shunt-live-int",
+              "SHUNT_FORGE_BASE": "main",
+              "SHUNT_FORGE_BOT_USER": "shuntowner",
+          }
+          repo = "shunt-batch"
+          req("POST", "/api/v1/user/repos", {
+              "name": repo, "private": True, "auto_init": True, "default_branch": "main",
+          }, token=token)
+          api = "/api/v1/repos/" + owner["login"] + "/" + repo
+          if os.environ["SHUNT_BATCH_DEFAULT"] == "true":
+              scopes = "read:user,write:repository,write:issue"
+              bot = fixture_token("shuntbot", scopes)
+              _, account = req("GET", "/api/v1/user", token=bot)
+              if account.get("is_admin") is not False or account["id"] == owner["id"]:
+                  raise SystemExit("expected a separate non-admin bot")
+              # Only this fixture needs repository admin for branch protection.
+              req("PUT", api + "/collaborators/shuntbot", {"permission": "admin"}, token)
+              _, managed = req("GET", api, token=bot)
+              if not managed["permissions"]["admin"]:
+                  raise SystemExit("bot cannot manage repository branch protection")
+              # Check the bot's workflow read permission separately from the owner.
+              try:
+                  req("GET", api + "/actions/runs", token=bot)
+              except urllib.error.HTTPError as exc:
+                  # Gitea 1.25.4 requires ownership even for listing workflow runs.
+                  if (os.environ["FORGE"] != "gitea" or exc.code != 403 or
+                          "owner of the repo" not in json.loads(exc.read()).get("message", "")):
+                      raise
+                  print("Gitea requires repository ownership for workflow reads")
+                  account = owner
+                  bot = fixture_token(owner["login"], scopes, create=False)
+                  req("GET", api + "/actions/runs", token=bot)
+              env_lines["SHUNT_BATCH_BOT"] = account["login"]
+              env_lines["SHUNT_BATCH_TOKEN"] = bot
+          _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
+          key = registration["token"]
+          print("::add-mask::" + key, flush=True)
+          forge = os.environ["FORGE"]
+          image = "code.forgejo.org/forgejo/runner:6@sha256:e8dd2880f2fc81984d2308b93f1bc064dfb41187942300676536c09a3b30043d"
+          runner = "forgejo-runner"
+          if forge == "gitea":
+              image, runner = "docker.io/gitea/act_runner:0.2.13@sha256:8477d5b61b655caad4449888bae39f1f34bebd27db56cb15a62dccb3dcf3a944", "act_runner"
+          subprocess.run([
+              "docker", "run", "-d", "--name", "shunt-gate", "--network", "container:shunt-forge-it",
+              "--entrypoint", "/bin/sh", "-e", "REGISTRATION", image, "-ec",
+              f'{runner} register --no-interactive --instance http://127.0.0.1:3000 '
+              '--name gate --labels queue:host --token "$REGISTRATION"; '
+              f'unset REGISTRATION; exec {runner} daemon',
+          ], env={**os.environ, "REGISTRATION": key}, check=True)
+          with open("internal/engine/testdata/batch.yml") as f:
+              workflow = f.read()
+
+          def write_file(path, content, branch=None):
+              body = {"branch": "main", "message": "Add " + path,
+                      "content": base64.b64encode(content.encode()).decode()}
+              if branch:
+                  body["new_branch"] = branch
+              req("POST", api + "/contents/" + path, body, token)
+
+          load = os.environ["SHUNT_BATCH_LOAD"] == "true"
+          split = os.environ["SHUNT_BATCH_SPLIT"] == "true"
+          if load:
+              workflow = workflow.replace("for i in 1 2 3;", "for i in $(seq 1 $((4 * $(wc -l < /tmp/shunt-gate-attempts))));")
+              workflow += '          while [ $(date +%s) -lt $((start + 3)) ]; do sleep 0.1; done\n'
+          if split:
+              # Only the suffix containing changes 2 and 3 should pass.
+              workflow = workflow.replace("for i in 1 2 3;", "for i in 2 3;")
+              workflow += '          if wget -qO- --header="Authorization: token $READ_TOKEN" "$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/raw/change-1?ref=$GITHUB_SHA"; then exit 1; fi\n'
+          write_file(f".{forge}/workflows/queue.yml", workflow)
+          count = 72 if load else 4 if split else 3
+          for i in range(1, count + 1):
+              name = "change-" + str(i)
+              write_file(name, name, name)
+              req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
+          if forge == "gitea":
+              # Mergeability is computed asynchronously after PR creation.
+              deadline = time.monotonic() + 60
+              for i in range(1, min(count, 44) + 1):
+                  while True:
+                      _, pr = req("GET", api + "/pulls/" + str(i), token=token)
+                      if pr.get("mergeable") is True:
+                          break
+                      if time.monotonic() >= deadline:
+                          raise SystemExit(f"PR {i} not ready: {pr.get('mergeable')}")
+                      time.sleep(1)
+          for limit in (50, 100):
+              _, rows = req("GET", api + f"/pulls?state=open&limit={limit}&page=1", token=token)
+              print("page probe", limit, len(rows))
+              assert len(rows) == min(limit, 72, int(os.getenv('PAGE_CAP', '50')))
+          env_lines["SHUNT_BATCH_REPO"] = repo
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              for k, v in env_lines.items():
+                  f.write(f"{k}={v}\n")
+          PY
+      - &probe405
+        name: Exercise schedule requests in isolation
+        run: |
+          set -euo pipefail
+          cd "$REV"
+          echo "sample $REV $SAMPLE_RATE $(git rev-parse HEAD)"
+          if [[ "$REV" = A ]]; then test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7; else test "$(git rev-parse HEAD)" = efd1df0c9b471b7ea7be73030c8d34d0d08caf4c; fi
+          python3 internal/engine/testdata/profile.py
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          tmp = Path(os.environ['RUNNER_TEMP'])
+          rate = int(os.environ['SAMPLE_RATE'])
+          assert rate in (2, 5, 10, 20)
+          overlay = json.loads((tmp/'profile.json').read_text())['Replace']
+          def patch(path, anchor, change):
+              key = str(Path(path).resolve())
+              src = Path(overlay.get(key, path))
+              data = src.read_text()
+              assert data.count(anchor) == 1, anchor
+              dst = tmp / ('measurement-' + src.name)
+              dst.write_text(data.replace(anchor, change))
+              overlay[key] = str(dst)
+          patch('internal/engine/batch_integration_test.go', 'fc := forge.New(instance, token)', '''
+          opts := forge.DefaultConfig()
+          opts.RatePerSecond = %d
+          opts.RateBurst = 4
+          fc, err := forge.NewWithConfig(instance, token, opts)
+          if err != nil { t.Fatal(err) }
+          ''' % rate)
+          patch('internal/forge/resilience.go', 'return &tokenBucket{', '''
+          fmt.Printf("bucket rate=%%v burst=%%v initial=%%v\\n", rate, burst, burst)
+          if rate != %d || burst != 4 { panic("invalid benchmark rate") }
+          return &tokenBucket{''' % rate)
+          patch('internal/forge/resilience.go', 'elapsed := time.Since(sent)', r'''
+          elapsed := time.Since(sent)
+          fmt.Printf("response %d %d %t %d\n",sent.UnixMicro(), status, err != nil, elapsed.Microseconds())
+          if status == 429 || status >= 500 || err != nil { panic("stop rate test on overload or transport failure") }
+          ''')
+          patch('internal/forge/resilience.go', 'closeErr := resp.Body.Close()', r'''
+          closeErr := resp.Body.Close()
+          if resp.StatusCode == 405 && strings.HasSuffix(endpoint, "/merge") {
+              fmt.Printf("schedule rejection %.250q\n", strings.ReplaceAll(string(data), c.token, "[masked]"))
+          }
+          ''')
+          patch('internal/engine/batch_integration_test.go', 'if os.Getenv("SHUNT_BATCH_DEFAULT") == "true" {', '''
+          if count == 44 { return }
+          if os.Getenv("SHUNT_BATCH_DEFAULT") == "true" {''')
+          (tmp/'profile.json').write_text(json.dumps({'Replace':overlay}))
+          PY
+          # Measure the compiled test separately from the build and fixture setup.
+          go test -c -overlay="$RUNNER_TEMP/profile.json" -o "$RUNNER_TEMP/batch.test" ./internal/engine
+          cd internal/engine
+          # No background gate observer. Count only calls made by the client.
+          SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
+            /usr/bin/time -f 'process wall=%e user=%U system=%S rss_kib=%M' \
+            "$RUNNER_TEMP/batch.test" -test.timeout=30m -test.run '^TestNativeBatchIntegration$' -test.count=1 -test.v | tee "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestNativeBatchIntegration ' "$RUNNER_TEMP/results"
+          test "$(grep -c '^response ' "$RUNNER_TEMP/results")" -gt 0
+          test "$(grep -c '^bucket ' "$RUNNER_TEMP/results")" -eq 1
+      - &state405
+        name: Snapshot the first PR after scheduling
+        if: failure() && env.SHUNT_FORGE_TOKEN != '' && !cancelled()
+        run: |
+          python3 - <<'PY'
+          import urllib.request,json,os
+          base="http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/"
+          def read(path):
+              req=urllib.request.Request(base+path,headers={"Authorization":"token "+os.environ["SHUNT_FORGE_TOKEN"]})
+              with urllib.request.urlopen(req,timeout=10) as resp:
+                  return json.load(resp)
+          pr=read("pulls/1")
+          print("snapshot", {key:pr.get(key) for key in ["state","mergeable","merged","draft","allow_maintainer_edit","merge_base","title"]})
+          print("status",read("commits/"+pr["head"]["sha"]+"/status")["state"])
+          print("events",[e.get("type") for e in read("issues/1/timeline")])
+          PY
+      - &stop405
+        name: Stop disposable fixture
+        if: always()
+        run: docker rm -f shunt-gate shunt-forge-it || true
+      - *setup405
+      - *probe405
+      - *state405
+      - name: Stop second fixture
+        if: always()
+        run: docker rm -f shunt-gate shunt-forge-it || true
