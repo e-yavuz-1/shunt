@@ -730,6 +730,11 @@ release. Each subsequent release needs a fresh scan, which can require
 extra pages on large repositories. While tests are running, a batch refresh
 can stop once all its PRs are found unless strict pagination is enabled.
 This shortcut never establishes exclusive ownership of a commit.
+For frequent polls, Shunt checks the PR heads, targets and open state
+each time, but spaces full eligibility checks for a running batch at least
+five seconds apart. A cancellation or review change can take until the
+next full check to appear. Shunt completes any deferred check before
+acting on a gate result. Release checks and their freshness are unchanged.
 
 When a 100-entry page fills and more PRs may exist, Shunt tries up to 500
 entries per page on the next ownership scan. Servers that reject the larger

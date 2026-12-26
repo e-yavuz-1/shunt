@@ -109,6 +109,8 @@ type activeBatch struct {
 	timeoutLogged      bool
 	phase              string    // "waiting_gate", "waiting_merge", or "bisecting"
 	phaseSince         time.Time // when the current phase started
+	nextEligibility    time.Time
+	eligibilityDue     bool
 	missingGateRetries int
 	exactKey           string
 	runID              string // the root batch this was bisected out of
@@ -1763,6 +1765,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					"prs", numbersOf(prs), "stagingBranch", branch, "attempt", a.missingGateRetries+1, "retry", a.missingGateRetries)
 				return true, nil
 			case "success", "failure", "cancelled", "error":
+				// A fast poll may defer eligibility, never a decision to land or split.
+				if a.eligibilityDue {
+					if changed, err := e.invalidateStaleActive(ctx, a); changed || err != nil {
+						return false, err
+					}
+				}
 				// A push can race the gate or an adapter's fallback lookup.
 				debugURL := e.debugURL(ctx, a, target, status)
 				var first *releaseChecks
@@ -1804,7 +1812,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					})
 				}
 			default: // running, waiting, blocked -> keep waiting
-				changed, err := e.invalidateStaleActive(ctx, a)
+				now := e.now()
+				quick := now.Before(a.nextEligibility)
+				changed, err := e.refreshActive(ctx, a, quick)
+				if !quick && err == nil && !changed {
+					a.nextEligibility = now.Add(5 * time.Second)
+				}
 				if err != nil {
 					return false, err
 				}
@@ -1950,6 +1963,11 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 // longer eligible. A head change is re-queued; cancellation or a review-policy
 // change is not, so it cannot recreate the batch until the PR becomes ready.
 func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (bool, error) {
+	return e.refreshActive(ctx, a, false)
+}
+
+func (e *Engine) refreshActive(ctx context.Context, a *activeBatch, quick bool) (bool, error) {
+	a.eligibilityDue = true
 	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
 	if err != nil {
 		return false, err
@@ -1972,6 +1990,9 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 			e.requeueChangedActive(ctx, a)
 			return true, nil
 		}
+		if quick {
+			continue
+		}
 		state, err := e.schedule(ctx, current.Number)
 		if err != nil {
 			return false, err
@@ -1989,6 +2010,7 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 			return true, nil
 		}
 	}
+	a.eligibilityDue = quick
 	return false, nil
 }
 

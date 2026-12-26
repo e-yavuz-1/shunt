@@ -3084,7 +3084,7 @@ func TestActiveBatchRestacksChangedHeadOnGateError(t *testing.T) {
 }
 
 func TestPendingEligibilityReads(t *testing.T) {
-	for _, action := range []string{"expiry", "push", "success", "failure"} {
+	for _, action := range []string{"expiry", "push", "success", "failure", "rejected"} {
 		t.Run(action, func(t *testing.T) {
 			m := newMock(-1, 1, 2, 3, 4)
 			m.runStatus = "running"
@@ -3104,20 +3104,25 @@ func TestPendingEligibilityReads(t *testing.T) {
 			if action == "push" {
 				m.prs[4].Head.Sha = "new-head"
 				drive(t, e, 1)
-				if len(e.active) > 0 && e.active[0].prs[3].Head.Sha != "new-head" {
+				if len(e.active) != 1 || len(e.active[0].prs) != 4 || e.active[0].prs[3].Head.Sha != "new-head" {
 					t.Fatal("kept a stale batch")
 				}
 				return
 			}
-			m.automerge[4] = false
-			if action == "expiry" {
+			switch action {
+			case "rejected":
+				m.prStatuses[m.prs[4].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "error", Description: rejectedHead}}
+				m.runStatus = "success"
+			case "expiry":
+				m.automerge[4] = false
 				now = now.Add(4 * time.Second)
-			} else {
+			default:
+				m.automerge[4] = false
 				m.runStatus = action
 			}
 			drive(t, e, 1)
-			if len(e.active) != 0 || len(m.nativePending) != 0 || len(m.bounced) != 0 || len(m.staged) != 1 {
-				t.Fatal("acted on a batch containing a cancelled PR")
+			if fmt.Sprint(m.staged) != "[[1 2 3 4] [1 2 3]]" || len(m.nativePending) != 0 || len(m.bounced) != 0 {
+				t.Fatalf("staged=%v released=%v bounced=%v", m.staged, m.nativePending, m.bounced)
 			}
 		})
 	}
