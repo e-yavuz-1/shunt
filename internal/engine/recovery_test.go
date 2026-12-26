@@ -69,7 +69,7 @@ func (s changingTrees) CommitTrees(ctx context.Context, sha string, heads []stri
 }
 
 func TestVerifiedReleaseScan(t *testing.T) {
-	for _, mode := range []string{"stable", "shared", "changed suffix"} {
+	for _, mode := range []string{"stable", "shared", "changed suffix", "changed during failed read"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1, 2, 3, 4)
 			st := changingTrees{&treeStager{mock: m}, func() {
@@ -77,10 +77,13 @@ func TestVerifiedReleaseScan(t *testing.T) {
 				case "shared":
 					m.addPR(5)
 					m.prs[5].Head.Sha = m.prs[1].Head.Sha
-				case "changed suffix":
+				case "changed suffix", "changed during failed read":
 					m.prs[4].Head.Sha = "new"
 				}
 			}}
+			if mode == "changed during failed read" {
+				st.mode = "unavailable"
+			}
 			e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
 				Policy: Policy{RejectBouncedHeads: true, VerifyMergeTrees: true}}, treeForge{m}, st)
 			drive(t, e, 2)

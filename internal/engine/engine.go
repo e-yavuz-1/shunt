@@ -1759,7 +1759,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				debugURL := e.debugURL(ctx, a)
 				var first *releaseChecks
 				if status == "success" && len(a.prs) > 1 && e.cfg.Policy.guardHeads() &&
-					!e.cfg.Policy.VerifyMergeTrees && e.trees[a.runID] == nil {
+					e.trees[a.runID] == nil && e.readyToResolve(a) {
+					// Read immutable Git objects before the final ownership scan.
+					// Discard the result if this batch changed during the fetch.
+					if e.cfg.Policy.VerifyMergeTrees && a.testedTrees == nil {
+						checks.trees = e.stagingTrees(ctx, a.runID, a)
+					}
 					first = &checks
 				}
 				changed, err := e.checkBatchHeads(ctx, a, first)
@@ -2097,6 +2102,25 @@ type releaseChecks struct {
 	freshGate bool
 	checked   bool
 	shared    bool
+	trees     map[int]string
+}
+
+func (e *Engine) stagingTrees(ctx context.Context, rootID string, a *activeBatch) map[int]string {
+	heads := make([]string, len(a.prs))
+	for i, pr := range a.prs {
+		heads[i] = pr.Head.Sha
+	}
+	trees := e.readTrees(ctx, a.stagingSHA, heads)
+	base := e.readTrees(ctx, e.rootAnchor[rootID], nil)
+	if trees == nil || base == nil || trees[0] != base[0] {
+		// An empty result records a failed lookup. Only nil means untried.
+		return map[int]string{}
+	}
+	tested := make(map[int]string, len(heads))
+	for i, pr := range a.prs {
+		tested[pr.Number] = trees[i+1]
+	}
+	return tested
 }
 
 // land releases one PR at a time to the forge's scheduled auto-merge worker.
@@ -2109,19 +2133,13 @@ type releaseChecks struct {
 // for events even after their old root has been retired.
 func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks releaseChecks) (resolved bool, merged int, err error) {
 	if e.cfg.Policy.VerifyMergeTrees && a.testedTrees == nil && len(a.prs) > 0 {
-		heads := make([]string, len(a.prs))
-		for i, pr := range a.prs {
-			heads[i] = pr.Head.Sha
+		if checks.trees == nil {
+			checks.trees = e.stagingTrees(ctx, rootID, a)
 		}
-		trees := e.readTrees(ctx, a.stagingSHA, heads)
-		base := e.readTrees(ctx, e.rootAnchor[rootID], nil)
-		if trees == nil || base == nil || trees[0] != base[0] {
+		if len(checks.trees) == 0 {
 			return false, 0, e.holdTrees(a, "merge_tree_unavailable", "cannot verify staging history or base commit with Git")
 		}
-		a.testedTrees = make(map[int]string, len(heads))
-		for i, pr := range a.prs {
-			a.testedTrees[pr.Number] = trees[i+1]
-		}
+		a.testedTrees = checks.trees
 	}
 	var gate admissionGate
 	if q := e.labels; q != nil {
