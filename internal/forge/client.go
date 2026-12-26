@@ -139,7 +139,8 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
-	Schedule AutomergeState `json:"-"`
+	Schedule  AutomergeState `json:"-"`
+	UpdatedAt time.Time      `json:"updated_at"`
 
 	Mergeable *bool `json:"mergeable,omitempty"`
 

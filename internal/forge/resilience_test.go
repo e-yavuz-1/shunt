@@ -500,6 +500,11 @@ func resetProcessLimiter(t *testing.T) {
 }
 
 func TestHeadScanDuringMerge(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testHeadScan(t, false) })
+	t.Run("labels", func(t *testing.T) { testHeadScan(t, true) })
+}
+
+func testHeadScan(t *testing.T, labels bool) {
 	for _, mode := range []string{"stable", "shared", "churn"} {
 		t.Run(mode, func(t *testing.T) {
 			var calls atomic.Int32
@@ -528,7 +533,18 @@ func TestHeadScanDuringMerge(t *testing.T) {
 			}))
 			defer srv.Close()
 			ctx := WithHeadCheck(t.Context(), 1, "tip")
-			prs, err := New(srv.URL, "token").ListOpenPRs(ctx, "o", "r", "")
+			var prs []PullRequest
+			var err error
+			client := New(srv.URL, "token")
+			if labels {
+				var rows []LabelPR
+				rows, err = client.OpenLabelPRs(ctx, "o", "r")
+				for _, row := range rows {
+					prs = append(prs, row.PullRequest)
+				}
+			} else {
+				prs, err = client.ListOpenPRs(ctx, "o", "r", "")
+			}
 			if calls.Load() != 4 || mode == "stable" && (err != nil || len(prs) != 1 || prs[0].Number != 1) ||
 				mode == "shared" && !errors.Is(err, ErrSharedHead) || mode == "churn" && (err == nil || len(prs) != 0) {
 				t.Fatalf("calls=%d prs=%v err=%v", calls.Load(), prs, err)

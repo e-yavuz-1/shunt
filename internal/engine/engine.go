@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -36,6 +37,8 @@ type Policy struct {
 	StaleWorkflows     string
 	RequeueCancelled   bool
 	VerifyMergeTrees   bool
+	UnscheduledTTL     time.Duration
+	ScheduleVersion    *atomic.Uint64
 	builtInForge       bool
 }
 
