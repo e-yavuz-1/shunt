@@ -1174,12 +1174,15 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 				original = original && job.RunID == run.ID && job.Attempt == 1
 			}
 			if original {
-				if record != nil {
-					if err := record(run.ID); err != nil {
-						return err
+				// Revalidate ownership and record intent after acquiring the
+				// POST budget so a blocked request cannot strand the queue.
+				_, _, err := c.requestChecked(ctx, http.MethodPost, path+"/cancel", nil, nil, func() error {
+					if record != nil {
+						return record(run.ID)
 					}
-				}
-				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
+					return nil
+				})
+				if err != nil || id != 0 {
 					return err
 				}
 			}

@@ -646,10 +646,10 @@ func TestProbeRespectsRetryAfter(t *testing.T) {
 	expireCircuit(c)
 	before := time.Now()
 	var outage *UnavailableError
-	if err := c.allow(t.Context()); !errors.As(err, &outage) || outage.RetryAt.Before(before.Add(time.Minute)) {
+	if err := c.allow(t.Context(), ""); !errors.As(err, &outage) || outage.RetryAt.Before(before.Add(time.Minute)) {
 		t.Fatalf("probe ignored Retry-After: %v", err)
 	}
-	if err := c.allow(t.Context()); !errors.Is(err, ErrUnavailable) || probes.Load() != 1 {
+	if err := c.allow(t.Context(), ""); !errors.Is(err, ErrUnavailable) || probes.Load() != 1 {
 		t.Fatalf("probed during cooldown: requests=%d err=%v", probes.Load(), err)
 	}
 }

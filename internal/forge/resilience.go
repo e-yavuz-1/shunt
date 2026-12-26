@@ -126,6 +126,7 @@ type outageCircuit struct {
 	backoff     time.Duration
 	probing     bool
 	rateLimited time.Time
+	failedRepo  string
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
@@ -133,6 +134,10 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 }
 
 func (c *Client) requestHeaders(ctx context.Context, method, path string, body any, headers *http.Header) ([]byte, int, error) {
+	return c.requestChecked(ctx, method, path, body, headers, nil)
+}
+
+func (c *Client) requestChecked(ctx context.Context, method, path string, body any, headers *http.Header, check func() error) ([]byte, int, error) {
 	var payload []byte
 	var err error
 	if body != nil {
@@ -143,7 +148,7 @@ func (c *Client) requestHeaders(ctx context.Context, method, path string, body a
 	}
 
 	for attempt := 0; ; attempt++ {
-		if err := c.allow(ctx); err != nil {
+		if err := c.allow(ctx, path); err != nil {
 			return nil, 0, err
 		}
 		// Finish a label addition promptly after its low-priority head check.
@@ -152,8 +157,13 @@ func (c *Client) requestHeaders(ctx context.Context, method, path string, body a
 		if err := c.limiter.wait(ctx, background); err != nil {
 			return nil, 0, err
 		}
-		if err := c.allow(ctx); err != nil {
+		if err := c.allow(ctx, path); err != nil {
 			return nil, 0, err
+		}
+		if check != nil {
+			if err := check(); err != nil {
+				return nil, 0, err
+			}
 		}
 
 		data, status, header, err := c.send(ctx, method, c.apiBase+path, payload, true)
@@ -250,11 +260,15 @@ func (c *Client) send(ctx context.Context, method, endpoint string, payload []by
 	return data, resp.StatusCode, resp.Header, nil
 }
 
-func (c *Client) allow(ctx context.Context) error {
+func (c *Client) allow(ctx context.Context, path string) error {
 	for {
 		now := time.Now()
 		c.outage.mu.Lock()
-		if now.Before(c.outage.until) {
+		until := c.outage.until
+		// A repository 5xx may be local. Let another repository trigger
+		// one early health probe, never bypassing an instance cooldown.
+		other := c.outage.failedRepo != "" && !strings.HasPrefix(path, c.outage.failedRepo)
+		if now.Before(until) && (!other || now.Before(c.outage.rateLimited)) {
 			retryAt := c.outage.until
 			c.outage.mu.Unlock()
 			return unavailable(nil, retryAt)
@@ -283,12 +297,13 @@ func (c *Client) allow(ctx context.Context) error {
 				return unavailable(err, retryAt)
 			}
 			// A request already in flight may have opened a newer outage.
-			if c.outage.until.After(now) {
+			if c.outage.until != until {
 				retryAt := c.outage.until
 				c.outage.mu.Unlock()
 				return unavailable(nil, retryAt)
 			}
 			c.outage.until = time.Time{}
+			c.outage.failedRepo = ""
 			c.outage.backoff = c.cfg.OutageInitial
 			if time.Now().Before(c.outage.rateLimited) {
 				retryAt := c.outage.rateLimited
@@ -345,12 +360,19 @@ func (c *Client) probe(ctx context.Context) error {
 
 func (c *Client) unavailableAfterFailure(cause error) error {
 	c.outage.mu.Lock()
+	global := !c.outage.until.IsZero() && c.outage.failedRepo == ""
 	retryAt := c.openOutageLocked(time.Now())
+	if failure, ok := cause.(*httpStatusError); ok && !global && strings.HasPrefix(failure.path, "/repos/") {
+		if parts := strings.SplitN(failure.path, "/", 5); len(parts) == 5 {
+			c.outage.failedRepo = strings.Join(parts[:4], "/") + "/"
+		}
+	}
 	c.outage.mu.Unlock()
 	return unavailable(cause, retryAt)
 }
 
 func (c *Client) openOutageLocked(now time.Time) time.Time {
+	c.outage.failedRepo = ""
 	c.outage.until = now.Add(c.outage.backoff)
 	if c.outage.rateLimited.After(c.outage.until) {
 		c.outage.until = c.outage.rateLimited

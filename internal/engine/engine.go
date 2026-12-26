@@ -3619,7 +3619,8 @@ func (e *Engine) cancelStaleRuns(ctx context.Context, a *activeBatch) {
 		case <-ctx.Done():
 			return
 		}
-		request, stop := context.WithTimeout(ctx, 5*time.Second)
+		// The run list, jobs and POST each wait for a background turn.
+		request, stop := context.WithTimeout(ctx, 30*time.Second)
 		defer stop()
 		check := func(id int64) error {
 			if lease, ok := cfg.Lease.(leaseRenewer); ok {
