@@ -56,6 +56,44 @@ func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) 
 	return []string{"tree-head-" + strings.TrimPrefix(sha, "merge-")}, nil
 }
 
+type changingTrees struct {
+	*treeStager
+	change func()
+}
+
+func (s changingTrees) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
+	if len(heads) == 0 {
+		s.change()
+	}
+	return s.treeStager.CommitTrees(ctx, sha, heads)
+}
+
+func TestVerifiedReleaseScan(t *testing.T) {
+	for _, mode := range []string{"stable", "shared", "changed suffix"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2, 3, 4)
+			st := changingTrees{&treeStager{mock: m}, func() {
+				switch mode {
+				case "shared":
+					m.addPR(5)
+					m.prs[5].Head.Sha = m.prs[1].Head.Sha
+				case "changed suffix":
+					m.prs[4].Head.Sha = "new"
+				}
+			}}
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
+				Policy: Policy{RejectBouncedHeads: true, VerifyMergeTrees: true}}, treeForge{m}, st)
+			drive(t, e, 2)
+			if st.reads != 2 || (m.nativePending[1] != "") != (mode == "stable") {
+				t.Fatalf("tree reads=%d releases=%v", st.reads, m.nativePending)
+			}
+			if mode == "stable" && m.listCalls != 2 {
+				t.Fatalf("got %d scans, want admission and one after Git verification", m.listCalls)
+			}
+		})
+	}
+}
+
 // Capture the last durable state at the point the forge accepts success.
 type releaseForge struct {
 	treeForge
