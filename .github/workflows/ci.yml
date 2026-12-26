@@ -384,7 +384,7 @@ jobs:
           if os.environ["SHUNT_BATCH_DEFAULT"] == "true":
               scopes = "read:user,write:repository,write:issue"
               if os.environ["FORGE"] == "gitea":
-                  scopes += ",read:actions"
+                  scopes += ",read:organization,read:misc"
               bot = create_user("shuntbot", scopes)
               _, account = req("GET", "/api/v1/user", token=bot)
               if account.get("is_admin") is not False or account["id"] == owner["id"]:
@@ -399,7 +399,7 @@ jobs:
                   req("GET", api + "/actions/runs", token=bot)
               except urllib.error.HTTPError as exc:
                   import re
-                  scopes = re.findall(r"[a-zA-Z]{2,20}", exc.read().decode())
+                  scopes = re.findall(r"[a-zA-Z]{2,20}", json.loads(exc.read()).get("message", ""))
                   raise SystemExit(f"bot workflow access: HTTP {exc.code}, required scopes {scopes}") from None
               env_lines["SHUNT_BATCH_BOT"] = account["login"]
               env_lines["SHUNT_BATCH_TOKEN"] = bot
