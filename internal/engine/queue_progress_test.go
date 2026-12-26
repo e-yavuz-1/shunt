@@ -40,17 +40,25 @@ func TestExhaustedGateYieldsToNewWork(t *testing.T) {
 
 func TestTreeConflictWaitsForAcceptedPrefix(t *testing.T) {
 	m := newMock(3, 1, 2, 3, 4)
-	e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue"}, m, m)
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue", Checkpoint: &memoryCheckpointStore{}}
+	e := New(cfg, m, m)
 	drive(t, e, 2)
 	// The conflict appears while isolating the failing root.
 	m.conflictPR = 3
+	restarted := false
 	for range 30 {
 		drive(t, e, 1)
+		for _, tree := range e.trees {
+			if !restarted && len(tree.held) > 1 && tree.held[1].outcome == "conflict" {
+				e = New(cfg, m, m)
+				restarted = true
+			}
+		}
 		if m.bounced[3] && (!m.prs[1].Merged || !m.prs[2].Merged) {
 			t.Fatalf("rejected PR 3 before its prefix landed: %v", m.merged)
 		}
 	}
-	if !m.bounced[3] || fmt.Sprint(m.merged) != "[1 2 4]" {
+	if !restarted || !m.bounced[3] || fmt.Sprint(m.merged) != "[1 2 4]" {
 		t.Fatalf("merged=%v bounced=%v staged=%v", m.merged, m.bounced, m.staged)
 	}
 }

@@ -1347,7 +1347,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			if e.cfg.Metrics != nil {
 				e.cfg.Metrics.IncStagingConflict(e.metricLabels())
 			}
-			return false, e.handleStagingConflict(ctx, runID, lineagePath, prs, conflictPR, id)
+			return false, e.handleStagingConflict(ctx, runID, lineagePath, prs, conflictPR, id, stagingBranch)
 		}
 		return false, err
 	}
@@ -1721,7 +1721,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						return true, nil
 					}
 					e.cleanupBatch(ctx, a)
-					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR, id)
+					return false, e.handleStagingConflict(ctx, a.runID, a.lineagePath, prs, conflictPR, id, branch)
 				}
 				e.withdrawAttempt(a)
 				e.cancelStaleRuns(ctx, a)
@@ -2793,7 +2793,7 @@ func (e *Engine) requeue(logger *slog.Logger, state string, nums []int) {
 	}
 }
 
-func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, prs []forge.PullRequest, conflictPR int, id string) error {
+func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, prs []forge.PullRequest, conflictPR int, id, branch string) error {
 	nums := numbersOf(prs)
 	idx := indexOfNum(nums, conflictPR)
 	if idx < 0 {
@@ -2802,8 +2802,14 @@ func (e *Engine) handleStagingConflict(ctx context.Context, runID, path string, 
 	if idx == 0 {
 		if e.trees[runID] != nil {
 			e.markLineage(runID, path, nil, nums[1:])
+			// A conflict against a held prefix is valid only if that prefix lands.
+			e.holdTreeLeaf(ctx, &activeBatch{
+				prs: prs[:1], stagingBranch: branch, traceID: id,
+				runID: runID, lineagePath: path + "0",
+			}, "conflict")
+		} else {
+			e.bounceScheduled(ctx, prs[idx].Schedule, runID, "", conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		}
-		e.bounceScheduled(ctx, prs[idx].Schedule, runID, "", conflictPR, prs[idx].Head.Sha, "merge conflict while staging the PR", "error", "")
 		if len(nums) > 1 {
 			rest := append([]int(nil), nums[1:]...)
 			e.history.plan(id, "conflict", 2, rest)
@@ -2846,7 +2852,7 @@ func (e *Engine) holdTreeLeaf(ctx context.Context, a *activeBatch, outcome strin
 	if outcome == "success" && e.cfg.Policy.VerifyMergeTrees {
 		// Keep the tested commit reachable until land has read its trees.
 		e.removeActive(a)
-	} else {
+	} else if outcome != "conflict" {
 		e.cleanupBatch(ctx, a)
 	}
 	if outcome == "success" {
@@ -2932,6 +2938,9 @@ func (e *Engine) finalizeReadyTree(ctx context.Context) (bool, error) {
 				e.reRootFinalizationSuffix(ctx, runID, tree, "incomplete merge prefix")
 				return true, nil
 			}
+		} else if leaf.outcome == "conflict" {
+			pr := leaf.batch.prs[0]
+			e.bounceScheduled(ctx, pr.Schedule, runID, "", pr.Number, pr.Head.Sha, "merge conflict while staging the PR", "error", "")
 		} else {
 			staged := leaf.batch.prs[0]
 			if held, err := e.quarantine(ctx, leaf.batch, leaf.outcome); err != nil {
