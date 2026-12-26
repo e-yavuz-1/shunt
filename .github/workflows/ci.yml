@@ -133,6 +133,23 @@ jobs:
           version=$(<REVISION)
           helm template test "$chart" | grep -F "ghcr.io/rbtr/shunt:${version%-r*}" || failed=1
           grep -Fx "    newTag: ${version%-r*}" deploy/kustomize/base/kustomization.yaml || failed=1
+          make kustomize || failed=1
+          SHUNT_TOKEN=example docker compose -f examples/docker-compose.yml config --format json |
+            jq -e --arg root "$PWD" '.services.shunt.build.context == $root' || failed=1
+          overrides=$(helm template test "$chart" \
+            --set config.unscheduledTtl=30s,config.stagingTimeout=20m \
+            --set config.gateTimeout=2h,config.queueLeaseTtl=1m,config.maxConcurrentReconciles=3 \
+            --set config.forgeRatePerSecond=1.5,config.forgeRateBurst=5,config.forgeRetryAttempts=0 \
+            --set config.forgeRetryInitial=1s,config.forgeRetryMax=3s,config.forgeOutageInitial=5s,config.forgeOutageMax=1m)
+          for pair in UNSCHEDULED_TTL=30s STAGING_TIMEOUT=20m GATE_TIMEOUT=2h QUEUE_LEASE_TTL=1m \
+            MAX_CONCURRENT_RECONCILES=3 FORGE_RATE_PER_SECOND=1.5 \
+            FORGE_RATE_BURST=5 FORGE_RETRY_ATTEMPTS=0 FORGE_RETRY_INITIAL=1s FORGE_RETRY_MAX=3s FORGE_OUTAGE_INITIAL=5s FORGE_OUTAGE_MAX=1m; do
+            [[ "$single" != *"name: SHUNT_${pair%=*}"* ]] || failed=1
+            grep -A1 -F "name: SHUNT_${pair%=*}" <<<"$overrides" | grep -F "value: \"${pair#*=}\"" || {
+              echo "::error::missing or incorrect SHUNT_$pair"
+              failed=1
+            }
+          done
           exit "$failed"
       - name: Check optional operator controls
         run: |
