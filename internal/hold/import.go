@@ -125,7 +125,7 @@ func validEvent(q Queue, e Event) bool {
 		return e.Action == "cancel_auto" && e.Run > 0 && e.Stage != "" && e.StagingSHA != ""
 	case "system:quarantine":
 		return (e.Action == "failure" || e.Action == "hold") && e.Scope == "sha" && e.PR > 0 && e.SHA != ""
-	case "system:run-now":
+	case "system:run-now", "system:gate":
 		if e.Action != "hold" || e.Scope != "batch" || e.ID != e.Batch {
 			return false
 		}

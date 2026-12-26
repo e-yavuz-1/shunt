@@ -139,7 +139,8 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 }
 
 type PullRequest struct {
-	Schedule AutomergeState `json:"-"`
+	Schedule  AutomergeState `json:"-"`
+	UpdatedAt time.Time      `json:"updated_at"`
 
 	Mergeable *bool `json:"mergeable,omitempty"`
 
@@ -339,10 +340,15 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 
 type batchLookup struct{}
 
+type batchHint struct {
+	numbers []int
+	oldest  bool
+}
+
 // WithBatchLookup limits a read-only refresh to known PR numbers.
 // A head ownership check always takes precedence over this hint.
-func WithBatchLookup(ctx context.Context, numbers []int) context.Context {
-	return context.WithValue(ctx, batchLookup{}, numbers)
+func WithBatchLookup(ctx context.Context, numbers []int, oldest bool) context.Context {
+	return context.WithValue(ctx, batchLookup{}, batchHint{numbers, oldest})
 }
 
 type headCheck struct {
@@ -357,6 +363,7 @@ func WithHeadCheck(ctx context.Context, number int, sha string) context.Context 
 }
 
 var ErrSharedHead = errors.New("forge: another open pull request shares the head")
+var errOpenCount = errors.New("inconsistent open pull request count")
 
 func (pr PullRequest) head() (int, string) { return pr.Number, pr.Head.Sha }
 
@@ -383,19 +390,34 @@ func hasNext(header http.Header) bool {
 const largePRPage = 500
 
 func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
+	prs, err := readOpenPRs[T](ctx, c, owner, repo)
+	// Native landing can change the count between pages. Discard the entire
+	// scan and check ownership once more, never combining two snapshots.
+	if _, guard := ctx.Value(headCheck{}).(headCheck); guard && errors.Is(err, errOpenCount) {
+		prs, err = readOpenPRs[T](ctx, c, owner, repo)
+	}
+	return prs, err
+}
+
+func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
 	path := "/repos/" + repoPath(owner, repo) + "/pulls?state=open"
 	target, guard := ctx.Value(headCheck{}).(headCheck)
 	// Remember only the supported page size. Each check still reads fresh PRs.
 	size := c.prPageSize.Load()
-	var wanted []int
+	var hint batchHint
 	if !guard && !c.cfg.StrictPagination {
-		wanted, _ = ctx.Value(batchLookup{}).([]int)
-		if size < 100 && len(wanted) == 0 {
+		hint, _ = ctx.Value(batchLookup{}).(batchHint)
+		if size < 100 && len(hint.numbers) == 0 {
 			return listPages[T](ctx, c, path)
 		}
 	}
+	wanted := hint.numbers
 	limit := issuePageLimit
-	if guard && size == largePRPage {
+	narrow := hint.oldest && len(wanted) > 0 && len(wanted) < issuePageLimit
+	if narrow {
+		limit = len(wanted)
+		path += "&sort=oldest"
+	} else if guard && size == largePRPage {
 		limit = largePRPage
 	} else if size >= 100 || guard && size == 0 {
 		limit = 100
@@ -409,7 +431,13 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 	for {
 		batch, err := next()
 		var status *httpStatusError
-		if limit > issuePageLimit && len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+		if len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+			if narrow {
+				return readOpenPRs[T](WithBatchLookup(ctx, hint.numbers, false), c, owner, repo)
+			}
+			if limit == issuePageLimit {
+				return nil, err
+			}
 			if limit == largePRPage {
 				limit = 100
 			} else {
@@ -435,8 +463,11 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 			}
 		}
 		read := len(seen) + len(batch)
-		if total >= 0 && (!valid || count != total || read > total || len(batch) == 0 && read < total) {
-			return nil, errors.New("inconsistent open pull request count")
+		if total >= 0 && valid && count != total {
+			return nil, fmt.Errorf("%w: initial=%d current=%d read=%d", errOpenCount, total, count, read)
+		}
+		if total >= 0 && (!valid || read > total || len(batch) == 0 && read < total) {
+			return nil, errors.New("incomplete open pull request listing")
 		}
 		if len(batch) == 0 {
 			if continuation || hasNext(header) {
@@ -479,6 +510,11 @@ func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client
 			if len(wanted) == 0 {
 				return prs, nil
 			}
+		}
+		// A provider may ignore the sort, or an older PR may have reopened.
+		// Restart with normal pages rather than walking the repo in tiny steps.
+		if narrow {
+			return readOpenPRs[T](WithBatchLookup(ctx, hint.numbers, false), c, owner, repo)
 		}
 		if !c.cfg.StrictPagination && len(seen) == total && !continuation {
 			return prs, nil
@@ -540,10 +576,16 @@ func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs 
 	return trees, nil
 }
 
-// GetPR fetches a single pull request.
-func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
+// GetPRState reads the PR without resolving its merge commit.
+func (c *Client) GetPRState(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil, &pr)
+	return pr, err
+}
+
+// GetPR fetches a single pull request.
+func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
+	pr, err := c.GetPRState(ctx, owner, repo, index)
 	if err != nil || !pr.Merged || pr.MergeCommitSHA == "" {
 		return pr, err
 	}
@@ -742,39 +784,64 @@ func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string)
 	}
 
 	var statuses []string
-	for _, task := range latestTasks(tasks, sha, branch) {
+	latest := latestTasks(tasks, sha, branch)
+	if target, ok := ctx.Value(targetKey{}).(*RunTarget); ok {
+		target.tasks = latest
+	}
+	for _, task := range latest {
 		statuses = append(statuses, task.Status)
 	}
 	return gateStatus(statuses), nil
 }
 
+type targetKey struct{}
+
+// RunTarget captures only the rows selected by a single RunStatus call.
+type RunTarget struct {
+	runs  map[string]workflowRun
+	tasks []workflowRun
+}
+
+func WithRunTarget(ctx context.Context, target *RunTarget) context.Context {
+	return context.WithValue(ctx, targetKey{}, target)
+}
+
 // RunTargetURL links to the workflow explaining the gate verdict.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
 	runs, err := gateRows(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
+	var target RunTarget
 	if err == nil {
-		latest := latestRuns(runs, sha, branch)
-		rows := make([]workflowRun, 0, len(latest))
-		for _, run := range latest {
-			rows = append(rows, run)
+		target.runs = latestRuns(runs, sha, branch)
+	} else if errors.Is(err, ErrNotFound) {
+		tasks, err := gateRows(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
+		if err != nil {
+			return "", err
 		}
-		return gateTarget(rows), nil
-	}
-	if !errors.Is(err, ErrNotFound) {
+		target.tasks = latestTasks(tasks, sha, branch)
+	} else {
 		return "", err
 	}
-	tasks, err := gateRows(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
-	if err != nil {
-		return "", err
-	}
-	return gateTarget(latestTasks(tasks, sha, branch)), nil
+	url, _ := target.URL("")
+	return url, nil
 }
 
-func gateTarget(rows []workflowRun) string {
-	statuses := make([]string, 0, len(rows))
-	for _, row := range rows {
-		statuses = append(statuses, row.Status)
+// URL distinguishes a verdict without a link from an adapter that did not
+// supply rows. Only the latter needs a separate lookup.
+func (t RunTarget) URL(verdict string) (string, bool) {
+	rows := t.tasks
+	if t.runs != nil {
+		rows = make([]workflowRun, 0, len(t.runs))
+		for _, run := range t.runs {
+			rows = append(rows, run)
+		}
 	}
-	verdict := gateStatus(statuses)
+	if verdict == "" {
+		statuses := make([]string, 0, len(rows))
+		for _, row := range rows {
+			statuses = append(statuses, row.Status)
+		}
+		verdict = gateStatus(statuses)
+	}
 	var number int
 	var target string
 	for _, row := range rows {
@@ -783,7 +850,7 @@ func gateTarget(rows []workflowRun) string {
 			number, target = n, cmp.Or(row.HTMLURL, row.TargetURL)
 		}
 	}
-	return target
+	return target, rows != nil
 }
 
 func latestTasks(tasks []workflowRun, sha, branch string) []workflowRun {
@@ -1165,23 +1232,9 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 				continue
 			}
 			path := fmt.Sprintf("/repos/%s/actions/runs/%d", repoPath(owner, repo), run.ID)
-			jobs, err := c.runJobs(ctx, path)
-			if err != nil {
+			sent, err := c.cancelOriginal(ctx, path, run.ID, record)
+			if err != nil || sent && id != 0 {
 				return err
-			}
-			original := len(jobs) > 0
-			for _, job := range jobs {
-				original = original && job.RunID == run.ID && job.Attempt == 1
-			}
-			if original {
-				if record != nil {
-					if err := record(run.ID); err != nil {
-						return err
-					}
-				}
-				if err := c.do(ctx, http.MethodPost, path+"/cancel", nil, nil); err != nil || id != 0 {
-					return err
-				}
 			}
 			break
 		}
@@ -1190,6 +1243,46 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 		return ErrIneligibleRun
 	}
 	return nil
+}
+
+// Forge cancellation targets a run, not an attempt. Refresh stale job
+// evidence once, and never retry after recording intent or sending a POST.
+func (c *Client) cancelOriginal(ctx context.Context, path string, run int64, record func(int64) error) (bool, error) {
+	expired := errors.New("cancellation evidence expired")
+	for attempt := 0; ; attempt++ {
+		var expires time.Time
+		jobs, err := c.runJobs(ctx, path, func() error {
+			expires = time.Now().Add(5 * time.Second)
+			return nil
+		})
+		if err != nil || len(jobs) == 0 {
+			return false, err
+		}
+		for _, job := range jobs {
+			if job.RunID != run || job.Attempt != 1 {
+				return false, nil
+			}
+		}
+		refresh := false
+		_, _, err = c.requestChecked(ctx, http.MethodPost, path+"/cancel", nil, nil, func() error {
+			if !time.Now().Before(expires) {
+				refresh = attempt == 0
+				return expired
+			}
+			if record != nil {
+				if err := record(run); err != nil {
+					return err
+				}
+			}
+			if !time.Now().Before(expires) {
+				return expired
+			}
+			return nil
+		})
+		if !refresh {
+			return err == nil, err
+		}
+	}
 }
 
 func (c *Client) SetCommitStatus(ctx context.Context, owner, repo, sha, statusContext, state, desc, targetURL string) error {
@@ -1334,7 +1427,13 @@ func (c *Client) ProtectedBranch(ctx context.Context, owner, repo, branch string
 	if err := c.do(ctx, http.MethodGet, path, nil, &rules); err != nil {
 		return BranchProtection{}, err
 	}
+	if rules == nil {
+		return BranchProtection{}, errors.New("missing branch protection rules")
+	}
 	for _, p := range rules {
+		if p.RuleName == "" {
+			return BranchProtection{}, errors.New("missing branch protection rule name")
+		}
 		ok, err := matchBranchRule(p.RuleName, branch)
 		if err != nil {
 			return BranchProtection{}, err
@@ -1642,6 +1741,9 @@ func WithRunTime(ctx context.Context, d *time.Duration) context.Context {
 }
 
 func measureRuns(ctx context.Context, runs map[string]workflowRun) {
+	if target, ok := ctx.Value(targetKey{}).(*RunTarget); ok {
+		target.runs = runs
+	}
 	collectEvidence(ctx, runs)
 	d, _ := ctx.Value(timingKey{}).(*time.Duration)
 	if d == nil {

@@ -79,35 +79,27 @@ type Store struct {
 	db       sqlExecutor
 	stateTbl string
 	leaseTbl string
+	initErr  error
 }
 
 // New returns a Postgres-backed Store using db. namespace (optional) suffixes
 // the table names (shunt_queue_state_<ns>) so distinct tenants/forge
 // instances never share queue-state rows. The caller owns opening and closing
-// db, including registering the chosen Postgres driver.
+// db, including registering the chosen Postgres driver. Store operations
+// reject names outside [a-z0-9_] or too long for the generated index.
 func New(db *sql.DB, namespace string) *Store {
 	if db == nil {
 		return &Store{}
 	}
-	ns := sanitizeNamespace(namespace)
 	stateTbl, leaseTbl := "shunt_queue_state", "shunt_queue_leases"
-	if ns != "" {
-		stateTbl += "_" + ns
-		leaseTbl += "_" + ns
-	}
-	return &Store{db: stdDB{db: db}, stateTbl: stateTbl, leaseTbl: leaseTbl}
-}
-
-// sanitizeNamespace restricts a namespace to [a-z0-9_] so it can safely
-// suffix table names.
-func sanitizeNamespace(ns string) string {
-	var b strings.Builder
-	for _, r := range ns {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
-			b.WriteRune(r)
+	if namespace != "" {
+		stateTbl += "_" + namespace
+		leaseTbl += "_" + namespace
+		if strings.Trim(namespace, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" || len(stateTbl+"_updated_at_idx") > 63 {
+			return &Store{initErr: errors.New("state: postgres namespace must match [a-z0-9_]{1,30}")}
 		}
 	}
-	return b.String()
+	return &Store{db: stdDB{db: db}, stateTbl: stateTbl, leaseTbl: leaseTbl}
 }
 
 // ApplyMigrations ensures the backing tables and indexes exist.
@@ -115,10 +107,9 @@ func (p *Store) ApplyMigrations(ctx context.Context) error {
 	if err := p.ready(); err != nil {
 		return err
 	}
+	names := strings.NewReplacer("shunt_queue_state", p.stateTbl, "shunt_queue_leases", p.leaseTbl)
 	for _, migration := range []string{PostgresMigrationV1, PostgresMigrationV2, PostgresMigrationV3, PostgresMigrationV4} {
-		m := strings.ReplaceAll(migration, "shunt_queue_state", p.stateTbl)
-		m = strings.ReplaceAll(m, "shunt_queue_leases", p.leaseTbl)
-		if _, err := p.db.ExecContext(ctx, m); err != nil {
+		if _, err := p.db.ExecContext(ctx, hold.SchemaLock+names.Replace(migration)); err != nil {
 			return fmt.Errorf("state: apply postgres migrations: %w", err)
 		}
 	}
@@ -135,6 +126,9 @@ func (p *Store) AcquireLease(ctx context.Context, key checkpoint.QueueKey, holde
 // CheckUnmanaged rejects a newly acquired queue if this worker cannot
 // enforce its holds. Only the default namespace supports shared controls.
 func (p *Store) CheckUnmanaged(ctx context.Context, key checkpoint.QueueKey, holder string) error {
+	if err := p.ready(); err != nil {
+		return err
+	}
 	if p.leaseTbl != "shunt_queue_leases" {
 		return nil
 	}
@@ -374,20 +368,31 @@ func (p *Store) DeleteQueue(ctx context.Context, key checkpoint.QueueKey) error 
 		return err
 	}
 	guard, holder := p.writeGuard(ctx, 4)
-	args := []any{key.Owner, key.Repo, key.Base}
-	if guard != "" {
-		args = append(args, holder)
+	query := fmt.Sprintf("DELETE FROM %s WHERE owner = $1 AND repo = $2 AND base = $3", p.stateTbl)
+	if guard == "" {
+		_, err := p.db.ExecContext(ctx, query, key.Owner, key.Repo, key.Base)
+		return err
 	}
-	result, err := p.db.ExecContext(ctx, fmt.Sprintf(`
-DELETE FROM %s WHERE owner = $1 AND repo = $2 AND base = $3 %s
-`, p.stateTbl, guard), args...)
+	// A missing checkpoint is a successful retry only for the live owner.
+	// Lock and check the lease even when DELETE matches no rows.
+	var live bool
+	err := p.db.QueryRowContext(ctx, fmt.Sprintf(`
+WITH owned AS (SELECT 1 WHERE TRUE %s),
+removed AS (%s AND EXISTS (SELECT FROM owned))
+SELECT EXISTS (SELECT FROM owned)`, guard, query), key.Owner, key.Repo, key.Base, holder).Scan(&live)
 	if err != nil {
 		return fmt.Errorf("state: delete queue %s/%s@%s: %w", key.Owner, key.Repo, key.Base, err)
 	}
-	return checkLeaseWrite(result, guard)
+	if !live {
+		return errors.New("state: no current lease for checkpoint deletion")
+	}
+	return nil
 }
 
 func (p *Store) ready() error {
+	if p != nil && p.initErr != nil {
+		return p.initErr
+	}
 	if p == nil || p.db == nil {
 		return errors.New("state: nil postgres database")
 	}

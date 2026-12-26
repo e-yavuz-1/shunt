@@ -33,6 +33,12 @@ type fileConfig struct {
 	BisectFanout *int    `yaml:"bisect_fanout"`
 }
 
+// ValidStatusContext requires a literal name so an unrelated check cannot
+// satisfy the branch rule before shunt posts its status.
+func ValidStatusContext(name string) bool {
+	return strings.TrimSpace(name) != "" && !strings.ContainsAny(name, `*?\[]{}`)
+}
+
 func Apply(data []byte, defaults Settings) (Settings, error) {
 	var cfg fileConfig
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -58,8 +64,8 @@ func Apply(data []byte, defaults Settings) (Settings, error) {
 	}
 	if cfg.StatusCtx != nil {
 		statusCtx := strings.TrimSpace(*cfg.StatusCtx)
-		if statusCtx == "" {
-			return Settings{}, fmt.Errorf("status_context must not be empty")
+		if !ValidStatusContext(statusCtx) {
+			return Settings{}, fmt.Errorf("status_context must be a nonempty literal name")
 		}
 		out.StatusCtx = statusCtx
 	}

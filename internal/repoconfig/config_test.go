@@ -69,6 +69,8 @@ func TestApplyRejectsInvalidConfigWithoutPartialSettings(t *testing.T) {
 		want string
 	}{
 		{name: "unknown field", body: "unknown: true\n", want: "field unknown not found"},
+		{name: "wildcard context", body: "status_context: '*'\n", want: "status_context"},
+		{name: "single wildcard", body: "status_context: 'queue/?'\n", want: "status_context"},
 		{name: "bad duration", body: "batch_linger: soon\n", want: "batch_linger"},
 		{name: "negative batch", body: "max_batch: -1\n", want: "max_batch"},
 		{name: "bad fanout", body: "bisect_fanout: 0\n", want: "bisect_fanout"},

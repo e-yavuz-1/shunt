@@ -1,8 +1,9 @@
 services:
   shunt:
-    build: .
+    build: ..
     image: shunt:dev
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       SHUNT_INSTANCE: https://forge.example.com
       SHUNT_TOPIC: merge-queue

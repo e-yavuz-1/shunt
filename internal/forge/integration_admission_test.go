@@ -158,6 +158,20 @@ func TestForgeAdmissionIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("topic setup preserves wildcard approvals", func(t *testing.T) {
+		base := "it-glob-" + suffix
+		body := map[string]any{"rule_name": base + "*", "required_approvals": 2}
+		path := "/repos/" + repoPath(cfg.owner, cfg.repo) + "/branch_protections"
+		if err := client.do(ctx, http.MethodPost, path, body, nil); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := client.EnsureBranchProtection(ctx, cfg.owner, cfg.repo, base, "merge-queue", "bot")
+		rule, readErr := client.ProtectedBranch(ctx, cfg.owner, cfg.repo, base)
+		if changed || err == nil || readErr != nil || rule.RuleName != base+"*" || rule.RequiredApprovals != 2 {
+			t.Fatalf("changed=%t err=%v effective rule=%q approvals=%d read=%v", changed, err, rule.RuleName, rule.RequiredApprovals, readErr)
+		}
+	})
+
 	t.Run("CommitStatuses returns latest status per context", func(t *testing.T) {
 		var br struct {
 			Commit struct {

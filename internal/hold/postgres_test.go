@@ -27,6 +27,18 @@ func TestHoldTakeoverPostgres(t *testing.T) {
 	if err := leases.ApplyMigrations(ctx); err != nil {
 		t.Fatal(err)
 	}
+	started := make(chan error, 2)
+	for _, id := range []string{"first", "second"} {
+		go func() {
+			_, err := hold.OpenPostgres(db, id, 2)
+			started <- err
+		}()
+	}
+	for range 2 {
+		if err := <-started; err != nil {
+			t.Errorf("concurrent hold startup: %v", err)
+		}
+	}
 	q := hold.Queue{Owner: "org", Repo: "repo", Base: "main"}
 	key := checkpoint.QueueKey{Owner: q.Owner, Repo: q.Repo, Base: q.Base}
 	standby, err := sql.Open("pgx", "sslmode=disable")

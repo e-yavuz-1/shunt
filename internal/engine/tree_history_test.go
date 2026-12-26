@@ -13,7 +13,7 @@ func TestTreeHoldRestoresReadOnlyHistory(t *testing.T) {
 	cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
 		Reports: &Reports{TraceAttempts: 8}, Checkpoint: store, Policy: Policy{VerifyMergeTrees: true}}
 	e := New(cfg, m, st)
-	drive(e, 3)
+	drive(t, e, 3)
 	key := e.metricLabels()
 	before, err := cfg.Reports.History(t.Context(), key, HistoryFilter{PR: 1})
 	if err != nil || len(before.Attempts) != 1 || !strings.Contains(e.treeHold, "merge_tree_mismatch") {
@@ -24,7 +24,7 @@ func TestTreeHoldRestoresReadOnlyHistory(t *testing.T) {
 	m.prs[2].Head.Sha = "changed"
 	cfg.Reports = &Reports{TraceAttempts: 8}
 	restarted := New(cfg, m, st)
-	drive(restarted, 2)
+	drive(t, restarted, 2)
 	after, err := cfg.Reports.History(t.Context(), key, HistoryFilter{PR: 1})
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatalf("history changed across restart: before=%+v after=%+v err=%v", before, after, err)

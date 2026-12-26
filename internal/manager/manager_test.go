@@ -12,13 +12,54 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
 )
+
+type fleetLease struct {
+	engine.ForgeAPI
+	renewed time.Time
+}
+
+func (l *fleetLease) AcquireLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (l *fleetLease) RenewLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	l.renewed = time.Now()
+	return true, nil
+}
+
+func (l *fleetLease) ListOpenPRs(context.Context, string, string, string) ([]forge.PullRequest, error) {
+	return nil, forge.ErrUnavailable
+}
+
+func TestLeaseSurvivesSlowFleetPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := new(fleetLease)
+		cfg := engine.Config{Owner: "o", Repo: "r", Base: "main", Lease: l, LeaseHolderID: "worker", LeaseTTL: time.Minute}
+		m := newTestManager(t, 1)
+		entry := newManagedEngine(engine.New(cfg, l, nil), cfg)
+		m.engines["first"] = entry
+		m.Tick(t.Context())
+		time.Sleep(2*time.Minute + time.Second)
+		entry.drain()
+		if time.Since(l.renewed) >= cfg.LeaseTTL {
+			t.Fatal("lease expired while visiting other queues")
+		}
+		last := l.renewed
+		time.Sleep(time.Minute)
+		if l.renewed != last {
+			t.Fatal("removed queue still renewing its lease")
+		}
+	})
+}
 
 func TestTickLogsStatusWithoutPrivateDetails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +221,70 @@ bisect_fanout: 2
 	}
 	if m.engines["o/r@trunk"].engine != firstEngine {
 		t.Fatal("refresh recreated unchanged engine")
+	}
+}
+
+func TestIdleTopicReads(t *testing.T) {
+	for _, n := range []int{1, 10, 50} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			var searches, configs, protections, pulls atomic.Int64
+			repos := make([]map[string]any, n)
+			for i := range repos {
+				repos[i] = map[string]any{"name": "r" + strconv.Itoa(i), "owner": map[string]string{"login": "o"}, "default_branch": "main"}
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected write: %s %s", r.Method, r.URL.Path)
+				}
+				switch path := r.URL.Path; {
+				case path == "/api/v1/repos/search":
+					searches.Add(1)
+					page := repos
+					if r.URL.Query().Get("page") == "2" {
+						page = repos[:0]
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": page})
+				case strings.HasSuffix(path, "/raw/.shunt.yml"):
+					configs.Add(1)
+					http.NotFound(w, r)
+				case strings.HasSuffix(path, "/branch_protections/main"):
+					protections.Add(1)
+					_ = json.NewEncoder(w).Encode(forge.BranchProtection{EnablePush: true, EnablePushWhitelist: true,
+						EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}})
+				case strings.HasSuffix(path, "/branch_protections/mq/main/staging*"):
+					protections.Add(1)
+					writeSatisfiedStagingProtection(t, w, r)
+				case strings.HasSuffix(path, "/pulls"):
+					pulls.Add(1)
+					_, _ = w.Write([]byte("[]"))
+				default:
+					t.Errorf("unexpected path: %s", path)
+				}
+			}))
+			defer srv.Close()
+			cfg := forge.DefaultConfig()
+			cfg.RatePerSecond, cfg.RateBurst = 1000, 1000
+			fc, err := forge.NewWithConfig(srv.URL, "token", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := New(fc, Config{Topic: "queue", StatusCtx: "queue", BotUser: "bot", InstanceURL: srv.URL, Metrics: metrics.New()})
+			defer m.Close()
+			for range 3 {
+				if err := m.Refresh(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				m.Tick(t.Context())
+			}
+			t.Logf("3 cycles: search=%d config=%d protection=%d pulls=%d", searches.Load(), configs.Load(), protections.Load(), pulls.Load())
+			wantSearches := int64(3)
+			if n == 50 {
+				wantSearches *= 2 // full page plus terminal empty page
+			}
+			if searches.Load() != wantSearches || len(m.engines) != n || configs.Load() != int64(3*n) || pulls.Load() != int64(3*n) || protections.Load() != int64(2*n) {
+				t.Error("unexpected discovery or idle reconciliation cost")
+			}
+		})
 	}
 }
 
@@ -376,7 +481,7 @@ func (f *fakeReconciler) Reconcile(ctx context.Context) error {
 
 // newTestManager builds a Manager with no forge client, suitable for
 // white-box lifecycle tests that inject engines directly.
-func newTestManager(t *testing.T, maxConcurrent int) *Manager {
+func newTestManager(t testing.TB, maxConcurrent int) *Manager {
 	t.Helper()
 	return &Manager{
 		logger:        slog.Default(),

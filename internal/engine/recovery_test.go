@@ -9,6 +9,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -56,6 +57,132 @@ func (s *treeStager) CommitTrees(_ context.Context, sha string, heads []string) 
 	return []string{"tree-head-" + strings.TrimPrefix(sha, "merge-")}, nil
 }
 
+type changingTrees struct {
+	*treeStager
+	change func()
+}
+
+func (s changingTrees) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
+	if len(heads) == 0 {
+		s.change()
+	}
+	return s.treeStager.CommitTrees(ctx, sha, heads)
+}
+
+func TestVerifiedReleaseScan(t *testing.T) {
+	for _, mode := range []string{"stable", "shared", "changed suffix", "changed during failed read"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2, 3, 4)
+			st := changingTrees{&treeStager{mock: m}, func() {
+				switch mode {
+				case "shared":
+					m.addPR(5)
+					m.prs[5].Head.Sha = m.prs[1].Head.Sha
+				case "changed suffix", "changed during failed read":
+					m.prs[4].Head.Sha = "new"
+				}
+			}}
+			if mode == "changed during failed read" {
+				st.mode = "unavailable"
+			}
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
+				Policy: Policy{RejectBouncedHeads: true, VerifyMergeTrees: true}}, treeForge{m}, st)
+			drive(t, e, 2)
+			if st.reads != 2 || (m.nativePending[1] != "") != (mode == "stable") {
+				t.Fatalf("tree reads=%d releases=%v", st.reads, m.nativePending)
+			}
+			if mode == "stable" && m.listCalls != 2 {
+				t.Fatalf("got %d scans, want admission and one after Git verification", m.listCalls)
+			}
+		})
+	}
+}
+
+func TestDeferredVerifiedRelease(t *testing.T) {
+	for _, mode := range []string{"stable", "cancel", "gate", "suffix", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 3, 4, 5, 6)
+			st := changingTrees{&treeStager{mock: m}, func() {
+				switch mode {
+				case "cancel":
+					m.automerge[3], m.scheduleLive[3] = false, false
+				case "gate":
+					m.runStatus = "failure"
+				case "suffix":
+					m.prs[6].Head.Sha = "changed"
+				case "shared":
+					m.addPR(7)
+					m.prs[7].Head.Sha = m.prs[3].Head.Sha
+				}
+			}}
+			e := New(Config{Base: "main", StagingBranch: "stage", StatusCtx: "queue",
+				Policy: Policy{RejectBouncedHeads: true, VerifyMergeTrees: true}}, treeForge{m}, st)
+			drive(t, e, 1)
+			e.pending = [][]int{{1}}
+			if _, err := e.checkActive(t.Context()); err != nil || st.reads != 0 || e.active[0].outcome != "success" {
+				t.Fatalf("expected deferred green batch, reads=%d err=%v", st.reads, err)
+			}
+			e.pending = nil
+			if _, err := e.checkActive(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if st.reads != 2 || (m.nativePending[3] != "") != (mode == "stable") {
+				t.Fatalf("tree reads=%d releases=%v", st.reads, m.nativePending)
+			}
+		})
+	}
+}
+
+func TestGitNativeMergeEvidence(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	base := gitOutput(t, dir, "rev-parse", "HEAD")
+	git(t, dir, "checkout", "-b", "feature")
+	git(t, dir, "commit", "--allow-empty", "-m", "change")
+	git(t, dir, "checkout", "main")
+	git(t, dir, "merge", "--no-ff", "-m", "native", "feature")
+	tip := gitOutput(t, dir, "rev-parse", "HEAD")
+	tree := gitOutput(t, dir, "rev-parse", "HEAD^{tree}")
+	for _, mode := range []string{"match", "wrong parent", "wrong tree", "root", "recovery with conflicting parent"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
+			drive(t, e, 1)
+			e.cfg.Policy.VerifyMergeTrees = true
+			e.st = gitops.NewStager("file://"+dir, "", "", "", "")
+			a := e.active[0]
+			a.releasedPR, a.testedTrees = 1, map[int]string{1: tree}
+			e.rootAnchor[a.runID] = base
+			pr := *m.prs[1]
+			pr.Merged, pr.MergeCommitSHA = true, tip
+			switch mode {
+			case "wrong parent":
+				e.rootAnchor[a.runID] = tip
+			case "wrong tree":
+				a.testedTrees[1] = "different"
+			case "root":
+				pr.MergeCommitSHA = base
+			case "recovery with conflicting parent":
+				pr.MergeParentSHA = gitOutput(t, dir, "rev-parse", "HEAD^2")
+				m.prs[1] = &pr
+				b := &checkpoint.ActiveBatchSnapshot{ReleasedPR: 1, ReleaseTree: tree,
+					PRs: []checkpoint.PullRequestSnapshot{{Number: 1, HeadSHA: pr.Head.Sha}}}
+				var recovery releaseRecovery
+				err := e.recoverTreeRelease(t.Context(), b, pr.MergeParentSHA, &recovery)
+				if err == nil || len(recovery.merged) != 0 || !strings.Contains(e.treeHold, "parent") {
+					t.Fatalf("conflicting parent credited: merged=%d hold=%q err=%v", len(recovery.merged), e.treeHold, err)
+				}
+				return
+			}
+			ok, err := e.confirmMerge(t.Context(), a.runID, a, pr)
+			hold := mode == "wrong tree" || mode == "root"
+			if ok != (mode == "match") || (err != nil) != hold || (e.treeHold != "") != hold {
+				t.Fatalf("confirmed=%v hold=%q err=%v", ok, e.treeHold, err)
+			}
+		})
+	}
+}
+
 // Capture the last durable state at the point the forge accepts success.
 type releaseForge struct {
 	treeForge
@@ -81,12 +208,12 @@ func TestTreeReleaseCrash(t *testing.T) {
 			cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
 				Reports: &Reports{TraceAttempts: 8}, Checkpoint: store, Policy: Policy{VerifyMergeTrees: true}}
 			e := New(cfg, f, st)
-			drive(e, 2)
+			drive(t, e, 2)
 			if f.at == nil || len(f.at.Active) != 1 || f.at.Active[0].ReleasedPR != 0 {
 				t.Fatal("expected durable intent without claiming release")
 			}
 			if mode == "before status" {
-				delete(m.latestStatus, 1)
+				delete(m.prStatuses, m.prs[1].Head.Sha)
 				delete(m.nativePending, 1)
 				store.saved = f.at
 				e = New(cfg, f, st)
@@ -100,7 +227,9 @@ func TestTreeReleaseCrash(t *testing.T) {
 				store.saved = f.at
 				st.mode = "different"
 				e = New(cfg, f, st)
-				drive(e, 1)
+				if err := e.Reconcile(t.Context()); err == nil || !strings.Contains(err.Error(), "waiting for native merge of PR #1") {
+					t.Fatalf("expected pending merge: %v", err)
+				}
 				if e.checkpointLoaded || store.saved != f.at {
 					t.Fatal("discarded a pending release")
 				}
@@ -109,7 +238,7 @@ func TestTreeReleaseCrash(t *testing.T) {
 			if mode == "changed suffix" || mode == "held restart" {
 				st.mode = "different"
 				if mode == "held restart" {
-					drive(e, 1)
+					drive(t, e, 1)
 					if e.treeHold == "" {
 						t.Fatal("expected a mismatch before restart")
 					}
@@ -121,7 +250,7 @@ func TestTreeReleaseCrash(t *testing.T) {
 			}
 			e = New(cfg, f, st)
 			for range 6 {
-				drive(e, 1)
+				drive(t, e, 1)
 				m.advanceNative()
 			}
 			if len(m.staged) != 1 {
@@ -147,14 +276,17 @@ func TestTreeReleaseRequiresDurableIntent(t *testing.T) {
 	cfg := Config{Owner: "org", Repo: "app", Base: "main", StatusCtx: "queue", StagingBranch: "stage",
 		Checkpoint: store, Policy: Policy{VerifyMergeTrees: true}}
 	e := New(cfg, m, &treeStager{mock: m})
-	drive(e, 1)
+	drive(t, e, 1)
 	store.fail = true
-	drive(e, 1)
-	if len(m.merged) != 0 || m.latestStatus[1].Status == "success" {
+	if err := e.Reconcile(t.Context()); err == nil || !strings.Contains(err.Error(), "save queue checkpoint: offline") {
+		t.Fatalf("expected failed checkpoint: %v", err)
+	}
+	m.advanceNative()
+	if len(m.merged) != 0 || m.latestStatus(1).Status == "success" {
 		t.Fatal("released despite a failed checkpoint")
 	}
 	store.fail = false
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(m.merged) != 1 || len(m.staged) != 1 {
 		t.Fatalf("retry merged=%v staged=%v", m.merged, m.staged)
 	}
@@ -163,7 +295,7 @@ func TestTreeReleaseRequiresDurableIntent(t *testing.T) {
 func TestDiscardedCheckpointDropsPendingOrigins(t *testing.T) {
 	m := newMock(2, 1, 2)
 	e := traceEngine(m, 12)
-	drive(e, 2)
+	drive(t, e, 2)
 	snap := e.snapshot()
 	if len(e.history.Pending) == 0 {
 		t.Fatal("missing pending split")
@@ -187,7 +319,7 @@ func TestVerifyMergeTrees(t *testing.T) {
 				Checkpoint: &memoryCheckpointStore{}, Policy: Policy{VerifyMergeTrees: mode != "off"}}
 			e := New(cfg, treeForge{m}, st)
 			for i := 0; i < 10; i++ {
-				drive(e, 1)
+				drive(t, e, 1)
 				m.advanceNative()
 				for _, n := range m.merged {
 					m.prs[n].MergeTreeSHA = m.prs[n].MergeCommitSHA
@@ -240,9 +372,9 @@ func TestReleaseReadsQueueStatusOnce(t *testing.T) {
 	for _, policy := range []Policy{{}, {ExternalMerger: true}, {RejectBouncedHeads: true}} {
 		m := newMock(-1, 1)
 		e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: policy}, m, m)
-		drive(e, 1)
+		drive(t, e, 1)
 		m.statusReads = 0
-		drive(e, 1)
+		drive(t, e, 1)
 		if m.statusReads != 1 || len(m.merged) != 1 {
 			t.Errorf("policy %+v: reads=%d merged=%v", policy, m.statusReads, m.merged)
 		}
@@ -252,9 +384,9 @@ func TestReleaseReadsQueueStatusOnce(t *testing.T) {
 func TestManualMergeWithAnotherStageSuccess(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	a := e.active[0]
-	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other"), CreatedAt: e.now()}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other"), CreatedAt: e.now()}}
 	pr := *m.prs[1]
 	pr.Merged, pr.MergeCommitSHA, pr.MergeParentSHA = true, "manual", e.rootAnchor[a.runID]
 	ok, err := e.confirmMerge(t.Context(), a.runID, a, pr)
@@ -268,7 +400,7 @@ func TestRejectionRetryPreservesNewDecision(t *testing.T) {
 	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}
 	e := New(cfg, m, m)
 	m.failStatusState, m.failStatusCount = "failure", 1
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(e.pendingRejections) != 1 {
 		t.Fatal("missing rejection retry")
 	}
@@ -280,10 +412,10 @@ func TestRejectionRetryPreservesNewDecision(t *testing.T) {
 	m.prs[1].Head.Sha = "replacement"
 	m.addPR(2)
 	m.prs[2].Base.Ref, m.prs[2].Head.Sha = "other", "head-1"
-	m.latestStatus[2] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other")}
+	m.prStatuses[m.prs[2].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other")}}
 	e.retryRejections(t.Context())
-	if m.latestStatus[2].Status != "success" || len(e.pendingRejections) != 0 {
-		t.Fatalf("obsolete rejection: %v, pending=%v", m.latestStatus, e.pendingRejections)
+	if m.latestStatus(2).Status != "success" || len(e.pendingRejections) != 0 {
+		t.Fatalf("obsolete rejection: %v, pending=%v", m.prStatuses, e.pendingRejections)
 	}
 }
 
@@ -305,7 +437,7 @@ func TestRetryKeepsExistingDecision(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{RejectBouncedHeads: true}}, m, m)
 	e.pendingRejections = map[string]string{"head-1": "error"}
-	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", TargetURL: e.commitURL("other")}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "success", TargetURL: e.commitURL("other")}}
 	e.retryRejections(t.Context())
 	if len(m.statuses)+len(e.pendingRejections) != 0 {
 		t.Fatal("replayed a rejection over a newer decision")
@@ -316,9 +448,9 @@ func TestRetryAfterQueueAnnotation(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{RejectBouncedHeads: true}}, m, m)
 	e.pendingRejections = map[string]string{"head-1": "failure"}
-	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "pending", Description: queueBlockedDescription}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "pending", Description: queueBlockedDescription}}
 	e.retryRejections(t.Context())
-	if !isRejection(m.latestStatus[1]) {
+	if !isRejection(m.latestStatus(1)) {
 		t.Fatal("prior queue annotation suppressed the rejection")
 	}
 }
@@ -328,24 +460,24 @@ func TestRetryRejectedHead(t *testing.T) {
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}
 	e := New(cfg, m, m)
 	m.failStatusState, m.failStatusCount = "failure", 2
-	drive(e, 2)
+	drive(t, e, 2)
 	snapshot := e.snapshot()
 	e = New(cfg, m, m)
 	if err := e.applySnapshot(t.Context(), snapshot); err != nil {
 		t.Fatal(err)
 	}
 	m.addPR(2)
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 2 || len(m.staged[1]) != 1 || m.staged[1][0] != 2 {
 		t.Fatalf("only the unrelated PR should enter staging: %v", m.staged)
 	}
-	drive(e, 4)
-	if m.latestStatus[1].Description != rejectedHead || !m.scheduleLive[1] || len(m.staged) != 2 {
-		t.Fatalf("rejection did not survive restart: %v, %v", m.latestStatus, m.staged)
+	drive(t, e, 4)
+	if m.latestStatus(1).Description != rejectedHead || !m.scheduleLive[1] || len(m.staged) != 2 {
+		t.Fatalf("rejection did not survive restart: %v, %v", m.prStatuses, m.staged)
 	}
 	m.prs[1].Head.Sha = "replacement"
-	delete(m.latestStatus, 1)
-	drive(e, 1)
+	delete(m.prStatuses, m.prs[1].Head.Sha)
+	drive(t, e, 1)
 	if len(m.staged) != 3 || m.staged[2][0] != 1 {
 		t.Fatalf("replacement head not admitted: %v", m.staged)
 	}
@@ -355,8 +487,8 @@ func TestRejectionAlreadyDelivered(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue", Policy: Policy{RejectBouncedHeads: true}}, m, m)
 	e.pendingRejections = map[string]string{"head-1": "error"}
-	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "error", Description: rejectedHead}
-	drive(e, 1)
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "error", Description: rejectedHead}}
+	drive(t, e, 1)
 	if len(m.staged)+len(m.statuses)+len(e.pendingRejections) != 0 {
 		t.Fatal("replayed a delivered rejection or staged its head")
 	}
@@ -365,14 +497,14 @@ func TestRejectionAlreadyDelivered(t *testing.T) {
 func TestWithdrawnExternalSchedule(t *testing.T) {
 	m := newMock(1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{ExternalMerger: true}}, m, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	m.automerge[1], m.scheduleLive[1] = false, false
-	drive(e, 1)
-	if m.bounced[1] || isRejection(m.latestStatus[1]) || m.scheduleLive[1] {
-		t.Fatalf("withdrawn PR treated as a rejection: %v", m.latestStatus)
+	drive(t, e, 1)
+	if m.bounced[1] || isRejection(m.latestStatus(1)) || m.scheduleLive[1] {
+		t.Fatalf("withdrawn PR treated as a rejection: %v", m.prStatuses)
 	}
 	m.automerge[1], m.scheduleLive[1] = true, true
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 2 {
 		t.Fatal("withdrawal prevented a later reschedule")
 	}
@@ -385,7 +517,7 @@ func TestExternalMergerOwnsSchedules(t *testing.T) {
 	if !m.scheduleLive[1] {
 		t.Error("cancelled an external schedule")
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 0 {
 		t.Error("retried a rejected head under the same schedule")
 	}
@@ -399,15 +531,15 @@ func TestExternalMergerOwnsSchedules(t *testing.T) {
 func TestRejectedHeadNeedsNewCommit(t *testing.T) {
 	m := newMock(-1, 1)
 	cfg := Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage", Policy: Policy{RejectBouncedHeads: true}}
-	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "failure", Description: "merge queue: PR rejected"}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "queue", Status: "failure", Description: "merge queue: PR rejected"}}
 	e := New(cfg, m, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 0 {
 		t.Fatal("restaged the rejected head")
 	}
 	m.prs[1].Head.Sha = "replacement"
-	delete(m.latestStatus, 1) // No rejection on the replacement commit.
-	drive(e, 1)
+	delete(m.prStatuses, m.prs[1].Head.Sha) // No rejection on the replacement commit.
+	drive(t, e, 1)
 	if len(m.staged) != 1 {
 		t.Fatal("did not admit the replacement head")
 	}
@@ -525,9 +657,9 @@ func TestExternalCheckRecoveryOnNewHead(t *testing.T) {
 	for _, state := range []string{"pending", "failure", "", "pending", "success"} {
 		if state == "" {
 			m.prs[1].Head.Sha = "next"
-			m.prStatuses[1] = nil
+			m.prStatuses[m.prs[1].Head.Sha] = nil
 		} else {
-			m.prStatuses[1] = []forge.CommitStatus{{Context: "external/test", Status: state}}
+			m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "external/test", Status: state}}
 		}
 		if err := e.Reconcile(t.Context()); err != nil {
 			t.Fatal(err)
@@ -544,7 +676,7 @@ func TestExternalCheckRecoveryOnNewHead(t *testing.T) {
 func TestRequiredCheckNeedsExplicitSuccess(t *testing.T) {
 	m := newMock(-1, 1)
 	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"external/test"}}
-	m.prStatuses[1] = []forge.CommitStatus{{Context: "external/test"}}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "external/test"}}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
@@ -614,7 +746,7 @@ func TestVerifiedLeafKeepsStagingRef(t *testing.T) {
 	m := newMock(2, 1, 2)
 	e := traceEngine(m, 8)
 	e.cfg.Policy.VerifyMergeTrees = true
-	drive(e, 4)
+	drive(t, e, 4)
 	if len(m.stagingBranches) < 2 || strings.Contains(strings.Join(m.calls, ","), "delete:"+m.stagingBranches[1]) {
 		t.Fatalf("staging branch must remain fetchable until landing: %v", m.calls)
 	}

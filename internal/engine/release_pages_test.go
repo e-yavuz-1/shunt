@@ -75,7 +75,7 @@ func TestNextGuardedReleaseReads(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			m := newMock(-1, 1, 2)
 			e, _, _ := holdEngine(t, 0, m)
-			drive(e, 2)
+			drive(t, e, 2)
 			var gets, schedules int
 			m.beforeGetPR = func(n int) {
 				if n == 2 {
@@ -106,7 +106,7 @@ func TestNextGuardedReleaseReads(t *testing.T) {
 				if gets != 2 || schedules != 2 || m.nativePending[2] == "" {
 					t.Fatalf("gets=%d schedules=%d pending=%v", gets, schedules, m.nativePending)
 				}
-			} else if m.nativePending[2] != "" || m.latestStatus[2].Status == "success" {
+			} else if m.nativePending[2] != "" || m.latestStatus(2).Status == "success" {
 				t.Fatalf("released after %s", change)
 			}
 		})
@@ -116,7 +116,7 @@ func TestNextGuardedReleaseReads(t *testing.T) {
 func TestMergeDuringHandoffChecks(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -138,11 +138,11 @@ func TestMergeDuringHandoffChecks(t *testing.T) {
 func TestSharedHeadBeforeFirstRelease(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, _, _ := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	m.addPR(3)
 	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
-	drive(e, 1)
-	if m.prs[1].Merged || m.latestStatus[1].Status == "success" {
+	drive(t, e, 1)
+	if m.prs[1].Merged || m.latestStatus(1).Status == "success" {
 		t.Fatal("released a shared head on the first scan")
 	}
 }
@@ -150,14 +150,14 @@ func TestSharedHeadBeforeFirstRelease(t *testing.T) {
 func TestSharedHeadAppearsBetweenReleases(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, _, _ := holdEngine(t, 0, m)
-	drive(e, 2)
+	drive(t, e, 2)
 	if !m.prs[1].Merged || m.prs[2].Merged {
 		t.Fatal("expected only the first release")
 	}
 	m.addPR(3)
 	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[2].Head.Sha
-	drive(e, 2)
-	if m.prs[2].Merged || m.latestStatus[2].Status == "success" {
+	drive(t, e, 2)
+	if m.prs[2].Merged || m.latestStatus(2).Status == "success" {
 		t.Fatal("reused ownership evidence across a merge")
 	}
 }
@@ -166,10 +166,10 @@ func TestReleaseUsesOneStatusList(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
 	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"ci"}}
-	m.prStatuses[1] = []forge.CommitStatus{{Context: "ci", Status: "success"}}
-	drive(e, 1)
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "ci", Status: "success"}}
+	drive(t, e, 1)
 	m.statusReads, m.statusLists = 0, 0
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.merged) != 1 || m.statusReads != 0 || m.statusLists != 1 {
 		t.Fatalf("merged=%v redundant reads=%d lists=%d", m.merged, m.statusReads, m.statusLists)
 	}
@@ -195,7 +195,7 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 		m.prs[2].Head.Sha = m.prs[1].Head.Sha
 		m.prs[2].Base.Ref = base
 		e, store, q := holdEngine(t, 0, m)
-		drive(e, 1)
+		drive(t, e, 1)
 		view, err := store.Report(q)(t.Context(), true)
 		if err != nil {
 			t.Fatal(err)
@@ -213,6 +213,64 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 		if fmt.Sprint(m.staged) != "[[3]]" {
 			t.Fatalf("base=%s staged=%v", base, m.staged)
 		}
+	}
+}
+
+func TestPendingBatchListCost(t *testing.T) {
+	for _, mode := range []string{"front", "sparse", "ignored sort", "rejected sort", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1)
+			for n := 1; n <= 72; n++ {
+				m.addPR(n)
+			}
+			if mode == "sparse" {
+				m.scheduleLive[2], m.automerge[2] = false, false
+			}
+			var rows atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				page, _ := strconv.Atoi(q.Get("page"))
+				if q.Get("sort") != "" && mode == "rejected sort" {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					return
+				}
+				items := []forge.PullRequest{}
+				for i := (page - 1) * limit; i < min(page*limit, 72); i++ {
+					n := 72 - i
+					if q.Get("sort") == "oldest" && mode != "ignored sort" {
+						n = i + 1
+					}
+					items = append(items, *m.prs[n])
+				}
+				rows.Add(int32(len(items)))
+				w.Header().Set("X-Total-Count", "72")
+				_ = json.NewEncoder(w).Encode(items)
+			}))
+			defer srv.Close()
+			cfg := forge.DefaultConfig()
+			cfg.StrictPagination = mode == "strict"
+			client, err := forge.NewWithConfig(srv.URL, "", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _, _ := holdEngine(t, 0, m)
+			e.fc, e.cfg.MaxBatch = releasePages{m, client}, 4
+			drive(t, e, 1)
+			m.runStatus = "running"
+			rows.Store(0)
+			drive(t, e, 1)
+			if len(e.active) != 1 || rows.Load() > 76 || mode == "front" && rows.Load() != 4 || mode != "front" && rows.Load() < 72 {
+				t.Fatalf("active=%d refreshed rows=%d", len(e.active), rows.Load())
+			}
+			// A new owner outside the refresh window must still prevent release.
+			m.prs[20].Head.Sha, m.prs[20].Base.Ref = m.prs[1].Head.Sha, "other"
+			m.runStatus = "success"
+			drive(t, e, 1)
+			if m.nativePending[1] != "" || m.latestStatus(1).Status == "success" {
+				t.Fatal("released a shared head")
+			}
+		})
 	}
 }
 
@@ -235,7 +293,7 @@ func TestLargeBatchScanBudget(t *testing.T) {
 			}
 			e, _, _ := holdEngine(t, 0, m)
 			e.cfg.MaxBatch = 25
-			drive(e, 1)
+			drive(t, e, 1)
 			m.runStatus = tc.status
 			if tc.shared {
 				m.prs[250].Base.Ref, m.prs[250].Head.Sha = "other", m.prs[1].Head.Sha
@@ -279,7 +337,9 @@ func TestReleasePageCount(t *testing.T) {
 		{"single page", "1", "", 1, true},
 		{"capped", "2", "2", 2, true},
 		{"last page conflict", "2", "2", 2, false},
-		{"changing count", "3", "2", 2, false},
+		{"changing count", "3", "2", 4, false}, // One full retry, then fail closed.
+		{"increasing count", "2", "3", 4, false},
+		{"shifted page", "2", "2", 2, false},
 		{"truncated", "3", "3", 3, false},
 		{"strict truncated", "3", "3", 3, false},
 		{"strict complete", "2", "2", 3, true},
@@ -291,7 +351,7 @@ func TestReleasePageCount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMock(-1, 1)
 			e, _, _ := holdEngine(t, 0, m)
-			drive(e, 1)
+			drive(t, e, 1)
 			m.addPR(2)
 			m.prs[2].Base.Ref = "other"
 			if tc.name == "last page conflict" || tc.name == "next link" {
@@ -318,6 +378,11 @@ func TestReleasePageCount(t *testing.T) {
 				}
 				items := []forge.PullRequest{}
 				if page == 1 || page == 2 && tc.name != "single page" {
+					// An insertion and removal can keep the count stable
+					// while moving the first PR onto the next page.
+					if tc.name == "shifted page" {
+						page = 1
+					}
 					items = append(items, *m.prs[page])
 				}
 				_ = json.NewEncoder(w).Encode(items)
@@ -353,7 +418,7 @@ func TestReleaseScan(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMock(-1, 1)
 			e, _, _ := holdEngine(t, 0, m)
-			drive(e, 1)
+			drive(t, e, 1)
 			for i := 2; i <= 72; i++ {
 				m.addPR(i)
 				m.prs[i].Base.Ref = "other"
@@ -409,7 +474,7 @@ func (m advancingList) ListOpenPRs(ctx context.Context, owner, repo, base string
 func TestBaseChangesDuringReleaseScan(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	e.fc = advancingList{m}
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
@@ -429,10 +494,10 @@ func (m withdrawnSchedule) ListOpenPRs(ctx context.Context, owner, repo, base st
 func TestScheduleWithdrawnDuringReleaseScan(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	e.fc = withdrawnSchedule{m}
-	drive(e, 1)
-	if m.automerge[1] || m.latestStatus[1].Status == "success" {
+	drive(t, e, 1)
+	if m.automerge[1] || m.latestStatus(1).Status == "success" {
 		t.Fatal("released after withdrawal", m.statuses)
 	}
 }
@@ -447,13 +512,13 @@ func (f changedGate) ListOpenPRs(ctx context.Context, owner, repo, base string) 
 func TestGateFailsDuringReleaseScan(t *testing.T) {
 	m := newMock(-1, 1)
 	e, _, _ := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	e.fc = changedGate{m}
-	drive(e, 1)
+	drive(t, e, 1)
 	if m.runStatus != "failure" {
 		t.Fatal("scan not reached")
 	}
-	if m.latestStatus[1].Status == "success" || m.nativePending[1] != "" {
+	if m.latestStatus(1).Status == "success" || m.nativePending[1] != "" {
 		t.Fatal("released after staging failed during scan")
 	}
 }

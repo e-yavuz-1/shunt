@@ -207,7 +207,7 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 			jobs, ok := cache[run.ID]
 			if !ok {
 				var err error
-				jobs, err = c.runJobs(ctx, fmt.Sprintf("%s/%d", path, run.ID))
+				jobs, err = c.runJobs(ctx, fmt.Sprintf("%s/%d", path, run.ID), nil)
 				if err != nil {
 					return "", err
 				}
@@ -264,9 +264,9 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 	return priority[outcome], nil
 }
 
-func (c *Client) runJobs(ctx context.Context, path string) ([]gateJob, error) {
+func (c *Client) runJobs(ctx context.Context, path string, before func() error) ([]gateJob, error) {
 	var header http.Header
-	data, _, err := c.requestHeaders(ctx, http.MethodGet, path+"/jobs", nil, &header)
+	data, _, err := c.requestChecked(ctx, http.MethodGet, path+"/jobs", nil, &header, before)
 	if err != nil {
 		return nil, err
 	}

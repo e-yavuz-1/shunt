@@ -83,6 +83,10 @@ type PendingNodeSnapshot struct {
 	PRs   []int  `json:"PRs"`
 	RunID string `json:"RunID"`
 	Path  string `json:"Path"`
+
+	// A cancellation requeues a node between staging attempts.
+	RetryKey    string `json:"RetryKey,omitempty"`
+	GateRetries int    `json:"GateRetries,omitempty"`
 }
 
 // BisectionTreeSnapshot persists a root's held leaves and finalization cursor.
@@ -100,7 +104,7 @@ type BisectionTreeSnapshot struct {
 	Held     []HeldLeafSnapshot    `json:"Held"`
 }
 
-// HeldLeafSnapshot is a gate-terminal leaf whose source action is deferred.
+// HeldLeafSnapshot defers a terminal gate or staging conflict until finalization.
 type HeldLeafSnapshot struct {
 	Batch   ActiveBatchSnapshot `json:"Batch"`
 	Outcome string              `json:"Outcome"`
@@ -120,6 +124,7 @@ type ActiveBatchSnapshot struct {
 	ReleasedPR         int                   `json:"ReleasedPR,omitempty"`
 	ReleasedAt         time.Time             `json:"ReleasedAt,omitzero"`
 	MissingGateRetries int                   `json:"MissingGateRetries"`
+	GateExhausted      bool                  `json:"GateExhausted,omitempty"`
 	RunID              string                `json:"RunID"`
 	LineagePath        string                `json:"LineagePath"`
 	ExactKey           string                `json:"ExactKey"`
@@ -185,7 +190,7 @@ func (s QueueSnapshot) Validate() error {
 		}
 	}
 	for i, node := range s.PendingNodes {
-		if len(node.PRs) == 0 || (node.RunID == "") != (node.Path == "") {
+		if len(node.PRs) == 0 || (node.RunID == "") != (node.Path == "") || node.GateRetries < 0 || (node.GateRetries == 0) != (node.RetryKey == "") {
 			return fmt.Errorf("queue checkpoint pending node %d is invalid", i)
 		}
 		for _, n := range node.PRs {
@@ -240,10 +245,10 @@ func (s QueueSnapshot) Validate() error {
 			}
 		}
 		for j, leaf := range tree.Held {
-			if leaf.Outcome != "success" && leaf.Outcome != "failure" && leaf.Outcome != "cancelled" && leaf.Outcome != "error" {
+			if leaf.Outcome != "conflict" && leaf.Outcome != "success" && leaf.Outcome != "failure" && leaf.Outcome != "cancelled" && leaf.Outcome != "error" {
 				return fmt.Errorf("queue checkpoint tree %d leaf %d has invalid outcome %q", i, j, leaf.Outcome)
 			}
-			if err := validActive(leaf.Batch); err != nil {
+			if err := validActive(leaf.Batch, leaf.Outcome == "conflict"); err != nil {
 				return fmt.Errorf("queue checkpoint tree %d leaf %d: %w", i, j, err)
 			}
 		}
@@ -271,8 +276,12 @@ func (s QueueSnapshot) Validate() error {
 	return nil
 }
 
-func validActive(active ActiveBatchSnapshot) error {
-	if active.StagingBranch == "" || active.StagingSHA == "" || active.BaseGeneration < 0 || active.MissingGateRetries < 0 || len(active.PRs) == 0 {
+func validActive(active ActiveBatchSnapshot, conflict bool) error {
+	// A conflict stops staging before any commit is pushed or released.
+	if conflict && (len(active.PRs) != 1 || active.Outcome != "" || active.ReleasedPR != 0 || !active.ReleasedAt.IsZero() || active.ReleaseTree != "") {
+		return fmt.Errorf("invalid staging conflict")
+	}
+	if active.StagingBranch == "" || (active.StagingSHA == "") != conflict || active.BaseGeneration < 0 || active.MissingGateRetries < 0 || len(active.PRs) == 0 {
 		return fmt.Errorf("invalid active batch")
 	}
 	for _, pr := range active.PRs {

@@ -2,6 +2,7 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -102,8 +103,17 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 	branch := url.PathEscape(base)
 	getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
 	if getErr != nil {
-		if !strings.Contains(getErr.Error(), "http 404") {
+		var status *httpStatusError
+		if !errors.As(getErr, &status) || status.status != http.StatusNotFound {
 			return false, getErr
+		}
+		// The exact lookup misses globs. A new rule can shadow their review requirements.
+		rule, err := c.ProtectedBranch(ctx, owner, repo, base)
+		if err != nil {
+			return false, err
+		}
+		if rule.RuleName != "" {
+			return false, fmt.Errorf("refusing to shadow protection %q for %q", rule.RuleName, base)
 		}
 		body := map[string]any{
 			"rule_name":                  base,
@@ -118,6 +128,9 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 			"block_on_outdated_branch":   false,
 		}
 		return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/branch_protections", path), body, nil)
+	}
+	if bp.RuleName != "" && bp.RuleName != base {
+		return false, fmt.Errorf("refusing to edit protection %q for %q", bp.RuleName, base)
 	}
 	ctxs := append([]string(nil), bp.StatusCheckContexts...)
 	wl := withoutString(bp.PushWhitelistUsernames, botUser)

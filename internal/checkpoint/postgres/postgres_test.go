@@ -15,6 +15,19 @@ import (
 	"github.com/rbtr/shunt/internal/checkpoint"
 )
 
+func TestPostgresNamespace(t *testing.T) {
+	db := new(sql.DB)
+	for _, ns := range []string{"team-a", "A", strings.Repeat("a", 64)} {
+		if New(db, ns).ready() == nil {
+			t.Errorf("accepted ambiguous namespace %q", ns)
+		}
+	}
+	s := New(db, "team_1")
+	if s.ready() != nil || s.stateTbl != "shunt_queue_state_team_1" || s.leaseTbl != "shunt_queue_leases_team_1" {
+		t.Fatal("valid namespace changed")
+	}
+}
+
 func TestLeaseTakeoverPostgres(t *testing.T) {
 	if os.Getenv("SHUNT_TEST_POSTGRES") != "1" {
 		t.Skip("requires a disposable PostgreSQL cluster")
@@ -26,8 +39,14 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 	defer db.Close()
 	ctx := t.Context()
 	store := New(db, "test")
-	if err := store.ApplyMigrations(ctx); err != nil {
-		t.Fatal(err)
+	started := make(chan error, 2)
+	for range 2 {
+		go func() { started <- New(db, "test").ApplyMigrations(ctx) }()
+	}
+	for range 2 {
+		if err := <-started; err != nil {
+			t.Errorf("concurrent startup: %v", err)
+		}
 	}
 	key := checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"}
 	snap := checkpoint.QueueSnapshot{Key: key, Pending: [][]int{{1}}, FormatVersion: checkpoint.CurrentFormatVersion}
@@ -82,10 +101,22 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 	if err := store.DeleteQueue(second, key); err != nil {
 		t.Fatal(err)
 	}
+	if _, found, err := store.LoadQueue(ctx, key); err != nil || found {
+		t.Fatalf("checkpoint after delete: found=%v, err=%v", found, err)
+	}
+	if err := store.DeleteQueue(second, key); err != nil {
+		t.Errorf("retry under live lease: %v", err)
+	}
+	if err := store.DeleteQueue(first, key); err == nil {
+		t.Error("stale lease accepted on absent checkpoint")
+	}
 }
 
 func TestCheckpointWritesRequireLiveHolder(t *testing.T) {
-	db := &fakeDB{}
+	db := &fakeDB{rows: []fakeRow{{scan: func(dest ...any) error {
+		*dest[0].(*bool) = false
+		return nil
+	}}}}
 	store := &Store{db: db, stateTbl: "queue_state", leaseTbl: "queue_leases"}
 	key := checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"}
 	ctx := checkpoint.WithLeaseHolder(t.Context(), "worker")
@@ -95,10 +126,10 @@ func TestCheckpointWritesRequireLiveHolder(t *testing.T) {
 	if err := store.DeleteQueue(ctx, key); err == nil {
 		t.Error("accepted a delete without a matching lease")
 	}
-	if len(db.execs) != 2 {
-		t.Fatalf("expected two guarded statements, got %d", len(db.execs))
+	if len(db.execs) != 1 || len(db.queries) != 1 {
+		t.Fatalf("expected one guarded save and delete, got %d and %d", len(db.execs), len(db.queries))
 	}
-	for _, call := range db.execs {
+	for _, call := range []fakeCall{db.execs[0], db.queries[0]} {
 		if !strings.Contains(call.query, "FOR UPDATE") || !strings.Contains(call.query, "expires_at > clock_timestamp()") ||
 			call.args[len(call.args)-1] != "worker" {
 			t.Fatalf("unguarded write: %s", call.query)

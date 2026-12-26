@@ -10,7 +10,7 @@ import (
 func TestDryRunWaitsForHeldSibling(t *testing.T) {
 	m := newMock(1, 1, 2)
 	e, store, q := holdEngine(t, 0, m)
-	drive(e, 3)
+	drive(t, e, 3)
 	if len(e.active) != 1 || len(e.pending) != 1 || len(e.trees) != 1 {
 		t.Fatal("expected one active and one pending split child")
 	}

@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,16 +173,80 @@ func TestHoldImportPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a crashed sender without sleeping through the handoff timeout.
+	queue, _ := json.Marshal(q)
+	abandoned := op.Command
+	abandoned.ID = "abandoned"
+	data, _ := json.Marshal(hold.Event{Actor: "operator", Command: abandoned})
+	if _, err := pg.db.ExecContext(t.Context(), `INSERT INTO shunt_control_requests (queue, request, expires, last_seen, heartbeat_until)
+		VALUES ($1, $2, now()+interval '90 seconds', now()-interval '20 seconds', now()+interval '90 seconds')`, queue, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.store.Dispatch(t.Context(), q, func() { t.Error("dispatched abandoned command") }); err != nil {
+		t.Fatal(err)
+	}
+
+	// A legacy sender replaces an expired slot without touching last_seen.
+	legacy := op.Command
+	legacy.ID, legacy.Action = "legacy", "invalid"
+	payload, _ := json.Marshal(hold.Event{Actor: "operator", Command: legacy})
+	if _, err := pg.db.ExecContext(t.Context(), `UPDATE shunt_control_requests SET expires=now() WHERE queue=$1`, queue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.db.ExecContext(t.Context(), `INSERT INTO shunt_control_requests (queue, request, expires)
+		VALUES ($1, $2, now()+interval '25 seconds') ON CONFLICT (queue) DO UPDATE
+		SET request=$2, expires=excluded.expires WHERE shunt_control_requests.expires<=now()`, queue, payload); err != nil {
+		t.Fatal(err)
+	}
+	busy := httptest.NewRecorder()
+	probe, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	standby.route(probe, busy, q, "operator", op.Command)
+	if busy.Code != 503 || !strings.Contains(busy.Body.String(), "queue_busy") {
+		t.Fatalf("legacy request replaced: %s", busy.Body)
+	}
+	dispatched := false
+	if err := owner.store.Dispatch(t.Context(), q, func() { dispatched = true }); err != nil || !dispatched {
+		t.Fatalf("legacy request skipped: %v", err)
+	}
+	if _, err := pg.db.ExecContext(t.Context(), `UPDATE shunt_control_requests SET expires=clock_timestamp() WHERE queue=$1`, queue); err != nil {
+		t.Fatal(err)
+	}
+
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		standby.execute(t.Context(), w, "operator", op)
 	}()
+	aged := false
 	for running := true; running; {
 		select {
 		case <-done:
 			running = false
 		case <-time.After(50 * time.Millisecond):
+			if !aged {
+				// Model a slow pass without sleeping through a full lease period.
+				var valid bool
+				err := pg.db.QueryRowContext(t.Context(), `UPDATE shunt_control_requests
+					SET expires=expires-interval '45 seconds', heartbeat_until=expires-interval '45 seconds', last_seen=clock_timestamp()-interval '7 seconds'
+					WHERE queue=$1 AND request<>$2 AND code IS NULL
+					RETURNING expires>clock_timestamp()`, queue, data).Scan(&valid)
+				if err == sql.ErrNoRows {
+					continue
+				}
+				if err != nil || !valid {
+					t.Errorf("command expired before owner poll: %v", err)
+				}
+				aged = true
+			}
+			var renewed bool
+			if err := pg.db.QueryRowContext(t.Context(), `SELECT last_seen>clock_timestamp()-interval '5 seconds'
+				FROM shunt_control_requests WHERE queue=$1`, queue).Scan(&renewed); err != nil && err != sql.ErrNoRows {
+				t.Fatal(err)
+			}
+			if !renewed {
+				continue
+			}
 			if err := owner.store.Dispatch(t.Context(), q, func() {
 				owner.store.Publish(q, map[string]hold.Batch{})
 			}); err != nil {
@@ -201,5 +267,30 @@ func TestHoldImportPostgres(t *testing.T) {
 	owner.execute(ctx, w, "operator", op)
 	if receipt, err := dst.Lookup(q, "operator", op.ID); err != nil || receipt.ID != "" || w.Code == 200 {
 		t.Fatalf("cancelled request committed: %d %v", w.Code, err)
+	}
+
+	ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w = httptest.NewRecorder()
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		standby.execute(ctx, w, "operator", op)
+	}()
+	for {
+		var pending bool
+		if err := pg.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM shunt_control_requests
+			WHERE code IS NULL AND expires>clock_timestamp())`).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		if pending {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if err := owner.store.Dispatch(t.Context(), q, func() { t.Error("dispatched withdrawn request") }); err != nil || w.Code != 503 {
+		t.Fatalf("withdrawal: %d %v", w.Code, err)
 	}
 }

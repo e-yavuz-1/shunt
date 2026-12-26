@@ -447,7 +447,7 @@ func (q *labelQueue) discover(c *forge.Client, cfg Config, logger *slog.Logger, 
 					}
 					gate = &admissionGate{
 						policy: cfg.Policy, protection: rule, statusCtx: cfg.StatusCtx, logger: slog.New(slog.DiscardHandler),
-						superseded: snapshot.superseded, pending: snapshot.pending,
+						superseded: snapshot.superseded, pending: snapshot.pending, stateless: cfg.Checkpoint == nil,
 					}
 				}
 				blocked, _, err := gate.blocks(ctx, c, cfg.Owner, cfg.Repo, pr.PullRequest)

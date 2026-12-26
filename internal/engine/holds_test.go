@@ -33,26 +33,26 @@ func TestHoldActiveHead(t *testing.T) {
 		m.prs[1].Head.Sha = sha
 		e, s, q := holdEngine(t, 0, m)
 		m.runStatus = "running"
-		drive(e, 1)
+		drive(t, e, 1)
 		c := hold.Command{ID: "hold", Action: "hold", Scope: "sha", PR: 1, SHA: sha, Reason: "investigate", Cancel: cancel}
 		if _, err := s.Apply(q, "alice", c); err != nil {
 			t.Fatal(err)
 		}
-		drive(e, 1)
+		drive(t, e, 1)
 		if !cancel && (len(e.active) != 1 || len(m.staged) != 1) {
 			t.Fatal("interrupted an active run by default")
 		}
 		m.runStatus = "cancelled"
 		if !cancel {
-			drive(e, 1)
+			drive(t, e, 1)
 		}
 		m.runStatus = "success"
-		drive(e, 5)
+		drive(t, e, 5)
 		if fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || len(e.trees) != 0 || fmt.Sprint(m.staged) != "[[1 2] [2]]" {
 			t.Fatalf("cancel=%v merged=%v staged=%v", cancel, m.merged, m.staged)
 		}
 		m.prs[1].Head.Sha = strings.Repeat("b", 40)
-		drive(e, 3)
+		drive(t, e, 3)
 		if fmt.Sprint(m.merged) != "[2 1]" {
 			t.Fatalf("new head stayed blocked: %v", m.merged)
 		}
@@ -68,7 +68,7 @@ func TestHoldDuringAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	drive(e, 2)
+	drive(t, e, 2)
 	if fmt.Sprint(m.staged) != "[[2]]" {
 		t.Fatalf("staged a newly held PR: %v", m.staged)
 	}
@@ -77,7 +77,7 @@ func TestHoldDuringAdmission(t *testing.T) {
 func TestHoldDuringGateRead(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	first := e.active[0]
 	m.addPR(3)
 	other := &activeBatch{runID: "independent", stagingBranch: "stage-independent-1-r", stagingSHA: "other", prs: []forge.PullRequest{*m.prs[3]}}
@@ -108,7 +108,7 @@ func TestQueuePauseAndQuarantine(t *testing.T) {
 	if _, err := s.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 3)
+	drive(t, e, 3)
 	if len(m.staged) != 0 {
 		t.Fatal("started a paused queue")
 	}
@@ -116,7 +116,7 @@ func TestQueuePauseAndQuarantine(t *testing.T) {
 	if _, err := s.Apply(q, "alice", c); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 5)
+	drive(t, e, 5)
 	state, err := s.Read(q)
 	if err != nil || !state.Match(1, m.prs[1].Head.Sha).Held || len(m.staged) != 1 || m.bounced[1] {
 		t.Fatalf("quarantine: %+v attempts=%v err=%v", state, m.staged, err)
@@ -136,7 +136,7 @@ func (f holdingForge) BranchHead(ctx context.Context, owner, repo, branch string
 func TestHoldDuringFinalBaseRead(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	a := e.active[0]
 	e.fc = holdingForge{m, func() {
 		_, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"})
@@ -202,7 +202,7 @@ func TestHeldGateDeadline(t *testing.T) {
 			e.cfg.GateTimeout = tc.timeout
 			now := time.Now()
 			e.now = func() time.Time { return now }
-			drive(e, 1)
+			drive(t, e, 1)
 			c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}
 			if _, err := s.Apply(q, "operator", c); err != nil {
 				t.Fatal(err)
@@ -216,7 +216,7 @@ func TestHeldGateDeadline(t *testing.T) {
 				deadline = missingGateGrace(0)
 			}
 			now = now.Add(deadline - time.Second)
-			drive(e, 1)
+			drive(t, e, 1)
 			if len(e.active) != 1 || len(m.staged) != 1 {
 				t.Fatal("retired the held attempt too early")
 			}
@@ -230,7 +230,7 @@ func TestHeldGateDeadline(t *testing.T) {
 			}
 			e.fc = m
 			m.runStatusErr, m.runStatus = nil, "success"
-			drive(e, 4)
+			drive(t, e, 4)
 			if fmt.Sprint(m.staged) != "[[1 2] [2]]" || fmt.Sprint(m.merged) != "[2]" || len(m.bounced) != 0 || len(e.trees) != 0 {
 				t.Fatalf("held timeout: staged=%v merged=%v bounced=%v", m.staged, m.merged, m.bounced)
 			}
@@ -242,15 +242,15 @@ func TestNewHeadSupersedesHeldAttempt(t *testing.T) {
 	m := newMock(-1, 1)
 	m.prs[1].Head.Sha = strings.Repeat("a", 40)
 	e, s, q := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	c := hold.Command{ID: "pause", Action: "hold", Scope: "sha", PR: 1, SHA: m.prs[1].Head.Sha, Reason: "review"}
 	if _, err := s.Apply(q, "operator", c); err != nil {
 		t.Fatal(err)
 	}
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	m.prs[1].Head.Sha = strings.Repeat("b", 40)
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(m.staged) != 2 || len(e.active) != 1 || e.active[0].prs[0].Head.Sha != m.prs[1].Head.Sha {
 		t.Fatalf("new head did not recover: staged=%v", m.staged)
 	}
@@ -259,7 +259,7 @@ func TestNewHeadSupersedesHeldAttempt(t *testing.T) {
 func TestWithdrawRetiredAttempt(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	a := e.active[0]
 	before, _ := s.Batches(q)
 	e.cleanupBatch(t.Context(), a)
@@ -272,7 +272,7 @@ func TestWithdrawRetiredAttempt(t *testing.T) {
 func TestQueueHoldTracksReleasedMerge(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
-	drive(e, 2)
+	drive(t, e, 2)
 	a := e.active[0]
 	if a.releasedPR != 1 || !m.prs[1].Merged {
 		t.Fatal("expected one native merge awaiting confirmation")
@@ -281,7 +281,7 @@ func TestQueueHoldTracksReleasedMerge(t *testing.T) {
 	if _, err := s.Apply(q, "operator", c); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 2)
+	drive(t, e, 2)
 	if a.releasedPR != 0 || len(a.prs) != 1 || a.prs[0].Number != 2 || fmt.Sprint(m.statuses) != "[head-1:success]" {
 		t.Fatalf("paused release=%d remaining=%v statuses=%v", a.releasedPR, numbersOf(a.prs), m.statuses)
 	}
@@ -289,7 +289,7 @@ func TestQueueHoldTracksReleasedMerge(t *testing.T) {
 	if _, err := s.Apply(q, "operator", c); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 5)
+	drive(t, e, 5)
 	if fmt.Sprint(m.merged) != "[1 2]" {
 		t.Fatalf("resume: %v", m.merged)
 	}
@@ -301,15 +301,15 @@ func TestHeldFailureRecordedOnce(t *testing.T) {
 		e, s, q := holdEngine(t, 0, m)
 		var logs strings.Builder
 		e.logger = slog.New(slog.NewJSONHandler(&logs, nil))
-		drive(e, 1)
+		drive(t, e, 1)
 		c := hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review", Cancel: cancel}
 		if _, err := s.Apply(q, "operator", c); err != nil {
 			t.Fatal(err)
 		}
 		m.runStatus = "failure"
-		drive(e, 1)
+		drive(t, e, 1)
 		m.runStatus = "success"
-		drive(e, 4)
+		drive(t, e, 4)
 		if strings.Count(logs.String(), `"event":"gate_failure"`) != 1 || len(e.trees) != 0 || len(m.bounced) != 0 || fmt.Sprint(m.merged) != "[2]" {
 			t.Fatalf("held failure lost or used for rejection: cancel=%v logs=%s", cancel, logs.String())
 		}
@@ -326,7 +326,7 @@ func TestQuarantineResetOnSuccess(t *testing.T) {
 		if held, err := s.Failure(q, 1, sha, "first"); err != nil || held {
 			t.Fatalf("first failure: %v %v", held, err)
 		}
-		drive(e, 1)
+		drive(t, e, 1)
 		e.observeGate(t.Context(), e.active[0], "success")
 		if held, err := s.Failure(q, 1, sha, "second"); err != nil || held == reset {
 			t.Fatalf("reset=%v held=%v err=%v", reset, held, err)
@@ -339,7 +339,7 @@ func TestUnavailableHoldStorageStopsAdmissionAndRelease(t *testing.T) {
 		m := newMock(-1, 1)
 		e, s, _ := holdEngine(t, 0, m)
 		if staged {
-			drive(e, 1)
+			drive(t, e, 1)
 		}
 		before := len(m.staged)
 		if err := s.Close(); err != nil {
@@ -421,7 +421,7 @@ func TestQuarantineResetStorageFailure(t *testing.T) {
 		m := newMock(-1, 1)
 		e, s, q := holdEngine(t, 2, m)
 		s.ResetOnSuccess = true
-		drive(e, 1)
+		drive(t, e, 1)
 		if held {
 			if _, err := s.Apply(q, "operator", hold.Command{ID: "hold", Action: "hold", Scope: "queue", Reason: "review"}); err != nil {
 				t.Fatal(err)
@@ -445,7 +445,7 @@ func TestRunNowWindow(t *testing.T) {
 			s.Allowed = func(_ context.Context, queue hold.Queue, actor string) bool {
 				return mode != "revoked" && actor == "alice" && queue == q
 			}
-			drive(e, 1)
+			drive(t, e, 1)
 			c := hold.Command{ID: "one", Action: "run_now", Scope: "queue", Reason: "ready", Window: s.Window(q).ID}
 			if _, err := s.Apply(q, "alice", c); err != nil {
 				t.Fatal(err)
@@ -470,7 +470,7 @@ func TestRunNowWindow(t *testing.T) {
 			case "empty":
 				m.prs = map[int]*forge.PullRequest{}
 			}
-			drive(e, 1)
+			drive(t, e, 1)
 			event, err := s.Apply(q, "alice", c)
 			if err != nil {
 				t.Fatal(err)
@@ -480,7 +480,7 @@ func TestRunNowWindow(t *testing.T) {
 				t.Fatalf("receipt includes unselected heads: %v", event.Members)
 			}
 			m.addPR(4)
-			drive(e, 1)
+			drive(t, e, 1)
 			if fmt.Sprint(m.staged) != want {
 				t.Fatalf("staged %v, want %s", m.staged, want)
 			}
@@ -495,7 +495,7 @@ func TestRunNowWindow(t *testing.T) {
 func TestDrainKeepsAdmittedWork(t *testing.T) {
 	m := newMock(2, 1, 2)
 	e, s, q := holdEngine(t, 0, m)
-	drive(e, 1)
+	drive(t, e, 1)
 	m.addPR(3)
 	apply := func(id, action, target string) error {
 		_, err := s.Apply(q, "alice", hold.Command{ID: id, Action: action, Scope: "queue", Reason: "maintenance", IfHold: target})
@@ -504,7 +504,7 @@ func TestDrainKeepsAdmittedWork(t *testing.T) {
 	if err := apply("stop", "drain", ""); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 12)
+	drive(t, e, 12)
 	if fmt.Sprint(m.merged) != "[1]" || !m.bounced[2] {
 		t.Fatalf("drain: merged %v bounced %v", m.merged, m.bounced)
 	}
@@ -514,14 +514,14 @@ func TestDrainKeepsAdmittedWork(t *testing.T) {
 	if apply("pause", "hold", "") != nil || apply("start", "resume", "alice/stop") != nil {
 		t.Fatal("hold and drain could not coexist")
 	}
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(m.merged) != 1 {
 		t.Fatal("resume cleared a queue hold")
 	}
 	if err := apply("release", "unhold", "alice/pause"); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 5)
+	drive(t, e, 5)
 	if fmt.Sprint(m.merged) != "[1 3]" {
 		t.Fatalf("resume: %v", m.merged)
 	}
@@ -542,7 +542,7 @@ func TestInfrastructureRetryWaitsForSibling(t *testing.T) {
 	f := &siblingStage{mock: m, busy: true}
 	e.fc = infraSibling{f}
 	m.runStatus = "infrastructure_error"
-	drive(e, 3)
+	drive(t, e, 3)
 	if len(m.staged) != 1 || len(e.active) != 1 {
 		t.Fatalf("retried with a live sibling: %v", m.staged)
 	}
@@ -556,9 +556,9 @@ func TestInfrastructureRetryWaitsForSibling(t *testing.T) {
 		t.Fatalf("lost the sibling reservation: %v, %v", slots, err)
 	}
 	f.err = nil
-	drive(e, 1)
+	drive(t, e, 1)
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	state, err := s.Read(q)
 	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 1 || !state.Outage.Attempts[branch] ||
 		len(m.staged) != 2 || m.stagingBranches[1] == branch || len(m.bounced) != 0 {
@@ -574,7 +574,7 @@ func TestInfrastructureProbe(t *testing.T) {
 	now := time.Now()
 	e.now = func() time.Time { return now }
 	m.runStatus = "infrastructure_error"
-	drive(e, 10)
+	drive(t, e, 10)
 	state, err := s.Read(q)
 	if err != nil || state.Outage == nil || len(state.Outage.Attempts) != 2 ||
 		fmt.Sprint(m.staged) != "[[1 2] [1 2]]" || len(m.bounced) != 0 {
@@ -592,12 +592,12 @@ func TestInfrastructureProbe(t *testing.T) {
 		now = state.Outage.Until
 	}
 	m.runStatus = "running"
-	drive(e, 3)
+	drive(t, e, 3)
 	if len(m.staged) != 3 {
 		t.Fatalf("expected one probe: %v", m.staged)
 	}
 	m.runStatus = "success"
-	drive(e, 1)
+	drive(t, e, 1)
 	if state, err := s.Read(q); err != nil || state.Outage != nil {
 		t.Fatalf("probe did not recover: %v %v", state, err)
 	}
@@ -609,11 +609,11 @@ func TestExplainReadsOnly(t *testing.T) {
 	e.cfg.BatchLinger = time.Hour
 	m.automerge[3] = false
 	m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"build"}}
-	m.prStatuses[1] = []forge.CommitStatus{{Context: "build", Status: "success"}}
+	m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{{Context: "build", Status: "success"}}
 	if _, err := s.Apply(q, "alice", hold.Command{ID: "one", Action: "hold", Scope: "pr", PR: 4, Reason: "review"}); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	before := s.Window(q).ID
 	report, err := s.Report(q)(t.Context(), false)
 	if err != nil {
@@ -635,7 +635,7 @@ func TestDeclaredDependency(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"body":"Depends-On: #2"}`), m.prs[1]); err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	if fmt.Sprint(m.staged) != "[[1 2]]" {
 		t.Fatal("disabled dependency policy changed admission")
 	}
@@ -649,13 +649,13 @@ func TestDependencyOrderAndCycle(t *testing.T) {
 	e, _, _ := holdEngine(t, 0, m)
 	e.cfg.Policy.Dependencies = true
 	m.prs[1].Body, m.prs[2].Body = "Depends-On: #2", "Depends-On: #1"
-	drive(e, 1)
+	drive(t, e, 1)
 	why, err := dependencyBlocker(t.Context(), m, "o", "r", *m.prs[1])
 	if err != nil || !strings.Contains(why, "cycle") || len(m.staged) != 0 {
 		t.Fatalf("cycle: %q %v staged=%v", why, err, m.staged)
 	}
 	m.prs[2].Body = ""
-	drive(e, 8)
+	drive(t, e, 8)
 	if fmt.Sprint(m.merged) != "[2 1]" || fmt.Sprint(m.staged) != "[[2] [1]]" {
 		t.Fatalf("dependency order: %v %v", m.merged, m.staged)
 	}
@@ -676,7 +676,7 @@ func TestPreviewRespectsPendingCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	drive(e, 1)
+	drive(t, e, 1)
 	if out := value.(preview); len(out.Batch) != 0 || len(m.staged) != 0 {
 		t.Fatalf("preview %v, staged %v", out.Batch, m.staged)
 	}
@@ -710,14 +710,14 @@ func TestCapacityAcrossEngines(t *testing.T) {
 	n := newMock(-1, 2)
 	second := New(cfg, n, n)
 	m.runStatus = "running"
-	drive(first, 1)
-	drive(second, 3)
+	drive(t, first, 1)
+	drive(t, second, 3)
 	if len(m.staged) != 1 || len(n.staged) != 0 || len(second.rootAnchor) > 0 {
 		t.Fatalf("capacity exceeded or anchor leaked: %v %v %v", m.staged, n.staged, second.rootAnchor)
 	}
 	m.runStatus = "success"
-	drive(first, 3)
-	drive(second, 1)
+	drive(t, first, 3)
+	drive(t, second, 1)
 	if fmt.Sprint(n.staged) != "[[2]]" {
 		t.Fatalf("slot not released: %v", n.staged)
 	}
@@ -730,7 +730,7 @@ func TestMissingGateReusesSingleSlot(t *testing.T) {
 	s.MaxTests = 1
 	now := time.Now()
 	e.now = func() time.Time { return now }
-	drive(e, 1)
+	drive(t, e, 1)
 	now = now.Add(missingGateGrace(0))
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
@@ -752,9 +752,9 @@ func TestTimeoutKeepsBusySlot(t *testing.T) {
 	e.cfg.GateTimeout = time.Second
 	now := time.Now()
 	e.now = func() time.Time { return now }
-	drive(e, 1)
+	drive(t, e, 1)
 	now = now.Add(time.Minute)
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(m.staged) != 1 {
 		t.Fatalf("duplicated running test: %v", m.staged)
 	}
@@ -770,13 +770,13 @@ func TestRestartReconcilesUncheckpointedSlot(t *testing.T) {
 	now := time.Now()
 	e.now = func() time.Time { return now }
 	m.runStatus = "running"
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(m.staged) != 0 {
 		t.Fatalf("reused a live reservation after restart: %v", m.staged)
 	}
 	now = now.Add(time.Minute)
 	m.runStatus = "success"
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(m.staged) != 1 {
 		t.Fatalf("did not release a completed reservation: %v", m.staged)
 	}
@@ -797,17 +797,17 @@ func checkHeldTimeout(t *testing.T, limit int) {
 	s.MaxTests = limit
 	e.cfg.GateTimeout = time.Minute
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	if _, err := s.Apply(q, "operator", hold.Command{ID: "pause", Action: "hold", Scope: "pr", PR: 1, Reason: "review"}); err != nil {
 		t.Fatal(err)
 	}
 	e.now = func() time.Time { return time.Now().Add(time.Hour) }
-	drive(e, 2)
+	drive(t, e, 2)
 	if len(m.staged) != 1 {
 		t.Fatal("overbooked running slot", m.staged)
 	}
 	m.runStatus = "success"
-	drive(e, 4)
+	drive(t, e, 4)
 	if fmt.Sprint(m.merged) != "[2]" {
 		t.Fatal("did not resume unaffected PR", m.merged)
 	}
@@ -818,15 +818,15 @@ func TestLastRetryStillRunning(t *testing.T) {
 	e, _, _ := holdEngine(t, 0, m)
 	e.cfg.GateTimeout = time.Minute
 	m.runStatus = "running"
-	drive(e, 1)
+	drive(t, e, 1)
 	e.active[0].missingGateRetries = missingGateMaxRetries
 	e.now = func() time.Time { return time.Now().Add(time.Hour) }
-	drive(e, 1)
+	drive(t, e, 1)
 	if len(e.active) != 1 || len(m.staged) != 1 || m.bounced[1] {
 		t.Fatal("retired a running final attempt", m.staged, m.bounced)
 	}
 	m.runStatus = "success"
-	drive(e, 3)
+	drive(t, e, 3)
 	if fmt.Sprint(m.merged) != "[1]" {
 		t.Fatal("lost final result", m.merged)
 	}

@@ -25,6 +25,19 @@ func (q retiringQueue) CommitTrees(context.Context, string, []string) ([]string,
 	return []string{strings.Repeat("b", 40)}, nil
 }
 
+func TestReportUsesSeparateBackgroundClient(t *testing.T) {
+	e := traceEngine(newMock(-1), 1)
+	e.fc = forge.New("https://example.org", "")
+	publish := func() ForgeAPI {
+		e.publishReport()
+		raw, _ := e.cfg.Reports.queues.Load(e.metricLabels())
+		return raw.(view).fc
+	}
+	if client := publish(); client == e.fc || client != publish() {
+		t.Fatal("reports must reuse a client separate from foreground queue reads")
+	}
+}
+
 func TestForgetRevokesInFlightReports(t *testing.T) {
 	m := newMock(-1, 1)
 	e := traceEngine(m, 1)
@@ -81,7 +94,7 @@ func TestOperatorReportRetirement(t *testing.T) {
 func TestExplainReplacementHeadPosition(t *testing.T) {
 	m := newMock(-1, 1)
 	e := traceEngine(m, 1)
-	drive(e, 1)
+	drive(t, e, 1)
 	m.prs[1].Head.Sha = "replacement"
 	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
 	if err != nil || len(rows) != 1 || rows[0].Code != "head_changed" || rows[0].Position != 0 {
