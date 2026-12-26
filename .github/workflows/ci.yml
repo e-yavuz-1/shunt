@@ -91,11 +91,8 @@ jobs:
         run: go vet ./...
       - name: build
         run: go build ./...
-      - if: ${{ !cancelled() }}
-        name: Check gate recovery, control shutdown and release evidence
-        run: go test -count=1 ./cmd/shunt ./internal/engine ./internal/forge ./internal/repoconfig -run '^Test(UnexpectedMergeParentEvent|SharedHeadAdmissionEvent|ExhaustedGateHoldsBatch|ShutdownCancelsPendingRequests|RejectStatusGlobAtStartup|ApplyRejectsInvalidConfigWithoutPartialSettings|CancellationRefreshesStaleEvidence)$'
       - name: test
-        run: go test ./...
+        run: make lint test build
       - if: ${{ !cancelled() }}
         name: Test checkpoint ownership in a temporary PostgreSQL cluster
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v

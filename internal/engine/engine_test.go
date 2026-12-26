@@ -190,7 +190,7 @@ func newMock(badPR int, prNums ...int) *mock {
 		reviews:       map[int][]forge.Review{},
 		prStatuses:    map[string][]forge.CommitStatus{},
 		nativePending: map[int]string{},
-		batchOf: map[string][]int{}, badPR: badPR, bounced: map[int]bool{},
+		batchOf:       map[string][]int{}, badPR: badPR, bounced: map[int]bool{},
 		comments: map[int][]string{}, queueComments: map[int][]string{}, runURLs: map[string]string{},
 		getPRErrors: map[int]int{}, eventSeq: 100,
 	}
