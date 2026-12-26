@@ -35,6 +35,7 @@ func BenchmarkGreenQueue(b *testing.B) {
 					b.Fatalf("merged %d, staged %d", len(m.merged), len(m.staged))
 				}
 				b.ReportMetric(float64(reads), "schedule-reads/op")
+				b.ReportMetric(float64(m.statusReads), "status-reads/op")
 				b.ReportMetric(float64(m.listCalls), "lists/op")
 			}
 		})

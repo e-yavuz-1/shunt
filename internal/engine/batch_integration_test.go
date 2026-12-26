@@ -17,6 +17,9 @@ import (
 	"github.com/rbtr/shunt/internal/gitops"
 )
 
+// Preserve the production timing for live tests before shortening unit tests.
+var liveMergeGrace, liveMergePoll = nativeMergeGrace, nativeMergePoll
+
 // TestNativeBatchIntegration requires an isolated repository with
 // independent PRs and a single push workflow matching staging branches.
 func TestNativeBatchIntegration(t *testing.T) {

@@ -64,7 +64,7 @@ jobs:
             for tree in "${trees[@]}"; do
               (cd "$tree" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg-$tree")
             done
-            for round in {1..6}; do
+            for round in {1..10}; do
               for i in "${!trees[@]}"; do
                 index=$i
                 if (( round % 2 == 0 )); then index=$(( ${#trees[@]} - 1 - i )); fi
@@ -75,7 +75,7 @@ jobs:
               done
             done
           done
-          "$RUNNER_TEMP/engine-." -test.run '^$' -test.bench '^BenchmarkAdmissionHistory$' -test.benchtime=200x -test.count=6
+          "$RUNNER_TEMP/engine-." -test.run '^$' -test.bench '^BenchmarkAdmissionHistory$' -test.benchtime=200x -test.count=10
 
   revision:
     needs: build
@@ -276,11 +276,11 @@ jobs:
       fail-fast: false
       matrix:
         forge: [forgejo, gitea]
-        scenario: ${{ fromJSON(inputs.extended && inputs.queue_load && '["split","load","default"]' || inputs.extended && '["split","default"]' || inputs.queue_load && '["load"]' || '["green"]') }}
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.extended && inputs.queue_load && '["split","load","default","r7"]' || inputs.extended && inputs.queue_load && '["split","load","default"]' || inputs.extended && '["split","default"]' || inputs.queue_load && '["load"]' || '["green"]') }}
     env:
       FORGE: ${{ matrix.forge }}
       SHUNT_BATCH_DEFAULT: ${{ matrix.scenario == 'default' && 'true' || 'false' }}
-      SHUNT_BATCH_LOAD: ${{ matrix.scenario == 'load' && 'true' || 'false' }}
+      SHUNT_BATCH_LOAD: ${{ (matrix.scenario == 'load' || matrix.scenario == 'r7') && 'true' || 'false' }}
       SHUNT_BATCH_SPLIT: ${{ matrix.scenario == 'split' && 'true' || 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -451,9 +451,18 @@ jobs:
       - name: Build the daemon for the recovery fixture
         if: matrix.scenario == 'default'
         run: go build -o "$RUNNER_TEMP/shunt" ./cmd/shunt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: matrix.scenario == 'r7'
+        with:
+          ref: a389702e8fe5afc0558c3d1f978264c37beffbec
+          path: baseline
       - name: Run live Forge integration tests
         run: |
           set -eo pipefail
+          if [[ "${{ matrix.scenario }}" == r7 ]]; then
+            cp internal/engine/batch_integration_test.go baseline/internal/engine/
+            cd baseline
+          fi
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
             go test -timeout=30m ./internal/forge ./internal/engine ./cmd/shunt \
             -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v | tee "$RUNNER_TEMP/results"
