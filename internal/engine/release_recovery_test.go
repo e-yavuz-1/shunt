@@ -139,6 +139,7 @@ func releaseFaultSequence(t *testing.T, seed uint64, verify bool, bad int) {
 		f := lostResponse{m}
 		e := New(cfg, f, st)
 		drive(t, e, 1)
+		wantStages := "[[1 2]]"
 		for tick := range 20 {
 			if tick < 10 {
 				switch rng.IntN(5) {
@@ -152,7 +153,16 @@ func releaseFaultSequence(t *testing.T, seed uint64, verify bool, bad int) {
 					e = New(cfg, f, st)
 				}
 			}
+			// An unrecorded merge invalidates the saved pass. Only an
+			// unreleased suffix can be staged again after that restart.
+			stale := !verify && bad < 0 && !e.checkpointLoaded && m.prs[1].Merged &&
+				store.saved != nil && len(store.saved.Active) == 1 && store.saved.Active[0].ReleasedPR == 0 &&
+				len(store.saved.Active[0].PRs) == 2
+			if stale && !m.prs[2].Merged && m.nativePending[2] == "" {
+				wantStages = "[[1 2] [2]]"
+			}
 			if err := e.Reconcile(t.Context()); err != nil && !errors.Is(err, errResponseLost) &&
+				!(stale && m.nativePending[2] != "" && strings.Contains(err.Error(), "waiting for native merge of PR #2 before discarding stale work")) &&
 				!errors.Is(err, forge.ErrUnavailable) && !strings.Contains(err.Error(), "get PR #") &&
 				!(store.fail && strings.Contains(err.Error(), "offline")) {
 				t.Fatalf("trial %d tick %d: %v", trial, tick, err)
@@ -169,7 +179,7 @@ func releaseFaultSequence(t *testing.T, seed uint64, verify bool, bad int) {
 			wantMerged = "[1]"
 		}
 		if mismatch != wantMismatch || fmt.Sprint(m.merged) != wantMerged ||
-			bad < 0 && len(m.staged) != 1 || bad > 0 && m.latestStatus(bad).Status == "success" {
+			bad < 0 && fmt.Sprint(m.staged) != wantStages || bad > 0 && m.latestStatus(bad).Status == "success" {
 			t.Fatalf("trial %d: hold=%q stages=%v merged=%v statuses=%v", trial, e.treeHold, m.staged, m.merged, m.statuses)
 		}
 	}
