@@ -12,6 +12,8 @@ jobs:
         run: |
           set -eu
           # The disposable host runner keeps this marker across attempts.
+          start=$(date +%s)
+          trap 'echo "$GITHUB_SHA $start $(date +%s)" >> /tmp/shunt-gate-times' EXIT
           echo "$GITHUB_SHA" >> /tmp/shunt-gate-attempts
           for i in 1 2 3; do
             url="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/raw/change-$i?ref=$GITHUB_SHA"

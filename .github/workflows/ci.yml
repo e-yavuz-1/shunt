@@ -492,7 +492,21 @@ jobs:
             test "$(wc -l < /tmp/shunt-gate-attempts)" -eq "$EXPECTED"
             test "$(sort -u /tmp/shunt-gate-attempts | wc -l)" -eq "$EXPECTED"
             cat /tmp/shunt-gate-attempts
+            test "$(wc -l < /tmp/shunt-gate-times)" -eq "$EXPECTED"
+            cat /tmp/shunt-gate-times
           '
+      - name: Record provider timestamps after the load test
+        if: env.SHUNT_BATCH_LOAD == 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          url = "http://127.0.0.1:3000/api/v1/repos/shuntowner/shunt-batch/actions/runs?limit=50"
+          req = urllib.request.Request(url, headers={"Authorization": "token " + os.environ["SHUNT_FORGE_TOKEN"]})
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              for run in json.load(resp)["workflow_runs"]:
+                  print("gate timing", run.get("head_sha") or run.get("commit_sha"),
+                        run.get("started_at"), run.get("completed_at") or run.get("stopped_at"))
+          PY
       - name: Inspect disposable containers on failure
         if: failure()
         run: |
