@@ -325,3 +325,29 @@ func TestImportLongRunNowID(t *testing.T) {
 		t.Fatal("accepted oversized operator ID")
 	}
 }
+
+func TestWindowPublicationDuringStart(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "holds.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	q := Queue{"org", "repo", "main"}
+	s.SetWindow(q, map[int]string{1: "head"})
+	version := s.Changes(q)
+	cmd := Command{ID: "start", Action: "run_now", Scope: "queue", Window: "stale", Reason: "review"}
+	if _, err := s.Apply(q, "alice", cmd); err != ErrConflict || !s.PublishWindow(q, s.Window(q).Members, version) {
+		t.Fatalf("stale request blocked publication: %v", err)
+	}
+	window := s.reserveWindow(q)
+	if s.PublishWindow(q, nil, version) || s.Window(q).ID != window.ID {
+		t.Fatal("replaced a window during acceptance")
+	}
+	if !s.PublishWindow(Queue{"org", "other", "main"}, nil, 0) {
+		t.Fatal("blocked another queue")
+	}
+	s.finishControl(q, true, true)
+	if s.PublishWindow(q, nil, version) || !s.PublishWindow(q, nil, s.Changes(q)) {
+		t.Fatal("publication did not honor the committed version")
+	}
+}

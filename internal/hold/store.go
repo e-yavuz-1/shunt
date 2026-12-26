@@ -166,6 +166,7 @@ type backend struct {
 	batches   map[Queue]map[string]Batch
 	windows   map[Queue]Window
 	changes   map[Queue]uint64
+	starting  map[Queue]int
 	reports   map[Queue]*Report
 	Allowed   func(context.Context, Queue, string) bool
 	// Notify runs after commit. Configure it once before serving requests.
@@ -186,6 +187,7 @@ func newStore(b *backend) *Store {
 	b.reports = make(map[Queue]*Report)
 	b.windows = make(map[Queue]Window)
 	b.changes = make(map[Queue]uint64)
+	b.starting = make(map[Queue]int)
 	b.batches = make(map[Queue]map[string]Batch)
 	return &Store{backend: b, ctx: context.Background()}
 }
@@ -238,7 +240,7 @@ func (s *Store) SetWindow(q Queue, members map[int]string) {
 func (s *Store) PublishWindow(q Queue, members map[int]string, version uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.changes[q] != version {
+	if s.starting[q] != 0 || s.changes[q] != version {
 		return false
 	}
 	s.setWindow(q, members)
@@ -553,8 +555,31 @@ func (s *Store) NarrowRunNow(q Queue, members map[int]string) error {
 	})
 }
 
+// Pin the window from validation through commit without holding a lock
+// across storage calls. A concurrent scan cannot replace it in that gap.
+func (s *Store) reserveWindow(q Queue) Window {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.starting[q]++
+	return s.windows[q]
+}
+
+func (s *Store) finishControl(q Queue, reserved, changed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if reserved {
+		s.starting[q]--
+		if s.starting[q] == 0 {
+			delete(s.starting, q)
+		}
+	}
+	if changed {
+		s.changes[q]++
+	}
+}
+
 func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error) {
-	changed := false
+	var changed, reserved bool
 	err := s.access(e.Queue, true, func(b bucket) error {
 		key := receiptKey(e.Actor, e.ID)
 		if data := b.Get([]byte(key)); data != nil {
@@ -610,7 +635,8 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 			}
 		}
 		if e.Action == "run_now" {
-			window := s.Window(e.Queue)
+			reserved = true
+			window := s.reserveWindow(e.Queue)
 			if state.Drain != nil || window.ID != e.Window || state.Match(0, "").Held {
 				return ErrConflict
 			}
@@ -719,16 +745,12 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 		}
 		return s.saveEvent(b, key, e)
 	})
+	s.finishControl(e.Queue, reserved, changed && err == nil)
 	if err != nil {
 		return Event{}, err
 	}
-	if changed {
-		s.mu.Lock()
-		s.changes[e.Queue]++
-		s.mu.Unlock()
-		if s.Notify != nil {
-			s.Notify(e)
-		}
+	if changed && s.Notify != nil {
+		s.Notify(e)
 	}
 	return e, err
 }
