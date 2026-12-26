@@ -1,6 +1,11 @@
 name: ci
 on:
   workflow_call:
+    inputs:
+      extended:
+        type: boolean
+      queue_load:
+        type: boolean
   workflow_dispatch:
     inputs:
       extended:
@@ -26,7 +31,7 @@ jobs:
   benchmark:
     if: inputs.queue_load
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -36,24 +41,41 @@ jobs:
         with:
           ref: a389702e8fe5afc0558c3d1f978264c37beffbec # v0.13.0-r7
           path: baseline
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 783e73184e364954966e9533ae54b9b13abc9afb
+          path: previous
       - name: Compare identical queue and local Git workloads
         run: |
           set -euo pipefail
-          # Use the same status store and engine driver for both builds.
           for fixture in baseline/internal/engine/*_test.go; do
-            cp "${fixture#baseline/}" "$fixture"
+            cp "previous/${fixture#baseline/}" "$fixture"
           done
-          cp internal/engine/queue_bench_test.go baseline/internal/engine/
-          for tree in baseline .; do
-            for pkg in engine gitops; do
-              echo "$tree $pkg"
-              iterations=3
-              if [[ "$pkg" == engine ]]; then iterations=500; fi
-              (cd "$tree" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg")
-              /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg" \
-                -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging)$' -test.benchtime="${iterations}x" -test.count=3
+          cp internal/manager/{fleet,manager}_test.go previous/internal/manager/
+          for tree in baseline previous; do
+            cp internal/engine/queue_bench_test.go "$tree/internal/engine/"
+            cp internal/gitops/trace_test.go "$tree/internal/gitops/"
+          done
+          for pkg in engine gitops manager; do
+            trees=(baseline previous .)
+            iterations=200
+            if [[ "$pkg" == gitops ]]; then iterations=1; fi
+            if [[ "$pkg" == manager ]]; then trees=(previous .); fi
+            for tree in "${trees[@]}"; do
+              (cd "$tree" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg-$tree")
+            done
+            for round in {1..6}; do
+              for i in "${!trees[@]}"; do
+                index=$i
+                if (( round % 2 == 0 )); then index=$(( ${#trees[@]} - 1 - i )); fi
+                tree=${trees[index]}
+                echo "round=$round tree=$tree pkg=$pkg"
+                /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg-$tree" \
+                  -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging|IdleFleet)$' -test.benchtime="${iterations}x"
+              done
             done
           done
+          "$RUNNER_TEMP/engine-." -test.run '^$' -test.bench '^BenchmarkAdmissionHistory$' -test.benchtime=200x -test.count=6
 
   revision:
     needs: build
@@ -72,6 +94,9 @@ jobs:
           set -euo pipefail
           version=$(<REVISION)
           make build VERSION="$version"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -o "$RUNNER_TEMP/check" ./cmd/shunt
+          done
           test "$(./shunt --version)" = "shunt $version"
           make check-revision TAG="v$version"
           for invalid in "v${version%-r*}" "v$version-extra" "v${version%-r*}-r0"; do
@@ -98,13 +123,23 @@ jobs:
           go build ./...
       - if: ${{ !cancelled() }}
         name: Test checkpoint ownership in a temporary PostgreSQL cluster
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v
+        run: |
+          set -eo pipefail
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v | tee "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestLeaseTakeoverPostgres ' "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestHoldTakeoverPostgres ' "$RUNNER_TEMP/results"
       - if: ${{ !cancelled() }}
         name: Verify offline hold import into an empty PostgreSQL database
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v
+        run: |
+          set -eo pipefail
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v | tee "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestHoldImportPostgres ' "$RUNNER_TEMP/results"
       - if: ${{ !cancelled() }}
         name: Exercise held batches across independent queue engines
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/engine -count=1 -run '^TestHeldBatchTakeoverPostgres$' -v
+        run: |
+          set -eo pipefail
+          pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/engine -count=1 -run '^TestHeldBatchTakeoverPostgres$' -v | tee "$RUNNER_TEMP/results"
+          grep -q '^--- PASS: TestHeldBatchTakeoverPostgres ' "$RUNNER_TEMP/results"
       - name: race
         run: go test -race ./...
       - name: govulncheck
@@ -404,9 +439,13 @@ jobs:
         run: go build -o "$RUNNER_TEMP/shunt" ./cmd/shunt
       - name: Run live Forge integration tests
         run: |
+          set -eo pipefail
           SHUNT_FORGE_INTEGRATION=1 SHUNT_FORGE_LIVE_WRITE=1 \
             go test -timeout=30m ./internal/forge ./internal/engine ./cmd/shunt \
-            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v
+            -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration|TestNativeBatchIntegration|TestHoldControlIntegration)$' -count=1 -v | tee "$RUNNER_TEMP/results"
+          for test in ForgeAdmission EngineLiveCleanup NativeBatch HoldControl; do
+            grep -q "^--- PASS: Test${test}Integration " "$RUNNER_TEMP/results"
+          done
       - name: Verify exactly one gate execution per batch
         run: |
           expected=1
