@@ -216,6 +216,64 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 	}
 }
 
+func TestPendingBatchListCost(t *testing.T) {
+	for _, mode := range []string{"front", "sparse", "ignored sort", "rejected sort", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1)
+			for n := 1; n <= 72; n++ {
+				m.addPR(n)
+			}
+			if mode == "sparse" {
+				m.scheduleLive[2], m.automerge[2] = false, false
+			}
+			var rows atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				page, _ := strconv.Atoi(q.Get("page"))
+				if q.Get("sort") != "" && mode == "rejected sort" {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					return
+				}
+				items := []forge.PullRequest{}
+				for i := (page - 1) * limit; i < min(page*limit, 72); i++ {
+					n := 72 - i
+					if q.Get("sort") == "oldest" && mode != "ignored sort" {
+						n = i + 1
+					}
+					items = append(items, *m.prs[n])
+				}
+				rows.Add(int32(len(items)))
+				w.Header().Set("X-Total-Count", "72")
+				_ = json.NewEncoder(w).Encode(items)
+			}))
+			defer srv.Close()
+			cfg := forge.DefaultConfig()
+			cfg.StrictPagination = mode == "strict"
+			client, err := forge.NewWithConfig(srv.URL, "", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _, _ := holdEngine(t, 0, m)
+			e.fc, e.cfg.MaxBatch = releasePages{m, client}, 4
+			drive(t, e, 1)
+			m.runStatus = "running"
+			rows.Store(0)
+			drive(t, e, 1)
+			if len(e.active) != 1 || rows.Load() > 76 || mode == "front" && rows.Load() != 4 || mode != "front" && rows.Load() < 72 {
+				t.Fatalf("active=%d refreshed rows=%d", len(e.active), rows.Load())
+			}
+			// A new owner outside the refresh window must still prevent release.
+			m.prs[20].Head.Sha, m.prs[20].Base.Ref = m.prs[1].Head.Sha, "other"
+			m.runStatus = "success"
+			drive(t, e, 1)
+			if m.nativePending[1] != "" || m.latestStatus(1).Status == "success" {
+				t.Fatal("released a shared head")
+			}
+		})
+	}
+}
+
 func TestLargeBatchScanBudget(t *testing.T) {
 	for _, tc := range []struct {
 		status string
