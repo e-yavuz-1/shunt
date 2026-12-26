@@ -195,6 +195,9 @@ func TestDelayedDeliveryBeforeBaseRead(t *testing.T) {
 		f.hide = true
 		if restart {
 			e = New(cfg, f, st)
+			if err := e.Reconcile(t.Context()); err == nil || !strings.Contains(err.Error(), "waiting for native merge of PR #1") {
+				t.Fatalf("expected pending delivery on restore: %v", err)
+			}
 		}
 		drive(t, e, 4)
 		if !strings.Contains(e.treeHold, "merge_tree_mismatch") || len(m.staged) != 1 {
