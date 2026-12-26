@@ -6,7 +6,8 @@ import (
 	"time"
 )
 
-func TestExhaustedGateYieldsToNewWork(t *testing.T) {
+func exhaustedGateWithNewWork(t *testing.T) (*Engine, *mock) {
+	t.Helper()
 	m := newMock(-1, 1, 2)
 	m.runStatusSet = true
 	cfg := Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue", MaxBatch: 2, Checkpoint: &memoryCheckpointStore{}}
@@ -28,13 +29,45 @@ func TestExhaustedGateYieldsToNewWork(t *testing.T) {
 		}
 		return ""
 	}
+	return e, m
+}
+
+func TestExhaustedGateYieldsToNewWork(t *testing.T) {
+	e, m := exhaustedGateWithNewWork(t)
+	now := e.now
 	for range 6 {
-		e = New(cfg, m, m)
-		e.now = func() time.Time { return now }
+		e = New(e.cfg, m, m)
+		e.now = now
 		drive(t, e, 1)
 	}
 	if fmt.Sprint(m.merged) != "[3]" || len(m.staged) != 2+missingGateMaxRetries || len(m.bounced) != 0 {
 		t.Fatalf("after restart: merged=%v staged=%v bounced=%v", m.merged, m.staged, m.bounced)
+	}
+}
+
+func TestRequeuedPrefixCannotEvictReleasedPR(t *testing.T) {
+	e, m := exhaustedGateWithNewWork(t)
+	poll := func() {
+		t.Helper()
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	poll()
+	if m.nativePending[3] == "" {
+		t.Fatal("expected PR 3 to have a pending native merge")
+	}
+	m.prs[1].Head.Sha = "replacement"
+	poll()
+	poll()
+	if len(e.active) != 1 || e.active[0].releasedPR != 3 || len(e.pending) != 1 || m.nativePending[3] == "" {
+		t.Fatalf("lost in-flight release: active=%s pending=%v native=%v", e.activeSummary(), e.pending, m.nativePending)
+	}
+	m.advanceNative()
+	poll()
+	if e.baseGen != 1 || len(e.active) != 0 || fmt.Sprint(m.merged) != "[3]" {
+		t.Fatalf("release not confirmed: generation=%d active=%s merged=%v", e.baseGen, e.activeSummary(), m.merged)
 	}
 }
 
