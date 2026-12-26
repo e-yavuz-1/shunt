@@ -295,7 +295,7 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 				if reason == rejectedHead {
 					row.Code, row.Next = "rejected", "Push a new commit"
 				} else if reason == unverifiedRelease {
-					row.Next = "Check the prior native merge and queue status before rescheduling"
+					row.Next = "Check the native merge. If still open, cancel auto-merge, push a new commit and schedule the new head"
 				}
 				break
 			}

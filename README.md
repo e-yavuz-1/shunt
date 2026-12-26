@@ -309,7 +309,10 @@ each `(owner, repo, base)` has one lease holder, and a new holder reloads its
 checkpoint before acting. bbolt and in-memory state are single-process options;
 they do not provide cross-replica coordination.
 
-After a stateless restart, inspect any `unverified_release` before rescheduling.
+After a stateless restart, check the native merge for any `unverified_release`.
+If the PR is still open, cancel pending auto-merge, push a new commit and
+schedule the new head for normal checks. Rescheduling the same SHA cannot
+clear the block.
 A previously granted success can still land independently. Shunt cannot
 attribute or revoke that grant without evidence. A multi-commit rebase can
 also obscure the expected first parent. Shunt rechecks the remaining PRs
@@ -341,6 +344,9 @@ Forgejo/Gitea events and wakes reconciliation promptly.
   reconciliation, even when Shunt retries without counting a reconcile error.
 - `shunt_gate_exhausted` — `1` while any batch is paused after exhausting gate retries.
 - `shunt_tree_hold` — `1` while merge tree verification has paused the queue.
+- `shunt_lease_lost` — `1` when this replica cannot confirm queue ownership,
+  including standby. Ignore its queue and blocker values until this returns
+  to zero. Alert separately if no replica reports ownership.
 - `shunt_queue_oldest_age_seconds` — process-local age of the oldest PR currently
   known in the in-memory queue.
 - `shunt_batches_started_total`, `shunt_pr_merges_total`,
@@ -475,7 +481,7 @@ pure-Go git library so staging merges match real Git behavior.
 ```sh
 cp examples/.env.example .env
 $EDITOR .env
-docker run --rm --env-file .env ghcr.io/rbtr/shunt:0.13.0
+docker run --stop-timeout 30 --rm --env-file .env ghcr.io/rbtr/shunt:0.13.0
 
 helm install shunt oci://ghcr.io/rbtr/charts/shunt \
   --version 0.13.0 \
@@ -489,6 +495,15 @@ kubectl apply -k deploy/kustomize/base
 - Docker Compose: [`examples/docker-compose.yml`](examples/docker-compose.yml)
 
 ## Compatibility
+
+Allow 30 seconds for container shutdown. Shunt gives the current pass up to
+20 seconds to finish before cancellation.
+
+Before upgrading Helm from R7, choose one mode explicitly. With both values
+set, R7 used topic discovery. Clear `config.repo` to keep discovery or clear
+`config.topic` to manage just one repository and configure its branch rule
+manually. Server-side Helm upgrades check the installed Deployment for
+this conflict. Offline renderers cannot check live state.
 
 The [integration tests](docs/forge-integration-tests.md) exercise native
 scheduled merges on **Forgejo 17.0.4** and **Gitea 1.25.4**. On each server,

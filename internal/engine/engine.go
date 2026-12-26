@@ -4074,7 +4074,7 @@ func (e *Engine) observeQueueResult(err error) {
 		for _, h := range e.holds.Holds {
 			exhausted = exhausted || h.Actor == "system:gate"
 		}
-		e.cfg.Metrics.ObserveBlockers(e.metricLabels(), e.treeHold, errors.Is(err, forge.ErrUnavailable), exhausted)
+		e.cfg.Metrics.ObserveBlockers(e.metricLabels(), e.treeHold, errors.Is(err, forge.ErrUnavailable), exhausted, e.durableLease && !e.leaseHeld)
 		e.cfg.Metrics.ObserveQueueAge(e.metricLabels(), e.oldestQueueAge())
 	}
 }

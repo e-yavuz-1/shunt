@@ -75,10 +75,36 @@ jobs:
                 tree=${trees[index]}
                 echo "round=$round tree=$tree pkg=$pkg"
                 /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg-$tree" \
-                  -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging|IdleFleet)$' -test.benchtime="${iterations}x"
+                  -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging|IdleFleet)$' -test.benchtime="${iterations}x" \
+                  | tee -a "$RUNNER_TEMP/$pkg-${tree/./current}.log"
               done
             done
           done
+          # Two status reads per scheduled head cover the extra ownership check.
+          # Ignore isolated runner noise, fail sustained slowdowns or extra API work.
+          awk '
+            /^BenchmarkGreenQueue\// {
+              if ($4 != "ns/op" || $6 != "lists/op" || $8 != "schedule-reads/op" || $10 != "status-reads/op") exit 1
+              if (NR == FNR) {
+                k = $1 SUBSEP (++base[$1])
+                ns[k]=$3; lists[k]=$5; events[k]=$7; statuses[k]=$9
+              } else {
+                k = $1 SUBSEP (++seen[$1])
+                if (!(k in ns) || $5>lists[k] || $7>events[k] || $9>2*statuses[k]) {
+                  print "API budget exceeded", $0
+                  exit 1
+                }
+                if ($3 > 1.25*ns[k]) slow[$1]++
+              }
+            }
+            END {
+              for (name in base) {
+                print name, "slow rounds:", slow[name]+0
+                if (base[name]!=10 || seen[name]!=10 || slow[name]>=8) exit 1
+              }
+              if (length(base)!=5) exit 1
+            }
+          ' "$RUNNER_TEMP/engine-baseline.log" "$RUNNER_TEMP/engine-current.log"
           "$RUNNER_TEMP/engine-." -test.run '^$' -test.bench '^BenchmarkAdmissionHistory$' -test.benchtime=200x -test.count=10
 
   revision:
@@ -129,9 +155,12 @@ jobs:
           fi
           grep -F 'choose config.repo or config.topic' "$RUNNER_TEMP/upgrade"
           helm upgrade shunt charts/shunt --reuse-values --set config.repo=owner/repo,config.topic= --dry-run=server >/dev/null
+          helm upgrade shunt charts/shunt --reuse-values --set config.repo= --dry-run=server >/dev/null
           kubectl rollout restart deployment/shunt
           kubectl rollout status deployment/shunt --timeout=2m
           kubectl exec deploy/shunt -- sh -ec 'test -s /var/lib/shunt/queue.db && grep -qx ok /var/lib/shunt/marker'
+          helm install single charts/shunt --set config.repo=owner/repo,image.repository=shunt,image.tag=check,config.instance=http://127.0.0.1:1
+          helm upgrade single charts/shunt --reuse-values --dry-run=server >/dev/null
 
   build:
     runs-on: ubuntu-24.04

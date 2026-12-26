@@ -3866,6 +3866,12 @@ func TestLeaseContentionSkipsQueueActions(t *testing.T) {
 	if strings.Contains(out.String(), `shunt_reconcile_errors_total{owner="o",repo="r",base="main"} 1`) {
 		t.Fatalf("contention recorded a reconcile error:\n%s", out.String())
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if e.Reconcile(ctx) != context.Canceled {
+		t.Fatal("expected cancellation before acquiring a lease")
+	}
+	assertMetric(t, c, `shunt_lease_lost{owner="o",repo="r",base="main"} 1`)
 }
 
 func TestLeaseReacquisitionResetsVolatileStateAndReloadsCheckpoint(t *testing.T) {

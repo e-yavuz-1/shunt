@@ -35,7 +35,7 @@ func TestRestartWithoutReleaseEvidence(t *testing.T) {
 	e.cfg.Reports = &Reports{}
 	e.publishReport()
 	rows, err := e.cfg.Reports.Explain(t.Context(), e.metricLabels())
-	if err != nil || len(rows) != 2 || rows[0].Eligible || !strings.Contains(rows[0].Next, "new commit") {
+	if err != nil || len(rows) != 2 || rows[1].Reason != unverifiedRelease || rows[1].Eligible || !strings.Contains(rows[1].Next, "new commit") {
 		t.Errorf("missing safe recovery instructions: %v, %v", rows, err)
 	}
 	// The staged PR can switch to the outstanding head before requeue.

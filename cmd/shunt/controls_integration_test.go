@@ -178,8 +178,8 @@ func TestHoldImportPostgres(t *testing.T) {
 	abandoned := op.Command
 	abandoned.ID = "abandoned"
 	data, _ := json.Marshal(hold.Event{Actor: "operator", Command: abandoned})
-	if _, err := pg.db.ExecContext(t.Context(), `INSERT INTO shunt_control_requests (queue, request, expires, last_seen)
-		VALUES ($1, $2, clock_timestamp()+interval '90 seconds', clock_timestamp()-interval '20 seconds')`, queue, data); err != nil {
+	if _, err := pg.db.ExecContext(t.Context(), `INSERT INTO shunt_control_requests (queue, request, expires, last_seen, heartbeat_until)
+		VALUES ($1, $2, now()+interval '90 seconds', now()-interval '20 seconds', now()+interval '90 seconds')`, queue, data); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.store.Dispatch(t.Context(), q, func() { t.Error("dispatched abandoned command") }); err != nil {
@@ -190,8 +190,12 @@ func TestHoldImportPostgres(t *testing.T) {
 	legacy := op.Command
 	legacy.ID, legacy.Action = "legacy", "invalid"
 	payload, _ := json.Marshal(hold.Event{Actor: "operator", Command: legacy})
-	if _, err := pg.db.ExecContext(t.Context(), `UPDATE shunt_control_requests SET request=$2,
-		expires=clock_timestamp()+interval '25 seconds' WHERE queue=$1`, queue, payload); err != nil {
+	if _, err := pg.db.ExecContext(t.Context(), `UPDATE shunt_control_requests SET expires=now() WHERE queue=$1`, queue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.db.ExecContext(t.Context(), `INSERT INTO shunt_control_requests (queue, request, expires)
+		VALUES ($1, $2, now()+interval '25 seconds') ON CONFLICT (queue) DO UPDATE
+		SET request=$2, expires=excluded.expires WHERE shunt_control_requests.expires<=now()`, queue, payload); err != nil {
 		t.Fatal(err)
 	}
 	busy := httptest.NewRecorder()
@@ -224,7 +228,7 @@ func TestHoldImportPostgres(t *testing.T) {
 				// Model a slow pass without sleeping through a full lease period.
 				var valid bool
 				err := pg.db.QueryRowContext(t.Context(), `UPDATE shunt_control_requests
-					SET expires=expires-interval '45 seconds', last_seen=clock_timestamp()-interval '7 seconds'
+					SET expires=expires-interval '45 seconds', heartbeat_until=expires-interval '45 seconds', last_seen=clock_timestamp()-interval '7 seconds'
 					WHERE queue=$1 AND request<>$2 AND code IS NULL
 					RETURNING expires>clock_timestamp()`, queue, data).Scan(&valid)
 				if err == sql.ErrNoRows {

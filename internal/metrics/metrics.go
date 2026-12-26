@@ -43,6 +43,7 @@ type EffectiveConfig struct {
 
 type queueMetrics struct {
 	TreeHold              string
+	LeaseLost             bool
 	ForgeUnavailable      bool
 	GateExhausted         bool
 	QueueDepth            int
@@ -145,10 +146,11 @@ func (c *Collector) StatusPageHandler() http.Handler {
 }
 
 // ObserveBlockers records current queue blockers without exposing reasons as labels.
-func (c *Collector) ObserveBlockers(labels Labels, reason string, unavailable, exhausted bool) {
+func (c *Collector) ObserveBlockers(labels Labels, reason string, unavailable, exhausted, leaseLost bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	q := c.ensureLocked(labels)
+	q.LeaseLost = leaseLost
 	q.TreeHold, q.ForgeUnavailable, q.GateExhausted = reason, unavailable, exhausted
 }
 
@@ -463,6 +465,8 @@ func (c *Collector) WritePrometheus(w io.Writer) {
 		"# TYPE shunt_queue_depth gauge",
 		"# HELP shunt_active_batch Whether a queue currently has a batch under gate test.",
 		"# TYPE shunt_active_batch gauge",
+		"# HELP shunt_lease_lost Whether this replica lacks confirmed queue ownership.",
+		"# TYPE shunt_lease_lost gauge",
 		"# HELP shunt_forge_unavailable Whether the last queue reconciliation was blocked by forge unavailability.",
 		"# TYPE shunt_forge_unavailable gauge",
 		"# HELP shunt_gate_exhausted Whether any batch is paused after exhausting gate retries.",
@@ -509,6 +513,7 @@ func (c *Collector) WritePrometheus(w io.Writer) {
 		labels := labelSet(q.labels)
 		fmt.Fprintf(w, "shunt_queue_depth%s %d\n", labels, q.metrics.QueueDepth)
 		fmt.Fprintf(w, "shunt_active_batch%s %d\n", labels, boolGauge(q.metrics.ActiveBatch))
+		fmt.Fprintf(w, "shunt_lease_lost%s %d\n", labels, boolGauge(q.metrics.LeaseLost))
 		fmt.Fprintf(w, "shunt_forge_unavailable%s %d\n", labels, boolGauge(q.metrics.ForgeUnavailable))
 		fmt.Fprintf(w, "shunt_gate_exhausted%s %d\n", labels, boolGauge(q.metrics.GateExhausted))
 		fmt.Fprintf(w, "shunt_tree_hold%s %d\n", labels, boolGauge(q.metrics.TreeHold != ""))
@@ -649,6 +654,7 @@ type EffectiveConfigJSON struct {
 }
 
 type QueueStatus struct {
+	LeaseLost      bool    `json:"lease_lost,omitempty"`
 	TreeHold       string  `json:"tree_hold,omitempty"`
 	Owner          string  `json:"owner"`
 	Repo           string  `json:"repo"`
@@ -687,7 +693,7 @@ code{white-space:pre-wrap}
 {{range .Queues}}
 <tr>
 <td><code>{{.Owner}}/{{.Repo}}@{{.Base}}</code></td>
-<td>{{.QueueDepth}}{{if .TreeHold}}<br>Held: {{.TreeHold}}{{end}}</td>
+<td>{{if .LeaseLost}}No lease{{else}}{{.QueueDepth}}{{end}}{{if .TreeHold}}<br>Held: {{.TreeHold}}{{end}}</td>
 <td>{{.ActiveBatch}}</td>
 <td><code>{{batchList .ActiveBatches}}</code></td>
 <td><code>{{batchList .PendingBatches}}</code></td>
@@ -709,6 +715,7 @@ func (c *Collector) StatusSnapshot() StatusSnapshot {
 	out := StatusSnapshot{Queues: make([]QueueStatus, 0, len(queues))}
 	for _, q := range queues {
 		qs := QueueStatus{
+			LeaseLost:      q.metrics.LeaseLost,
 			TreeHold:       q.metrics.TreeHold,
 			Owner:          q.labels.Owner,
 			Repo:           q.labels.Repo,

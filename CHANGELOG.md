@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Helm upgrades from topic discovery with both settings now require an
+  explicit choice. Clear `config.repo` to keep discovery or `config.topic`
+  to use a single repository. Offline rendering cannot inspect the old mode.
+- Explain recovery from an unverified release, allow Docker to drain, expose
+  missing queue ownership and isolate control heartbeats across upgrades.
+
 - Preserve existing wildcard review rules during onboarding. Check single-repo
   protection at startup and leave unverified auto-merge grants to the operator.
 - Allow other groups to progress when a gate exhausts its retries. Preserve

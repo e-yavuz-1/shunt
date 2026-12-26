@@ -18,7 +18,7 @@ check the receipt and retry with the same ID. Expired slots are overwritten on
 reuse. Loss of storage stops
 new staging and native releases until ownership and holds can be read. The database user needs permission to
 create the `shunt_holds` and `shunt_control_requests` tables and add the nullable
-`last_seen` column to the latter. Pause commands during a rolling upgrade or
+`last_seen` and `heartbeat_until` columns to the latter. Pause commands during a rolling upgrade or
 rollback. Older requests without a heartbeat retain their original expiry.
 Local files cannot be combined with
 PostgreSQL checkpoints. To migrate an existing hold file, stop the old daemon and all destination
