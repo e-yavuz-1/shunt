@@ -1,3 +1,10 @@
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.postgres.existingSecret) }}
+{{- fail "multiple replicas require postgres.existingSecret" }}
+{{- end }}
+{{- $port := regexFind ":[0-9]{1,5}$" .Values.config.listen | trimPrefix ":" | atoi }}
+{{- if or (lt $port 1) (gt $port 65535) }}
+{{- fail "config.listen must end with a port between 1 and 65535" }}
+{{- end }}
 {{- $limit := toString .Values.config.maxActiveTests }}
 {{- $budget := toString .Values.config.retryBudget }}
 {{- if or (not (regexMatch "^[0-9]+$" $limit)) (not (regexMatch "^[0-9]+$" $budget)) }}
@@ -56,13 +63,12 @@ spec:
           env:
             - name: SHUNT_INSTANCE
               value: {{ .Values.config.instance | quote }}
-            {{- if .Values.config.topic }}
-            - name: SHUNT_TOPIC
-              value: {{ .Values.config.topic | quote }}
-            {{- end }}
             {{- if .Values.config.repo }}
             - name: SHUNT_REPO
               value: {{ .Values.config.repo | quote }}
+            {{- else }}
+            - name: SHUNT_TOPIC
+              value: {{ required "set config.repo or config.topic" .Values.config.topic | quote }}
             {{- end }}
             - name: SHUNT_BASE
               value: {{ .Values.config.base | quote }}
@@ -239,7 +245,7 @@ spec:
                   key: {{ .Values.token.key | quote }}
           ports:
             - name: health
-              containerPort: 8080
+              containerPort: {{ $port }}
           readinessProbe:
             httpGet:
               path: /healthz

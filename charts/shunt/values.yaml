@@ -1,3 +1,4 @@
+# Multiple replicas require postgres.existingSecret for shared leases.
 replicaCount: 1
 
 image:
@@ -15,6 +16,7 @@ config:
   instance: "https://forge.example.com"
   publicUrl: ""
   topic: "merge-queue"
+  # Setting owner/repo disables topic discovery.
   repo: ""
   base: "main"
   botUser: "mq-bot"

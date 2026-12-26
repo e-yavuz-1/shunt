@@ -429,8 +429,9 @@ or a forge connection. A plain local build reports `dev`.
 A release requires a separate tag push. Check the reviewed commit and CI
 results first. The fork release workflow accepts only the tag matching
 `v` followed by the contents of `REVISION`. The image and chart use the
-same version without the leading `v`. Replace the upstream image and chart
-paths below with the fork registry paths when installing a revision.
+same version without the leading `v`. When installing a fork revision,
+replace the upstream registry paths and version below, including the
+image name and tag in a Kustomize overlay.
 
 ## Deploy
 
@@ -441,10 +442,10 @@ pure-Go git library so staging merges match real Git behavior.
 ```sh
 cp examples/.env.example .env
 $EDITOR .env
-docker run --rm --env-file .env ghcr.io/rbtr/shunt:0.8.0
+docker run --rm --env-file .env ghcr.io/rbtr/shunt:0.13.0
 
 helm install shunt oci://ghcr.io/rbtr/charts/shunt \
-  --version 0.8.0 \
+  --version 0.13.0 \
   --set config.instance=https://forge.example.com \
   --set token.existingSecret=shunt-bot
 
