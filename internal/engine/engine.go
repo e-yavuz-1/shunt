@@ -1881,7 +1881,10 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 // validate the batch too. Otherwise only list dense batches.
 func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first *releaseChecks) (func(int) (forge.PullRequest, error), error) {
 	var open map[int]forge.PullRequest
-	if first != nil || len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
+	// A guarded scan counts all bases. Two standard pages cost less than
+	// four individual reads. Keep the existing heuristic for larger batches.
+	small := len(prs) >= 4 && e.cfg.Policy.guardHeads() && e.lastOpen > 0 && e.lastOpen <= 100
+	if first != nil || small || len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
 		base := e.cfg.Base
 		if first != nil {
 			ctx = forge.WithHeadCheck(ctx, 0, "")
