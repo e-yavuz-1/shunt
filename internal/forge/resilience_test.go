@@ -487,6 +487,7 @@ func newTestClient(t *testing.T, instanceURL string, cfg Config) *Client {
 func expireCircuit(client *Client) {
 	client.outage.mu.Lock()
 	client.outage.until = time.Now().Add(-time.Millisecond)
+	clear(client.outage.retryRepo)
 	client.outage.backoff = client.cfg.OutageInitial
 	client.outage.mu.Unlock()
 }

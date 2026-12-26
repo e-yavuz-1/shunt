@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -126,7 +127,8 @@ type outageCircuit struct {
 	backoff     time.Duration
 	probing     bool
 	rateLimited time.Time
-	failedRepo  string
+	local       bool
+	retryRepo   map[string]time.Time
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
@@ -260,6 +262,17 @@ func (c *Client) send(ctx context.Context, method, endpoint string, payload []by
 	return data, resp.StatusCode, resp.Header, nil
 }
 
+func repositoryPrefix(path string) string {
+	rest, ok := strings.CutPrefix(path, "/repos/")
+	if ok {
+		_, rest, _ = strings.Cut(rest, "/")
+		if _, tail, found := strings.Cut(rest, "/"); found {
+			return path[:len(path)-len(tail)]
+		}
+	}
+	return ""
+}
+
 func (c *Client) allow(ctx context.Context, path string) error {
 	for {
 		now := time.Now()
@@ -267,8 +280,13 @@ func (c *Client) allow(ctx context.Context, path string) error {
 		until := c.outage.until
 		// A repository 5xx may be local. Let another repository trigger
 		// one early health probe, never bypassing an instance cooldown.
-		other := c.outage.failedRepo != "" && !strings.HasPrefix(path, c.outage.failedRepo)
-		if now.Before(until) && (!other || now.Before(c.outage.rateLimited)) {
+		if len(c.outage.retryRepo) > 0 {
+			if retryAt := c.outage.retryRepo[repositoryPrefix(path)]; now.Before(retryAt) {
+				c.outage.mu.Unlock()
+				return unavailable(nil, retryAt)
+			}
+		}
+		if now.Before(until) && (!c.outage.local || now.Before(c.outage.rateLimited)) {
 			retryAt := c.outage.until
 			c.outage.mu.Unlock()
 			return unavailable(nil, retryAt)
@@ -303,7 +321,7 @@ func (c *Client) allow(ctx context.Context, path string) error {
 				return unavailable(nil, retryAt)
 			}
 			c.outage.until = time.Time{}
-			c.outage.failedRepo = ""
+			c.outage.local = false
 			c.outage.backoff = c.cfg.OutageInitial
 			if time.Now().Before(c.outage.rateLimited) {
 				retryAt := c.outage.rateLimited
@@ -360,11 +378,18 @@ func (c *Client) probe(ctx context.Context) error {
 
 func (c *Client) unavailableAfterFailure(cause error) error {
 	c.outage.mu.Lock()
-	global := !c.outage.until.IsZero() && c.outage.failedRepo == ""
-	retryAt := c.openOutageLocked(time.Now())
-	if failure, ok := cause.(*httpStatusError); ok && !global && strings.HasPrefix(failure.path, "/repos/") {
-		if parts := strings.SplitN(failure.path, "/", 5); len(parts) == 5 {
-			c.outage.failedRepo = strings.Join(parts[:4], "/") + "/"
+	global := !c.outage.until.IsZero() && !c.outage.local
+	now := time.Now()
+	retryAt := c.openOutageLocked(now)
+	if failure, ok := cause.(*httpStatusError); ok && !global {
+		if repo := repositoryPrefix(failure.path); repo != "" {
+			c.outage.local = true
+			// A healthy instance probe cannot clear a repository's cooldown.
+			if c.outage.retryRepo == nil {
+				c.outage.retryRepo = make(map[string]time.Time)
+			}
+			maps.DeleteFunc(c.outage.retryRepo, func(_ string, t time.Time) bool { return !now.Before(t) })
+			c.outage.retryRepo[repo] = retryAt
 		}
 	}
 	c.outage.mu.Unlock()
@@ -372,7 +397,7 @@ func (c *Client) unavailableAfterFailure(cause error) error {
 }
 
 func (c *Client) openOutageLocked(now time.Time) time.Time {
-	c.outage.failedRepo = ""
+	c.outage.local = false
 	c.outage.until = now.Add(c.outage.backoff)
 	if c.outage.rateLimited.After(c.outage.until) {
 		c.outage.until = c.outage.rateLimited
