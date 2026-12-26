@@ -32,6 +32,13 @@ func TestRestartWithoutReleaseEvidence(t *testing.T) {
 		!strings.Contains(logs.String(), "unverified_release") {
 		t.Fatalf("unexpected admission: %v, %s", m.staged, logs.String())
 	}
+	// The staged PR can switch to the outstanding head before requeue.
+	m.prs[1].State = "closed"
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	prs, err := e.resolve(t.Context(), []int{2})
+	if err != nil || len(prs) != 0 || m.latestStatus(2) != grant {
+		t.Fatalf("unexpected requeue: %v, status=%v, err=%v", prs, m.latestStatus(2), err)
+	}
 }
 
 func TestRebaseTipDoesNotProveDirectParent(t *testing.T) {
