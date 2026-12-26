@@ -1968,11 +1968,14 @@ func (e *Engine) invalidateStaleActive(ctx context.Context, a *activeBatch) (boo
 
 func (e *Engine) refreshActive(ctx context.Context, a *activeBatch, quick bool) (bool, error) {
 	a.eligibilityDue = true
-	protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
-	if err != nil {
-		return false, err
+	var gate admissionGate
+	if !quick {
+		protection, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+		if err != nil {
+			return false, err
+		}
+		gate = e.admissionGate(protection, e.logger.With("phase", "staging"))
 	}
-	gate := e.admissionGate(protection, e.logger.With("phase", "staging"))
 	get, err := e.batchReader(ctx, a.prs, nil)
 	if err != nil {
 		return false, err
