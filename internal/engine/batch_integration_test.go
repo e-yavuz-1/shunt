@@ -26,8 +26,11 @@ func TestNativeBatchIntegration(t *testing.T) {
 	token := liveCleanupEnv(t, "SHUNT_FORGE_TOKEN")
 	owner := liveCleanupEnv(t, "SHUNT_FORGE_OWNER")
 	count, width, timeout := 3, 3, 3*time.Minute
+	split := os.Getenv("SHUNT_BATCH_SPLIT") == "true"
 	if os.Getenv("SHUNT_BATCH_LOAD") == "true" {
 		count, width, timeout = 44, 4, 25*time.Minute
+	} else if split {
+		count, width, timeout = 4, 4, 5*time.Minute
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -72,14 +75,26 @@ func TestNativeBatchIntegration(t *testing.T) {
 		if err != nil || !found || status.Status != "pending" {
 			t.Fatalf("PR #%d missing pending status: %v", n, err)
 		}
-		if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, cfg.MergeStyle, heads[i]); err != nil {
+		style := cfg.MergeStyle
+		if split {
+			style = []string{"merge", "squash", "rebase", "merge"}[i]
+		}
+		if _, err := fc.ScheduleAutomerge(ctx, owner, repo, n, style, heads[i]); err != nil {
 			t.Fatalf("schedule PR #%d: %v", n, err)
 		}
 	}
-	batch := 0
-	for group := range slices.Chunk(want, width) {
-		batch++
-		verifyBatch(t, ctx, e, group, batch)
+	if split {
+		if ok, err := fc.CancelAutomerge(ctx, owner, repo, 4); err != nil || !ok {
+			t.Fatalf("cancel PR #4: removed=%v err=%v", ok, err)
+		}
+		verifySplit(t, ctx, e, fc)
+		want, heads = want[1:3], heads[1:3]
+	} else {
+		batch := 0
+		for group := range slices.Chunk(want, width) {
+			batch++
+			verifyBatch(t, ctx, e, group, batch)
+		}
 	}
 	for i, n := range want {
 		pr, err := fc.GetPR(ctx, owner, repo, n)
@@ -96,6 +111,55 @@ func TestNativeBatchIntegration(t *testing.T) {
 		open, err := fc.ListOpenPRs(ctx, owner, repo, "")
 		if err != nil || len(open) != 28 {
 			t.Fatalf("unexpected remaining PRs: %d, %v", len(open), err)
+		}
+	}
+}
+
+// The fixture fails any staging commit containing change 1. PR 4 was
+// unscheduled before admission and must never reach the runner.
+func verifySplit(t *testing.T, ctx context.Context, e *Engine, fc *forge.Client) {
+	t.Helper()
+	var staged [][]int
+	var bounced, landed []int
+	for len(landed) < 2 {
+		if err := e.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if e.treeHold != "" {
+			t.Fatal(e.treeHold)
+		}
+		for _, tr := range e.Transitions() {
+			switch tr.Kind {
+			case "staged":
+				staged = append(staged, tr.PRs)
+			case "bounced":
+				bounced = append(bounced, tr.PRs...)
+			case "landed":
+				landed = append(landed, tr.PRs...)
+			}
+			if tr.EventID != "" {
+				e.AckTransitions([]string{tr.EventID})
+			}
+		}
+		if len(landed) < 2 {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timeout: staged=%v bounced=%v landed=%v", staged, bounced, landed)
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	if fmt.Sprint(staged) != "[[1 2 3] [1] [2 3]]" || !slices.Equal(bounced, []int{1}) || !slices.Equal(landed, []int{2, 3}) {
+		t.Fatalf("staged=%v bounced=%v landed=%v", staged, bounced, landed)
+	}
+	for _, n := range []int{1, 4} {
+		pr, err := fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
+		if err != nil || pr.Merged || pr.State != "open" {
+			t.Fatalf("expected PR #%d to remain open: %v", n, err)
+		}
+		state, err := fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, n)
+		if err != nil || state.Scheduled {
+			t.Fatalf("PR #%d: state=%+v err=%v", n, state, err)
 		}
 	}
 }

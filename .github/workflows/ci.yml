@@ -3,6 +3,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      extended:
+        description: Exercise a failed batch, cancellation, squash and rebase on disposable forges
+        type: boolean
+        default: false
       queue_load:
         description: Exercise 44 scheduled PRs in a queue of 72 on disposable forges
         type: boolean
@@ -178,6 +182,7 @@ jobs:
     env:
       FORGE: ${{ matrix.forge }}
       SHUNT_BATCH_LOAD: ${{ inputs.queue_load && 'true' || 'false' }}
+      SHUNT_BATCH_SPLIT: ${{ inputs.extended && 'true' || 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -310,17 +315,25 @@ jobs:
               req("POST", api + "/contents/" + path, body, token)
 
           load = os.environ["SHUNT_BATCH_LOAD"] == "true"
+          split = os.environ["SHUNT_BATCH_SPLIT"] == "true"
+          if load and split:
+              raise SystemExit("Select either queue_load or extended")
           if load:
               workflow = workflow.replace("for i in 1 2 3;", "for i in $(seq 1 $((4 * $(wc -l < /tmp/shunt-gate-attempts))));")
+          if split:
+              # Only the suffix containing changes 2 and 3 should pass.
+              workflow = workflow.replace("for i in 1 2 3;", "for i in 2 3;")
+              workflow += '          if wget -qO- --header="Authorization: token $READ_TOKEN" "$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/raw/change-1?ref=$GITHUB_SHA"; then exit 1; fi\n'
           write_file(f".{forge}/workflows/queue.yml", workflow)
-          for i in range(1, 73 if load else 4):
+          count = 72 if load else 4 if split else 3
+          for i in range(1, count + 1):
               name = "change-" + str(i)
               write_file(name, name, name)
               req("POST", api + "/pulls", {"title": name, "head": name, "base": "main"}, token)
           if forge == "gitea":
               # Mergeability is computed asynchronously after PR creation.
               deadline = time.monotonic() + 60
-              for i in range(1, 45 if load else 4):
+              for i in range(1, min(count, 44) + 1):
                   while True:
                       _, pr = req("GET", api + "/pulls/" + str(i), token=token)
                       if pr.get("mergeable") is True:
@@ -342,6 +355,7 @@ jobs:
         run: |
           expected=1
           if [[ "$SHUNT_BATCH_LOAD" == true ]]; then expected=11; fi
+          if [[ "$SHUNT_BATCH_SPLIT" == true ]]; then expected=3; fi
           docker exec -e EXPECTED="$expected" shunt-gate sh -ec '
             test "$(wc -l < /tmp/shunt-gate-attempts)" -eq "$EXPECTED"
             test "$(sort -u /tmp/shunt-gate-attempts | wc -l)" -eq "$EXPECTED"
