@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -113,12 +114,24 @@ func TestOldSuccessCannotProveDelivery(t *testing.T) {
 
 // Vary the fault boundary while keeping the sequence reproducible.
 func TestReleaseFaultSequence(t *testing.T) {
-	rng := rand.New(rand.NewPCG(17, 42))
+	for _, seed := range []uint64{17, 83} {
+		for _, verify := range []bool{true, false} {
+			for _, bad := range []int{-1, 2} {
+				t.Run(fmt.Sprintf("seed=%d/verify=%t/bad=%d", seed, verify, bad), func(t *testing.T) {
+					releaseFaultSequence(t, seed, verify, bad)
+				})
+			}
+		}
+	}
+}
+
+func releaseFaultSequence(t *testing.T, seed uint64, verify bool, bad int) {
+	rng := rand.New(rand.NewPCG(seed, 42))
 	for trial := range 100 {
-		m := newMock(-1, 1, 2)
+		m := newMock(bad, 1, 2)
 		store := &retryCheckpoint{}
 		cfg := traceEngine(m, 4).cfg
-		cfg.Checkpoint, cfg.Policy.VerifyMergeTrees = store, true
+		cfg.Checkpoint, cfg.Policy.VerifyMergeTrees = store, verify
 		st := &treeStager{mock: m}
 		if trial%2 == 0 {
 			st.mode = "different"
@@ -150,8 +163,14 @@ func TestReleaseFaultSequence(t *testing.T) {
 			}
 		}
 		mismatch := strings.Contains(e.treeHold, "merge_tree_mismatch")
-		if len(m.staged) != 1 || mismatch != (trial%2 == 0) || len(m.merged) != 1+trial%2 || m.merged[0] != 1 {
-			t.Fatalf("trial %d: hold=%q stages=%v merged=%v", trial, e.treeHold, m.staged, m.merged)
+		wantMismatch := verify && trial%2 == 0
+		wantMerged := "[1 2]"
+		if wantMismatch || bad > 0 {
+			wantMerged = "[1]"
+		}
+		if mismatch != wantMismatch || fmt.Sprint(m.merged) != wantMerged ||
+			bad < 0 && len(m.staged) != 1 || bad > 0 && m.latestStatus(bad).Status == "success" {
+			t.Fatalf("trial %d: hold=%q stages=%v merged=%v statuses=%v", trial, e.treeHold, m.staged, m.merged, m.statuses)
 		}
 	}
 }

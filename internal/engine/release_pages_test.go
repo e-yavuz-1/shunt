@@ -280,6 +280,8 @@ func TestReleasePageCount(t *testing.T) {
 		{"capped", "2", "2", 2, true},
 		{"last page conflict", "2", "2", 2, false},
 		{"changing count", "3", "2", 4, false}, // One full retry, then fail closed.
+		{"increasing count", "2", "3", 4, false},
+		{"shifted page", "2", "2", 2, false},
 		{"truncated", "3", "3", 3, false},
 		{"strict truncated", "3", "3", 3, false},
 		{"strict complete", "2", "2", 3, true},
@@ -318,6 +320,11 @@ func TestReleasePageCount(t *testing.T) {
 				}
 				items := []forge.PullRequest{}
 				if page == 1 || page == 2 && tc.name != "single page" {
+					// An insertion and removal can keep the count stable
+					// while moving the first PR onto the next page.
+					if tc.name == "shifted page" {
+						page = 1
+					}
 					items = append(items, *m.prs[page])
 				}
 				_ = json.NewEncoder(w).Encode(items)
