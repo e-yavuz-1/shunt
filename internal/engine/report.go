@@ -103,6 +103,7 @@ type reportHead struct {
 	sha, outcome string
 	sibling      bool
 	paused       bool
+	exhausted    bool
 }
 
 // Publish immutable inputs only. No extra forge calls on the reconcile path.
@@ -140,9 +141,15 @@ func (e *Engine) publishReport() {
 		}
 	}
 	for _, a := range e.active {
+		paused := e.paused(a.runID)
 		for _, p := range a.prs {
 			order[p.Number] = len(order) + 1
-			active[p.Number] = reportHead{sha: p.Head.Sha, sibling: e.trees[root] != nil && a.runID == root, paused: a.phase == "gate_exhausted"}
+			active[p.Number] = reportHead{
+				sha:       p.Head.Sha,
+				sibling:   e.trees[root] != nil && a.runID == root,
+				paused:    paused,
+				exhausted: a.phase == "gate_exhausted",
+			}
 		}
 	}
 	// A terminal leaf still belongs to its tree until ordered finalization.
@@ -159,9 +166,11 @@ func (e *Engine) publishReport() {
 			order[n] = len(order) + 1
 		}
 	}
-	running := e.runningBatches() != 0
+	// A speculative sibling can occupy a slot without blocking a fresh root.
+	running := len(e.active) != 0
+	fresh := len(first) == 0 && !e.hasRunnableRoot() && e.runningBatches() < e.activeLimit()
 	report := func(ctx context.Context, dry bool) (any, error) {
-		return snapshot.explain(ctx, order, active, first, running, dry)
+		return snapshot.explain(ctx, order, active, first, running, fresh, dry)
 	}
 	if store := e.cfg.Policy.Holds; store != nil {
 		store.SetReport(e.holdQueue(), report)
@@ -198,7 +207,7 @@ func (e *Engine) publishReport() {
 	}
 }
 
-func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, running, dry bool) (any, error) {
+func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]reportHead, first map[int]bool, running, fresh, dry bool) (any, error) {
 	q := e.holdQueue()
 	var state hold.State
 	base := q.Base
@@ -239,7 +248,6 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 	o := state.Outage
 	// An idle queue can probe at the deadline without reserving a slot here.
 	waiting := o != nil && !o.Until.IsZero() && (running || e.now().Before(o.Until) || o.Signal != e.gatePolicy())
-	fresh := !running && len(first) == 0
 	position := 0
 	for _, p := range prs {
 		if p.Base.Ref != q.Base || p.Merged || p.State != "open" {
@@ -256,11 +264,10 @@ func (e *Engine) explain(ctx context.Context, order map[int]int, active map[int]
 			row.Code, row.Next = "head_changed", "Wait for the new head to be evaluated"
 		case state.Match(n, sha).Held:
 			row.Code, row.Status, row.Next = "held", head.outcome, "Wait for release of the hold"
-		case head.paused:
+		case head.exhausted:
 			row.Code, row.Next = "gate_exhausted", "Manually rerun the staging gate"
-			if head.sha == "" {
-				row.Code, row.Next = "pending", "Wait for a manual rerun of the paused sibling gate"
-			}
+		case head.paused:
+			row.Code, row.Next = "pending", "Wait for a manual rerun of the paused sibling gate"
 		case head.outcome != "":
 			row.Code, row.Status, row.Next = "finalizing", head.outcome, "Wait for ordered bisection results"
 		case state.Manual[n] != "" && state.Manual[n] != sha:
