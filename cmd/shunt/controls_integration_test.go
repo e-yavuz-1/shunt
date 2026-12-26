@@ -218,4 +218,29 @@ func TestHoldImportPostgres(t *testing.T) {
 	if receipt, err := dst.Lookup(q, "operator", op.ID); err != nil || receipt.ID != "" || w.Code == 200 {
 		t.Fatalf("cancelled request committed: %d %v", w.Code, err)
 	}
+
+	ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w = httptest.NewRecorder()
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		standby.execute(ctx, w, "operator", op)
+	}()
+	for {
+		var pending bool
+		if err := pg.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM shunt_control_requests
+			WHERE code IS NULL AND expires>clock_timestamp())`).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		if pending {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if err := owner.store.Dispatch(t.Context(), q, func() { t.Error("dispatched withdrawn request") }); err != nil || w.Code != 503 {
+		t.Fatalf("withdrawal: %d %v", w.Code, err)
+	}
 }

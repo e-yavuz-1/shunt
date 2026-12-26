@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -35,6 +36,46 @@ func TestDaemonFinishesCurrentReconcileOnShutdown(t *testing.T) {
 	}
 	if err := <-finished; err != nil {
 		t.Fatalf("in-flight checkpoint canceled during shutdown: %v", err)
+	}
+}
+
+func TestShutdownCancelsPendingRequests(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	finished := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stop()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("handler still waiting after daemon shutdown")
+		}
+	})
+	go func() {
+		finished <- serveHealth(ctx, slog.Default(), addr, handler)
+	}()
+	client := http.Client{Timeout: 4 * time.Second}
+	for {
+		res, err := client.Get("http://" + addr)
+		if err == nil {
+			res.Body.Close()
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := <-finished; err != nil {
+		t.Fatal(err)
 	}
 }
 
