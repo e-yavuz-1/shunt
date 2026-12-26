@@ -16,7 +16,7 @@ import (
 func (h *controls) enableRouting(db *sql.DB) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS shunt_control_requests (
+	_, err := db.ExecContext(ctx, hold.SchemaLock+`CREATE TABLE IF NOT EXISTS shunt_control_requests (
 		queue bytea PRIMARY KEY, request bytea NOT NULL, expires timestamptz NOT NULL,
 		code integer, response bytea)`)
 	if err == nil {

@@ -113,7 +113,10 @@ func TestLeaseTakeoverPostgres(t *testing.T) {
 }
 
 func TestCheckpointWritesRequireLiveHolder(t *testing.T) {
-	db := &fakeDB{}
+	db := &fakeDB{rows: []fakeRow{{scan: func(dest ...any) error {
+		*dest[0].(*bool) = false
+		return nil
+	}}}}
 	store := &Store{db: db, stateTbl: "queue_state", leaseTbl: "queue_leases"}
 	key := checkpoint.QueueKey{Owner: "o", Repo: "r", Base: "main"}
 	ctx := checkpoint.WithLeaseHolder(t.Context(), "worker")
@@ -123,10 +126,10 @@ func TestCheckpointWritesRequireLiveHolder(t *testing.T) {
 	if err := store.DeleteQueue(ctx, key); err == nil {
 		t.Error("accepted a delete without a matching lease")
 	}
-	if len(db.execs) != 2 {
-		t.Fatalf("expected two guarded statements, got %d", len(db.execs))
+	if len(db.execs) != 1 || len(db.queries) != 1 {
+		t.Fatalf("expected one guarded save and delete, got %d and %d", len(db.execs), len(db.queries))
 	}
-	for _, call := range db.execs {
+	for _, call := range []fakeCall{db.execs[0], db.queries[0]} {
 		if !strings.Contains(call.query, "FOR UPDATE") || !strings.Contains(call.query, "expires_at > clock_timestamp()") ||
 			call.args[len(call.args)-1] != "worker" {
 			t.Fatalf("unguarded write: %s", call.query)

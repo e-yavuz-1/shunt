@@ -15,6 +15,10 @@ type bucket interface {
 	Delete([]byte) error
 }
 
+// SchemaLock serializes first startup across replicas. Send it with the DDL
+// in one simple query so the transaction lock lasts through the migration.
+const SchemaLock = "SELECT pg_advisory_xact_lock(hashtext('shunt.schema'));\n"
+
 // OpenPostgres shares the checkpoint pool and fences operations with its
 // queue leases. The caller retains ownership of the pool.
 func OpenPostgres(db *sql.DB, holder string, threshold int) (*Store, error) {
@@ -23,7 +27,7 @@ func OpenPostgres(db *sql.DB, holder string, threshold int) (*Store, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS shunt_holds (
+	if _, err := db.ExecContext(ctx, SchemaLock+`CREATE TABLE IF NOT EXISTS shunt_holds (
 		queue bytea NOT NULL, name bytea NOT NULL, value bytea NOT NULL,
 		PRIMARY KEY (queue, name))`); err != nil {
 		return nil, err
