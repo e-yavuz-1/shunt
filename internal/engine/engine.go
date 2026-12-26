@@ -228,6 +228,7 @@ type Engine struct {
 	bisectOrigins map[int]bool
 
 	lastOpen              int // admission size hint for batch reads
+	openPrefix            []int
 	unscheduled           map[int]scheduleMiss
 	scheduleVersion       uint64
 	commentReady          []int // non-nil after an idle or lingering admission this tick
@@ -826,6 +827,11 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 			}
 			break
 		}
+	}
+	// Only the PR numbers guide page sizing. Always read current heads.
+	e.openPrefix = nil
+	if len(ready) > 0 && len(ready) < len(prs) && ready[len(ready)-1].Number == prs[len(ready)-1].Number {
+		e.openPrefix = numbersOf(ready)
 	}
 	return ready, nil
 }
@@ -1906,7 +1912,8 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 			ctx = forge.WithHeadCheck(ctx, 0, "")
 			base = ""
 		} else {
-			ctx = forge.WithBatchLookup(ctx, numbersOf(prs))
+			numbers := numbersOf(prs)
+			ctx = forge.WithBatchLookup(ctx, numbers, slices.Equal(numbers, e.openPrefix))
 		}
 		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 		if err != nil {

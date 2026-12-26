@@ -340,10 +340,15 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 
 type batchLookup struct{}
 
+type batchHint struct {
+	numbers []int
+	oldest  bool
+}
+
 // WithBatchLookup limits a read-only refresh to known PR numbers.
 // A head ownership check always takes precedence over this hint.
-func WithBatchLookup(ctx context.Context, numbers []int) context.Context {
-	return context.WithValue(ctx, batchLookup{}, numbers)
+func WithBatchLookup(ctx context.Context, numbers []int, oldest bool) context.Context {
+	return context.WithValue(ctx, batchLookup{}, batchHint{numbers, oldest})
 }
 
 type headCheck struct {
@@ -399,15 +404,20 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 	target, guard := ctx.Value(headCheck{}).(headCheck)
 	// Remember only the supported page size. Each check still reads fresh PRs.
 	size := c.prPageSize.Load()
-	var wanted []int
+	var hint batchHint
 	if !guard && !c.cfg.StrictPagination {
-		wanted, _ = ctx.Value(batchLookup{}).([]int)
-		if size < 100 && len(wanted) == 0 {
+		hint, _ = ctx.Value(batchLookup{}).(batchHint)
+		if size < 100 && len(hint.numbers) == 0 {
 			return listPages[T](ctx, c, path)
 		}
 	}
+	wanted := hint.numbers
 	limit := issuePageLimit
-	if guard && size == largePRPage {
+	narrow := hint.oldest && len(wanted) > 0 && len(wanted) < issuePageLimit
+	if narrow {
+		limit = len(wanted)
+		path += "&sort=oldest"
+	} else if guard && size == largePRPage {
 		limit = largePRPage
 	} else if size >= 100 || guard && size == 0 {
 		limit = 100
@@ -421,7 +431,13 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 	for {
 		batch, err := next()
 		var status *httpStatusError
-		if limit > issuePageLimit && len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+		if len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+			if narrow {
+				return readOpenPRs[T](WithBatchLookup(ctx, hint.numbers, false), c, owner, repo)
+			}
+			if limit == issuePageLimit {
+				return nil, err
+			}
 			if limit == largePRPage {
 				limit = 100
 			} else {
@@ -494,6 +510,11 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 			if len(wanted) == 0 {
 				return prs, nil
 			}
+		}
+		// A provider may ignore the sort, or an older PR may have reopened.
+		// Restart with normal pages rather than walking the repo in tiny steps.
+		if narrow {
+			return readOpenPRs[T](WithBatchLookup(ctx, hint.numbers, false), c, owner, repo)
 		}
 		if !c.cfg.StrictPagination && len(seen) == total && !continuation {
 			return prs, nil
