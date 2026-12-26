@@ -235,21 +235,19 @@ func TestWithdrawnReleasePreservesOtherDecisions(t *testing.T) {
 				t.Fatal("missing release")
 			}
 			m.automerge[1], m.scheduleLive[1] = false, false
-			if mode == "shared" {
+			// Another attempt owns the grant on the original commit.
+			head := m.prs[1].Head.Sha
+			status := m.latestStatus(1)
+			status.TargetURL += "/other"
+			m.prStatuses[head] = []forge.CommitStatus{status}
+			switch mode {
+			case "shared":
 				m.addPR(2)
 				m.prs[2].Base.Ref = "other"
-				m.prs[2].Head.Sha = m.prs[1].Head.Sha
-				// This grant belongs to a different staging attempt.
-				status := m.latestStatus(1)
-				status.TargetURL += "/other"
-				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{status}
-			} else {
-				if mode == "push" {
-					m.prs[1].Head.Sha = "replacement"
-				}
-				status := m.latestStatus(1)
-				status.TargetURL += "/other"
-				m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{status}
+				m.prs[2].Head.Sha = head
+			case "push":
+				m.prs[1].Head.Sha = "replacement"
+				m.prStatuses["replacement"] = []forge.CommitStatus{status}
 			}
 			writes := len(m.statuses)
 			if err := e.Reconcile(t.Context()); err != nil || len(m.statuses) != writes || len(e.active) != 0 {

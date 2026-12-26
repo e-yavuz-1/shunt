@@ -39,6 +39,10 @@ jobs:
       - name: Compare identical queue and local Git workloads
         run: |
           set -euo pipefail
+          # Use the same status store and engine driver for both builds.
+          for fixture in baseline/internal/engine/*_test.go; do
+            cp "${fixture#baseline/}" "$fixture"
+          done
           cp internal/engine/queue_bench_test.go baseline/internal/engine/
           for tree in baseline .; do
             for pkg in engine gitops; do
