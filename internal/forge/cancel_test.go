@@ -2,10 +2,13 @@ package forge
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -83,6 +86,58 @@ func TestStaleCancellationRequiresPostBudgetBeforeRecording(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("missing cooldown error")
+	}
+}
+
+type cancelTransport func(*http.Request) (*http.Response, error)
+
+func (f cancelTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCancellationRefreshesStaleEvidence(t *testing.T) {
+	for _, scenario := range []string{"waiting", "rerun", "slow authorization"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := &Client{apiBase: "https://example.org", http: &http.Client{}, limiter: newTokenBucket(100, 100)}
+				jobs, records, posts := 0, 0, 0
+				c.http.Transport = cancelTransport(func(r *http.Request) (*http.Response, error) {
+					var body string
+					switch r.URL.Path {
+					case "/repos/o/r/actions/runs":
+						body = `{"workflow_runs":[{"id":1,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"running"}]}`
+					case "/repos/o/r/actions/runs/1/jobs":
+						jobs++
+						attempt := 1
+						if jobs == 1 && scenario != "slow authorization" {
+							c.limiter = newTokenBucket(0.1, 1)
+							c.limiter.tokens = 0
+						} else {
+							c.limiter = newTokenBucket(100, 100)
+							if scenario == "rerun" {
+								attempt++
+							}
+						}
+						body = fmt.Sprintf(`[{"run_id":1,"attempt":%d}]`, attempt)
+					case "/repos/o/r/actions/runs/1/cancel":
+						posts++
+					default:
+						t.Fatalf("unexpected request %s", r.URL.Path)
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})
+				err := c.CancelSelectedRun(t.Context(), "o", "r", "stage", "tip", "bot", "test", 1, func() error {
+					records++
+					if scenario == "slow authorization" {
+						time.Sleep(10 * time.Second)
+					}
+					return nil
+				})
+				if scenario == "waiting" && (jobs != 2 || records != 1 || posts != 1 || err != nil) ||
+					scenario == "rerun" && (jobs != 2 || records != 0 || posts != 0 || err == nil) ||
+					scenario == "slow authorization" && (records != 1 || posts != 0 || err == nil) {
+					t.Fatalf("jobs=%d records=%d posts=%d err=%v", jobs, records, posts, err)
+				}
+			})
+		})
 	}
 }
 
