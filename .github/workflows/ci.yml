@@ -77,6 +77,24 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: helm lint
         run: helm lint charts/shunt
+      - name: Check deployment defaults and overrides
+        run: |
+          set -euo pipefail
+          failed=0
+          chart=charts/shunt
+          single=$(helm template test "$chart" --set config.repo=owner/repo,config.listen=:9090)
+          [[ "$single" == *SHUNT_REPO* && "$single" != *SHUNT_TOPIC* ]] || failed=1
+          [[ "$single" == *"containerPort: 9090"* && "$single" == *"targetPort: health"* ]] || failed=1
+          for setting in replicaCount=2 config.listen=:65536 config.listen=:0 config.topic=; do
+            if helm template test "$chart" --set "$setting" >/dev/null; then
+              echo "::error::accepted invalid setting $setting"
+              failed=1
+            fi
+          done
+          version=$(<REVISION)
+          helm template test "$chart" | grep -F "ghcr.io/rbtr/shunt:${version%-r*}" || failed=1
+          grep -Fx "    newTag: ${version%-r*}" deploy/kustomize/base/kustomization.yaml || failed=1
+          exit "$failed"
       - name: Check optional operator controls
         run: |
           set -euo pipefail
