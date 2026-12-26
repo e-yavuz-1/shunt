@@ -1446,7 +1446,7 @@ func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string)
 
 // Without operator storage, keep watching this ref for a manual rerun.
 func (e *Engine) pauseGate(ctx context.Context, a *activeBatch) (bool, error) {
-	const reason = "staging gate missing or cancelled after retries"
+	const reason = "staging gate missing, unreadable or cancelled after retries"
 	e.batchLogger(a).Error(reason, "event", "gate_exhausted", "prs", numbersOf(a.prs))
 	s := e.cfg.Policy.Holds
 	if s == nil {
@@ -1464,6 +1464,27 @@ func (e *Engine) pauseGate(ctx context.Context, a *activeBatch) (bool, error) {
 	e.holds.Holds = append(e.holds.Holds, h)
 	_, err = e.reconcileHolds(ctx)
 	return true, err
+}
+
+func (e *Engine) retryGate(ctx context.Context, a *activeBatch, reason, decision string) (bool, error) {
+	tree := e.trees[a.runID]
+	if tree != nil {
+		delete(tree.results, a.exactKey)
+		delete(tree.gateSHAs, a.exactKey)
+	}
+	if a.missingGateRetries >= missingGateMaxRetries {
+		return e.pauseGate(ctx, a)
+	}
+	nums := numbersOf(a.prs)
+	if tree != nil {
+		e.lineage[nums[0]], e.lineageRunID[nums[0]] = a.lineagePath, a.runID
+	}
+	e.gateRetries[nums[0]] = checkpoint.PendingNodeSnapshot{RetryKey: a.exactKey, GateRetries: a.missingGateRetries + 1}
+	e.markBatchSuperseded(a, reason)
+	e.cleanupBatch(ctx, a)
+	e.history.plan(a.traceID, decision, 0, nums)
+	e.requeue(e.batchLogger(a), reason, nums)
+	return true, nil
 }
 
 func (e *Engine) requeueCancelled() bool {
@@ -1506,13 +1527,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						return false, errors.Join(err, lookupErr)
 					}
 				}
-				const reason = "gate unreadable at staging deadline"
-				if timedOut && ctx.Err() == nil && !e.requeuedTreeNode(ctx, a, reason, reason) {
-					e.markBatchSuperseded(a, reason)
-					e.cleanupBatch(ctx, a)
-					nums := numbersOf(a.prs)
-					e.history.plan(a.traceID, "gate_timeout", 0, nums)
-					e.requeue(e.batchLogger(a), reason, nums)
+				if timedOut && ctx.Err() == nil {
+					_, retryErr := e.retryGate(ctx, a, "gate unreadable at staging deadline", "gate_timeout")
+					return false, errors.Join(err, retryErr)
 				}
 				return false, err
 			}
@@ -1572,8 +1589,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if changed {
 					return false, nil
 				}
-				// A staging ref without any gate result cannot make progress. Back off
-				// re-staging attempts, then bounce rather than creating refs forever.
+				// Back off before retrying a ref without a gate result.
 				if !e.readyToResolve(a) || (!timedOut && e.now().Sub(a.phaseSince) < missingGateGrace(a.missingGateRetries)) {
 					continue
 				}
@@ -1589,15 +1605,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 						e.cleanupBatch(ctx, a)
 						return true, nil
 					}
-					if len(a.prs) > 1 && e.trees[a.runID] == nil {
+					// Only a standalone singleton retains legacy missing-gate handling.
+					if len(a.prs) > 1 || e.trees[a.runID] != nil {
 						return e.pauseGate(ctx, a)
-					}
-					// A missing gate result cannot decide a source PR.
-					// Requeue the root when the retry limit is reached.
-					if e.requeuedTreeNode(ctx, a, "staging gate produced no result after retries",
-						"re-queued: the staging gate produced no result") {
-						e.batchLogger(a).Error("bisection root aborted: a node's gate never ran", "event", "root_aborted", "prs", numbersOf(a.prs), "runID", a.runID)
-						return true, nil
 					}
 					e.cleanupBatch(ctx, a)
 					for _, staged := range a.prs {
@@ -1767,21 +1777,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			}
 		case "failure", "cancelled", "error":
 			if a.outcome == "cancelled" && e.requeueCancelled() {
-				nums := numbersOf(a.prs)
-				if tree := e.trees[a.runID]; tree != nil {
-					delete(tree.results, a.exactKey)
-					delete(tree.gateSHAs, a.exactKey)
-					e.lineage[nums[0]], e.lineageRunID[nums[0]] = a.lineagePath, a.runID
-				}
-				if a.missingGateRetries >= missingGateMaxRetries {
-					return e.pauseGate(ctx, a)
-				}
-				e.gateRetries[nums[0]] = checkpoint.PendingNodeSnapshot{RetryKey: a.exactKey, GateRetries: a.missingGateRetries + 1}
-				e.markBatchSuperseded(a, "staging run cancelled")
-				e.cleanupBatch(ctx, a)
-				e.history.plan(a.traceID, "cancelled", 0, nums)
-				e.requeue(e.batchLogger(a), "staging run cancelled", nums)
-				return true, nil
+				return e.retryGate(ctx, a, "staging run cancelled", "cancelled")
 			}
 			if held, err := e.holdManualFailure(ctx, a.stagingBranch, a.prs, "Manual staging check failed"); err != nil {
 				return false, err

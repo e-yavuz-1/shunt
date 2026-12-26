@@ -234,6 +234,7 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 		ReleasedPR:         a.releasedPR,
 		ReleasedAt:         a.releasedAt,
 		MissingGateRetries: a.missingGateRetries,
+		GateExhausted:      a.phase == "gate_exhausted",
 		RunID:              a.runID,
 		LineagePath:        a.lineagePath,
 		ExactKey:           a.exactKey,
@@ -246,6 +247,10 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 // restoreBatch is the inverse of snapshotBatch: the field mapping only, with
 // the caller supplying the re-fetched PRs.
 func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.PullRequest) *activeBatch {
+	phase := phaseForOutcome(snap.Outcome)
+	if snap.GateExhausted && snap.Outcome == "" {
+		phase = "gate_exhausted"
+	}
 	return &activeBatch{
 		prs:                prs,
 		stagingBranch:      snap.StagingBranch,
@@ -253,7 +258,7 @@ func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.P
 		savedStage:         snap.StagingSHA,
 		baseGen:            snap.BaseGeneration,
 		outcome:            snap.Outcome,
-		phase:              phaseForOutcome(snap.Outcome),
+		phase:              phase,
 		phaseSince:         orNow(snap.PhaseSince, e.now()),
 		releaseTree:        snap.ReleaseTree,
 		releasedPR:         snap.ReleasedPR,

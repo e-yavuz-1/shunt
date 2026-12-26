@@ -124,6 +124,7 @@ type ActiveBatchSnapshot struct {
 	ReleasedPR         int                   `json:"ReleasedPR,omitempty"`
 	ReleasedAt         time.Time             `json:"ReleasedAt,omitzero"`
 	MissingGateRetries int                   `json:"MissingGateRetries"`
+	GateExhausted      bool                  `json:"GateExhausted,omitempty"`
 	RunID              string                `json:"RunID"`
 	LineagePath        string                `json:"LineagePath"`
 	ExactKey           string                `json:"ExactKey"`
