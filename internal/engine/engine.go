@@ -438,7 +438,8 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		// Save the green batch but do not admit more work.
 		resolved, err = true, nil
 	}
-	if err == nil && !resolved {
+	// A requeued prefix cannot preempt an outstanding native merge.
+	if err == nil && !resolved && !slices.ContainsFunc(e.active, func(a *activeBatch) bool { return a.releasedPR != 0 }) {
 		e.freeSlotForEarlierPending(ctx)
 		for e.runningBatches() < e.activeLimit() {
 			var started bool
@@ -3357,6 +3358,11 @@ func (e *Engine) enqueueWithState(state string, cands ...[]int) {
 }
 
 func (e *Engine) readyToResolve(a *activeBatch) bool {
+	for _, other := range e.active {
+		if other.releasedPR != 0 {
+			return other == a
+		}
+	}
 	first := firstPR(a.prs)
 	for _, cand := range e.pending {
 		if len(cand) > 0 && cand[0] < first && !e.paused(e.lineageRunID[cand[0]]) {
