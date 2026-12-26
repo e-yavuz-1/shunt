@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"net/http/httptest"
@@ -176,11 +177,26 @@ func TestHoldImportPostgres(t *testing.T) {
 		defer close(done)
 		standby.execute(t.Context(), w, "operator", op)
 	}()
+	aged := false
 	for running := true; running; {
 		select {
 		case <-done:
 			running = false
 		case <-time.After(50 * time.Millisecond):
+			if !aged {
+				// Model a slow pass without sleeping through a full lease period.
+				var valid bool
+				err := pg.db.QueryRowContext(t.Context(), `UPDATE shunt_control_requests
+					SET expires=expires-interval '45 seconds' WHERE code IS NULL
+					RETURNING expires>clock_timestamp()`).Scan(&valid)
+				if err == sql.ErrNoRows {
+					continue
+				}
+				if err != nil || !valid {
+					t.Errorf("command expired before owner poll: %v", err)
+				}
+				aged = true
+			}
 			if err := owner.store.Dispatch(t.Context(), q, func() {
 				owner.store.Publish(q, map[string]hold.Batch{})
 			}); err != nil {

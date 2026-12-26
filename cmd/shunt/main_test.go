@@ -20,6 +20,22 @@ import (
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
+func TestDaemonFinishesCurrentReconcileOnShutdown(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	finished := make(chan error, 1)
+	err := runDaemon(ctx, slog.Default(), "127.0.0.1:0", http.NewServeMux(), time.Hour, nil, func(tick context.Context) {
+		stop()
+		finished <- tick.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("in-flight checkpoint canceled during shutdown: %v", err)
+	}
+}
+
 func TestRequiredChecks(t *testing.T) {
 	const run = `{"id":42,"workflow_id":"ci.yml","index_in_repo":7,"commit_sha":"abc","prettyref":"stage","event":"push","status":"success"}`
 	const job = `{"run_id":42,"name":"build","attempt":1,"status":"success"}`

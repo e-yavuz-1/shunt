@@ -12,13 +12,54 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
 )
+
+type fleetLease struct {
+	engine.ForgeAPI
+	renewed time.Time
+}
+
+func (l *fleetLease) AcquireLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (l *fleetLease) RenewLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
+	l.renewed = time.Now()
+	return true, nil
+}
+
+func (l *fleetLease) ListOpenPRs(context.Context, string, string, string) ([]forge.PullRequest, error) {
+	return nil, forge.ErrUnavailable
+}
+
+func TestLeaseSurvivesSlowFleetPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := new(fleetLease)
+		cfg := engine.Config{Owner: "o", Repo: "r", Base: "main", Lease: l, LeaseHolderID: "worker", LeaseTTL: time.Minute}
+		m := newTestManager(t, 1)
+		entry := newManagedEngine(engine.New(cfg, l, nil), cfg)
+		m.engines["first"] = entry
+		m.Tick(t.Context())
+		time.Sleep(2*time.Minute + time.Second)
+		entry.drain()
+		if time.Since(l.renewed) >= cfg.LeaseTTL {
+			t.Fatal("lease expired while visiting other queues")
+		}
+		last := l.renewed
+		time.Sleep(time.Minute)
+		if l.renewed != last {
+			t.Fatal("removed queue still renewing its lease")
+		}
+	})
+}
 
 func TestTickLogsStatusWithoutPrivateDetails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
