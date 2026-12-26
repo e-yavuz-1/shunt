@@ -9,12 +9,9 @@ import (
 )
 
 // A bisection root has one held success and one node still under test. The open
-// node never gets a gate result and is abandoned after the missing-gate
-// retries. Regression: the abandon used to bounce the node's PR and drop the
-// batch without accounting for it, so the root waited forever on a slot
-// nothing would fill and its held success was stranded. Now the whole root is
-// torn down and its candidates are re-queued — no wedge, no wrongful bounce.
-func TestMissingGateAbandonDoesNotStrandRoot(t *testing.T) {
+// node exhausts its retries. Keep its ref available for a manual rerun
+// without bouncing the node or repeatedly restaging the failing root.
+func TestMissingGatePauseDoesNotStrandRoot(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	m.runStatusSet = true
 	m.runStatus = "" // no gate result for anything: the missing-gate condition
@@ -48,6 +45,7 @@ func TestMissingGateAbandonDoesNotStrandRoot(t *testing.T) {
 	e.trees[runID] = &bisectionTree{
 		accepted: []forge.PullRequest{*m.prs[1]},
 		results:  map[string]string{},
+		gateSHAs: map[string]string{},
 		held:     []heldLeaf{{batch: held, outcome: "success"}},
 	}
 	e.active = []*activeBatch{open}
@@ -61,16 +59,22 @@ func TestMissingGateAbandonDoesNotStrandRoot(t *testing.T) {
 		clock = clock.Add(10 * time.Minute)
 	}
 
-	if _, ok := e.trees[runID]; ok {
-		t.Fatalf("root %s was not torn down after its open node's gate never ran", runID)
+	if len(e.active) != 1 || e.active[0].phase != "gate_exhausted" || len(e.pending) != 0 || len(m.merged) > 0 {
+		t.Fatalf("lost the exhausted node: active=%v pending=%v merged=%v", e.active, e.pending, m.merged)
 	}
 	// Infra failure must not be published as a PR rejection.
 	if m.bounced[1] || m.bounced[2] {
 		t.Fatalf("no PR should be bounced for a missing gate, bounced=%v", m.bounced)
 	}
-	// Both candidates go back to pending as a fresh root.
-	if len(e.pending) == 0 {
-		t.Fatalf("candidates were not re-queued: pending=%v", e.pending)
+	m.runStatus = "success"
+	for range 10 {
+		if _, err := e.checkActive(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.advanceNative()
+	}
+	if len(e.trees) != 0 || len(m.merged) != 2 || len(m.staged) != 0 {
+		t.Fatalf("manual rerun failed to release the root: trees=%v merged=%v staged=%v", e.trees, m.merged, m.staged)
 	}
 }
 

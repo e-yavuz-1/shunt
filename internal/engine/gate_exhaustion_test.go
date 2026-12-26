@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -59,6 +60,29 @@ func TestCancelledGateWaitsForOperatorRerun(t *testing.T) {
 	}
 	if len(m.merged) != 2 || len(m.staged) != 1+missingGateMaxRetries {
 		t.Fatalf("merged=%v staged=%v", m.merged, m.staged)
+	}
+}
+
+func TestGateDeadlineExhaustionSurvivesRestart(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.runStatusErr = errors.New("cannot read gate")
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", GateTimeout: time.Minute, Checkpoint: &memoryCheckpointStore{}}
+	now := time.Now()
+	var e *Engine
+	for range 12 {
+		e = New(cfg, m, m)
+		e.now = func() time.Time { return now }
+		if err := e.Reconcile(t.Context()); err != nil && !errors.Is(err, m.runStatusErr) {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Hour)
+	}
+	if len(m.bounced) != 0 || len(m.staged) != 1+missingGateMaxRetries || len(e.active) != 1 || e.active[0].phase != "gate_exhausted" {
+		t.Fatalf("staged=%v bounced=%v active=%v", m.staged, m.bounced, e.active)
+	}
+	e = New(cfg, m, m)
+	if err := e.loadCheckpoint(t.Context()); err != nil || len(e.active) != 1 || e.active[0].phase != "gate_exhausted" {
+		t.Fatalf("lost exhaustion on restore: %v %v", e.active, err)
 	}
 }
 
