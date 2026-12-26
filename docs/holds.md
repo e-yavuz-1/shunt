@@ -120,7 +120,15 @@ best-effort cleanup of affected attempts. Configure
 `SHUNT_CANCEL_STALE_WORKFLOWS` with **dedicated staging workflows only**.
 Never include release or independent CI workflows. Shunt checks the
 original bot push, branch, SHA and job attempts. Reruns and incomplete job
-lists block cancellation. Up to 64 additional
+lists block cancellation. Shunt allows five seconds from the job request
+to sending the cancellation. If waiting for API capacity exhausts that
+window, Shunt checks the jobs once more before recording intent. If the
+window expires after recording intent, Shunt skips the POST and the
+outcome remains unconfirmed. The forge accepts a run ID without an atomic
+attempt check, so a rerun started between the final check and the forge
+processing the request can still be cancelled.
+
+Up to 64 additional
 requests can wait for a free cancellation slot per queue. Overflow is
 logged. Pending cleanup stops on shutdown or loss of queue ownership. With durable
 checkpoints, outstanding attempts from the last save are checked again on

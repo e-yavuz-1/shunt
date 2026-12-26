@@ -151,9 +151,9 @@ func (c *Client) requestChecked(ctx context.Context, method, path string, body a
 		if err := c.allow(ctx, path); err != nil {
 			return nil, 0, err
 		}
-		// Finish a label addition promptly after its low-priority head check.
+		// Finish time-sensitive writes promptly after low-priority checks.
 		// The write still consumes a token from the same process-wide limit.
-		background := c.background && !(method == http.MethodPost && strings.HasSuffix(path, "/labels"))
+		background := c.background && !(method == http.MethodPost && (strings.HasSuffix(path, "/labels") || strings.HasSuffix(path, "/cancel")))
 		if err := c.limiter.wait(ctx, background); err != nil {
 			return nil, 0, err
 		}

@@ -1165,26 +1165,10 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 				continue
 			}
 			path := fmt.Sprintf("/repos/%s/actions/runs/%d", repoPath(owner, repo), run.ID)
-			jobs, err := c.runJobs(ctx, path)
-			if err != nil {
+			sent, err := c.cancelOriginal(ctx, path, run.ID, record)
+			if err != nil || sent && id != 0 {
 				return err
 			}
-			original := len(jobs) > 0
-			for _, job := range jobs {
-				original = original && job.RunID == run.ID && job.Attempt == 1
-			}
-			if original {
-				// Revalidate ownership and record intent after acquiring the
-				// POST budget so a blocked request cannot strand the queue.
-				_, _, err := c.requestChecked(ctx, http.MethodPost, path+"/cancel", nil, nil, func() error {
-					if record != nil {
-						return record(run.ID)
-					}
-					return nil
-				})
-				if err != nil || id != 0 {
-					return err
-				}
 			}
 			break
 		}
@@ -1193,6 +1177,46 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 		return ErrIneligibleRun
 	}
 	return nil
+}
+
+// Forge cancellation targets a run, not an attempt. Refresh stale job
+// evidence once, and never retry after recording intent or sending a POST.
+func (c *Client) cancelOriginal(ctx context.Context, path string, run int64, record func(int64) error) (bool, error) {
+	expired := errors.New("cancellation evidence expired")
+	for attempt := 0; ; attempt++ {
+		var expires time.Time
+		jobs, err := c.runJobs(ctx, path, func() error {
+			expires = time.Now().Add(5 * time.Second)
+			return nil
+		})
+		if err != nil || len(jobs) == 0 {
+			return false, err
+		}
+		for _, job := range jobs {
+			if job.RunID != run || job.Attempt != 1 {
+				return false, nil
+			}
+		}
+		refresh := false
+		_, _, err = c.requestChecked(ctx, http.MethodPost, path+"/cancel", nil, nil, func() error {
+			if !time.Now().Before(expires) {
+				refresh = attempt == 0
+				return expired
+			}
+			if record != nil {
+				if err := record(run); err != nil {
+					return err
+				}
+			}
+			if !time.Now().Before(expires) {
+				return expired
+			}
+			return nil
+		})
+		if !refresh {
+			return err == nil, err
+		}
+	}
 }
 
 func (c *Client) SetCommitStatus(ctx context.Context, owner, repo, sha, statusContext, state, desc, targetURL string) error {
