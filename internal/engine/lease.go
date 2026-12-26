@@ -18,6 +18,16 @@ type leaseRenewer interface {
 	RenewLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error)
 }
 
+// RenewWhileIdle bridges the gap between daemon polls. Call the returned
+// function before reconciling or retiring this engine.
+func (e *Engine) RenewWhileIdle(ctx context.Context) func() {
+	if lease, ok := e.cfg.Lease.(leaseRenewer); ok && e.leaseHeld {
+		_, stop := e.keepLease(ctx, lease)
+		return stop
+	}
+	return func() {}
+}
+
 func (e *Engine) keepLease(parent context.Context, lease leaseRenewer) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})

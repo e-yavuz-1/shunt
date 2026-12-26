@@ -388,6 +388,7 @@ func main() {
 			EngineLogger:            baseLogger,
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		})
+		defer mgr.Close()
 		logger.Info("multi-repo mode", "event", "startup", "topic", topic, "interval", interval)
 		if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
 			if err := mgr.Refresh(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
@@ -446,10 +447,14 @@ func main() {
 	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
 	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
 	defer eng.StopLabels()
+	stopIdle := func() {}
+	defer func() { stopIdle() }()
 	if err := runDaemon(ctx, baseLogger, env("SHUNT_LISTEN", ":8080"), mux, interval, wake, func(ctx context.Context) {
+		stopIdle()
 		if err := eng.Reconcile(ctx); err != nil && !errors.Is(err, forge.ErrUnavailable) {
 			queueLogger.Error("reconcile failed", "event", "reconcile_failed", "error", logging.Error(err))
 		}
+		stopIdle = eng.RenewWhileIdle(ctx)
 	}); err != nil {
 		fatal(logger, "daemon failed", "error", logging.Error(err))
 	}
@@ -535,15 +540,23 @@ func configurePostgresDB(db *sql.DB) {
 }
 
 func runDaemon(ctx context.Context, logger *slog.Logger, addr string, handler http.Handler, interval time.Duration, wake <-chan struct{}, reconcile func(context.Context)) error {
-	errc := make(chan error, 2)
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	errc := make(chan error, 1)
 	go func() {
 		errc <- serveHealth(ctx, logger.With("component", "http"), addr, handler)
-	}()
-	go func() {
-		errc <- runReconcileLoop(ctx, interval, wake, reconcile)
+		stop()
 	}()
 
-	err := <-errc
+	// Stop scheduling immediately, but let the current pass checkpoint before
+	// canceling its work. Join both users of the stores before closing them.
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	context.AfterFunc(ctx, func() { time.AfterFunc(20*time.Second, cancel) })
+	err := runReconcileLoop(ctx, interval, wake, func(context.Context) { reconcile(work) })
+	if serverErr := <-errc; serverErr != nil {
+		return serverErr
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -555,7 +568,9 @@ func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler 
 		Addr:    addr,
 		Handler: handler,
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -568,6 +583,7 @@ func serveHealth(ctx context.Context, logger *slog.Logger, addr string, handler 
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", err)
 	}
+	<-done
 	return nil
 }
 

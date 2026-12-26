@@ -26,15 +26,17 @@ func (h *controls) enableRouting(db *sql.DB) error {
 	return err
 }
 
+const routeTimeout = 2 * time.Minute
+
 func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queue, actor string, c hold.Command) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, routeTimeout)
 	defer cancel()
 	key, _ := json.Marshal(q)
 	data, _ := json.Marshal(hold.Event{Actor: actor, Command: c, At: time.Now().UTC()})
 	result, err := h.db.ExecContext(ctx, `INSERT INTO shunt_control_requests (queue, request, expires)
-		VALUES ($1, $2, clock_timestamp()+interval '25 seconds')
+		VALUES ($1, $2, clock_timestamp()+make_interval(secs => $3))
 		ON CONFLICT (queue) DO UPDATE SET request=$2, expires=excluded.expires, code=NULL, response=NULL
-		WHERE shunt_control_requests.expires<=clock_timestamp()`, key, data)
+		WHERE shunt_control_requests.expires<=clock_timestamp()`, key, data, routeTimeout.Seconds())
 	if err != nil {
 		respond(w, 503, "state_unavailable")
 		return
@@ -43,13 +45,12 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 		respond(w, 503, "queue_busy")
 		return
 	}
-	tick := time.NewTicker(250 * time.Millisecond)
+	delay := 250 * time.Millisecond
+	tick := time.NewTimer(delay)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			respond(w, 503, "operation_incomplete")
-			return
 		case <-tick.C:
 			var code int
 			var body json.RawMessage
@@ -59,11 +60,20 @@ func (h *controls) route(ctx context.Context, w http.ResponseWriter, q hold.Queu
 				respond(w, code, body)
 				return
 			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				respond(w, 503, "operation_incomplete")
-				return
+			if errors.Is(err, sql.ErrNoRows) {
+				delay = min(2*delay, time.Second)
+				tick.Reset(delay)
+				continue
 			}
 		}
+		// Withdraw only this request. An owner that already picked it up
+		// may still commit, so callers must check the receipt.
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_, _ = h.db.ExecContext(cleanup, `UPDATE shunt_control_requests SET expires=clock_timestamp()
+			WHERE queue=$1 AND request=$2`, key, data)
+		stop()
+		respond(w, 503, "operation_incomplete")
+		return
 	}
 }
 

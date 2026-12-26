@@ -91,11 +91,17 @@ for replicas that need a shared queue lease. Without either setting, queue
 state exists only in the process.
 
 A Postgres replica acquires its queue lease before it loads state or calls the
-forge. Each `Reconcile()` call renews the lease. The call ends before half of
-the lease period expires. A replica that does not hold the lease does not act.
+forge. The daemon renews the lease every third of its term during long
+reconciliations and between polls, including time spent visiting other queues.
+Removing a queue stops renewals. Each new poll verifies ownership before acting.
+A replica that does not hold the lease does not act.
 A replica that acquires the lease clears its local queue and comment state. It
 then loads the durable checkpoint. bbolt and in-memory state support one
 process only.
+
+On shutdown, the daemon stops scheduling polls and allows the current pass up
+to 20 seconds to finish and checkpoint before canceling it. Forced termination
+can still interrupt a pass.
 
 Each `Reconcile()` tick advances one step. Ticks are driven by relevant
 Forgejo/Gitea webhooks when available, with `SHUNT_POLL_INTERVAL` as the

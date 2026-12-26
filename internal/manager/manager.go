@@ -82,6 +82,7 @@ type managedEngine struct {
 	cfg         engine.Config
 	lifetimeCtx context.Context
 	stop        context.CancelFunc // cancels lifetimeCtx
+	stopIdle    func()
 	mu          sync.Mutex
 }
 
@@ -96,6 +97,9 @@ func newManagedEngine(eng reconciler, cfg engine.Config) *managedEngine {
 func (me *managedEngine) drain() {
 	me.stop()    // signal Reconcile to exit at its next ctx.Err() check
 	me.mu.Lock() // block until any in-flight Reconcile has returned
+	if me.stopIdle != nil {
+		me.stopIdle()
+	}
 	if eng, ok := me.engine.(*engine.Engine); ok {
 		eng.StopLabels()
 	}
@@ -204,6 +208,13 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	return nil
 }
 
+// Close drains queue workers after the final poll.
+func (m *Manager) Close() {
+	for _, entry := range m.engines {
+		entry.drain()
+	}
+}
+
 // Tick reconciles every managed queue, bounded to m.maxConcurrent concurrent
 // engines at a time. The default (maxConcurrent == 1) is serial and preserves
 // exactly the same behaviour as the original single-goroutine loop.
@@ -238,10 +249,16 @@ func (m *Manager) Tick(ctx context.Context) {
 			defer rcancel()
 			stop := context.AfterFunc(e.lifetimeCtx, rcancel)
 			defer stop()
+			if e.stopIdle != nil {
+				e.stopIdle()
+			}
 			if err := e.engine.Reconcile(rctx); err != nil {
 				if !errors.Is(err, forge.ErrUnavailable) {
 					m.queueLogger(e.cfg).Error("reconcile failed", "event", "reconcile_failed", "queue", k, "error", logging.Error(err))
 				}
+			}
+			if eng, ok := e.engine.(*engine.Engine); ok {
+				e.stopIdle = eng.RenewWhileIdle(ctx)
 			}
 			return nil
 		})
