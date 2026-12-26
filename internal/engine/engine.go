@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -720,6 +721,9 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 		return nil, err
 	}
 	gate := e.admissionGate(protection, logger)
+	if err := gate.checkProtection(); err != nil {
+		return nil, err
+	}
 	var ready []forge.PullRequest
 	if e.labels != nil && len(e.cfg.QueueLabels.Queued) > 0 {
 		e.labels.scan.unscheduled = make(map[int]string)
@@ -795,6 +799,17 @@ func (e *Engine) admissionGate(protection forge.BranchProtection, logger *slog.L
 	return admissionGate{pending: e.pendingRejections, superseded: e.supersededHeads, policy: e.cfg.Policy, protection: protection, statusCtx: e.cfg.StatusCtx, logger: logger}
 }
 
+// A wildcard can be satisfied by other statuses before shunt posts its own.
+// Embedded clients manage their own protection policy.
+func (g admissionGate) checkProtection() error {
+	if g.policy.builtInForge && g.statusCtx != "" &&
+		(!g.protection.EnableStatusCheck || !slices.Contains(g.protection.StatusCheckContexts, g.statusCtx)) {
+		g.logger.Error("Base branch must require the queue status", "event", "base_protection_missing", "check", g.statusCtx)
+		return fmt.Errorf("base branch must require queue status %q", g.statusCtx)
+	}
+	return nil
+}
+
 // requiredContexts lists the branch-protection status contexts other than
 // shunt's own context (requiring shunt's context before staging would deadlock).
 func (g admissionGate) requiredContexts() []string {
@@ -829,6 +844,12 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		}
 		logger.Info("PR blocked by branch protection", "event", "pr_blocked", "pr", num, "head_sha", headSHA, "reason", reason)
 		return true, reason, nil
+	}
+	if err := g.checkProtection(); err != nil {
+		if g.row != nil {
+			return blocked(err.Error(), g.statusCtx, "not required")
+		}
+		return false, "", err
 	}
 	if g.pending[headSHA] != "" {
 		return blocked(rejectedHead, "", "")

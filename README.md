@@ -58,11 +58,13 @@ interval as a backstop):
    - **fail, >1 PR** → split in half and test sub-batches, up to the configured
      bisection fan-out. Innocent PRs are **never** bounced.
 
-Branch protection requires the `merge-queue` status on the base branch. shunt
-removes its bot from the base branch's direct-push allow-list and grants it
-direct-push access only to shunt-owned staging branches. Full detail and the
-validated Forgejo mechanics are in
-[`docs/design.md`](docs/design.md).
+Before scheduling PRs in single-repo mode, require the exact `merge-queue`
+status (or your configured context) on the base branch and restrict direct
+pushes. Topic mode sets up this protection on discovery. In both modes shunt
+checks the effective rule at admission and before release. Missing or disabled
+protection pauses new tests and releases until restored (`base_protection_missing`).
+A wildcard alone is insufficient. Only the forge can prevent an unprotected
+branch from merging scheduled PRs on its own. See [`docs/design.md`](docs/design.md).
 
 ## Quickstart
 
