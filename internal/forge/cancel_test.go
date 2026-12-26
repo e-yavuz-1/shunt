@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCancellationResultTracksOriginalAttempt(t *testing.T) {
@@ -57,6 +58,31 @@ func TestStageBusyTracksDistinctAttempts(t *testing.T) {
 		if (err != nil) != tc.invalid || busy != tc.busy {
 			t.Errorf("runs %+v: busy=%v, err=%v", tc.runs, busy, err)
 		}
+	}
+}
+
+func TestStaleCancellationRequiresPostBudgetBeforeRecording(t *testing.T) {
+	c := New("", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/actions/runs":
+			fmt.Fprint(w, `{"workflow_runs":[{"id":1,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"running"}]}`)
+		case "/api/v1/repos/o/r/actions/runs/1/jobs":
+			c.setRateLimited(time.Now(), http.Header{"Retry-After": {"60"}})
+			fmt.Fprint(w, `[{"run_id":1,"attempt":1}]`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	c.apiBase = srv.URL + "/api/v1"
+	c.limiter = newTokenBucket(100, 100)
+	err := c.CancelStaleRuns(t.Context(), "o", "r", "stage", "tip", "bot", "test", func(int64) error {
+		t.Error("recorded cancellation while POST was blocked")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("missing cooldown error")
 	}
 }
 

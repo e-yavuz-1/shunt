@@ -168,12 +168,58 @@ func TestMutationDoesNotRetryServerFailure(t *testing.T) {
 	}
 }
 
+func TestRepositoryFailureDoesNotBlockHealthyQueue(t *testing.T) {
+	resetProcessLimiter(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/broken/raw/.shunt.yml":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/api/healthz":
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v1/repos/o/healthy/pulls":
+			fmt.Fprint(w, "[]")
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
+	c := newTestClient(t, srv.URL, cfg)
+	for range 2 {
+		if _, err := c.ReadFile(t.Context(), "o", "broken", "main", ".shunt.yml"); err == nil {
+			t.Fatal("accepted missing configuration")
+		}
+		if _, err := c.ListOpenPRs(t.Context(), "o", "healthy", ""); err != nil {
+			t.Fatalf("unrelated queue blocked: %v", err)
+		}
+	}
+}
+
+func TestOperatorCannotConsumeLastQueueToken(t *testing.T) {
+	resetProcessLimiter(t)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	cfg := testResilienceConfig()
+	cfg.RatePerSecond, cfg.RateBurst = 0.01, 2
+	c := newTestClient(t, srv.URL, cfg)
+	c.limiter.tokens = 1
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := c.Operator(ctx, "invalid"); err == nil || calls.Load() != 0 || c.limiter.tokens < 1 {
+		t.Fatalf("operator used queue reserve: calls=%d err=%v", calls.Load(), err)
+	}
+}
+
 func TestCircuitQuietsRequestsProbesAndRecovers(t *testing.T) {
 	resetProcessLimiter(t)
 	cfg := testResilienceConfig()
 	cfg.RetryAttempts = 0
-	cfg.OutageInitial = 20 * time.Millisecond
-	cfg.OutageMax = 40 * time.Millisecond
+	cfg.OutageInitial, cfg.OutageMax = time.Minute, time.Minute
 
 	var mu sync.Mutex
 	apiRequests := 0
@@ -213,7 +259,7 @@ func TestCircuitQuietsRequestsProbesAndRecovers(t *testing.T) {
 		t.Fatalf("quiet ListOpenPRs error = %v, want unavailable", err)
 	}
 
-	time.Sleep(cfg.OutageInitial + 5*time.Millisecond)
+	expireCircuit(client)
 	first := make(chan error, 1)
 	go func() {
 		_, err := client.ListOpenPRs(context.Background(), "o", "r", "")
