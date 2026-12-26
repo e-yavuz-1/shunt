@@ -524,12 +524,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: a92f2f85a06a5a77b3ea30fbdd9428e5aebb8868
+          ref: 015fd58ab39bb41f2848deea05087eb841a04ad7
           path: A
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 015fd58ab39bb41f2848deea05087eb841a04ad7
+          ref: efab89391a62c5b9b116603c4eb4bc33acd2a340
           path: B
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -539,7 +539,7 @@ jobs:
       - name: Check release and recovery safeguards
         run: |
           cd B
-          go test ./internal/engine -run "Shared|Cancel|Recovery|Recover|AfterGate|HeadChange|GuardedRelease|Withdraw|Revoke" -count=1
+          go test ./internal/engine -run "PendingEligibilityReads|Shared|Cancel|Recovery|Recover|AfterGate|HeadChange|GuardedRelease|Withdraw|Revoke" -count=1
       - name: Select sample 1
         run: |
           sample=${ORDER:0:1}
@@ -735,7 +735,7 @@ jobs:
           set -euo pipefail
           cd "$REV"
           echo "sample $REV $SAMPLE_RATE $(git rev-parse HEAD)"
-          if [[ "$REV" = A ]]; then test "$(git rev-parse HEAD)" = a92f2f85a06a5a77b3ea30fbdd9428e5aebb8868; else test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7; fi
+          if [[ "$REV" = A ]]; then test "$(git rev-parse HEAD)" = 015fd58ab39bb41f2848deea05087eb841a04ad7; else test "$(git rev-parse HEAD)" = efab89391a62c5b9b116603c4eb4bc33acd2a340; fi
           python3 internal/engine/testdata/profile.py
           python3 - <<'PY'
           import json, os
