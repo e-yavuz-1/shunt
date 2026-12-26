@@ -514,7 +514,12 @@ scoped to the minimum managed repositories and operations. Token models vary, so
 map the token to these permission categories rather than assuming a specific
 scope name:
 
-- read repository, pull request, timeline, commit-status, and workflow-run state;
+- read repository, pull request, timeline, commit-status, and workflow-run state.
+  Verify `GET /repos/{owner}/{repo}/actions/runs` with the bot token before
+  deployment. Gitea 1.25.4 requires repository ownership on this endpoint
+  even for a repository administrator. In the disposable Forgejo 17.0.4
+  fixture a separate repository administrator can list runs. Neither
+  fixture uses a site administrator;
 - discover opted-in repositories by topic in multi-repo mode;
 - manage branch protection for opted-in repositories;
 - create or update the shunt-managed repository webhook when

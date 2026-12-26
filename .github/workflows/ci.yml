@@ -319,16 +319,17 @@ jobs:
               time.sleep(2)
 
           cid = subprocess.check_output(["docker", "ps", "-q", "--filter", "name=shunt-forge-it"], text=True).strip()
-          def create_user(name, scopes):
-              password = secrets.token_hex(16)
-              print("::add-mask::" + password, flush=True)
+          def fixture_token(name, scopes, create=True):
               cli = ["docker", "exec", "--user", "git", cid, "gitea", "admin", "user"]
               args = ["--config", "/data/gitea/conf/app.ini", "--username", name]
               try:
-                  subprocess.run([*cli, "create", *args, "--password", password,
-                                  "--email", name + "@example.com", "--must-change-password=false"], check=True)
+                  if create:
+                      password = secrets.token_hex(16)
+                      print("::add-mask::" + password, flush=True)
+                      subprocess.run([*cli, "create", *args, "--password", password,
+                                      "--email", name + "@example.com", "--must-change-password=false"], check=True)
                   out = subprocess.check_output([*cli, "generate-access-token", *args,
-                                                 "--token-name", "shunt-it", "--scopes", scopes, "--raw"], text=True)
+                                                 "--token-name", "shunt-it" if create else "shunt-scoped", "--scopes", scopes, "--raw"], text=True)
               except subprocess.CalledProcessError as e:
                   raise SystemExit(f"test account setup failed (exit {e.returncode})") from None
               token = [line.strip() for line in out.splitlines() if line.strip()][-1]
@@ -347,7 +348,7 @@ jobs:
               body = resp.read().decode()
               return resp.status, json.loads(body) if body.strip() else None
 
-          token = create_user("shuntowner", "all")
+          token = fixture_token("shuntowner", "all")
           _, owner = req("GET", "/api/v1/user", token=token)
           if owner.get("is_admin") is not False:
               raise SystemExit("expected a non-admin test account")
@@ -383,9 +384,7 @@ jobs:
           api = "/api/v1/repos/" + owner["login"] + "/" + repo
           if os.environ["SHUNT_BATCH_DEFAULT"] == "true":
               scopes = "read:user,write:repository,write:issue"
-              if os.environ["FORGE"] == "gitea":
-                  scopes += ",read:organization,read:misc"
-              bot = create_user("shuntbot", scopes)
+              bot = fixture_token("shuntbot", scopes)
               _, account = req("GET", "/api/v1/user", token=bot)
               if account.get("is_admin") is not False or account["id"] == owner["id"]:
                   raise SystemExit("expected a separate non-admin bot")
@@ -398,9 +397,14 @@ jobs:
               try:
                   req("GET", api + "/actions/runs", token=bot)
               except urllib.error.HTTPError as exc:
-                  import re
-                  scopes = re.findall(r"[a-zA-Z]{2,20}", json.loads(exc.read()).get("message", ""))
-                  raise SystemExit(f"bot workflow access: HTTP {exc.code}, required scopes {scopes}") from None
+                  # Gitea 1.25.4 requires ownership even for listing workflow runs.
+                  if (os.environ["FORGE"] != "gitea" or exc.code != 403 or
+                          "owner of the repo" not in json.loads(exc.read()).get("message", "")):
+                      raise
+                  print("Gitea requires repository ownership for workflow reads")
+                  account = owner
+                  bot = fixture_token(owner["login"], scopes, create=False)
+                  req("GET", api + "/actions/runs", token=bot)
               env_lines["SHUNT_BATCH_BOT"] = account["login"]
               env_lines["SHUNT_BATCH_TOKEN"] = bot
           _, registration = req("GET", api + "/actions/runners/registration-token", token=token)
