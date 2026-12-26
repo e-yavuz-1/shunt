@@ -17,12 +17,12 @@ jobs:
           go-version: "1.26.12"
       - name: Compare admission under controlled schedule latency
         run: |
-          for rev in 1ea4e9d; do
+          for rev in 1ea4e9d 743d4053525d7650216a95596b5899be772d0ca2; do
             git worktree add --detach "$RUNNER_TEMP/$rev" "$rev"
             git show HEAD:admission_measure.txt > "$RUNNER_TEMP/$rev/internal/engine/measure_test.go"
             (cd "$RUNNER_TEMP/$rev" && go test ./internal/engine -run '^TestMeasureWindow$' -count=3 -v)
           done
       - name: Admission regressions
         run: |
-          cd "$RUNNER_TEMP/1ea4e9d"
-          go test ./internal/engine -run '^Test(WindowDuringAdmission|RunNow|DrainBeforeRunNow)' -count=1 -v
+          cd "$RUNNER_TEMP/743d4053525d7650216a95596b5899be772d0ca2"
+          go test ./internal/engine -run '^Test(Window|RunNow|DrainBeforeRunNow)' -count=1 -v
