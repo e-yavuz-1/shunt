@@ -165,6 +165,7 @@ type backend struct {
 	mu        sync.RWMutex
 	batches   map[Queue]map[string]Batch
 	windows   map[Queue]Window
+	changes   map[Queue]uint64
 	reports   map[Queue]*Report
 	Allowed   func(context.Context, Queue, string) bool
 	// Notify runs after commit. Configure it once before serving requests.
@@ -184,6 +185,7 @@ type backend struct {
 func newStore(b *backend) *Store {
 	b.reports = make(map[Queue]*Report)
 	b.windows = make(map[Queue]Window)
+	b.changes = make(map[Queue]uint64)
 	b.batches = make(map[Queue]map[string]Batch)
 	return &Store{backend: b, ctx: context.Background()}
 }
@@ -212,6 +214,14 @@ type Window struct {
 	Members map[int]string `json:"members"`
 }
 
+// Changes lets a long admission scan notice committed controls without
+// reading storage for every PR. Only the owning replica accepts commands.
+func (s *Store) Changes(q Queue) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.changes[q]
+}
+
 func (s *Store) Window(q Queue) Window {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -221,6 +231,21 @@ func (s *Store) Window(q Queue) Window {
 func (s *Store) SetWindow(q Queue, members map[int]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.setWindow(q, members)
+}
+
+// PublishWindow rejects stale scans without invalidating an accepted request.
+func (s *Store) PublishWindow(q Queue, members map[int]string, version uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changes[q] != version {
+		return false
+	}
+	s.setWindow(q, members)
+	return true
+}
+
+func (s *Store) setWindow(q Queue, members map[int]string) {
 	if len(members) == 0 {
 		delete(s.windows, q)
 	} else if !maps.Equal(s.windows[q].Members, members) {
@@ -296,6 +321,7 @@ func (s *Store) Unpublish(q Queue) {
 	defer s.mu.Unlock()
 	delete(s.batches, q)
 	delete(s.reports, q)
+	delete(s.changes, q)
 	delete(s.windows, q)
 }
 
@@ -696,8 +722,13 @@ func (s *Store) apply(e Event, previous *Event, stagingSHA string) (Event, error
 	if err != nil {
 		return Event{}, err
 	}
-	if changed && s.Notify != nil {
-		s.Notify(e)
+	if changed {
+		s.mu.Lock()
+		s.changes[e.Queue]++
+		s.mu.Unlock()
+		if s.Notify != nil {
+			s.Notify(e)
+		}
 	}
 	return e, err
 }

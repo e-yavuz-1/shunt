@@ -39,6 +39,7 @@ func (e *Engine) publishBatches() {
 
 func (e *Engine) refreshHolds(ctx context.Context) error {
 	s, q := e.cfg.Policy.Holds.WithContext(ctx), e.holdQueue()
+	e.controls = s.Changes(q)
 	state, err := s.ReadOwned(q)
 	if err != nil {
 		return err
@@ -92,7 +93,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		}
 		state.Release = nil
 	}
-	if state.Drain != nil {
+	if state.Drain != nil || state.Match(0, "").Held {
 		s.SetWindow(q, nil)
 		e.lingerSince = time.Time{}
 	}
@@ -463,12 +464,16 @@ func (e *Engine) quarantine(ctx context.Context, a *activeBatch, outcome string)
 	return e.cfg.Policy.Holds.WithContext(ctx).Failure(e.holdQueue(), pr.Number, pr.Head.Sha, a.stagingBranch)
 }
 
+func (e *Engine) inWindow(request hold.Event) bool {
+	return !e.lingerSince.IsZero() && e.now().Before(e.lingerSince.Add(e.cfg.BatchLinger)) &&
+		request.Window == e.cfg.Policy.Holds.Window(e.holdQueue()).ID
+}
+
 func (e *Engine) windowSelection(ctx context.Context, request hold.Event, prs []forge.PullRequest) ([]forge.PullRequest, string) {
 	s, q := e.cfg.Policy.Holds, e.holdQueue()
 	result := "expired"
 	var selected []forge.PullRequest
-	lingering := !e.lingerSince.IsZero() && e.now().Before(e.lingerSince.Add(e.cfg.BatchLinger))
-	if request.Window == s.Window(q).ID && lingering && len(prs) > 0 {
+	if len(prs) > 0 && e.inWindow(request) {
 		result = "forbidden"
 		if s.Allowed != nil && s.Allowed(ctx, q, request.Actor) {
 			result = "expired"

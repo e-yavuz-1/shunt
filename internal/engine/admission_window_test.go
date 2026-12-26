@@ -9,7 +9,7 @@ import (
 )
 
 func TestWindowDuringAdmission(t *testing.T) {
-	for _, mode := range []string{"unhold", "hold", "drain", "before", "during", "changed"} {
+	for _, mode := range []string{"unhold", "hold", "drain", "before", "during", "changed", "shared"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1)
 			for n := 1; n <= 200; n++ {
@@ -48,6 +48,9 @@ func TestWindowDuringAdmission(t *testing.T) {
 					apply(hold.Command{Action: "hold", ID: "pause", Scope: "pr", PR: 1})
 				case "drain":
 					apply(hold.Command{Action: "drain", ID: "stop", Scope: "queue"})
+				case "shared":
+					m.prs[200].Head.Sha = "head-1"
+					apply(cmd)
 				case "changed":
 					m.prs[1].Head.Sha = "other"
 					m.automerge[21] = true
@@ -75,7 +78,7 @@ func TestWindowDuringAdmission(t *testing.T) {
 				}
 			default:
 				first := 1
-				if mode == "changed" {
+				if mode == "changed" || mode == "shared" {
 					first = 2
 				}
 				if len(m.staged) != 1 || len(m.staged[0]) != 21-first || m.staged[0][0] != first || m.staged[0][20-first] != 20 {
@@ -86,5 +89,28 @@ func TestWindowDuringAdmission(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWindowExpiresDuringAdmission(t *testing.T) {
+	m := newMock(-1, 2)
+	e, s, q := holdEngine(t, 0, m)
+	e.cfg.BatchLinger = time.Hour
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	s.Allowed = func(context.Context, hold.Queue, string) bool { return true }
+	drive(e, 1)
+	cmd := hold.Command{Action: "run_now", ID: "start", Scope: "queue", Window: s.Window(q).ID, Reason: "review"}
+	if _, err := s.Apply(q, "alice", cmd); err != nil {
+		t.Fatal(err)
+	}
+	m.addPR(1)
+	m.beforeAutomergeState = func(int) { now = now.Add(time.Hour) }
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	event, err := s.Receipt(q, "alice", cmd)
+	if err != nil || event.Result != "expired" || len(m.staged) != 1 || len(m.staged[0]) != 2 || m.staged[0][0] != 1 {
+		t.Fatalf("expired request changed normal order: %v %v %v", event.Result, m.staged, err)
 	}
 }
