@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 const askpassScript = `#!/bin/sh
@@ -59,6 +60,8 @@ type gitAuth struct {
 // each attempt. On a merge conflict it returns the offending PR number
 // (conflictPR > 0) with an error.
 func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBranch string, refs []MergedRef) (sha string, conflictPR int, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
 	parent, err := os.MkdirTemp("", "shunt-stage-")
 	if err != nil {
 		return "", 0, err
@@ -80,7 +83,7 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 		return strings.TrimSpace(string(out)), err
 	}
 
-	if out, err := run("clone", "--quiet", "--no-tags", s.remoteURL, dir); err != nil {
+	if out, err := run("clone", "--quiet", "--no-tags", "--no-checkout", "--single-branch", "--branch", base, s.remoteURL, dir); err != nil {
 		return "", 0, fmt.Errorf("clone: %v: %s", err, out)
 	}
 	if _, err := run("config", "user.name", s.authorName); err != nil {
@@ -171,6 +174,8 @@ func (s *Stager) auth(parent string) (gitAuth, error) {
 // CommitTrees reads a native commit or a staging chain, oldest first.
 // The first tree precedes the supplied heads. %T reads the tree ID directly from the Git commit object.
 func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	if _, err := hex.DecodeString(sha); err != nil || len(sha) != 40 && len(sha) != 64 {
 		return nil, fmt.Errorf("invalid commit ID")
 	}
@@ -230,8 +235,12 @@ func gitCommand(ctx context.Context, dir string, auth gitAuth, args ...string) *
 	gitArgs = append(gitArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", gitArgs...)
+	isolateGit(cmd)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = dir
 	cmd.Env = append(filteredEnv(),
+		"GIT_HTTP_LOW_SPEED_LIMIT=1",
+		"GIT_HTTP_LOW_SPEED_TIME=60",
 		"GIT_ASKPASS="+auth.askpass,
 		"GIT_TERMINAL_PROMPT=0",
 		"SHUNT_GIT_USER="+auth.user,
