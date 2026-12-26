@@ -531,8 +531,17 @@ func (c Command) canRelease(h Event) bool {
 
 // HoldRunNow records the exact failed heads even before a branch was pushed.
 func (s *Store) HoldRunNow(q Queue, batch string, members map[int]string, reason string) (Event, error) {
+	return s.holdBatch(q, batch, members, reason, "system:run-now")
+}
+
+// HoldGate pauses the exact heads after inconclusive staging attempts.
+func (s *Store) HoldGate(q Queue, batch string, members map[int]string, reason string) (Event, error) {
+	return s.holdBatch(q, batch, members, reason, "system:gate")
+}
+
+func (s *Store) holdBatch(q Queue, batch string, members map[int]string, reason, actor string) (Event, error) {
 	return s.apply(Event{
-		Queue: q, Actor: "system:run-now", At: time.Now().UTC(), Members: members,
+		Queue: q, Actor: actor, At: time.Now().UTC(), Members: members,
 		Command: Command{ID: batch, Action: "hold", Scope: "batch", Batch: batch, Reason: reason},
 	}, nil, "")
 }

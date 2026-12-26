@@ -83,6 +83,10 @@ type PendingNodeSnapshot struct {
 	PRs   []int  `json:"PRs"`
 	RunID string `json:"RunID"`
 	Path  string `json:"Path"`
+
+	// A cancellation requeues a node between staging attempts.
+	RetryKey    string `json:"RetryKey,omitempty"`
+	GateRetries int    `json:"GateRetries,omitempty"`
 }
 
 // BisectionTreeSnapshot persists a root's held leaves and finalization cursor.
@@ -185,7 +189,7 @@ func (s QueueSnapshot) Validate() error {
 		}
 	}
 	for i, node := range s.PendingNodes {
-		if len(node.PRs) == 0 || (node.RunID == "") != (node.Path == "") {
+		if len(node.PRs) == 0 || (node.RunID == "") != (node.Path == "") || node.GateRetries < 0 || (node.GateRetries == 0) != (node.RetryKey == "") {
 			return fmt.Errorf("queue checkpoint pending node %d is invalid", i)
 		}
 		for _, n := range node.PRs {

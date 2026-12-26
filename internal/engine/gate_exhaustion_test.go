@@ -38,6 +38,30 @@ func TestSharedHeadAdmissionEvent(t *testing.T) {
 	}
 }
 
+func TestCancelledGateWaitsForOperatorRerun(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	m.runStatus = "cancelled"
+	e := New(Config{Base: "main", StagingBranch: "stage", Policy: Policy{RequeueCancelled: true}}, m, m)
+	for range 12 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(m.bounced) != 0 || len(m.staged) != 1+missingGateMaxRetries || len(e.active) != 1 || e.active[0].phase != "gate_exhausted" {
+		t.Fatalf("staged=%v bounced=%v active=%v", m.staged, m.bounced, e.active)
+	}
+	m.runStatus = "success"
+	for range 5 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		m.advanceNative()
+	}
+	if len(m.merged) != 2 || len(m.staged) != 1+missingGateMaxRetries {
+		t.Fatalf("merged=%v staged=%v", m.merged, m.staged)
+	}
+}
+
 func TestExhaustedGateHoldsBatch(t *testing.T) {
 	for _, status := range []string{"missing", "cancelled"} {
 		t.Run(status, func(t *testing.T) {

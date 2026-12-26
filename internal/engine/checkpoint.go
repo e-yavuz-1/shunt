@@ -140,11 +140,11 @@ func (e *Engine) snapshot() checkpoint.QueueSnapshot {
 	}
 	pendingNodes := make([]checkpoint.PendingNodeSnapshot, len(e.pending))
 	for i, candidate := range e.pending {
-		pendingNodes[i] = checkpoint.PendingNodeSnapshot{
-			PRs:   append([]int(nil), candidate...),
-			RunID: e.lineageRunID[candidate[0]],
-			Path:  e.lineage[candidate[0]],
-		}
+		first := candidate[0]
+		pendingNodes[i] = e.gateRetries[first]
+		pendingNodes[i].PRs = append([]int(nil), candidate...)
+		pendingNodes[i].RunID = e.lineageRunID[first]
+		pendingNodes[i].Path = e.lineage[first]
 	}
 	trees := make([]checkpoint.BisectionTreeSnapshot, 0, len(e.trees))
 	for runID, tree := range e.trees {
@@ -414,6 +414,7 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 			want = trees[1]
 		}
 	}
+	e.checkParent(pr, anchor)
 	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), pr, anchor, want); err != nil {
 		return err
 	}
@@ -463,6 +464,9 @@ func (e *Engine) recoverRelease(ctx context.Context, b *checkpoint.ActiveBatchSn
 		if !pr.Merged {
 			recovery.pending = delivered
 			return nil
+		}
+		if pr.Head.Sha == p.HeadSHA && pr.Base.Ref == e.cfg.Base {
+			e.checkParent(pr, anchor)
 		}
 		if anchor != "" && pr.MergeParentSHA == anchor && pr.Head.Sha == p.HeadSHA && pr.Base.Ref == e.cfg.Base && pr.MergeCommitSHA != "" {
 			recovery.merged = append(recovery.merged, recoveredMerge{delivered, pr})
@@ -620,6 +624,9 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	e.lineageRunID = map[int]string{}
 	e.rootAnchor = map[string]string{}
 	for _, node := range snapshot.PendingNodes {
+		if node.GateRetries > 0 {
+			e.gateRetries[node.PRs[0]] = node
+		}
 		if node.RunID == "" {
 			continue
 		}

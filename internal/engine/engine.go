@@ -204,6 +204,7 @@ type Engine struct {
 	runID        string
 	lineage      map[int]string
 	lineageRunID map[int]string
+	gateRetries  map[int]checkpoint.PendingNodeSnapshot
 	trees        map[string]*bisectionTree
 	// rootAnchor pins the base-branch commit SHA read when each root runID was
 	// opened. Every staged integration and every exact test key under that root
@@ -291,6 +292,7 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 		mergeStrikes:          map[int]mergeStrike{},
 		lineage:               map[int]string{},
 		lineageRunID:          map[int]string{},
+		gateRetries:           map[int]checkpoint.PendingNodeSnapshot{},
 		trees:                 map[string]*bisectionTree{},
 		rootAnchor:            map[string]string{},
 		durableLease:          durableLease,
@@ -537,6 +539,7 @@ func (e *Engine) resetVolatileQueueState() {
 	e.StopLabels()
 	e.labels = newLabelQueue(e.cfg.QueueLabels, e.fc)
 	e.pending = nil
+	clear(e.gateRetries)
 	e.active = nil
 	e.lingerSince = time.Time{}
 	if s := e.cfg.Policy.Holds; s != nil {
@@ -736,7 +739,11 @@ func (e *Engine) scanReady(ctx context.Context, logger *slog.Logger, selected ma
 		if selected != nil && selected[p.Number] != p.Head.Sha {
 			continue
 		}
-		if owners != nil && owners[p.Head.Sha] != p.Number || p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
+		if p.State != "open" || p.Merged || p.Base.Ref != e.cfg.Base || e.holds.Match(p.Number, p.Head.Sha).Held {
+			continue
+		}
+		if owners != nil && owners[p.Head.Sha] != p.Number {
+			logger.Info("PR blocked by shared commit", "event", "pr_blocked", "pr", p.Number, "head_sha", p.Head.Sha, "reason", "shared_head")
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -997,6 +1004,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 			owners = headOwners(prs)
 		}
 		if owners != nil && owners[pr.Head.Sha] != n {
+			e.logger.Info("PR blocked by shared commit", "event", "pr_blocked", "pr", n, "head_sha", pr.Head.Sha, "reason", "shared_head", "phase", "requeue")
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -1196,6 +1204,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if len(prs) == 0 {
+		delete(e.gateRetries, cand[0])
 		e.pending = e.pending[1:]
 		// Remove lineage when all PRs leave a candidate before staging.
 		// This lets its root continue finalization.
@@ -1295,6 +1304,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
+	retry := e.gateRetries[cand[0]]
 	e.dequeueCandidate()
 	phase := "waiting_gate"
 	if e.bisectOrigins[cand[0]] {
@@ -1314,6 +1324,9 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		exactKey:      exactKey,
 		speculative:   speculative,
 	}
+	if retry.RetryKey == exactKey {
+		a.missingGateRetries = retry.GateRetries
+	}
 	e.active = append(e.active, a)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBatchesStarted(e.metricLabels())
@@ -1321,7 +1334,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			e.cfg.Metrics.IncSpeculativeStarted(e.metricLabels())
 		}
 	}
-	e.batchLogger(a).Info("testing batch", "event", "staged", "attempt", 1, "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
+	e.batchLogger(a).Info("testing batch", "event", "staged", "attempt", a.missingGateRetries+1, "prs", numbersOf(prs), "stagingBranch", a.stagingBranch, "sha", short(sha))
 	e.recordStaged(a)
 	return true, nil
 }
@@ -1431,6 +1444,28 @@ func (e *Engine) observeGate(ctx context.Context, a *activeBatch, status string)
 	return nil
 }
 
+// Without operator storage, keep watching this ref for a manual rerun.
+func (e *Engine) pauseGate(ctx context.Context, a *activeBatch) (bool, error) {
+	const reason = "staging gate missing or cancelled after retries"
+	e.batchLogger(a).Error(reason, "event", "gate_exhausted", "prs", numbersOf(a.prs))
+	s := e.cfg.Policy.Holds
+	if s == nil {
+		a.phase, a.outcome = "gate_exhausted", ""
+		return true, nil
+	}
+	members := make(map[int]string, len(a.prs))
+	for _, pr := range a.prs {
+		members[pr.Number] = pr.Head.Sha
+	}
+	h, err := s.WithContext(ctx).HoldGate(e.holdQueue(), a.stagingBranch, members, reason)
+	if err != nil {
+		return false, err
+	}
+	e.holds.Holds = append(e.holds.Holds, h)
+	_, err = e.reconcileHolds(ctx)
+	return true, err
+}
+
 func (e *Engine) requeueCancelled() bool {
 	return e.cfg.Policy.RequeueCancelled || e.cfg.Policy.StaleWorkflows != "" || e.cfg.Policy.Holds != nil
 }
@@ -1457,7 +1492,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				gateCtx = forge.WithRunTime(ctx, &runtime)
 			}
 			status, err := e.runStatus(gateCtx, a)
-			timedOut := e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
+			timedOut := a.phase != "gate_exhausted" && e.cfg.GateTimeout > 0 && e.now().Sub(a.phaseSince) >= e.cfg.GateTimeout
 			if err != nil {
 				// Successful polls check heads below. On errors, still let a
 				// push supersede the attempt. Tree nodes had a root sweep.
@@ -1490,6 +1525,12 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if busy {
 					continue
 				}
+			}
+			if a.phase == "gate_exhausted" && (status == "" || status == "cancelled") {
+				if changed, err := e.invalidateStaleActive(ctx, a); changed || err != nil {
+					return changed, err
+				}
+				continue
 			}
 			if status == "infrastructure_error" || status == "success" && e.holds.Outage != nil {
 				s := e.cfg.Policy.Holds
@@ -1547,6 +1588,9 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					} else if held {
 						e.cleanupBatch(ctx, a)
 						return true, nil
+					}
+					if len(a.prs) > 1 && e.trees[a.runID] == nil {
+						return e.pauseGate(ctx, a)
 					}
 					// A missing gate result cannot decide a source PR.
 					// Requeue the root when the retry limit is reached.
@@ -1729,6 +1773,10 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					delete(tree.gateSHAs, a.exactKey)
 					e.lineage[nums[0]], e.lineageRunID[nums[0]] = a.lineagePath, a.runID
 				}
+				if a.missingGateRetries >= missingGateMaxRetries {
+					return e.pauseGate(ctx, a)
+				}
+				e.gateRetries[nums[0]] = checkpoint.PendingNodeSnapshot{RetryKey: a.exactKey, GateRetries: a.missingGateRetries + 1}
 				e.markBatchSuperseded(a, "staging run cancelled")
 				e.cleanupBatch(ctx, a)
 				e.history.plan(a.traceID, "cancelled", 0, nums)
@@ -2434,6 +2482,14 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 	return true, merged, nil
 }
 
+func (e *Engine) checkParent(pr forge.PullRequest, expected string) {
+	if expected != "" && pr.MergeParentSHA != "" && pr.MergeParentSHA != expected {
+		e.logger.Error("native merge did not use the tested base", "event", "merge_parent_mismatch",
+			"pr", pr.Number, "head_sha", pr.Head.Sha, "merge_sha", pr.MergeCommitSHA,
+			"expected_parent", expected, "actual_parent", pr.MergeParentSHA)
+	}
+}
+
 func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current forge.PullRequest, expected, want string) error {
 	if current.MergeParentSHA == "" {
 		return e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")
@@ -2468,6 +2524,9 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
 	verified := released && sameHead
 	expected := e.rootAnchor[rootID]
+	if verified {
+		e.checkParent(current, expected)
+	}
 	if verified && e.cfg.Policy.VerifyMergeTrees {
 		if err := e.verifyNativeTree(ctx, a, current, expected, a.testedTrees[staged.Number]); err != nil {
 			return false, err
@@ -3079,6 +3138,7 @@ func (e *Engine) stagingBranchFor(runID, path string) string {
 // Keep pending work and its lineage intact until staging has a decision.
 func (e *Engine) dequeueCandidate() {
 	first := e.pending[0][0]
+	delete(e.gateRetries, first)
 	e.pending = e.pending[1:]
 	delete(e.lineage, first)
 	delete(e.lineageRunID, first)
@@ -3459,6 +3519,7 @@ func (e *Engine) reRootPreservingPrefix(ctx context.Context, oldRunID string, ch
 			for _, n := range node {
 				suffix[n] = true
 			}
+			delete(e.gateRetries, node[0])
 			delete(e.lineage, node[0])
 			delete(e.lineageRunID, node[0])
 			delete(e.bisectOrigins, node[0])
@@ -3546,6 +3607,7 @@ func (e *Engine) tearDownAndRequeueRoot(ctx context.Context, runID, reason, requ
 	for _, node := range e.pending {
 		if len(node) > 0 && e.lineageRunID[node[0]] == runID {
 			add(node...)
+			delete(e.gateRetries, node[0])
 			delete(e.lineage, node[0])
 			delete(e.lineageRunID, node[0])
 			delete(e.bisectOrigins, node[0])
