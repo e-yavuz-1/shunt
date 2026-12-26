@@ -100,7 +100,9 @@ func TestTreeReleaseCrash(t *testing.T) {
 				store.saved = f.at
 				st.mode = "different"
 				e = New(cfg, f, st)
-				drive(t, e, 1)
+				if err := e.Reconcile(t.Context()); err == nil || !strings.Contains(err.Error(), "waiting for native merge of PR #1") {
+					t.Fatalf("expected pending merge: %v", err)
+				}
 				if e.checkpointLoaded || store.saved != f.at {
 					t.Fatal("discarded a pending release")
 				}
@@ -149,7 +151,10 @@ func TestTreeReleaseRequiresDurableIntent(t *testing.T) {
 	e := New(cfg, m, &treeStager{mock: m})
 	drive(t, e, 1)
 	store.fail = true
-	drive(t, e, 1)
+	if err := e.Reconcile(t.Context()); err == nil || !strings.Contains(err.Error(), "save queue checkpoint: offline") {
+		t.Fatalf("expected failed checkpoint: %v", err)
+	}
+	m.advanceNative()
 	if len(m.merged) != 0 || m.latestStatus(1).Status == "success" {
 		t.Fatal("released despite a failed checkpoint")
 	}

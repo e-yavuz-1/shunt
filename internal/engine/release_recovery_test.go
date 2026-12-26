@@ -12,6 +12,8 @@ import (
 	"github.com/rbtr/shunt/internal/hold"
 )
 
+var errResponseLost = errors.New("response lost")
+
 type lostResponse struct{ *mock }
 
 func (f lostResponse) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
@@ -19,7 +21,7 @@ func (f lostResponse) SetCommitStatus(ctx context.Context, owner, repo, sha, nam
 		return err
 	}
 	if state == "success" {
-		return errors.New("response lost")
+		return errResponseLost
 	}
 	return nil
 }
@@ -137,7 +139,11 @@ func TestReleaseFaultSequence(t *testing.T) {
 					e = New(cfg, f, st)
 				}
 			}
-			drive(t, e, 1)
+			if err := e.Reconcile(t.Context()); err != nil && !errors.Is(err, errResponseLost) &&
+				!errors.Is(err, forge.ErrUnavailable) && !strings.Contains(err.Error(), "get PR #") &&
+				!(store.fail && strings.Contains(err.Error(), "offline")) {
+				t.Fatalf("trial %d tick %d: %v", trial, tick, err)
+			}
 			m.runStatusErr, store.fail = nil, false
 			if tick >= 10 || rng.IntN(2) == 0 {
 				m.advanceNative()
@@ -179,7 +185,10 @@ func TestDelayedDeliveryBeforeBaseRead(t *testing.T) {
 		f := &delayedDelivery{lostResponse{m}, false}
 		st := &treeStager{mock: m, mode: "different"}
 		e := New(cfg, f, st)
-		drive(t, e, 2)
+		drive(t, e, 1)
+		if err := e.Reconcile(t.Context()); !errors.Is(err, errResponseLost) {
+			t.Fatalf("expected lost response: %v", err)
+		}
 		if len(m.nativePending) != 1 {
 			t.Fatal("expected lost response")
 		}
