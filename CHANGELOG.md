@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Validate the literal queue check on the target branch during admission
+  and release. Keep the branch rule enabled on the forge.
+- Preserve release links in the public Go adapter. Keep lease renewals
+  active between polls and drain work on shutdown.
+- Bound Git operations, cancellation evidence age and inconclusive gate
+  retries. Avoid cloning unrelated branches and report unexpected parents.
+- Require PostgreSQL for multiple Helm replicas. Custom PostgreSQL namespace
+  names must match `[a-z0-9_]{1,30}`. Before upgrading, check which tables an
+  older build actually used. Resolve collisions offline and select the verified
+  name explicitly. The daemon's default tables are unchanged.
+- Rehearse upgrades and backup restores from r2, r6 and r7. Require the full
+  CI workflow before publishing release artifacts.
+
 - Failed Run now batches default to a hold for review. Set
   `SHUNT_RUN_NOW_FAILURE=bisect` to keep automatic splitting.
 - With operator controls enabled, check for shared heads across branches

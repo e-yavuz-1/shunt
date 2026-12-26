@@ -173,6 +173,13 @@ Job checks also require the full job array for a run, as in Forgejo 17.
 Shunt fetches jobs only after the run checks pass. Each required name must
 identify exactly one job in the latest attempt. Duplicate names are ambiguous.
 Missing, ambiguous or skipped checks follow the missing-gate retry policy.
+A multi-PR root with no gate result stops after three retries. Requeued
+cancellations share this budget for the same inputs. With operator storage,
+inspect the `system:gate` batch hold and unhold it after repairing CI.
+The hold covers the recorded heads only. Without operator storage, the
+`gate_exhausted` phase waits for a rerun on the same staging ref. A new
+head or schedule withdrawal invalidates the old attempt. Missing results
+on a single PR still follow the existing rejection policy.
 A failed, cancelled or errored required job keeps its outcome even when its
 workflow reports success. API errors stop that poll. A read failure at the
 deadline can requeue work without rejecting the PRs. With operator controls
@@ -265,7 +272,11 @@ The Forge client shares its rate limit across the process. It retries only
 never retried automatically. After retries are exhausted, the client quiets
 normal requests until its outage backoff expires, then sends one health probe to
 `/api/healthz` (falling back to authenticated `/api/v1/version` only when the
-health endpoint returns 404). A 429 response starts a separate cooldown, which
+health endpoint returns 404). After a repository-specific 5xx, a request
+outside that repository may trigger an early health probe. Operator token
+lookups use background capacity. Stale workflow cleanup has a 30-second
+budget and can defer cancellation when evidence is unavailable.
+A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
@@ -344,7 +355,11 @@ Shunt logs `merge_timeout` at warning level before attempting recovery.
 `merge_restored` means the PR is queued for a fresh test.
 `merge_recovery_failed` identifies the failed `operation` (`block`,
 `check_schedule`, `schedule` or `pending`). `merge_recovery_exhausted`
-indicates that the retry limit was reached.
+indicates that the retry limit was reached. Investigate
+`merge_parent_mismatch` immediately. It reports the expected and observed
+first parent of a merge that already happened. Embedded clients must
+return `target_url` on both commit status read paths so Shunt can
+recognize and revoke its release.
 
 Filter by `pr` and `head_sha` to follow admission. `pr_queued` records entry
 into the queue. `pr_blocked` includes the reason and phase (admission,
@@ -639,6 +654,11 @@ splitting for these batches, set `SHUNT_RUN_NOW_FAILURE=bisect` (Helm
 `holds.runNowFailure`). Automatic batches retain their usual behavior.
 
 ## Merge tree verification
+
+Staging clones only the target branch and fetches the selected PR refs.
+A staging operation has a 15-minute limit. Each Git tree lookup has a
+two-minute limit. Git HTTP transfers below one byte per second for
+60 seconds time out. Retained staging refs still consume server storage.
 
 Set `SHUNT_VERIFY_MERGE_TREES=true` to compare each native merge with its
 tested prefix. Before release Shunt fetches the staging history and base
