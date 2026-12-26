@@ -43,9 +43,11 @@ jobs:
           for tree in baseline .; do
             for pkg in engine gitops; do
               echo "$tree $pkg"
+              iterations=3
+              if [[ "$pkg" == engine ]]; then iterations=500; fi
               (cd "$tree" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg")
               /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg" \
-                -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging)$' -test.benchtime=3x -test.count=3
+                -test.run '^$' -test.bench 'Benchmark(GreenQueue|TraceStaging)$' -test.benchtime="${iterations}x" -test.count=3
             done
           done
 
@@ -85,14 +87,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.12"
-      - name: gofmt
-        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -d .; exit 1; }
-      - name: vet
-        run: go vet ./...
-      - name: build
-        run: go build ./...
-      - name: test
-        run: make lint test build
+      - name: Validate source and build the daemon
+        run: |
+          make lint test build || { gofmt -d .; exit 1; }
+          go build ./...
       - if: ${{ !cancelled() }}
         name: Test checkpoint ownership in a temporary PostgreSQL cluster
         run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v

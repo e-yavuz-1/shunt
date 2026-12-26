@@ -1169,7 +1169,6 @@ func (c *Client) cancelRuns(ctx context.Context, owner, repo, branch, sha, bot, 
 			if err != nil || sent && id != 0 {
 				return err
 			}
-			}
 			break
 		}
 	}
