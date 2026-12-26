@@ -255,6 +255,9 @@ func main() {
 	botUser := env("SHUNT_BOT_USER", "mq-bot")
 	botEmail := env("SHUNT_BOT_EMAIL", botUser+"@noreply.invalid")
 	statusCtx := env("SHUNT_STATUS_CONTEXT", "merge-queue")
+	if !repoconfig.ValidStatusContext(statusCtx) {
+		fatal(logger, "SHUNT_STATUS_CONTEXT must be a nonempty literal name")
+	}
 	mergeStyle, err := normalizeMergeStyle(env("SHUNT_MERGE_STYLE", "merge"))
 	if err != nil {
 		fatal(logger, "config error", "error", err)

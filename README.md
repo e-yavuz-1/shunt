@@ -116,7 +116,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_BASE` | `main` | Protected base branch (single-repo mode) |
 | `SHUNT_BOT_USER` | `mq-bot` | Bot username (for git auth + staging-branch push allow-list) |
 | `SHUNT_BOT_EMAIL` | `<bot>@noreply.invalid` | Author email for staging commits |
-| `SHUNT_STATUS_CONTEXT` | `merge-queue` | Required commit-status context |
+| `SHUNT_STATUS_CONTEXT` | `merge-queue` | Required commit-status context. Use a literal name without glob syntax here and in `.shunt.yml` (`status_context`). |
 | `SHUNT_MERGE_STYLE` | `merge` | Fallback method (`merge`, `squash`, or `rebase`) used only if shunt must restore a consumed auto-merge schedule. Normal landing keeps the method selected on the PR. |
 | `SHUNT_MAX_BATCH` | `0` | Cap the initial rollup size (0 = unlimited) |
 | `SHUNT_BATCH_LINGER` | `0` | Optional duration to wait before forming the first batch, allowing more ready PRs to accumulate (0 = disabled) |
