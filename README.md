@@ -325,6 +325,10 @@ Forgejo/Gitea events and wakes reconciliation promptly.
 - `shunt_queue_depth` — PRs currently known in the in-memory queue, including
   active batches and queued bisection candidates.
 - `shunt_active_batch` — `1` while a queue has a staging batch under gate test.
+- `shunt_forge_unavailable` — `1` if forge unavailability blocked the last
+  reconciliation, even when Shunt retries without counting a reconcile error.
+- `shunt_gate_exhausted` — `1` while any batch is paused after exhausting gate retries.
+- `shunt_tree_hold` — `1` while merge tree verification has paused the queue.
 - `shunt_queue_oldest_age_seconds` — process-local age of the oldest PR currently
   known in the in-memory queue.
 - `shunt_batches_started_total`, `shunt_pr_merges_total`,

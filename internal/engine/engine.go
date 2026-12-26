@@ -373,7 +373,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		if e.cfg.Metrics != nil {
 			e.cfg.Metrics.IncReconcileError(e.metricLabels())
 		}
-		e.observeQueue()
+		e.observeQueueResult(err)
 		return err
 	}
 	if len(e.orphanChecks) > 0 {
@@ -477,11 +477,11 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		if e.cfg.Metrics != nil {
 			e.cfg.Metrics.IncReconcileError(e.metricLabels())
 		}
-		e.observeQueue()
+		e.observeQueueResult(err)
 		return err
 	}
 	if errors.Is(err, forge.ErrUnavailable) {
-		e.observeQueue()
+		e.observeQueueResult(err)
 		return nil
 	}
 	if err != nil {
@@ -3903,7 +3903,9 @@ func firstPR(prs []forge.PullRequest) int {
 	return prs[0].Number
 }
 
-func (e *Engine) observeQueue() {
+func (e *Engine) observeQueue() { e.observeQueueResult(nil) }
+
+func (e *Engine) observeQueueResult(err error) {
 	pending := make([][]int, 0, len(e.pending))
 	for _, cand := range e.pending {
 		pending = append(pending, append([]int(nil), cand...))
@@ -3914,8 +3916,10 @@ func (e *Engine) observeQueue() {
 			pending = append(pending, numbersOf(leaf.batch.prs))
 		}
 	}
+	exhausted := false
 	active := make([]metrics.ActiveBatchState, 0, len(e.active))
 	for _, a := range e.active {
+		exhausted = exhausted || a.phase == "gate_exhausted"
 		active = append(active, metrics.ActiveBatchState{
 			PRs:        numbersOf(a.prs),
 			Phase:      a.phase,
@@ -3933,7 +3937,10 @@ func (e *Engine) observeQueue() {
 	}
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.ObserveQueueStatus(e.metricLabels(), pending, active, e.lingerSince, cfg)
-		e.cfg.Metrics.ObserveTreeHold(e.metricLabels(), e.treeHold)
+		for _, h := range e.holds.Holds {
+			exhausted = exhausted || h.Actor == "system:gate"
+		}
+		e.cfg.Metrics.ObserveBlockers(e.metricLabels(), e.treeHold, errors.Is(err, forge.ErrUnavailable), exhausted)
 		e.cfg.Metrics.ObserveQueueAge(e.metricLabels(), e.oldestQueueAge())
 	}
 }
