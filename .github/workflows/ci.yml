@@ -93,6 +93,7 @@ jobs:
           go-version: "1.26.12"
       - name: Validate source and build the daemon
         run: |
+          go test ./internal/forge -run '^TestHeadScanDuringMerge$'
           make lint test build || { gofmt -d .; exit 1; }
           go build ./...
       - if: ${{ !cancelled() }}
@@ -407,6 +408,9 @@ jobs:
                       data = json.load(resp)
               except urllib.error.HTTPError as exc:
                   print(path, exc.code)
+                  continue
+              if isinstance(data, list):
+                  print(path, len(data))
                   continue
               print(path, list(data.keys()), data.get("total_count"))
               if data.get("workflow_runs"):

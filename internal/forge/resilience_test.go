@@ -499,6 +499,44 @@ func resetProcessLimiter(t *testing.T) {
 	})
 }
 
+func TestHeadScanDuringMerge(t *testing.T) {
+	for _, mode := range []string{"stable", "shared", "churn"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				call := calls.Add(1)
+				if call > 4 {
+					t.Error("unbounded scan retry")
+					http.Error(w, "unexpected request", 400)
+					return
+				}
+				if r.URL.Query().Get("page") == "1" {
+					total := "3"
+					if call == 3 && mode != "churn" {
+						total = "2"
+					}
+					w.Header().Set("X-Total-Count", total)
+					fmt.Fprint(w, `[{"number":1,"head":{"sha":"tip"}}]`)
+					return
+				}
+				w.Header().Set("X-Total-Count", "2")
+				sha := "other"
+				if call == 4 && mode == "shared" {
+					sha = "tip"
+				}
+				fmt.Fprintf(w, `[{"number":2,"head":{"sha":%q}}]`, sha)
+			}))
+			defer srv.Close()
+			ctx := WithHeadCheck(t.Context(), 1, "tip")
+			prs, err := New(srv.URL, "token").ListOpenPRs(ctx, "o", "r", "")
+			if calls.Load() != 4 || mode == "stable" && (err != nil || len(prs) != 1 || prs[0].Number != 1) ||
+				mode == "shared" && !errors.Is(err, ErrSharedHead) || mode == "churn" && (err == nil || len(prs) != 0) {
+				t.Fatalf("calls=%d prs=%v err=%v", calls.Load(), prs, err)
+			}
+		})
+	}
+}
+
 func TestLargeGreenQueuePages(t *testing.T) {
 	for _, tc := range []struct {
 		cap    int
