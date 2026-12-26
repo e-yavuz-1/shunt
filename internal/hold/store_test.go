@@ -235,6 +235,34 @@ func TestFailureCounterRetention(t *testing.T) {
 	}
 }
 
+func TestCapacityKeepsPollingWaiterInOrder(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "operators.db"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.MaxTests = 1
+	now := time.Now()
+	check := func(repo, branch string, want bool) {
+		t.Helper()
+		ok, err := s.Capacity(Queue{"org", repo, "main"}, branch, "", map[string]bool{}, now)
+		if err != nil || ok != want {
+			t.Fatalf("%s %q: got %v, %v", repo, branch, ok, err)
+		}
+	}
+	check("a", "first", true)
+	check("b", "second", false)
+	now = now.Add(time.Minute)
+	check("c", "third", false)
+	check("b", "second", false)
+	now = now.Add(90 * time.Second)
+	check("a", "", false)
+	check("c", "third", false)
+	check("b", "second", true)
+	now = now.Add(3 * time.Minute)
+	check("b", "next", true) // c stopped polling.
+}
+
 func TestSharedCapacity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "operators.db")
 	open := func() *Store {

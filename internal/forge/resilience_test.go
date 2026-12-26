@@ -180,10 +180,12 @@ func TestMutationDoesNotRetryServerFailure(t *testing.T) {
 }
 
 func TestRepositoryFailureDoesNotBlockHealthyQueue(t *testing.T) {
+	var calls atomic.Int32
 	resetProcessLimiter(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/broken/raw/.shunt.yml":
+			calls.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
 		case "/api/healthz":
 			w.WriteHeader(http.StatusNoContent)
@@ -204,6 +206,9 @@ func TestRepositoryFailureDoesNotBlockHealthyQueue(t *testing.T) {
 		if _, err := c.ListOpenPRs(t.Context(), "o", "healthy", ""); err != nil {
 			t.Fatalf("unrelated queue blocked: %v", err)
 		}
+	}
+	if got := int(calls.Load()); got != cfg.RetryAttempts+1 {
+		t.Fatalf("healthy probe reset broken repository backoff: %d calls", got)
 	}
 }
 
