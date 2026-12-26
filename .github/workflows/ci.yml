@@ -382,7 +382,10 @@ jobs:
           }, token=token)
           api = "/api/v1/repos/" + owner["login"] + "/" + repo
           if os.environ["SHUNT_BATCH_DEFAULT"] == "true":
-              bot = create_user("shuntbot", "read:user,write:repository,write:issue")
+              scopes = "read:user,write:repository,write:issue"
+              if os.environ["FORGE"] == "gitea":
+                  scopes += ",read:actions"
+              bot = create_user("shuntbot", scopes)
               _, account = req("GET", "/api/v1/user", token=bot)
               if account.get("is_admin") is not False or account["id"] == owner["id"]:
                   raise SystemExit("expected a separate non-admin bot")
@@ -396,7 +399,7 @@ jobs:
                   req("GET", api + "/actions/runs", token=bot)
               except urllib.error.HTTPError as exc:
                   import re
-                  scopes = re.findall(r"\b(?:read|write):[a-z_]+", exc.read().decode())
+                  scopes = re.findall(r"[a-zA-Z]{2,20}", exc.read().decode())
                   raise SystemExit(f"bot workflow access: HTTP {exc.code}, required scopes {scopes}") from None
               env_lines["SHUNT_BATCH_BOT"] = account["login"]
               env_lines["SHUNT_BATCH_TOKEN"] = bot
