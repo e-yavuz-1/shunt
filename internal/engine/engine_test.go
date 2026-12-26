@@ -3133,6 +3133,36 @@ func TestActiveBatchDiscardsDismissedApproval(t *testing.T) {
 	}
 }
 
+func TestRunningGateSmallBatchReads(t *testing.T) {
+	for _, open := range []int{72, 400} {
+		m := newMock(-1)
+		for n := 1; n <= open; n++ {
+			m.addPR(n)
+		}
+		m.runStatus = "running"
+		e := New(Config{Base: "main", StagingBranch: "stage", MaxBatch: 4, Policy: Policy{RejectBouncedHeads: true}}, m, m)
+		drive(t, e, 1)
+		reads, schedules, statuses := 0, 0, m.statusReads
+		m.beforeGetPR = func(int) { reads++ }
+		m.beforeAutomergeState = func(int) { schedules++ }
+		drive(t, e, 1)
+		if schedules != 4 || m.statusReads-statuses != 4 {
+			t.Fatalf("open=%d: schedule reads=%d status reads=%d", open, schedules, m.statusReads-statuses)
+		}
+		if open == 72 && (reads != 0 || m.listCalls != 2) || open == 400 && (reads != 4 || m.listCalls != 1) {
+			t.Errorf("open=%d: individual reads=%d lists=%d", open, reads, m.listCalls)
+		}
+		// A PR that disappeared from the listing still needs a direct check.
+		m.prs[4].State = "closed"
+		var closedRead bool
+		m.beforeGetPR = func(n int) { closedRead = closedRead || n == 4 }
+		changed, err := e.invalidateStaleActive(t.Context(), e.active[0])
+		if err != nil || !changed || !closedRead || len(e.active) != 0 || len(m.merged) != 0 {
+			t.Fatalf("open=%d: closed member was not rechecked", open)
+		}
+	}
+}
+
 func TestRunningGateReadsBatchOnce(t *testing.T) {
 	m := newMock(-1)
 	for n := 1; n <= 88; n++ {
