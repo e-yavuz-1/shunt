@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
@@ -1308,8 +1309,8 @@ func TestSpeculativeFanoutPromotesOnOptimisticBaseline(t *testing.T) {
 	// [3 4] was staged speculatively on the assumed [1 2] baseline (which is
 	// the root key, a cached failure), then promoted when [1 2] actually
 	// passed — no redundant CI run for it.
-	assertMetric(t, c, "shunt_speculative_started_total")
-	assertMetric(t, c, "shunt_speculative_promoted_total")
+	assertMetric(t, c, `shunt_speculative_started_total{owner="o",repo="r",base="main"} 0`)
+	assertMetric(t, c, `shunt_speculative_promoted_total{owner="o",repo="r",base="main"} 1`)
 	stagedCount := 0
 	for _, s := range m.staged {
 		if fmt.Sprint(s) == "[1 2 3 4]" {
@@ -3752,7 +3753,7 @@ func assertMetric(t *testing.T, c *metrics.Collector, want string) {
 	t.Helper()
 	var out strings.Builder
 	c.WritePrometheus(&out)
-	if !strings.Contains(out.String(), want) {
+	if !strings.Contains("\n"+out.String(), "\n"+want+"\n") {
 		t.Fatalf("metrics output missing %q in:\n%s", want, out.String())
 	}
 }
@@ -3878,6 +3879,10 @@ func TestUnavailableForgeSkipsReconcileError(t *testing.T) {
 }
 
 func TestDurableLeaseBoundsReconcileContext(t *testing.T) {
+	synctest.Test(t, testDurableLeaseBoundsReconcileContext)
+}
+
+func testDurableLeaseBoundsReconcileContext(t *testing.T) {
 	m := newMock(-1, 1)
 	lease := &deadlineQueueLease{}
 	stager := &contextBlockingStager{}
@@ -3907,6 +3912,10 @@ func TestDurableLeaseBoundsReconcileContext(t *testing.T) {
 }
 
 func TestDeadlinePreservesEarlierReconcileError(t *testing.T) {
+	synctest.Test(t, testDeadlinePreservesEarlierReconcileError)
+}
+
+func testDeadlinePreservesEarlierReconcileError(t *testing.T) {
 	m := newMock(-1)
 	lease := &deadlineQueueLease{}
 	store := &deadlineSaveCheckpointStore{}
@@ -4157,7 +4166,9 @@ func TestGateDurationHistogram(t *testing.T) {
 		t.Fatalf("gate pass: %v", err)
 	}
 	assertMetric(t, c, `shunt_cost_seconds_count{owner="o",repo="r",base="main",phase="queue"} 1`)
+	assertMetric(t, c, `shunt_cost_seconds_sum{owner="o",repo="r",base="main",phase="queue"} 0`)
 	assertMetric(t, c, `shunt_gate_seconds_count{owner="o",repo="r",base="main",outcome="success"} 1`)
+	assertMetric(t, c, `shunt_gate_seconds_sum{owner="o",repo="r",base="main",outcome="success"} 300`)
 }
 
 // TestNativeMergeDurationHistogram verifies that shunt_native_merge_seconds is
@@ -4187,6 +4198,7 @@ func TestNativeMergeDurationHistogram(t *testing.T) {
 		t.Fatalf("merge confirm: %v", err)
 	}
 	assertMetric(t, c, `shunt_native_merge_seconds_count{owner="o",repo="r",base="main"} 1`)
+	assertMetric(t, c, `shunt_native_merge_seconds_sum{owner="o",repo="r",base="main"} 30`)
 }
 
 // TestReconcileDurationHistogram verifies that shunt_reconcile_seconds is
@@ -4231,6 +4243,7 @@ func TestLingerDurationHistogram(t *testing.T) {
 		t.Fatalf("linger expire: %v", err)
 	}
 	assertMetric(t, c, `shunt_linger_seconds_count{owner="o",repo="r",base="main"} 1`)
+	assertMetric(t, c, `shunt_linger_seconds_sum{owner="o",repo="r",base="main"} 60`)
 }
 
 type testQueueLease struct {
