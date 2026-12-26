@@ -46,9 +46,14 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 				} else if mode == "missing link" {
 					link = ""
 				}
+				identity := `"commit_sha":%q,"prettyref":%q,"index_in_repo"`
+				if mode == "tasks" {
+					identity = `"head_sha":%q,"head_branch":%q,"run_number"`
+				}
 				fmt.Fprintf(w, `{"total_count":2,"workflow_runs":[
-					{"id":1,"index_in_repo":1,"run_number":1,"workflow_id":"ci","event":"push","commit_sha":%[1]q,"prettyref":%[2]q,"head_sha":%[1]q,"head_branch":%[2]q,"status":"failure","html_url":"old"},
-					{"id":2,"index_in_repo":2,"run_number":2,"workflow_id":"ci","event":"push","commit_sha":%[1]q,"prettyref":%[2]q,"head_sha":%[1]q,"head_branch":%[2]q,"status":%[3]q,"html_url":%[4]q}]}`, a.stagingSHA, a.stagingBranch, status, link)
+					{"id":1,%[1]s:1,"workflow_id":"ci","event":"push","status":"failure","html_url":"old"},
+					{"id":2,%[1]s:2,"workflow_id":"ci","event":"push","status":%[2]q,"html_url":%[3]q}]}`,
+					fmt.Sprintf(identity, a.stagingSHA, a.stagingBranch), status, link)
 			}))
 			defer srv.Close()
 			cfg := forge.DefaultConfig()
