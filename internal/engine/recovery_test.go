@@ -137,7 +137,10 @@ func TestGitNativeMergeEvidence(t *testing.T) {
 	configureBurnInGitEnv(t)
 	dir := initBurnInRepo(t)
 	base := gitOutput(t, dir, "rev-parse", "HEAD")
-	git(t, dir, "commit", "--allow-empty", "-m", "native")
+	git(t, dir, "checkout", "-b", "feature")
+	git(t, dir, "commit", "--allow-empty", "-m", "change")
+	git(t, dir, "checkout", "main")
+	git(t, dir, "merge", "--no-ff", "-m", "native", "feature")
 	tip := gitOutput(t, dir, "rev-parse", "HEAD")
 	tree := gitOutput(t, dir, "rev-parse", "HEAD^{tree}")
 	for _, mode := range []string{"match", "wrong parent", "wrong tree", "root"} {

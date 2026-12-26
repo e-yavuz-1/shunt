@@ -686,8 +686,9 @@ two-minute limit. Git HTTP transfers below one byte per second for
 Set `SHUNT_VERIFY_MERGE_TREES=true` to compare each native merge with its
 tested prefix. Before release Shunt fetches the staging history and base
 commit by ID, checks the staged heads and reads tree IDs directly from Git.
-Shunt fetches the native commit only if its first parent matches the
-expected base. A different parent invalidates the tested prefix, so the
+During native merge polling, Shunt reads the first parent and tree from
+the same Git object. It compares trees only when the first parent matches
+the expected base. A different parent invalidates the tested prefix, so the
 remaining PRs return to the queue. This can happen with a multi-commit
 rebase. Git fetch access by object ID is required because the forge API
 can return a commit ID in the tree field.

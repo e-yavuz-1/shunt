@@ -1845,6 +1845,15 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if e.holdTreeLeaf(ctx, a, "success") {
 				return true, nil
 			}
+			// A green batch may have waited behind another group. Its earlier
+			// head scan cannot cover changes during a deferred Git fetch.
+			if !checks.freshGate && a.releasedPR == 0 && len(a.prs) > 1 && e.cfg.Policy.guardHeads() &&
+				e.cfg.Policy.VerifyMergeTrees && a.testedTrees == nil && e.trees[a.runID] == nil {
+				checks.trees = e.stagingTrees(ctx, a.runID, a)
+				if changed, err := e.checkBatchHeads(ctx, a, &checks); changed || err != nil {
+					return changed, err
+				}
+			}
 			resolved, merged, err := e.land(ctx, a.runID, a, checks)
 			if merged > 0 {
 				e.baseGen++
@@ -2541,9 +2550,16 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		// the next tick re-check (nativeMergeTimeout recovery still
 		// applies across ticks). Bail early if the PR left the
 		// mergeable state — it is not likely to succeed.
+		get := e.fc.GetPR
+		if c, ok := e.fc.(*forge.Client); ok && e.cfg.Policy.VerifyMergeTrees {
+			if _, ok := e.st.(*gitops.Stager); ok {
+				// The native tree fetch also proves the first parent.
+				get = c.GetPRState
+			}
+		}
 		deadline := e.now().Add(nativeMergeGrace)
 		for {
-			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			current, err = get(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
 				e.batchLogger(a).Warn("post-merge check failed", "event", "merge_check_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
 				return false, merged, nil
@@ -2586,18 +2602,30 @@ func (e *Engine) checkParent(pr forge.PullRequest, expected string) {
 	}
 }
 
-func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current forge.PullRequest, expected, want string) error {
+func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current *forge.PullRequest, expected, want string) error {
+	var tree string
+	if st, ok := e.st.(*gitops.Stager); ok && current.MergeParentSHA == "" {
+		var err error
+		current.MergeParentSHA, tree, err = st.NativeCommit(ctx, current.MergeCommitSHA)
+		if err != nil {
+			return e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge with Git")
+		}
+	}
 	if current.MergeParentSHA == "" {
 		return e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")
 	}
 	if expected != "" && current.MergeParentSHA == expected {
-		got := e.readTrees(ctx, current.MergeCommitSHA, nil)
-		if want == "" || got == nil {
+		if tree == "" {
+			if got := e.readTrees(ctx, current.MergeCommitSHA, nil); got != nil {
+				tree = got[0]
+			}
+		}
+		if want == "" || tree == "" {
 			return e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge tree with Git")
 		}
-		if got[0] != want {
-			return e.holdTrees(a, "merge_tree_mismatch", fmt.Sprintf("tested_tree=%s merged_tree=%s", want, got[0]),
-				"tested_tree", want, "merged_tree", got[0])
+		if tree != want {
+			return e.holdTrees(a, "merge_tree_mismatch", fmt.Sprintf("tested_tree=%s merged_tree=%s", want, tree),
+				"tested_tree", want, "merged_tree", tree)
 		}
 	}
 	return nil
@@ -2620,13 +2648,13 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
 	verified := released && sameHead
 	expected := e.rootAnchor[rootID]
-	if verified {
-		e.checkParent(current, expected)
-	}
 	if verified && e.cfg.Policy.VerifyMergeTrees {
-		if err := e.verifyNativeTree(ctx, a, current, expected, a.testedTrees[staged.Number]); err != nil {
+		if err := e.verifyNativeTree(ctx, a, &current, expected, a.testedTrees[staged.Number]); err != nil {
 			return false, err
 		}
+	}
+	if verified {
+		e.checkParent(current, expected)
 	}
 	if !verified || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
 		e.observeQueueExit(staged.Number, "dropped")

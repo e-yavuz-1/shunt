@@ -235,9 +235,7 @@ func (s *Stager) auth(parent string) (gitAuth, error) {
 	}, nil
 }
 
-// CommitTrees reads a native commit or a staging chain, oldest first.
-// The first tree precedes the supplied heads. %T reads the tree ID directly from the Git commit object.
-func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
+func (s *Stager) commitLog(ctx context.Context, sha string, n int, formatArg string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if _, err := hex.DecodeString(sha); err != nil || len(sha) != 40 && len(sha) != 64 {
@@ -263,11 +261,36 @@ func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([
 		return nil, err
 	}
 	// Include one extra generation to retain the oldest merge's parents.
-	if _, err := run("fetch", "--quiet", "--no-tags", "--filter=tree:0", fmt.Sprintf("--depth=%d", len(heads)+1), s.remoteURL, sha); err != nil {
+	if _, err := run("fetch", "--quiet", "--no-tags", "--filter=tree:0", fmt.Sprintf("--depth=%d", n), s.remoteURL, sha); err != nil {
 		return nil, err
 	}
+	return run("log", "--first-parent", formatArg, fmt.Sprintf("-%d", n), sha)
+}
+
+// NativeCommit reads the first parent and tree together. Raw headers retain
+// the true parents even at a shallow boundary where %P would be empty.
+func (s *Stager) NativeCommit(ctx context.Context, sha string) (parent, tree string, err error) {
+	out, err := s.commitLog(ctx, sha, 1, "--pretty=raw")
+	if err != nil {
+		return "", "", err
+	}
+	lines := strings.SplitN(string(out), "\n", 4)
+	if len(lines) < 3 || lines[0] != "commit "+sha ||
+		!strings.HasPrefix(lines[1], "tree ") || !strings.HasPrefix(lines[2], "parent ") {
+		return "", "", fmt.Errorf("missing native commit headers")
+	}
+	parent, tree = lines[2][7:], lines[1][5:]
+	if len(parent) != len(sha) || len(tree) != len(sha) || tree == sha {
+		return "", "", fmt.Errorf("invalid native commit headers")
+	}
+	return parent, tree, nil
+}
+
+// CommitTrees reads a native commit or a staging chain, oldest first.
+// The first tree precedes the supplied heads. %T reads the tree ID directly from the Git commit object.
+func (s *Stager) CommitTrees(ctx context.Context, sha string, heads []string) ([]string, error) {
 	n := len(heads) + 1
-	out, err := run("log", "--first-parent", "--format=%H %T %P", fmt.Sprintf("-%d", n), sha)
+	out, err := s.commitLog(ctx, sha, n, "--format=%H %T %P")
 	if err != nil {
 		return nil, err
 	}

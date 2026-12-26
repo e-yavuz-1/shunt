@@ -555,10 +555,16 @@ func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs 
 	return trees, nil
 }
 
-// GetPR fetches a single pull request.
-func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
+// GetPRState reads the PR without resolving its merge commit.
+func (c *Client) GetPRState(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil, &pr)
+	return pr, err
+}
+
+// GetPR fetches a single pull request.
+func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
+	pr, err := c.GetPRState(ctx, owner, repo, index)
 	if err != nil || !pr.Merged || pr.MergeCommitSHA == "" {
 		return pr, err
 	}

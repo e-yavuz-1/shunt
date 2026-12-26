@@ -420,7 +420,7 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 		}
 	}
 	e.checkParent(pr, anchor)
-	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), pr, anchor, want); err != nil {
+	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), &pr, anchor, want); err != nil {
 		return err
 	}
 	if anchor != "" && pr.MergeParentSHA == anchor {
