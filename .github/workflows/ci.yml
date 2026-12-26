@@ -1,5 +1,6 @@
 name: ci
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       queue_load:
@@ -61,23 +62,28 @@ jobs:
       - name: build
         run: go build ./...
       - name: test
-        run: go test ./...
-      - name: Test checkpoint ownership in a temporary PostgreSQL cluster
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v
-      - name: Verify offline hold import into an empty PostgreSQL database
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v
-      - name: Exercise held batches across independent queue engines
-        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test ./internal/engine -count=1 -run '^TestHeldBatchTakeoverPostgres$' -v
+        run: go test -timeout=3m ./...
+      - if: ${{ !cancelled() }}
+        name: Test checkpoint ownership in a temporary PostgreSQL cluster
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/checkpoint/postgres ./internal/hold -count=1 -run '^Test(Lease|Hold)TakeoverPostgres$' -v
+      - if: ${{ !cancelled() }}
+        name: Verify offline hold import into an empty PostgreSQL database
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./cmd/shunt -count=1 -run '^TestHoldImportPostgres$' -v
+      - if: ${{ !cancelled() }}
+        name: Exercise held batches across independent queue engines
+        run: pg_virtualenv env SHUNT_TEST_POSTGRES=1 go test -race ./internal/engine -count=1 -run '^TestHeldBatchTakeoverPostgres$' -v
       - name: race
         run: go test -race ./...
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
           govulncheck ./...
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - if: ${{ !cancelled() }}
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: helm lint
         run: helm lint charts/shunt
-      - name: Check deployment defaults and overrides
+      - if: ${{ !cancelled() }}
+        name: Check deployment defaults and overrides
         run: |
           set -euo pipefail
           failed=0
@@ -118,6 +124,13 @@ jobs:
 
   upgrade:
     if: github.event.repository.fork
+    strategy:
+      fail-fast: false
+      matrix:
+        previous:
+          - 8b26b64fa77f657b951762f7c27e821e91452c8d # v0.13.0-r2
+          - ed9bc96ac392eaa4a7bcc3223c07f165395bfbee # v0.13.0-r6
+          - a389702e8fe5afc0558c3d1f978264c37beffbec # v0.13.0-r7
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -127,7 +140,7 @@ jobs:
           go-version: "1.26.12"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 8b26b64fa77f657b951762f7c27e821e91452c8d # v0.13.0-r2
+          ref: ${{ matrix.previous }}
           path: previous
       - name: Rehearse checkpoint and hold upgrade and rollback
         run: |
