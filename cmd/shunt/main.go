@@ -265,6 +265,10 @@ func main() {
 	if err != nil {
 		fatal(logger, "config error", "error", err)
 	}
+	stagingTimeout, err := time.ParseDuration(env("SHUNT_STAGING_TIMEOUT", "15m"))
+	if err != nil || stagingTimeout <= 0 {
+		fatal(logger, "SHUNT_STAGING_TIMEOUT must be a positive duration")
+	}
 	maxBatch, interval, gateTimeout, err := queueLimits()
 	if err != nil {
 		fatal(logger, "bad queue limits", "error", err)
@@ -395,7 +399,7 @@ func main() {
 			Policy:      policy,
 			Reports:     reports,
 			QueueLabels: &queueLabels,
-			GateTimeout: gateTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
+			GateTimeout: gateTimeout, StageTimeout: stagingTimeout, WebhookURL: webhookURL, WebhookSecret: webhookSecret,
 			InstanceURL: instance, PublicURL: publicURL, Token: token, BotUser: botUser, BotEmail: botEmail,
 			Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL,
 			Logger:                  baseLogger,
@@ -448,6 +452,8 @@ func main() {
 		queueLogger.Info("webhook configured", "event", "webhook_configured")
 	}
 	cloneURL := strings.TrimRight(instance, "/") + "/" + owner + "/" + repo + ".git"
+	st := gitops.NewStager(cloneURL, botUser, token, botUser, botEmail)
+	st.Timeout = stagingTimeout
 	eng := engine.New(engine.Config{
 		Owner: owner, Repo: repo, Base: base,
 		StatusCtx: settings.StatusCtx, MergeStyle: settings.MergeStyle, MaxBatch: settings.MaxBatch, BatchLinger: settings.BatchLinger, BatchTarget: settings.BatchTarget, BisectFanout: settings.BisectFanout, QueueComments: queueComments, BotUser: botUser,
@@ -458,7 +464,7 @@ func main() {
 		ConfigSource:  configSource,
 		StagingBranch: "mq/" + base + "/staging", InstanceURL: instance, PublicURL: publicURL,
 		Metrics: metricsCollector, Checkpoint: checkpointStore, Lease: queueLease, LeaseHolderID: leaseHolderID, LeaseTTL: leaseTTL, Logger: baseLogger,
-	}, fc, gitops.NewStager(cloneURL, botUser, token, botUser, botEmail))
+	}, fc, st)
 	queueLogger.Info("single-repo mode", "event", "startup", "interval", interval)
 	defer eng.StopLabels()
 	stopIdle := func() {}

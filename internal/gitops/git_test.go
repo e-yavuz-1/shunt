@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -106,6 +107,25 @@ func TestStagingVerifiesAllHeadsBeforeMerge(t *testing.T) {
 	data, err := os.ReadFile(log)
 	if err != nil || strings.Contains(string(data), "built-in: git merge ") {
 		t.Fatalf("unexpected merge before head checks: %v", err)
+	}
+}
+
+func TestStagingTimeout(t *testing.T) {
+	stager, _ := traceRepository(t)
+	stager.Timeout = time.Nanosecond
+	if _, pr, err := stager.BuildStaging(t.Context(), "base", "", "stage", nil); pr != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("staging timeout: conflict %d, error %v", pr, err)
+	}
+}
+
+func TestFetchRejectsRefspecs(t *testing.T) {
+	for _, ref := range []string{"--upload-pack=x", "refs/heads/a:refs/heads/base", "refs/pull/*/head"} {
+		if _, err := fetchHeads(func(...string) (string, error) {
+			t.Fatalf("unexpected git call for %q", ref)
+			return "", nil
+		}, []MergedRef{{Ref: ref}}); err == nil {
+			t.Fatalf("accepted refspec %q", ref)
+		}
 	}
 }
 

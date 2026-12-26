@@ -34,6 +34,7 @@ type Config struct {
 	MaxBatch      int
 	BatchLinger   time.Duration
 	GateTimeout   time.Duration
+	StageTimeout  time.Duration
 	BatchTarget   int
 	BisectFanout  int
 	Policy        engine.Policy
@@ -188,6 +189,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 			queueLogger.Info("webhook configured", "event", "webhook_configured")
 		}
 		st := gitops.NewStager(cloneURL(m.cfg.InstanceURL, r.Owner, r.Name), m.cfg.BotUser, m.cfg.Token, m.cfg.BotUser, m.cfg.BotEmail)
+		st.Timeout = m.cfg.StageTimeout
 		// Drain before replacement: cancel any in-flight Reconcile on the old engine
 		// and wait for it to finish so stale checkpoint writes cannot race with the
 		// new engine loading state under the same (owner, repo, base) key.
