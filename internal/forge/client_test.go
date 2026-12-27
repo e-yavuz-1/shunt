@@ -960,6 +960,9 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
+		if emptyActionPage(w, r) {
+			return
+		}
 		if err := json.NewEncoder(w).Encode(payload); err != nil {
 			t.Fatal(err)
 		}
@@ -983,6 +986,9 @@ func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasks
 				t.Fatal(err)
 			}
 		case "/api/v1/repos/o/r/actions/tasks":
+			if emptyActionPage(w, r) {
+				return
+			}
 			if err := json.NewEncoder(w).Encode(tasks); err != nil {
 				t.Fatal(err)
 			}
