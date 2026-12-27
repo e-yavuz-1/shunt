@@ -72,8 +72,9 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    Gitea identifies the same push by `(head_sha, head_branch)` and reports its
    `conclusion` once `status` is `completed`. Only the latest attempt of each
    matching push workflow counts. Skipped work can accompany a success, but
-   a gate containing only skipped work cannot release a batch. Older servers
-   that omit events on all matching rows still rely on branch and SHA.
+   a gate containing only skipped work cannot release a batch. Gitea runs require an
+   event. Forgejo runs and legacy tasks can rely on branch and SHA when
+   all matching rows omit events.
    Shunt filters runs locally even when the server ignores `head_sha`.
    On a first-page 400 or 422 it retries at 50 rows, then without the
    filter if rejected again. Overlap or incomplete staging identity blocks
@@ -111,7 +112,7 @@ releases keep the historical process-local state.
 When Postgres is configured, each `(owner, repo, base)` must first acquire its
 durable queue lease before loading a checkpoint or calling the forge. The lease
 is renewed at the start of each reconcile and, after a quarter of the TTL,
-between PRs and requests in the built-in open PR scan. Each work window ends at half the TTL. A renewal must
+between PRs and requests made by the built-in forge client. Each work window ends at half the TTL. A renewal must
 finish within the previous window or the worker stops. A single slow request
 or Git operation still has to fit in the remaining window. After a polling gap,
 Postgres renews an expired lease in place only if its holder ID still matches.

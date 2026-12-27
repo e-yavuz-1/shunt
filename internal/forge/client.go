@@ -626,7 +626,7 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page) + filter
 		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
 		// Try the smaller page first, then drop an unsupported filter.
-		if page == 1 && filter != "" && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		if page == 1 && (limit > 50 || filter != "") && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
 			if limit > 50 {
 				limit = 50
 			} else {
