@@ -63,3 +63,54 @@ func TestRestartAfterTimeoutRevokedUncheckpointedGrant(t *testing.T) {
 		t.Fatalf("expected a fresh test before another grant: staged=%v statuses=%v", m.staged, m.statuses)
 	}
 }
+
+func TestRestartWithPreviousExternalRevocation(t *testing.T) {
+	for _, age := range []string{"older", "same second", "unknown"} {
+		t.Run(age, func(t *testing.T) {
+			m := newMock(-1, 1)
+			cfg := traceEngine(m, 4).cfg
+			cfg.Policy.ExternalMerger = true
+			store := cfg.Checkpoint.(*memoryCheckpointStore)
+			f := &releaseForge{treeForge: treeForge{m}, store: store}
+			e := New(cfg, f, m)
+			drive(t, e, 2)
+			now := time.Now().Add(2 * nativeMergeTimeout)
+			e.now = func() time.Time { return now }
+			drive(t, e, 1)
+			prior := m.latestStatus(1)
+			if prior.Status != "error" || e.mergeStrikes[1].Count != 1 {
+				t.Fatal("missing first timeout", m.statuses)
+			}
+
+			// The next fresh test produces the same staging SHA. Stop after
+			// saving the new intent but before publishing its success.
+			f.at = nil
+			m.failStatusState, m.failStatusCount = "success", 1
+			drive(t, e, 1)
+			if err := e.Reconcile(t.Context()); err == nil || f.at == nil || len(m.staged) != 2 {
+				t.Fatal("expected interrupted second release", err, m.statuses)
+			}
+			store.saved = f.at
+			intent := f.at.Active[0]
+			if prior.TargetURL != e.commitURL(intent.StagingSHA) || intent.ReleasedAt.IsZero() || intent.ReleasedPR != 0 {
+				t.Fatal("expected matching stage and unreleased intent")
+			}
+			switch age {
+			case "same second":
+				prior.CreatedAt = intent.ReleasedAt.Truncate(time.Second)
+			case "unknown":
+				prior.CreatedAt = time.Time{}
+			}
+			m.prStatuses[m.prs[1].Head.Sha][0] = prior
+			e = New(cfg, f, m)
+			e.now = func() time.Time { return now }
+			drive(t, e, 1)
+			if m.bounced[1] || e.mergeStrikes[1].Count != 1 || isRejection(m.latestStatus(1)) {
+				t.Fatalf("counted the first timeout twice: %v %v", e.mergeStrikes, m.statuses)
+			}
+			if (m.latestStatus(1).Status == "success") != (age == "older") {
+				t.Fatalf("only a clearly older revocation permits release: %v", m.statuses)
+			}
+		})
+	}
+}
