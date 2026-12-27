@@ -2,6 +2,9 @@ name: ci
 on:
   workflow_dispatch:
     inputs:
+      cancellation:
+        type: boolean
+        default: false
       builds_only:
         type: boolean
         default: false
@@ -16,6 +19,41 @@ permissions:
   contents: read
 
 jobs:
+  cancellation:
+    if: inputs.cancellation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - name: Check a later attempt after an uncounted short page
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/source" 0e67be1ebc5e0df5f454f8d09d44931e95ad50dc
+          cat >> "$RUNNER_TEMP/source/internal/forge/cancel_test.go" <<'TEST'
+          func TestUncountedCancellationPages(t *testing.T) {
+              srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                  switch r.URL.Query().Get("page") {
+                  case "1":
+                      fmt.Fprint(w, `{"workflow_runs":[{"id":7,"run_attempt":1,"commit_sha":"tip","prettyref":"stage","status":"cancelled"}]}`)
+                  case "2":
+                      fmt.Fprint(w, `{"workflow_runs":[{"id":7,"run_attempt":2,"commit_sha":"tip","prettyref":"stage","status":"running"}]}`)
+                  default:
+                      fmt.Fprint(w, `{"workflow_runs":[]}`)
+                  }
+              }))
+              defer srv.Close()
+              got, err := New(srv.URL, "").CancellationResult(t.Context(), "o", "r", "stage", "tip", 7)
+              if err != nil || got != "active" {
+                  t.Fatalf("cancellation = %q, %v, missed active retry", got, err)
+              }
+          }
+          TEST
+          cd "$RUNNER_TEMP/source"
+          go test ./internal/forge -run '^TestUncountedCancellationPages$' -count=1
   patched:
     if: inputs.patched
     runs-on: ubuntu-24.04
@@ -48,7 +86,7 @@ jobs:
           docker buildx create --use --driver docker-container
           docker buildx build --platform linux/amd64,linux/arm64 --output type=oci,dest="$RUNNER_TEMP/shunt.tar" .
   baseline:
-    if: inputs.baseline && !inputs.patched
+    if: inputs.baseline && !inputs.patched && !inputs.cancellation
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
