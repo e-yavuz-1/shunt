@@ -11,7 +11,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -699,17 +698,9 @@ func (c *Client) ProtectedBranch(ctx context.Context, owner, repo, branch string
 		return BranchProtection{}, errors.New("incomplete branch protection rules")
 	}
 	for _, rule := range rules {
-		name := rule.RuleName
-		if name == "" || strings.ContainsAny(name, `\[]{}`) || strings.Contains(name, "**") {
-			return BranchProtection{}, fmt.Errorf("unsupported branch protection rule %q", name)
-		}
-		match := strings.EqualFold(name, branch)
-		if strings.ContainsAny(name, "*?") {
-			// Wildcards are case-sensitive and cannot cross a slash.
-			match, err = path.Match(name, branch)
-			if err != nil {
-				return BranchProtection{}, err
-			}
+		match, err := matchBranchRule(rule.RuleName, branch)
+		if err != nil {
+			return BranchProtection{}, err
 		}
 		if match {
 			return rule, nil
