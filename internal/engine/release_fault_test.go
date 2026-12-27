@@ -75,6 +75,63 @@ func TestLostReleaseResponseThenSharedHead(t *testing.T) {
 	}
 }
 
+func TestClosedAfterLostReleaseResponse(t *testing.T) {
+	f := &releaseFault{mock: newMock(-1, 1), loseSuccess: true}
+	e := New(Config{Base: "main", StatusCtx: "queue"}, f, f.mock)
+	drive(e, 1)
+	if err := e.Reconcile(t.Context()); err == nil || f.latestStatus[1].Status != "success" {
+		t.Fatal("expected lost success response")
+	}
+	f.prs[1].State = "closed"
+	f.failRevoke = true
+	if err := e.Reconcile(t.Context()); err == nil || len(e.active) != 1 {
+		t.Fatal("dropped a closed PR with an outstanding release")
+	}
+	f.failRevoke = false
+	if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 0 || f.latestStatus[1].Status != "pending" {
+		t.Fatalf("release not revoked: %v %v", err, f.statuses)
+	}
+}
+
+func TestCancelledReleaseNeedsIdentity(t *testing.T) {
+	f := &releaseFault{mock: newMock(-1, 1)}
+	e := New(Config{Base: "main", StatusCtx: "queue"}, f, f.mock)
+	drive(e, 2)
+	owned := f.latestStatus[1]
+	if owned.Status != "success" || owned.TargetURL == "" {
+		t.Fatal("missing release")
+	}
+	f.automerge[1], f.scheduleLive[1] = false, false
+	status := owned
+	status.TargetURL = ""
+	f.latestStatus[1] = status
+	writes := len(f.statuses)
+	if err := e.Reconcile(t.Context()); err == nil || len(e.active) != 1 || len(f.statuses) != writes {
+		t.Fatalf("forgot or overwrote unidentified success: %v %v", err, f.statuses)
+	}
+	status.TargetURL = "another-attempt"
+	f.latestStatus[1] = status
+	if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 0 || len(f.statuses) != writes {
+		t.Fatalf("did not preserve foreign success: %v %v", err, f.statuses)
+	}
+}
+
+func TestSharedHeadDuringReleaseGate(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
+	drive(e, 1)
+	m.beforeRunStatus = func(string) {
+		if m.latestStatus[1].Description == landingClaimDescription && m.prs[2] == nil {
+			m.addPR(2)
+			m.prs[2].Head.Sha = m.prs[1].Head.Sha
+			m.prs[2].Base.Ref = "other"
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil || m.prs[2] == nil || len(m.nativePending) != 0 || m.latestStatus[1].Status != "pending" {
+		t.Fatalf("shared release: %v %v", err, m.statuses)
+	}
+}
+
 func TestCancelledReleaseRetriesRevocation(t *testing.T) {
 	f := &releaseFault{mock: newMock(-1, 1)}
 	e := New(Config{Base: "main", StatusCtx: "queue"}, f, f.mock)

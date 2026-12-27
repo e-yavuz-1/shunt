@@ -20,6 +20,11 @@ func TestEnsureBranchProtectionPreservesSharedRules(t *testing.T) {
 		{`{"rule_name":"*"}`, ""},
 		{`{"rule_name":"main"}`, `[{"rule_name":"*"},{"rule_name":"main"}]`},
 		{"forbidden", "[]"},
+		{"null", `[{"rule_name":"main"}]`},
+		{`{}`, `[{"rule_name":"main"}]`},
+		{`{"rule_name":"main","status_check_contexts":["ci"]}`, `[{"rule_name":"main","status_check_contexts":["ci","security"]}]`},
+		{`{"rule_name":"main","push_whitelist_usernames":["maintainer","bot"]}`, `[{"rule_name":"main","push_whitelist_usernames":["bot"]}]`},
+		{`{"rule_name":"main","enable_push":true}`, `[{"rule_name":"main","enable_push":false}]`},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
@@ -88,20 +93,22 @@ func TestEnsureBranchProtectionCreatesMissingRuleWithoutBotPushAccess(t *testing
 
 func TestEnsureBranchProtectionRemovesOnlyBotFromBasePushWhitelist(t *testing.T) {
 	var patched map[string]any
+	rule := BranchProtection{
+		RuleName:                "main",
+		EnableStatusCheck:       true,
+		StatusCheckContexts:     []string{"ci"},
+		EnablePush:              true,
+		EnablePushWhitelist:     true,
+		PushWhitelistUsernames:  []string{"maintainer", "bot"},
+		PushWhitelistTeams:      []string{"release"},
+		PushWhitelistDeployKeys: true,
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
-			_ = json.NewEncoder(w).Encode(BranchProtection{
-				EnableStatusCheck:       true,
-				StatusCheckContexts:     []string{"ci"},
-				EnablePush:              true,
-				EnablePushWhitelist:     true,
-				PushWhitelistUsernames:  []string{"maintainer", "bot"},
-				PushWhitelistTeams:      []string{"release"},
-				PushWhitelistDeployKeys: true,
-			})
+			_ = json.NewEncoder(w).Encode(rule)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
-			_, _ = w.Write([]byte(`[{"rule_name":"main"}]`))
+			_ = json.NewEncoder(w).Encode([]BranchProtection{rule})
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
 			if err := json.NewDecoder(r.Body).Decode(&patched); err != nil {
 				t.Fatalf("decode patch body: %v", err)
