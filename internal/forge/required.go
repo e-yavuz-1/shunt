@@ -164,6 +164,12 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 		if c.cfg.StrictPagination && page.WorkflowRuns == nil {
 			return "", errors.New("missing workflow run page")
 		}
+		if page.pageCounts {
+			if page.more {
+				continue
+			}
+			break
+		}
 		if len(seen) == page.TotalCount && (!c.cfg.StrictPagination || len(page.WorkflowRuns) == 0) {
 			break
 		}

@@ -51,6 +51,9 @@ func TestTraceRequiredJobs(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
+			if emptyActionPage(w, r) {
+				return
+			}
 			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{
 				{ID: 5, IndexInRepo: 9, Event: "push", CommitSHA: "sha", PrettyRef: "stage", WorkflowID: "build", Status: "success"},
 			}})
@@ -111,6 +114,9 @@ func TestRequiredJobOutcome(t *testing.T) {
 						jobs = []gateJob{{5, 1, "unit", "success"}, {5, 1, "unit", "success"}}
 					}
 					_ = json.NewEncoder(w).Encode(jobs)
+					return
+				}
+				if emptyActionPage(w, r) {
 					return
 				}
 				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 1, WorkflowRuns: []workflowRun{

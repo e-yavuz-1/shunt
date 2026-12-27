@@ -115,6 +115,10 @@ func TestRequiredChecks(t *testing.T) {
 						io.WriteString(w, `{"workflow_runs":[`+row+`],"total_count":2}`)
 						return
 					}
+					if r.URL.Query().Get("page") == "2" {
+						io.WriteString(w, `{"workflow_runs":[],"total_count":1}`)
+						return
+					}
 					io.WriteString(w, `{"workflow_runs":[`+tc.runs+`],"total_count":1}`)
 				case "/api/v1/repos/o/r/actions/runs/42/jobs":
 					if tc.jobs == "" {

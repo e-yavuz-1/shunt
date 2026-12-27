@@ -116,6 +116,10 @@ func TestCancelOnlyStaleStagingPush(t *testing.T) {
 		case "branch_protections":
 			fmt.Fprint(w, `[{"rule_name":"stage-root-1-r"}]`)
 		case "actions/runs":
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `{"workflow_runs":[]}`)
+				return
+			}
 			rows := []string{run}
 			for i, field := range []string{"ci.yml", "abc", "stage-root-1-r", "push", "bot", "waiting"} {
 				row := strings.Replace(run, field, "other", 1)

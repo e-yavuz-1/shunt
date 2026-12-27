@@ -295,6 +295,7 @@ type actionPage[T any] struct {
 	WorkflowRuns []T `json:"workflow_runs"`
 	TotalCount   int `json:"total_count,omitempty"`
 	more         bool
+	pageCounts   bool
 }
 
 const taskPageLimit = 100
@@ -1018,7 +1019,7 @@ func actionPages[T any](ctx context.Context, c *Client, path string, limit int) 
 	}
 	next := pagesWithHeaders[response](ctx, c, path, limit, &header)
 	read := 0
-	var continuation bool
+	var continuation, pageCounts bool
 	return func() (actionPage[T], error) {
 		body, err := next()
 		if err != nil {
@@ -1033,12 +1034,25 @@ func actionPages[T any](ctx context.Context, c *Client, path string, limit int) 
 			page.TotalCount, err = strconv.Atoi(counts[0])
 		}
 		counted := body.TotalCount != nil || len(counts) != 0
+		size := len(page.WorkflowRuns)
+		if read == size {
+			// A matching first count may describe just this page, even for
+			// one filtered run. Strict mode rejects any count overrun.
+			pageCounts = !c.cfg.StrictPagination && counted && size > 0 && page.TotalCount == size
+		}
 		if err != nil || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(page.TotalCount) ||
-			len(page.WorkflowRuns) == 0 && (continuation || page.more) ||
-			counted && (read > page.TotalCount || page.more && read == page.TotalCount) {
+			size == 0 && (continuation || page.more) {
 			return page, errors.New("inconsistent action pagination")
 		}
 		continuation = page.more
+		if pageCounts {
+			if !counted || body.WorkflowRuns == nil || page.TotalCount != size && (size != 0 || page.TotalCount != read) {
+				return page, errors.New("inconsistent action page count")
+			}
+			page.TotalCount, page.more, page.pageCounts = 0, size > 0, true
+		} else if counted && (read > page.TotalCount || page.more && read == page.TotalCount) {
+			return page, errors.New("inconsistent action pagination")
+		}
 		return page, nil
 	}
 }
@@ -1152,7 +1166,7 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 		filter = "?head_sha=" + url.QueryEscape(sha)
 	}
 	next := actionPages[workflowRun](ctx, c, path+filter, runPageLimit)
-	return listActions(c, runPageLimit, func() (runsResponse, error) {
+	return listActions(c, func() (runsResponse, error) {
 		page, err := next()
 		if err == nil && filter != "" && !c.cfg.StrictPagination {
 			filter = ""
@@ -1170,8 +1184,8 @@ func (c *Client) listActionRuns(ctx context.Context, owner, repo, sha string) ([
 
 // A server may cap the page size below the requested limit. Never accept a
 // partial result when it reports more entries than we have seen.
-// A zero limit requires an explicit empty page when no count is available.
-func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)) ([]T, error) {
+// Without a reliable total, require an explicit empty page.
+func listActions[T any](c *Client, next func() (actionPage[T], error)) ([]T, error) {
 	var out []T
 	total := 0
 	for {
@@ -1182,7 +1196,7 @@ func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)
 			}
 			return nil, err
 		}
-		if (limit == 0 || c.cfg.StrictPagination) && page.WorkflowRuns == nil {
+		if page.WorkflowRuns == nil {
 			return nil, errors.New("missing action entries")
 		}
 		if len(out) == 0 {
@@ -1193,7 +1207,7 @@ func listActions[T any](c *Client, limit int, next func() (actionPage[T], error)
 		if total != page.TotalCount || total < 0 || total > 0 && (len(out) > total || size == 0 && len(out) < total) {
 			return nil, errors.New("inconsistent action count")
 		}
-		done := !page.more && c.lastPage(size, limit)
+		done := size == 0
 		if total > 0 && !c.cfg.StrictPagination {
 			done = len(out) == total
 		}
@@ -1655,7 +1669,7 @@ func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string)
 		return busy, err
 	}
 	next := actionPages[workflowTask](ctx, c, "/repos/"+repoPath(owner, repo)+"/actions/tasks", taskPageLimit)
-	tasks, err := listActions(c, 0, next)
+	tasks, err := listActions(c, next)
 	if err != nil {
 		return false, err
 	}
@@ -1670,7 +1684,7 @@ func (c *Client) StageBusy(ctx context.Context, owner, repo, branch, sha string)
 func (c *Client) checkRuns(ctx context.Context, owner, repo, filter string, accept func(workflowRun) bool) error {
 	path := "/repos/" + repoPath(owner, repo) + "/actions/runs?" + filter
 	next := actionPages[workflowRun](ctx, c, path, runPageLimit)
-	runs, err := listActions(c, 0, next)
+	runs, err := listActions(c, next)
 	if err != nil {
 		return err
 	}
