@@ -82,3 +82,17 @@ func TestCleanupMovedBranch(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupRetainsBase(t *testing.T) {
+	f := &restoredForge{mock: newMock(-1, 1), tip: "stage"}
+	e := New(Config{Base: "stage-123-1", StagingBranch: "stage"}, f, f.mock)
+	a := &activeBatch{stagingBranch: e.cfg.Base, stagingSHA: f.tip}
+	e.active = []*activeBatch{a}
+	e.cleanupBatch(t.Context(), a)
+	if len(e.active) != 0 {
+		t.Fatal("batch still active after cleanup")
+	}
+	if slices.Contains(f.calls, "delete:"+e.cfg.Base) {
+		t.Fatal("deleted the base branch")
+	}
+}
