@@ -35,7 +35,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	}
 	// A release may have reached the forge before the next checkpoint.
 	if len(snapshot.Active) > 0 {
-		open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+		open, err := e.openPRs(ctx, "")
 		if err != nil {
 			return err
 		}

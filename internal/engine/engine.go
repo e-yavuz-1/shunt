@@ -601,7 +601,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if retry && len(prs) != 0 {
-		open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+		open, err := e.openPRs(ctx, "")
+		ctx = e.currentWindow(ctx)
 		if err != nil {
 			return false, err
 		}
@@ -845,6 +846,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 		} else if outstanding && a.recovery == nil {
 			shared, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA)
+			ctx = e.currentWindow(ctx)
 			if err != nil {
 				return false, merged, err
 			}
@@ -875,7 +877,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("an earlier PR failed to merge", a.prs[1:])
 		}
 		if current.Head.Sha != staged.Head.Sha {
-			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+			open, err := e.openPRs(ctx, "")
+			ctx = e.currentWindow(ctx)
 			if err != nil {
 				return false, merged, err
 			}
@@ -982,7 +985,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return requeue("schedule changed", a.prs)
 			}
 			// Keep tracking the outstanding release until its head is unique.
-			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+			open, err := e.openPRs(ctx, "")
+			ctx = e.currentWindow(ctx)
 			if err != nil || !uniqueHead(open, current) {
 				return false, merged, err
 			}
@@ -1048,7 +1052,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				}
 				recovery.schedule = restored
 			}
-			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+			open, err := e.openPRs(ctx, "")
+			ctx = e.currentWindow(ctx)
 			if err != nil || !uniqueHead(open, current) {
 				return false, merged, err
 			}
@@ -1091,6 +1096,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
 				return stop, merged, err
 			}
+			ctx = e.currentWindow(ctx)
 			if err := e.fc.SetCommitStatus(
 				ctx,
 				e.cfg.Owner,
@@ -1215,6 +1221,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				if _, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA); err != nil {
 					return false, merged, err
 				}
+				ctx = e.currentWindow(ctx)
 				merged++
 				if !e.confirmMerge(ctx, a, current) {
 					return true, merged, nil
@@ -1352,7 +1359,8 @@ func (e *Engine) checkBase(ctx context.Context, a *activeBatch) (bool, error) {
 // A release belongs to a staging attempt, even though the forge applies it
 // to the whole commit. Withdraw only our own grant if another PR inherits it.
 func (e *Engine) checkRelease(ctx context.Context, number int, head, staging string) (bool, error) {
-	open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	open, err := e.openPRs(ctx, "")
+	ctx = e.currentWindow(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -1384,7 +1392,7 @@ func (e *Engine) revokeRelease(ctx context.Context, head, staging string) error 
 }
 
 func (e *Engine) checkLandingHead(ctx context.Context, a *activeBatch) (stop bool, err error) {
-	open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	open, err := e.openPRs(ctx, "")
 	if err != nil || uniqueHead(open, a.prs[0]) {
 		return false, err
 	}
@@ -1478,9 +1486,10 @@ func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest
 	e.logger.Info("PR skipped before merge", "pr", num, "reason", reason, "hasRemainder", hasRemainder)
 	if current.State == "open" && !current.Merged {
 		sha := current.Head.Sha
-		if open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, ""); err != nil || !uniqueHead(open, current) {
+		if open, err := e.openPRs(ctx, ""); err != nil || !uniqueHead(open, current) {
 			sha = ""
 		}
+		ctx = e.currentWindow(ctx)
 		e.notifyPR(ctx, num, sha, "error", "Skipped by merge queue", "shunt skipped this PR before landing because "+reason+". It will be re-tested if it remains queued.", debugURL, true, !willRetry)
 	}
 }
@@ -1552,7 +1561,8 @@ func (e *Engine) bounceScheduled(ctx context.Context, reject *rejection, num int
 		e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
 		return false, nil
 	}
-	open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	open, err := e.openPRs(ctx, "")
+	ctx = e.currentWindow(ctx)
 	if err != nil || !uniqueHead(open, pr) {
 		return false, err
 	}
@@ -1710,6 +1720,7 @@ func (e *Engine) removeActive(a *activeBatch) {
 // cleanupBatch removes the batch from the active list and deletes its staging
 // branch. Called on every path that finishes with a batch (land, skip, bounce).
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
+	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
 		e.logger.Warn("failed to delete staging branch",
