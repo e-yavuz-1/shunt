@@ -120,11 +120,11 @@ func (c *Client) requestWithHeaders(ctx context.Context, method, path string, bo
 			return nil, 0, c.unavailableAfterFailure(err)
 		}
 
+		// API reads request complete representations, never ranges.
+		if method == http.MethodGet && status > http.StatusOK && status < 300 {
+			return nil, status, &httpStatusError{method: method, path: path, status: status}
+		}
 		if status >= 200 && status < 300 {
-			// API reads request complete representations, never ranges.
-			if method == http.MethodGet && status != http.StatusOK {
-				return nil, status, &httpStatusError{method: method, path: path, status: status}
-			}
 			if headers != nil {
 				*headers = header
 			}
