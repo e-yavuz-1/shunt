@@ -435,7 +435,8 @@ That list omits batches already released to the forge.
 - `idle` means the last successful pass saw no work or queue blocker.
 - `unknown` covers startup, reconciliation, errors, lease loss and observations
   older than one lease TTL from the start of a pass. Treat missing queues
-  and missing fields as unknown.
+  and missing fields as unknown. Between batches, wait for a fresh admission
+  scan before treating the queue as idle.
 
 Only consider independent work on a fresh idle observation. This snapshot
 does not reserve capacity. Use mutual exclusion if work must never overlap.

@@ -383,3 +383,41 @@ func TestStageBusyWithoutCount(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyTaskPageSize(t *testing.T) {
+	for _, code := range []int{400, 422} {
+		var rejected atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Query().Get("limit") != "50" {
+				rejected.Store(true)
+				w.WriteHeader(code)
+				return
+			}
+			tasks := []workflowTask{}
+			task := workflowTask{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success", ID: 1}
+			switch r.URL.Query().Get("page") {
+			case "1":
+				tasks = append(tasks, task)
+			case "2":
+				if code == 422 {
+					task.RunNumber, task.ID, task.Status = 2, 2, "failure"
+					tasks = append(tasks, task)
+				}
+			}
+			json.NewEncoder(w).Encode(tasksResponse{WorkflowRuns: tasks})
+		}))
+		got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage")
+		srv.Close()
+		want := "success"
+		if code == 422 {
+			want = "failure"
+		}
+		if !rejected.Load() || err != nil || got != want {
+			t.Errorf("HTTP %d: got %q, %v", code, got, err)
+		}
+	}
+}

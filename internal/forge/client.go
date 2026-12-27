@@ -1022,6 +1022,12 @@ func actionPages[T any](ctx context.Context, c *Client, path string, limit int) 
 	var continuation, pageCounts bool
 	return func() (actionPage[T], error) {
 		body, err := next()
+		var status *httpStatusError
+		if read == 0 && limit > 50 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
+			limit = 50
+			next = pagesWithHeaders[response](ctx, c, path, limit, &header)
+			body, err = next()
+		}
 		if err != nil {
 			return actionPage[T]{}, err
 		}

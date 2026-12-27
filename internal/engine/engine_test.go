@@ -438,6 +438,10 @@ func (m *mock) BuildStaging(_ context.Context, _, baseAnchor, stagingBranch stri
 		return "", m.conflictPR, fmt.Errorf("staging conflict")
 	}
 	sha := fmt.Sprintf("stage-%v", nums)
+	if m.branchHeads == nil {
+		m.branchHeads = make(map[string]string)
+	}
+	m.branchHeads[stagingBranch] = sha
 	m.batchOf[sha] = nums
 	return sha, 0, nil
 }
@@ -2206,6 +2210,7 @@ func TestNativeLandingReleasesOnePRAtATime(t *testing.T) {
 
 func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	m := newMock(-1, 1, 3, 5)
+	m.branchHeads = map[string]string{"mq/main/staging-3": "stage-3", "mq/main/staging-5": "stage-5"}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging", BisectFanout: 2}, m, m)
 	e.pending = [][]int{{1}}
 	e.active = []*activeBatch{
@@ -2253,6 +2258,7 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 	a := &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-1", stagingSHA: "stage-1"}
 	e.active = []*activeBatch{a}
+	m.branchHeads = map[string]string{a.stagingBranch: a.stagingSHA, "mq/main/staging-2": "stage-2"}
 
 	e.cleanupBatch(context.Background(), a)
 	if got := fmt.Sprint(m.calls); strings.Contains(got, "delete:") {
@@ -2263,6 +2269,11 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	}
 
 	m.protection = forge.BranchProtection{}
+	m.branchHeads[a.stagingBranch] = "moved"
+	e.cleanupBatch(t.Context(), a)
+	if strings.Contains(fmt.Sprint(m.calls), "delete:") {
+		t.Fatal("deleted a staging branch after its tip changed")
+	}
 	e.cleanupBatch(context.Background(), &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-2", stagingSHA: "stage-2"})
 	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:mq/main/staging-2") {
 		t.Fatalf("calls = %s, want DeleteBranch for unprotected staging ref", got)
@@ -2323,6 +2334,7 @@ func TestNativeMergeRequeuesSpeculativeBatchesFromOldBase(t *testing.T) {
 		stagingSHA:    "stage-later",
 		outcome:       "success",
 	}
+	m.branchHeads = map[string]string{later.stagingBranch: later.stagingSHA}
 	first.runID = "first"
 	e.rootAnchor[first.runID] = "anchor-main"
 	e.active = []*activeBatch{first, later}
@@ -4934,4 +4946,24 @@ func TestFreshReleaseChecksScheduleOnceAfterGate(t *testing.T) {
 			t.Fatalf("cancel=%v checks=%d pending=%v err=%v", cancel, checks, m.nativePending, err)
 		}
 	}
+}
+
+func TestRenewalDuringAdmissionAndComments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMock(-1, 1)
+		l := &renewableLease{mock: m, renewed: make(chan struct{}, 1), keep: true}
+		c := metrics.New()
+		e := New(Config{Base: "main", StatusCtx: "queue", Lease: l, Metrics: c, QueueComments: true}, m, m)
+		m.beforeAutomergeState = func(int) {
+			m.beforeAutomergeState = nil
+			time.Sleep(e.cfg.LeaseTTL * 3 / 4)
+		}
+		drive(t, e, 1)
+		if len(l.renewed) == 0 || len(m.staged) != 1 || len(m.queueComments[1]) == 0 {
+			t.Fatalf("renewals=%d staged=%v comments=%v", len(l.renewed), m.staged, m.queueComments)
+		}
+		if got := c.StatusSnapshot().Queues[0].Activity; got != "active" {
+			t.Fatalf("activity = %s", got)
+		}
+	})
 }

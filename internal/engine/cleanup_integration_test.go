@@ -34,6 +34,10 @@ func TestEngineLiveCleanupIntegration(t *testing.T) {
 
 	ctx := context.Background()
 	fc := forge.New(instance, token)
+	tip, err := fc.BranchHead(ctx, owner, repo, base)
+	if err != nil {
+		t.Fatal(err)
+	}
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
 	protectedBranch := "mq/" + base + "/staging-it-" + suffix
 	unprotectedBranch := "it-cleanup-" + suffix
@@ -64,7 +68,7 @@ func TestEngineLiveCleanupIntegration(t *testing.T) {
 		var logBuf bytes.Buffer
 		e := New(Config{Owner: owner, Repo: repo, Base: base, StatusCtx: "merge-queue", StagingBranch: "mq/" + base + "/staging"}, fc, nil)
 		e.logger = slog.New(slog.NewTextHandler(&logBuf, nil))
-		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: protectedBranch, stagingSHA: "sha"}
+		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: protectedBranch, stagingSHA: tip}
 		e.active = []*activeBatch{a}
 
 		e.cleanupBatch(ctx, a)
@@ -94,7 +98,7 @@ func TestEngineLiveCleanupIntegration(t *testing.T) {
 		var logBuf bytes.Buffer
 		e := New(Config{Owner: owner, Repo: repo, Base: base, StatusCtx: "merge-queue", StagingBranch: "it-cleanup"}, fc, nil)
 		e.logger = slog.New(slog.NewTextHandler(&logBuf, nil))
-		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: unprotectedBranch, stagingSHA: "sha"}
+		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: unprotectedBranch, stagingSHA: tip}
 		e.active = []*activeBatch{a}
 
 		e.cleanupBatch(ctx, a)
