@@ -302,3 +302,30 @@ func TestRunURLIdentifiesFailedWorkflow(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyTaskPageSize(t *testing.T) {
+	for _, code := range []int{400, 422} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Query().Get("limit") != "50" {
+				w.WriteHeader(code)
+				return
+			}
+			var tasks []workflowTask
+			if r.URL.Query().Get("page") == "1" {
+				tasks = append(tasks, workflowTask{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success", ID: 1})
+			} else {
+				tasks = []workflowTask{}
+			}
+			json.NewEncoder(w).Encode(tasksResponse{WorkflowRuns: tasks})
+		}))
+		got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage")
+		srv.Close()
+		if err != nil || got != "success" {
+			t.Errorf("HTTP %d: got %q, %v", code, got, err)
+		}
+	}
+}
