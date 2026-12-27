@@ -252,7 +252,8 @@ same data as a small human-readable page.
 The core JSON shape is stable: `active_batches` and `pending_batches` remain
 `[][]int`. The `activity` field is `active` for pending work, linger, tests
 and native merge waits. Only a successful, current observation without work
-reports `idle`. During reconciliation, on a failed pass or lost ownership,
+reports `idle`. Between batches before the next admission scan, during
+reconciliation, on a failed pass or lost ownership,
 and after the lease deadline it is `unknown`. Treat a missing queue or
 field as unknown. Read the current owner. A snapshot cannot reserve a slot
 or prevent concurrent work.

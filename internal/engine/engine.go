@@ -285,8 +285,12 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			e.logger.Error("queue status comment sync failed", "event", "queue_comment_sync_failed", "error", logging.Error(commentErr))
 		}
 	}
+	ctx = e.currentWindow(ctx)
 	e.observeQueue()
-	if c := e.cfg.Metrics; c != nil && err == nil && ctx.Err() == nil && e.leaseHeld {
+	// Resolving a batch skips admission. An empty local list then proves
+	// nothing about the next batch until the next scan.
+	observed := !resolved || len(e.active)+len(e.pending) > 0
+	if c := e.cfg.Metrics; c != nil && observed && err == nil && ctx.Err() == nil && e.leaseHeld {
 		c.SetActivityDeadline(e.metricLabels(), e.leaseUntil)
 	}
 	return err
@@ -1852,6 +1856,7 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ctx = e.currentWindow(ctx)
 	want := make(map[int]string, len(statuses))
 	for _, status := range statuses {
 		want[status.number] = e.queueCommentBody(status)
