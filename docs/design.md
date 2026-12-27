@@ -253,8 +253,10 @@ retries failed revocation of its own success before dropping the batch.
 
 During release, shunt renews its lease between validation steps. After a
 partial timeout recovery, the active worker retries the interrupted step
-without granting success again. On restart an unresolved terminal status
-may require a fresh schedule.
+without granting success again. If a timeout write fails, shunt only retries
+it against the original success record. Before cancelling after repeated
+timeouts, it checks that its block still applies. On restart an unresolved
+terminal status may require a fresh schedule.
 
 Before retrying cancellation, shunt checks that the same schedule is still
 active. The built-in client compares timeline event IDs. Embedded clients

@@ -51,6 +51,7 @@ type Config struct {
 type rejection struct {
 	schedule forge.AutomergeState
 	retry    bool
+	timeout  bool
 }
 
 type timeoutRecovery struct {
@@ -70,10 +71,11 @@ type activeBatch struct {
 	recovery      *timeoutRecovery
 	releasedPR    int
 	releasedAt    time.Time
-	blockPending  bool      // timeout block write returned an error
 	uncertain     bool      // success write returned an error; never proof of a merge
 	phase         string    // "waiting_gate", "waiting_merge", or "bisecting"
 	phaseSince    time.Time // when the current phase started
+
+	blockPending *forge.CommitStatus // original grant if the timeout write failed
 }
 
 // ForgeAPI is the subset of the forge client the engine needs (interface so the
@@ -935,12 +937,17 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		release := ok && status.Status == "success" && status.Description == landingSuccessDescription
-		if (a.recovery != nil || a.blockPending && !release) && (!ok || !e.timeoutBlock(status, a.debugURL)) {
-			return requeue("timeout block changed", a.prs)
+		if a.blockPending != nil {
+			if release && !sameRelease(*a.blockPending, status) {
+				return requeue("release changed", a.prs)
+			}
+			if !release {
+				a.blockPending = nil
+				a.recovery = &timeoutRecovery{schedule: schedule}
+			}
 		}
-		if a.blockPending && !release {
-			a.blockPending = false
-			a.recovery = &timeoutRecovery{schedule: schedule}
+		if a.recovery != nil && (!ok || !e.timeoutBlock(status, a.debugURL)) {
+			return requeue("timeout block changed", a.prs)
 		}
 		if release {
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
@@ -982,8 +989,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if err != nil {
 				return false, merged, err
 			}
-			if !found || latest.ID != status.ID || !latest.CreatedAt.Equal(status.CreatedAt) ||
-				latest.Status != status.Status || latest.Description != status.Description || latest.TargetURL != status.TargetURL {
+			if !found || !sameRelease(status, latest) {
 				return requeue("release changed", a.prs)
 			}
 			if err := e.fc.SetCommitStatus(
@@ -996,12 +1002,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				statusDescription("Merge did not complete"),
 				a.debugURL,
 			); err != nil {
-				a.blockPending = true
+				a.blockPending = &latest
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
 			}
 			// Once blocked, this batch must never grant another success.
 			// Resume the interrupted step without counting a second timeout.
-			a.blockPending = false
+			a.blockPending = nil
 			a.recovery = &timeoutRecovery{schedule: state}
 		}
 		if recovery := a.recovery; recovery != nil {
@@ -1022,7 +1028,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 			if !recovery.restored {
 				if e.strikeMergeFailure(staged) {
-					a.rejecting = &rejection{schedule: fresh}
+					a.rejecting = &rejection{schedule: fresh, timeout: true}
 					continue
 				}
 				if err := e.scheduleAutomerge(ctx, current); err != nil {
@@ -1250,6 +1256,11 @@ func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) er
 	return nil
 }
 
+func sameRelease(a, b forge.CommitStatus) bool {
+	return a.ID == b.ID && a.CreatedAt.Equal(b.CreatedAt) && a.Status == b.Status &&
+		a.Description == b.Description && a.TargetURL == b.TargetURL
+}
+
 func (e *Engine) timeoutBlock(status forge.CommitStatus, target string) bool {
 	return status.Status == "error" && status.Description == statusDescription("Merge did not complete") &&
 		e.timeoutTargetMatches(status.TargetURL, target)
@@ -1423,7 +1434,7 @@ func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge
 	a.recovery = nil
 	a.releasedPR = 0
 	a.releasedAt = time.Time{}
-	a.blockPending = false
+	a.blockPending = nil
 	a.uncertain = false
 	return true
 }
@@ -1552,6 +1563,16 @@ func (e *Engine) bounceScheduled(ctx context.Context, reject *rejection, num int
 		if !state.Scheduled || reject.schedule.Scheduled && !sameSchedule(reject.schedule, state) {
 			e.clearMergeFailure(pr.Head.Sha)
 			return false, nil
+		}
+		if reject.timeout {
+			status, found, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx)
+			if err != nil {
+				return false, err
+			}
+			if !found || !e.timeoutBlock(status, debugURL) {
+				e.clearMergeFailure(pr.Head.Sha)
+				return false, nil
+			}
 		}
 		reject.schedule = state
 	}
