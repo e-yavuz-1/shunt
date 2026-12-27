@@ -70,6 +70,7 @@ type activeBatch struct {
 	recovery      *timeoutRecovery
 	releasedPR    int
 	releasedAt    time.Time
+	uncertain     bool      // success write returned an error; never proof of a merge
 	phase         string    // "waiting_gate", "waiting_merge", or "bisecting"
 	phaseSince    time.Time // when the current phase started
 }
@@ -406,7 +407,15 @@ type admissionGate struct {
 
 func (e *Engine) admissionGate(ctx context.Context) (admissionGate, error) {
 	p, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
-	return admissionGate{protection: p, statusCtx: e.cfg.StatusCtx}, err
+	if err != nil {
+		return admissionGate{}, err
+	}
+	// Embedded clients may supply only review requirements.
+	if _, builtIn := e.fc.(*forge.Client); builtIn &&
+		(e.cfg.StatusCtx == "" || !p.EnableStatusCheck || !slices.Contains(p.StatusCheckContexts, e.cfg.StatusCtx)) {
+		return admissionGate{}, fmt.Errorf("base branch must require queue status %q", e.cfg.StatusCtx)
+	}
+	return admissionGate{protection: p, statusCtx: e.cfg.StatusCtx}, nil
 }
 
 // blocks reports whether the PR is barred from the queue by base-branch
@@ -806,7 +815,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		if a.releasedPR == staged.Number && a.recovery == nil {
+		outstanding := a.releasedPR == staged.Number || a.uncertain
+		if outstanding && a.recovery == nil {
 			shared, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA)
 			if err != nil {
 				return false, merged, err
@@ -859,13 +869,28 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("PR head changed", a.prs)
 		}
 
+		cancelled := func() (bool, int, error) {
+			if outstanding || a.recovery != nil {
+				// Never lose an outstanding success to a best-effort notification.
+				if a.recovery == nil {
+					if err := e.revokeRelease(ctx, staged.Head.Sha, a.stagingSHA); err != nil {
+						return false, merged, err
+					}
+				}
+				e.notifyPR(ctx, staged.Number, "", "", "Skipped by merge queue",
+					"shunt skipped this PR before landing because auto-merge is no longer scheduled. It will be re-tested if it remains queued.",
+					a.debugURL, true, false)
+			} else {
+				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
+			}
+			return requeue("auto-merge was cancelled", a.prs)
+		}
 		schedule, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
 			return false, merged, err
 		}
 		if !schedule.Scheduled {
-			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			return requeue("auto-merge was cancelled", a.prs)
+			return cancelled()
 		}
 
 		ctx, err = e.renewWindow(ctx)
@@ -874,7 +899,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		}
 		if a.recovery == nil && staged.Schedule.Scheduled && !sameSchedule(staged.Schedule, schedule) {
 			e.clearMergeFailure(staged.Head.Sha)
-			if a.releasedPR == staged.Number {
+			if outstanding {
 				if err := e.revokeRelease(ctx, staged.Head.Sha, a.stagingSHA); err != nil {
 					return false, merged, err
 				}
@@ -904,8 +929,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, err
 			}
 			if !state.Scheduled {
-				e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-				return requeue("auto-merge was cancelled", a.prs)
+				return cancelled()
 			}
 			if !sameSchedule(schedule, state) {
 				if err := e.revokeRelease(ctx, staged.Head.Sha, a.stagingSHA); err != nil {
@@ -949,19 +973,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return requeue("schedule changed", a.prs)
 			}
 			if !fresh.Scheduled {
-				e.logger.Info("PR skipped during native merge recovery", "pr", staged.Number, "reason", "auto-merge is no longer scheduled")
-				e.notifyPR(
-					ctx,
-					staged.Number,
-					"",
-					"",
-					"Skipped by merge queue",
-					"shunt skipped this PR before landing because auto-merge is no longer scheduled. It will be re-tested if it remains queued.",
-					a.debugURL,
-					true,
-					false,
-				)
-				return requeue("auto-merge was cancelled", a.prs)
+				return cancelled()
 			}
 			if !recovery.restored {
 				if e.strikeMergeFailure(staged) {
@@ -1037,32 +1049,6 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if current.Merged {
-			continue
-		}
-		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
-			continue
-		}
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
-		if err != nil {
-			return false, merged, err
-		}
-		if !state.Scheduled {
-			e.skipLand(ctx, staged, current, "auto-merge is no longer scheduled", len(a.prs) > 1, a.debugURL, true)
-			return requeue("auto-merge was cancelled", a.prs)
-		}
-		if !sameSchedule(schedule, state) {
-			e.clearMergeFailure(staged.Head.Sha)
-			return requeue("schedule changed", a.prs)
-		}
-		ctx, err = e.renewWindow(ctx)
-		if err != nil {
-			return false, merged, err
-		}
 		gate, err := e.admissionGate(ctx)
 		if err != nil {
 			return false, merged, err
@@ -1077,8 +1063,15 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		// A green batch may wait behind another batch or a native merge.
-		// A rerun on the same ref supersedes the cached verdict.
+		// A second PR can start sharing the head during the final review checks.
+		if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
+			return stop, merged, err
+		}
+		ctx, err = e.renewWindow(ctx)
+		if err != nil {
+			return false, merged, err
+		}
+		// Refresh the gate, PR and schedule after the paginated head scan.
 		verdict, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 		if err != nil {
 			return false, merged, err
@@ -1094,9 +1087,30 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		// A second PR can start sharing the head during the final review checks.
-		if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
-			return stop, merged, err
+		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if current.Merged {
+			continue
+		}
+		if current.State != "open" || current.Base.Ref != e.cfg.Base || current.Head.Sha != staged.Head.Sha {
+			continue
+		}
+		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		if err != nil {
+			return false, merged, err
+		}
+		if !state.Scheduled {
+			return cancelled()
+		}
+		if !sameSchedule(schedule, state) {
+			e.clearMergeFailure(staged.Head.Sha)
+			return requeue("schedule changed", a.prs)
+		}
+		ctx, err = e.renewWindow(ctx)
+		if err != nil {
+			return false, merged, err
 		}
 		if stale, err := e.checkBase(ctx, a); stale || err != nil {
 			return stale, merged, err
@@ -1111,8 +1125,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			landingSuccessDescription,
 			e.commitURL(a.stagingSHA),
 		); err != nil {
+			a.uncertain = true
 			return false, merged, err
 		}
+		a.uncertain = false
 		a.releasedPR = staged.Number
 		a.releasedAt = e.now()
 		e.logger.Info("PR released to native auto-merge", "pr", staged.Number)
@@ -1328,6 +1344,7 @@ func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge
 	a.recovery = nil
 	a.releasedPR = 0
 	a.releasedAt = time.Time{}
+	a.uncertain = false
 	return true
 }
 

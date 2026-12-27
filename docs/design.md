@@ -170,8 +170,9 @@ A merge advances the batch only when Shunt released that PR in this attempt
 and the forge reports the tested head and target branch. The built-in Git
 stager also pins the fetched heads and records the starting commit. Each
 native merge must have that commit (or the preceding native merge) as its
-first parent. Before granting success, shunt rechecks the staging result and
-the built-in client reads the current base tip. A pending rerun waits. A
+first parent. After scanning open PRs for shared heads, shunt rechecks the
+staging result, PR and schedule. The built-in client reads the current
+base tip before granting success. A pending rerun waits. A
 superseded success or changed base sends the remaining PRs through staging
 again. These reads and the forge's merge are not atomic. Protect the target
 branch against out-of-band changes.
@@ -180,7 +181,13 @@ An unexpected merge or missing parent evidence sends the rest
 back for a fresh test. This can happen with multi-commit rebases.
 A failed fetch is retried without treating the PR as a merge conflict. Hosts
 using the public `mq.Stager` interface supply only the staging tip, so the
-first-parent check does not apply there.
+first-parent check does not apply there. The built-in stager clones only
+the base branch and limits staging to 15 minutes or the caller's earlier
+deadline. A timeout is an infrastructure error, not a PR conflict.
+
+Embedded clients can implement `mq.CommitStatusWithTarget` to supply the
+staging URL with the latest status. Without that evidence shunt cannot
+withdraw an inherited success on behalf of a particular staging attempt.
 
 Terminal outcomes are also written back to source PRs:
 
@@ -198,9 +205,17 @@ protection rule directly: `readyNumbers` reads the protection config once per
 admission pass and, when the rule requires approvals or blocks on reviews, the
 PR's review list. Insufficient approvals, live official changes requested or
 outstanding official review requests can block admission under these rules.
-Each required status on the returned rule, except shunt's own, must succeed
-on the current head. Names are exact. Shunt does not expand wildcard rules
-or status patterns. Embedded clients can supply these checks through
+The built-in client selects the first matching rule in the forge's ordered
+branch protection list. Plain branch names ignore case. In patterns, `*` and
+`?` match within one path segment and preserve case. Unsupported patterns
+(such as `**`, character classes, alternation or escapes) stop the lookup.
+Before creating or updating a base rule, topic discovery checks the ordered
+list and refuses to shadow or edit an effective shared rule. Single-repository
+mode leaves base protection to the operator.
+Admission, retries and release wait if the list is unavailable (including
+HTTP 404), no rule matches, or the effective rule does not explicitly require
+the configured queue status. Each other required status must succeed on the
+current head. Status names are exact. Embedded clients can supply checks through
 `mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
 implementations. If the combined lookup fails, admission waits.
 Shunt rechecks statuses and reviews before staging (including retries) and
@@ -217,6 +232,11 @@ pending until the target can be verified.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
+
+If a success write returns an error, the running worker still checks for
+shared heads and schedule changes. An ambiguous write cannot prove a merge.
+When the schedule is withdrawn, the worker retries failed revocation of its
+own success before dropping the batch.
 
 During release, shunt renews its lease between validation steps. After a
 partial timeout recovery, the active worker retries the interrupted step
