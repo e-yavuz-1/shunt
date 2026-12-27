@@ -68,6 +68,16 @@ func TestStagingSkipsUnrelatedBranches(t *testing.T) {
 	}
 }
 
+func TestStagingWithGitDiagnostics(t *testing.T) {
+	stager, git := traceRepository(t)
+	head := git("rev-parse", "HEAD")
+	t.Setenv("GIT_TRACE", "1")
+	sha, _, err := stager.BuildStaging(t.Context(), "base", "", "stage", []MergedRef{{1, "refs/heads/base", head}})
+	if err != nil || sha != head {
+		t.Fatalf("expected %q with tracing, got %q: %v", head, sha, err)
+	}
+}
+
 func TestStackedStagingTrees(t *testing.T) {
 	stager, git := traceRepository(t)
 	git("switch", "-c", "feature")
