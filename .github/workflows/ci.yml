@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 29a6ae5f6946741a552a9ca086684234e02c6e94
+          ref: f9edef8ef1dc8b412c110d087f69566919cc6f5f
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
@@ -30,6 +30,20 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
           govulncheck ./...
+      - name: Verify module files
+        run: |
+          go mod verify
+          go mod tidy -diff
+      - name: Cross-compile release targets without publishing
+        run: |
+          set -eu
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/shunt-${target%/*}-${target#*/}" ./cmd/shunt
+          done
+      - name: Check the pinned builder on both platforms without pushing
+        run: |
+          docker buildx create --use --driver docker-container
+          docker buildx build --platform linux/amd64,linux/arm64 --output type=oci,dest="$RUNNER_TEMP/shunt.tar" .
   baseline:
     if: inputs.baseline && !inputs.patched
     runs-on: ubuntu-24.04
