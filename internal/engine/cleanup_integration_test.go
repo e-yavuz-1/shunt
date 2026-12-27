@@ -43,12 +43,12 @@ func TestEngineLiveCleanupIntegration(t *testing.T) {
 	if p, err := fc.ProtectedBranch(ctx, owner, repo, ruleName); err != nil || p.RuleName != "" {
 		t.Fatalf("expected an unused protection rule: %q, %v", p.RuleName, err)
 	}
-	if _, err := fc.EnsureStagingBranchProtection(ctx, owner, repo, scope, botUser); err != nil {
-		t.Fatalf("EnsureStagingBranchProtection: %v", err)
-	}
 	tip, err := fc.BranchHead(ctx, owner, repo, base)
 	if err != nil || tip == "" {
 		t.Fatalf("base tip: %q, %v", tip, err)
+	}
+	if _, err := fc.EnsureStagingBranchProtection(ctx, owner, repo, scope, botUser); err != nil {
+		t.Fatalf("EnsureStagingBranchProtection: %v", err)
 	}
 	createdBranches := []string{}
 	t.Cleanup(func() {
