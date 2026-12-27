@@ -153,3 +153,19 @@ func TestTimeoutReleaseOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartWithForeignRelease(t *testing.T) {
+	f := &timeoutWriter{mock: newMock(-1, 1, 2)}
+	e := New(Config{Base: "main", StatusCtx: "queue", MaxBatch: 1}, f, f.mock)
+	old := forge.CommitStatus{Status: "success", Description: landingSuccessDescription, Context: "queue",
+		TargetURL: e.commitURL("old-stage"), CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+	f.latestStatus[1] = old
+	for range 5 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.latestStatus[1] != old || f.latestStatus[2].Status != "success" {
+		t.Fatalf("expected only the unrelated release, got %v", f.statuses)
+	}
+}
