@@ -1058,6 +1058,36 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	}
 }
 
+type unreadableProtection struct{ *mock }
+
+func (unreadableProtection) ProtectedBranch(context.Context, string, string, string) (forge.BranchProtection, error) {
+	return forge.BranchProtection{}, forge.ErrUnavailable
+}
+
+func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
+	for _, mode := range []string{"protected", "unavailable", "unprotected"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main"}, m, m)
+			a := &activeBatch{stagingBranch: "mq/main/staging-1"}
+			e.active = []*activeBatch{a}
+			want := "[]"
+			switch mode {
+			case "protected":
+				m.protection.RuleName = "mq/main/staging*"
+			case "unavailable":
+				e.fc = unreadableProtection{m}
+			case "unprotected":
+				want = "[delete:" + a.stagingBranch + "]"
+			}
+			e.cleanupBatch(t.Context(), a)
+			if len(e.active) != 0 || fmt.Sprint(m.calls) != want {
+				t.Fatalf("active=%d calls=%v, want no active batches and %s", len(e.active), m.calls, want)
+			}
+		})
+	}
+}
+
 func TestNativeLandingWaitsWithinGraceForForgeMerge(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	// The forge completes each released PR's merge only on the second
@@ -1989,8 +2019,12 @@ func TestNativeLandingHandlesHeadChangeAfterRelease(t *testing.T) {
 	}
 	m.prs[1].Head.Sha = "head-1-new"
 	m.advanceNative()
+	before := m.listCalls
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("requeue changed PR: %v", err)
+	}
+	if scans := m.listCalls - before; scans != 2 {
+		t.Fatalf("got %d scans, want one per status write", scans)
 	}
 
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error head-1-new:error]" {

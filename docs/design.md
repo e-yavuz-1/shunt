@@ -72,8 +72,9 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    Gitea identifies the same push by `(head_sha, head_branch)` and reports its
    `conclusion` once `status` is `completed`. Only the latest attempt of each
    matching push workflow counts. Skipped work can accompany a success, but
-   a gate containing only skipped work cannot release a batch. Older servers
-   that omit events on all matching rows still rely on branch and SHA.
+   a gate containing only skipped work cannot release a batch. Gitea runs require an
+   event. Forgejo runs and legacy tasks can rely on branch and SHA when
+   all matching rows omit events.
    Shunt filters runs locally even when the server ignores `head_sha`.
    On a first-page 400 or 422 it retries at 50 rows, then without the
    filter if rejected again. Overlap or incomplete staging identity blocks
@@ -111,7 +112,7 @@ releases keep the historical process-local state.
 When Postgres is configured, each `(owner, repo, base)` must first acquire its
 durable queue lease before loading a checkpoint or calling the forge. The lease
 is renewed at the start of each reconcile and, after a quarter of the TTL,
-between PRs and requests in the built-in open PR scan. Each work window ends at half the TTL. A renewal must
+between PRs and requests made by the built-in forge client. Each work window ends at half the TTL. A renewal must
 finish within the previous window or the worker stops. A single slow request
 or Git operation still has to fit in the remaining window. After a polling gap,
 Postgres renews an expired lease in place only if its holder ID still matches.
@@ -173,6 +174,11 @@ keep matching `mq/**`.
 `land` releases only the first remaining PR. A commit status applies to every
 PR sharing that head, even across target branches. Shunt skips shared heads
 at admission and checks all open PRs again before publishing success.
+The built-in client requests 100 open PRs per page. If the first request
+returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
+client lifetime. Each scan starts from page one. When a released head
+changes, one scan checks ownership of the old head. The new head is checked
+separately after any write.
 If another PR inherits a released head, the built-in client marks its own
 success pending on the next check. It matches the queue context, successful
 result, description and staging URL before writing. This also applies when
@@ -213,7 +219,9 @@ staging URL with the latest status. When revoking a queue success with no
 target URL, shunt returns an error and keeps the release pending verification.
 Supply the status target or supersede the success on the forge to unblock
 recovery. A different staging URL identifies a foreign grant, which shunt
-leaves untouched during revocation.
+leaves untouched during revocation. Admission skips a head with an outstanding
+queue success (even with a missing link on target-aware clients) until the forge merges it or the status is superseded.
+Other heads remain eligible.
 
 Terminal outcomes are also written back to source PRs:
 
@@ -327,10 +335,12 @@ consumer-side store interface, and the concrete bbolt implementation lives in
 the more specific `checkpoint/bolt` package. Restored active batches are
 conservatively re-queued for fresh staging instead of resuming an old staging
 branch/run, so shunt does not release additional PRs from a result that may now
-be stale. On restore the built-in client retires a generated staging branch
-only if it is unprotected and its tip still matches the checkpoint. Read or
-cleanup failures leave the checkpoint available for retry. Reserve the staging
-namespace for shunt: the forge reads and deletes a branch in separate requests.
+be stale. On completion the built-in client retains protected or moved staging refs
+and logs a warning if it cannot read protection or the branch tip. On restore it retires a
+generated staging branch only if it is unprotected and its tip still matches
+the checkpoint. Restore failures leave the checkpoint available for retry.
+Reserve the staging namespace for shunt. The forge reads and deletes a branch
+in separate requests.
 A PR released before the restart may still finish through the forge;
 it was released only after a passing batch, and the remaining PRs are re-staged
 on the resulting base. The production command wires the default bbolt
