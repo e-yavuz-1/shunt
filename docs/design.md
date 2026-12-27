@@ -204,7 +204,7 @@ target URL, shunt returns an error and keeps the release pending verification.
 Supply the status target or supersede the success on the forge to unblock
 recovery. A different staging URL identifies a foreign grant, which shunt
 leaves untouched during revocation. Admission skips a head with an outstanding
-linked queue success until the forge merges it or the status is superseded.
+queue success (even with a missing link on target-aware clients) until the forge merges it or the status is superseded.
 Other heads remain eligible.
 
 Terminal outcomes are also written back to source PRs:
