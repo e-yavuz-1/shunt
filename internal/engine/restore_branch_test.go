@@ -21,13 +21,16 @@ func (f *restoredForge) BranchHead(context.Context, string, string, string) (str
 }
 
 func TestRestoreStagingBranch(t *testing.T) {
-	for _, mode := range []string{"owned", "moved", "foreign", "missing", "retry"} {
+	for _, mode := range []string{"owned", "moved", "foreign", "protected", "missing", "retry"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			store := &memoryCheckpointStore{}
 			cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Checkpoint: store}
 			if err := New(cfg, m, m).Reconcile(t.Context()); err != nil {
 				t.Fatal(err)
+			}
+			if store.saved == nil || len(store.saved.Active) != 1 {
+				t.Fatal("expected one checkpointed batch")
 			}
 			a := &store.saved.Active[0]
 			f := &restoredForge{mock: m, tip: a.StagingSHA}
@@ -37,6 +40,8 @@ func TestRestoreStagingBranch(t *testing.T) {
 				f.tip = "other"
 			case "foreign":
 				a.StagingBranch = "stage-manual-1"
+			case "protected":
+				m.protection.RuleName = "stage-*"
 			case "missing":
 				f.err = forge.ErrNotFound
 			case "retry":

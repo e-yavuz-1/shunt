@@ -1342,9 +1342,7 @@ func (e *Engine) checkBase(ctx context.Context, a *activeBatch) (bool, error) {
 	if a.baseSHA == "" {
 		return false, nil
 	}
-	reader, ok := e.fc.(interface {
-		BranchHead(context.Context, string, string, string) (string, error)
-	})
+	reader, ok := e.fc.(branchReader)
 	if !ok {
 		return false, errors.New("cannot verify staging base")
 	}
