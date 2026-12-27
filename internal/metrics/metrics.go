@@ -42,6 +42,8 @@ type EffectiveConfig struct {
 }
 
 type queueMetrics struct {
+	activity              string
+	activityUntil         time.Time
 	TreeHold              string
 	LeaseLost             bool
 	ForgeUnavailable      bool
@@ -145,12 +147,26 @@ func (c *Collector) StatusPageHandler() http.Handler {
 	})
 }
 
+// BeginReconcile invalidates the previous decision before the engine can start
+// work. The deadline starts before lease acquisition, never at publication.
+func (c *Collector) BeginReconcile(labels Labels, ttl time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q := c.ensureLocked(labels)
+	q.activity = ""
+	q.activityUntil = time.Now().Add(ttl)
+}
+
 // ObserveBlockers records current queue blockers without exposing reasons as labels.
-func (c *Collector) ObserveBlockers(labels Labels, reason string, unavailable, exhausted, leaseLost bool) {
+func (c *Collector) ObserveBlockers(labels Labels, reason string, unavailable, exhausted, leaseLost bool, activity string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	q := c.ensureLocked(labels)
 	q.LeaseLost = leaseLost
+	if leaseLost {
+		q.activityUntil = time.Time{}
+	}
+	q.activity = activity
 	q.TreeHold, q.ForgeUnavailable, q.GateExhausted = reason, unavailable, exhausted
 }
 
@@ -654,6 +670,7 @@ type EffectiveConfigJSON struct {
 }
 
 type QueueStatus struct {
+	Activity       string  `json:"activity"`
 	LeaseLost      bool    `json:"lease_lost,omitempty"`
 	TreeHold       string  `json:"tree_hold,omitempty"`
 	Owner          string  `json:"owner"`
@@ -688,11 +705,12 @@ code{white-space:pre-wrap}
 <h1>shunt queue status</h1>
 {{if .Queues}}
 <table>
-<thead><tr><th>Queue</th><th>Depth</th><th>Active</th><th>Active batches</th><th>Pending batches</th></tr></thead>
+<thead><tr><th>Queue</th><th>Activity</th><th>Depth</th><th>Active</th><th>Active batches</th><th>Pending batches</th></tr></thead>
 <tbody>
 {{range .Queues}}
 <tr>
 <td><code>{{.Owner}}/{{.Repo}}@{{.Base}}</code></td>
+<td>{{.Activity}}</td>
 <td>{{if .LeaseLost}}No lease{{else}}{{.QueueDepth}}{{end}}{{if .TreeHold}}<br>Held: {{.TreeHold}}{{end}}</td>
 <td>{{.ActiveBatch}}</td>
 <td><code>{{batchList .ActiveBatches}}</code></td>
@@ -714,7 +732,12 @@ func (c *Collector) StatusSnapshot() StatusSnapshot {
 	queues := c.snapshot()
 	out := StatusSnapshot{Queues: make([]QueueStatus, 0, len(queues))}
 	for _, q := range queues {
+		activity := q.metrics.activity
+		if activity == "" || !time.Now().Before(q.metrics.activityUntil) {
+			activity = "unknown"
+		}
 		qs := QueueStatus{
+			Activity:       activity,
 			LeaseLost:      q.metrics.LeaseLost,
 			TreeHold:       q.metrics.TreeHold,
 			Owner:          q.labels.Owner,

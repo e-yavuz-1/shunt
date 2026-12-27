@@ -35,9 +35,9 @@ func (e *Engine) leaseLost() {
 		e.cfg.Reports.Forget(labels)
 	}
 	if c := e.cfg.Metrics; c != nil {
+		c.ObserveBlockers(labels, "", false, false, true, "unknown")
 		c.ObserveQueueStatus(labels, nil, nil, time.Time{}, nil)
 		c.ObserveQueueAge(labels, 0)
-		c.ObserveBlockers(labels, "", false, false, true)
 	}
 }
 
