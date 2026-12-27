@@ -25,3 +25,20 @@ func TestMixedTransitionTimestamps(t *testing.T) {
 		}
 	}
 }
+
+func TestPartialScheduleHistory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			w.Header().Set("Content-Range", "items 0-0/2")
+			w.WriteHeader(http.StatusPartialContent)
+			fmt.Fprint(w, `[{"id":1,"type":"pull_scheduled_merge"}]`)
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	defer srv.Close()
+	state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1)
+	if err == nil || state.Scheduled {
+		t.Errorf("accepted partial schedule history: %+v, %v", state, err)
+	}
+}

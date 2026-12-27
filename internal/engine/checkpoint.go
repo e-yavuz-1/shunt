@@ -41,8 +41,18 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		}
 		for _, batch := range snapshot.Active {
 			for _, pr := range batch.PRs {
-				if _, err := e.checkOpenRelease(ctx, open, pr.Number, pr.HeadSHA, batch.StagingSHA); err != nil {
+				ctx, err = e.renewWindow(ctx)
+				if err != nil {
 					return err
+				}
+				shared, err := e.checkOpenRelease(ctx, open, pr.Number, pr.HeadSHA, batch.StagingSHA)
+				if err != nil {
+					return err
+				}
+				if !shared {
+					if err := e.withdrawAbandonedRelease(ctx, pr, batch.StagingSHA); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -52,6 +62,26 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	e.checkpointLoaded = true
 	e.checkpointExists = true
 	return nil
+}
+
+// Restore drops the staging identity. Withdraw any abandoned grant first,
+// but leave completed and live merges alone.
+func (e *Engine) withdrawAbandonedRelease(ctx context.Context, pr checkpoint.PullRequestSnapshot, staging string) error {
+	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.HeadSHA, e.cfg.StatusCtx)
+	if err != nil || !ok || status.Status != "success" || status.Description != landingSuccessDescription {
+		return err
+	}
+	current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+	if err != nil || current.Merged {
+		return err
+	}
+	if current.State == "open" && current.Base.Ref == e.cfg.Base && current.Head.Sha == pr.HeadSHA {
+		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+		if err != nil || state.Scheduled {
+			return err
+		}
+	}
+	return e.revokeRelease(ctx, pr.Number, pr.HeadSHA, staging)
 }
 
 func (e *Engine) saveCheckpoint(ctx context.Context) error {

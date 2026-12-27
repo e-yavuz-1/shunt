@@ -9,6 +9,8 @@ import (
 )
 
 func TestBuildStagingVerifiesFetchedHeadAndClassifiesFailures(t *testing.T) {
+	// Trace diagnostics must not become part of a SHA or count as unmerged paths.
+	t.Setenv("GIT_TRACE", "1")
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_COUNT", "0")
@@ -17,6 +19,7 @@ func TestBuildStagingVerifiesFetchedHeadAndClassifiesFailures(t *testing.T) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_TRACE=0")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v: %s", args, err, out)

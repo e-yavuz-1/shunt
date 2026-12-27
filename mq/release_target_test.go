@@ -27,7 +27,7 @@ func TestAdapterKeepsReleaseIdentity(t *testing.T) {
 	} {
 		a := adapter{fc: tc.client}
 		got, found, err := a.LatestCommitStatus(t.Context(), "o", "r", "head", "queue")
-		if err != nil || !found || got.Status != "success" || got.TargetURL != tc.target {
+		if err != nil || !found || got.Status != "success" || got.TargetURL != tc.target || a.HasStatusTarget() != (tc.target != "") {
 			t.Fatalf("release status = %+v, found=%v, err=%v", got, found, err)
 		}
 	}
