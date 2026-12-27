@@ -2263,6 +2263,11 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	}
 
 	m.protection = forge.BranchProtection{}
+	m.branchHeads = map[string]string{a.stagingBranch: "moved", "mq/main/staging-2": "stage-2"}
+	e.cleanupBatch(t.Context(), a)
+	if strings.Contains(fmt.Sprint(m.calls), "delete:") {
+		t.Fatal("deleted a staging branch after its tip changed")
+	}
 	e.cleanupBatch(context.Background(), &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-2", stagingSHA: "stage-2"})
 	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:mq/main/staging-2") {
 		t.Fatalf("calls = %s, want DeleteBranch for unprotected staging ref", got)
@@ -4934,4 +4939,24 @@ func TestFreshReleaseChecksScheduleOnceAfterGate(t *testing.T) {
 			t.Fatalf("cancel=%v checks=%d pending=%v err=%v", cancel, checks, m.nativePending, err)
 		}
 	}
+}
+
+func TestRenewalDuringAdmissionAndComments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMock(-1, 1)
+		l := &renewableLease{mock: m, renewed: make(chan struct{}, 1), keep: true}
+		c := metrics.New()
+		e := New(Config{Base: "main", StatusCtx: "queue", Lease: l, Metrics: c, QueueComments: true}, m, m)
+		m.beforeAutomergeState = func(int) {
+			m.beforeAutomergeState = nil
+			time.Sleep(e.cfg.LeaseTTL * 3 / 4)
+		}
+		drive(t, e, 1)
+		if len(l.renewed) == 0 || len(m.staged) != 1 || len(m.queueComments[1]) == 0 {
+			t.Fatalf("renewals=%d staged=%v comments=%v", len(l.renewed), m.staged, m.queueComments)
+		}
+		if got := c.StatusSnapshot().Queues[0].Activity; got != "active" {
+			t.Fatalf("activity = %s", got)
+		}
+	})
 }

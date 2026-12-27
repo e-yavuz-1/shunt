@@ -76,3 +76,25 @@ func TestQueueActivity(t *testing.T) {
 	_ = e.Reconcile(ctx)
 	check("unknown")
 }
+
+func TestActivityBetweenBatches(t *testing.T) {
+	for _, comments := range []bool{false, true} {
+		for _, conflict := range []bool{false, true} {
+			c := metrics.New()
+			m := newMock(-1, 1, 2)
+			e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c, MaxBatch: 1, QueueComments: comments}, m, m)
+			if conflict {
+				m.conflictPR, m.conflictFirst = 1, true
+				drive(t, e, 1)
+			} else {
+				drive(t, e, 3)
+			}
+			if !m.automerge[2] || !m.prs[1].Merged && !m.bounced[1] {
+				t.Fatalf("expected only PR 2 to remain eligible: %v", m.staged)
+			}
+			if got := c.StatusSnapshot().Queues[0].Activity; got == "idle" {
+				t.Errorf("comments=%t conflict=%t: reported idle with PR 2 waiting", comments, conflict)
+			}
+		}
+	}
+}
