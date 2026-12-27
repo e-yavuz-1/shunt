@@ -57,11 +57,13 @@ interval as a backstop):
    - **fail, >1 PR** → split in half and test sub-batches, up to the configured
      bisection fan-out. Innocent PRs are **never** bounced.
 
-Branch protection requires the `merge-queue` status on the base branch. shunt
-removes its bot from the base branch's direct-push allow-list and grants it
-direct-push access only to shunt-owned staging branches. Full detail and the
-validated Forgejo mechanics are in
-[`docs/design.md`](docs/design.md).
+The effective base branch rule must explicitly require `merge-queue` (or
+the configured queue status). If shunt cannot verify that requirement, it
+pauses admission and release. In single-repository mode, configure the
+base rule yourself. In topic mode, shunt removes its bot from the base
+branch's direct-push allow-list and refuses to override a shared rule.
+It grants the bot direct-push access only to shunt-owned staging branches.
+See [`docs/design.md`](docs/design.md) for details.
 
 ## Quickstart
 

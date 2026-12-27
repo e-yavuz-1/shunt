@@ -2,6 +2,7 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -46,6 +47,7 @@ func (c *Client) SearchReposByTopic(ctx context.Context, topic string) ([]RepoRe
 
 // BranchProtection is the subset of a Forgejo branch-protection rule we manage.
 type BranchProtection struct {
+	RuleName                string   `json:"rule_name"`
 	EnableStatusCheck       bool     `json:"enable_status_check"`
 	StatusCheckContexts     []string `json:"status_check_contexts"`
 	EnablePush              bool     `json:"enable_push"`
@@ -93,8 +95,16 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 	branch := url.PathEscape(base)
 	getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
 	if getErr != nil {
-		if !strings.Contains(getErr.Error(), "http 404") {
+		if !errors.Is(getErr, ErrNotFound) {
 			return false, getErr
+		}
+		// A missing exact rule may still be covered by a shared rule.
+		rule, err := c.ProtectedBranch(ctx, owner, repo, base)
+		if err != nil {
+			return false, err
+		}
+		if rule.RuleName != "" {
+			return false, fmt.Errorf("refusing to shadow protection %q for %q", rule.RuleName, base)
 		}
 		body := map[string]any{
 			"rule_name":                  base,
@@ -109,6 +119,9 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 			"block_on_outdated_branch":   false,
 		}
 		return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/branch_protections", path), body, nil)
+	}
+	if bp.RuleName != "" && bp.RuleName != base {
+		return false, fmt.Errorf("refusing to edit protection %q for %q", bp.RuleName, base)
 	}
 	ctxs := append([]string(nil), bp.StatusCheckContexts...)
 	wl := withoutString(bp.PushWhitelistUsernames, botUser)
@@ -125,6 +138,13 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 	}
 	if !need {
 		return false, nil
+	}
+	rule, err := c.ProtectedBranch(ctx, owner, repo, base)
+	if err != nil {
+		return false, err
+	}
+	if rule.RuleName != base {
+		return false, fmt.Errorf("exact protection for %q is not effective", base)
 	}
 	body := map[string]any{
 		"enable_status_check":      true,
