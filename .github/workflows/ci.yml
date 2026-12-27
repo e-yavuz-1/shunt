@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [b942bf8c51958a227fe55d40fa807212ea532dbd, 23db08636b693a20a0e5557b2bb696be44615ee6, 2beda0af8da2359ca6e613a9f34b3e922e743843, ae93c9e41d4b7e6e6e34d13da10e78d49bc972bf]
+        ref: [b942bf8c51958a227fe55d40fa807212ea532dbd, 23db08636b693a20a0e5557b2bb696be44615ee6, 782b64b72407a980a22e7086c5ac0a166dff1081, 295abdfeefda864c7066a325c9658f889a81778f]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [23db08636b693a20a0e5557b2bb696be44615ee6, ae93c9e41d4b7e6e6e34d13da10e78d49bc972bf]
+        ref: [23db08636b693a20a0e5557b2bb696be44615ee6, 295abdfeefda864c7066a325c9658f889a81778f]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -106,8 +106,8 @@ jobs:
       - name: Compile identical fixtures
         run: |
           for rev in before after; do
-            ref=64e954e8e8f9abb04eea9a3200c45acd38213ffc
-            if [[ "$rev" == after ]]; then ref=f513c902054f66335d80ec66ef2a267c72c4e7ae; fi
+            ref=f513c902054f66335d80ec66ef2a267c72c4e7ae
+            if [[ "$rev" == after ]]; then ref=6f34e8daf6cece6d0a26fcada3386a6ac356bd41; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
