@@ -24,6 +24,9 @@ All notable changes to this project are documented here. The format is based on
   The built-in client checks the first matching branch rule and waits if it
   cannot verify that the queue status is explicitly required.
   Embedded clients can opt in through `mq.BranchProtectionWithChecks`.
+- On restart, shunt checks the saved staging branch before cleanup and
+  requeues the batch for fresh tests. A closed or retargeted PR loses the
+  release granted to its previous head by that staging attempt.
 
 ### Security
 
