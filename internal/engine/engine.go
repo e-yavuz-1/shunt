@@ -99,6 +99,7 @@ type activeBatch struct {
 	stagingBranch      string
 	stagingSHA         string
 	savedStage         string
+	restoredSince      time.Time // snapshot phase before a renewed gate poll
 	testedTrees        map[int]string
 	debugURL           string
 	baseGen            int
@@ -1757,6 +1758,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				e.deleteStagingBranch(ctx, a.stagingBranch)
 				a.traceID = id
 				a.stagingBranch, a.stagingSHA = branch, sha
+				a.restoredSince = time.Time{}
 				a.phase, a.phaseSince = "waiting_gate", e.now()
 				a.nextEligibility = time.Time{}
 				a.exactKey, a.speculative = key, speculative
@@ -2247,9 +2249,11 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		var status forge.CommitStatus
 		gate.release = &status
 		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged)
-		// The last checkpoint may contain only the intent if delivery and
-		// timeout recovery both stopped before saving their results.
-		interrupted := !a.releasedAt.IsZero() && e.matchesRevocation(status, a.stagingSHA)
+		// The last checkpoint may predate both delivery and revocation.
+		// A fresh test can produce the same staging SHA as a prior timeout.
+		since := orNow(a.releasedAt, a.restoredSince).Truncate(time.Second)
+		interrupted := !since.IsZero() && e.matchesRevocation(status, a.stagingSHA) &&
+			(status.CreatedAt.IsZero() || !status.CreatedAt.Before(since))
 		released := interrupted || a.releasedPR == staged.Number || e.releaseStatus(status, a.stagingSHA, a.phaseSince)
 		rerun := !blocked && gateErr == nil && !released && (scan || !checks.freshGate || merged > 0)
 		var result string
@@ -2372,6 +2376,15 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 
 		if a.releasedPR == 0 && isLandingSuccess(status) && !e.ownsSuccess(status, a.stagingSHA, a.phaseSince) {
 			e.retireRelease(ctx, a)
+			return true, merged, nil
+		}
+		if interrupted && a.releasedPR == 0 && status.CreatedAt.Before(since.Add(time.Second)) {
+			// Without a timestamp or within the same provider second, neither
+			// replay the grant nor charge a possibly duplicate timeout.
+			const reason = "ambiguous timeout revocation"
+			e.requeue(e.batchLogger(a), reason, numbersOf(a.prs))
+			e.markBatchSuperseded(a, reason)
+			e.cleanupBatch(ctx, a)
 			return true, merged, nil
 		}
 		if released && !interrupted && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
