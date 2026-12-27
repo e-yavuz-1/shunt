@@ -187,6 +187,8 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
 	if e.durableLease {
+		// Keep the renewal hook across pages and successive work windows.
+		ctx = forge.WithScanWindow(ctx, e.renewWindow)
 		e.window = &leaseWindow{parent: ctx}
 		ctx, e.window.cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
 		e.window.work = ctx
@@ -1247,7 +1249,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, nil
 			}
 			select {
-			case <-ctx.Done():
+			case <-e.currentWindow(ctx).Done():
 				return false, merged, nil
 			case <-time.After(nativeMergePoll):
 			}
