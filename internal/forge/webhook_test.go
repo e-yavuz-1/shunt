@@ -170,10 +170,53 @@ func TestEnsureBranchProtectionNoopWithoutBotBasePushAccess(t *testing.T) {
 	}
 }
 
+func TestStagingProtectionPriority(t *testing.T) {
+	own := BranchProtection{RuleName: "mq/main/staging*", EnablePush: true, EnablePushWhitelist: true, PushWhitelistUsernames: []string{"bot"}}
+	shared := BranchProtection{RuleName: "mq/*/staging*", EnablePush: true}
+	for _, tc := range []struct {
+		name  string
+		rules []BranchProtection
+		ok    bool
+	}{
+		{"shadowed", []BranchProtection{shared, own}, false},
+		{"missing", []BranchProtection{shared}, false},
+		{"incomplete list", []BranchProtection{}, false},
+		{"literal", []BranchProtection{{RuleName: "mq/main/staging-1-2"}, own}, false},
+		{"question mark", []BranchProtection{{RuleName: "mq/m?in/staging-?"}, own}, false},
+		{"different depth", []BranchProtection{{RuleName: "mq/main/staging*/other"}, own}, true},
+		{"partial overlap", []BranchProtection{{RuleName: "mq/main/staging-1*"}, own}, false},
+		{"unsupported", []BranchProtection{{RuleName: "mq/**"}, own}, false},
+		{"first", []BranchProtection{own, shared}, true},
+		{"unrelated", []BranchProtection{{RuleName: "mq/*/other*"}, own}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method != http.MethodGet:
+					t.Errorf("unexpected staging protection write: %s", r.Method)
+				case r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+					_ = json.NewEncoder(w).Encode(tc.rules)
+				case tc.name == "missing":
+					http.NotFound(w, r)
+				default:
+					_ = json.NewEncoder(w).Encode(own)
+				}
+			}))
+			defer srv.Close()
+			changed, err := New(srv.URL, "token").EnsureStagingBranchProtection(t.Context(), "o", "r", "main", "bot")
+			if changed || (err == nil) != tc.ok {
+				t.Fatalf("changed=%t err=%v", changed, err)
+			}
+		})
+	}
+}
+
 func TestEnsureStagingBranchProtectionCreatesMissingRule(t *testing.T) {
 	var created map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Fmain%2Fstaging%2A":
 			http.NotFound(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
@@ -210,6 +253,8 @@ func TestEnsureStagingBranchProtectionUpdatesExistingRule(t *testing.T) {
 	var patched map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			_, _ = w.Write([]byte(`[{"rule_name":"mq/release/v1/staging*","push_whitelist_usernames":["existing"],"push_whitelist_teams":["team"],"push_whitelist_deploy_keys":true}]`))
 		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Frelease%2Fv1%2Fstaging%2A":
 			_ = json.NewEncoder(w).Encode(BranchProtection{
 				EnablePush:              false,

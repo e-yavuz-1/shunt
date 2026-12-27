@@ -71,6 +71,21 @@ func matchBranchRule(name, branch string) (bool, error) {
 	if name == "" || strings.ContainsAny(name, `\[]{}`) || strings.Contains(name, "**") {
 		return false, fmt.Errorf("unsupported branch protection rule %q", name)
 	}
+	// Discovery asks about the whole staging prefix, not a sample ref.
+	// A rule overlaps if it can match the prefix and the remaining pattern
+	// contains no slash. Literal branch names cannot contain '*'.
+	if prefix, staging := strings.CutSuffix(branch, "*"); staging {
+		if !strings.ContainsAny(name, "*?") {
+			return strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)), nil
+		}
+		last := strings.LastIndexByte(name, '/') + 1
+		for i := range name[last:] {
+			if match, err := path.Match(name[:last+i], prefix); match || err != nil {
+				return match, err
+			}
+		}
+		return path.Match(name, prefix)
+	}
 	if strings.ContainsAny(name, "*?") {
 		// Wildcards are case-sensitive and cannot cross a slash.
 		return path.Match(name, branch)
@@ -184,15 +199,25 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 // staging branches for base.
 func (c *Client) EnsureStagingBranchProtection(ctx context.Context, owner, repo, base, botUser string) (changed bool, err error) {
 	rule := stagingBranchProtectionRule(base)
-	var bp BranchProtection
+	bp, err := c.ProtectedBranch(ctx, owner, repo, rule)
+	if err != nil {
+		return false, err
+	}
 	path := repoPath(owner, repo)
 	branch := url.PathEscape(rule)
-	getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
-	if getErr != nil {
-		if !strings.Contains(getErr.Error(), "http 404") {
-			return false, getErr
+	if bp.RuleName == "" {
+		// Confirm absence by name before creating a rule.
+		err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
+		if err == nil {
+			return false, errors.New("inconsistent staging protection listing")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return false, err
 		}
 		return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/branch_protections", path), stagingBranchProtectionBody(rule, botUser, true), nil)
+	}
+	if bp.RuleName != rule {
+		return false, fmt.Errorf("protection %q overlaps staging rule %q", bp.RuleName, rule)
 	}
 	if bp.EnablePush &&
 		bp.EnablePushWhitelist &&

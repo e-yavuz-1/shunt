@@ -95,8 +95,8 @@ releases keep the historical process-local state.
 
 When Postgres is configured, each `(owner, repo, base)` must first acquire its
 durable queue lease before loading a checkpoint or calling the forge. The lease
-is renewed at the start of each reconcile and between PRs when a quarter of
-the TTL has elapsed. Each work window ends at half the TTL. A renewal must
+is renewed at the start of each reconcile and, after a quarter of the TTL,
+between PRs and requests in the built-in open PR scan. Each work window ends at half the TTL. A renewal must
 finish within the previous window or the worker stops. A single slow request
 or Git operation still has to fit in the remaining window. After a polling gap,
 Postgres renews an expired lease in place only if its holder ID still matches.
@@ -253,8 +253,10 @@ retries failed revocation of its own success before dropping the batch.
 
 During release, shunt renews its lease between validation steps. After a
 partial timeout recovery, the active worker retries the interrupted step
-without granting success again. On restart an unresolved terminal status
-may require a fresh schedule.
+without granting success again. If a timeout write fails, shunt only retries
+it against the original success record. Before cancelling after repeated
+timeouts, it checks that its block still applies. On restart an unresolved
+terminal status may require a fresh schedule.
 
 Before retrying cancellation, shunt checks that the same schedule is still
 active. The built-in client compares timeline event IDs. Embedded clients
