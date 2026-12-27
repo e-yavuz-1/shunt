@@ -369,47 +369,36 @@ func (c *Client) LatestCommitStatus(ctx context.Context, owner, repo, sha, statu
 // if no run exists yet. Prefer Forgejo's run-level status because dependent task
 // rows are materialized lazily in multi-job workflows.
 func (c *Client) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
-	if err == nil {
-		return aggregateMatchingRuns(runs, sha, branch), nil
-	} else if !errors.Is(err, ErrNotFound) {
-		return "", err
-	}
-
-	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
-	if err != nil {
-		return "", err
-	}
-
-	var statuses []string
-	for _, task := range latestTasks(tasks, sha, branch) {
-		statuses = append(statuses, task.Status)
-	}
-	return gateStatus(statuses), nil
+	status, _, err := c.RunStatusWithTarget(ctx, owner, repo, sha, branch)
+	return status, err
 }
 
 // RunTargetURL links to the workflow explaining the gate verdict.
 func (c *Client) RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error) {
-	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
-	if err == nil {
-		latest := latestRuns(runs, sha, branch)
-		rows := make([]workflowRun, 0, len(latest))
-		for _, run := range latest {
-			rows = append(rows, run)
-		}
-		return gateTarget(rows), nil
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return "", err
-	}
-	tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
-	if err != nil {
-		return "", err
-	}
-	return gateTarget(latestTasks(tasks, sha, branch)), nil
+	_, target, err := c.RunStatusWithTarget(ctx, owner, repo, sha, branch)
+	return target, err
 }
 
-func gateTarget(rows []workflowRun) string {
+// RunStatusWithTarget selects a verdict and its link from one Actions listing.
+func (c *Client) RunStatusWithTarget(ctx context.Context, owner, repo, sha, branch string) (string, string, error) {
+	runs, err := listActions(ctx, c, owner, repo, sha, branch, "runs", runPageLimit)
+	var rows []workflowRun
+	if err == nil {
+		rows = latestRuns(runs, sha, branch)
+	} else if errors.Is(err, ErrNotFound) {
+		tasks, err := listActions(ctx, c, owner, repo, sha, branch, "tasks", taskPageLimit)
+		if err != nil {
+			return "", "", err
+		}
+		rows = latestTasks(tasks, sha, branch)
+	} else {
+		return "", "", err
+	}
+	status, target := gateVerdict(rows)
+	return status, target, nil
+}
+
+func gateVerdict(rows []workflowRun) (string, string) {
 	statuses := make([]string, 0, len(rows))
 	for _, row := range rows {
 		statuses = append(statuses, row.Status)
@@ -423,7 +412,7 @@ func gateTarget(rows []workflowRun) string {
 			number, target = n, cmp.Or(row.HTMLURL, row.TargetURL)
 		}
 	}
-	return target
+	return verdict, target
 }
 
 func latestTasks(tasks []workflowTask, sha, branch string) []workflowTask {
@@ -484,7 +473,7 @@ func (s *stagingEvents) check(event, trigger string) string {
 	return cmp.Or(event, trigger, "push")
 }
 
-func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
+func latestRuns(runs []workflowRun, sha, branch string) []workflowRun {
 	var events stagingEvents
 	latest := make(map[string]workflowRun)
 	for _, run := range runs {
@@ -523,16 +512,11 @@ func latestRuns(runs []workflowRun, sha, branch string) map[string]workflowRun {
 		}
 		latest[key] = run
 	}
-	return latest
-}
-
-func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
-	latest := latestRuns(runs, sha, branch)
-	statuses := make([]string, 0, len(latest))
+	rows := make([]workflowRun, 0, len(latest))
 	for _, run := range latest {
-		statuses = append(statuses, run.Status)
+		rows = append(rows, run)
 	}
-	return gateStatus(statuses)
+	return rows
 }
 
 func gateStatus(statuses []string) string {
@@ -669,6 +653,9 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 				return nil, errors.New("invalid Actions count header")
 			}
 			body.TotalCount = &n
+		}
+		if page > 1 && (body.TotalCount != nil) != (total >= 0) {
+			return nil, errors.New("inconsistent Actions count availability")
 		}
 		if n := body.TotalCount; n != nil {
 			if total >= 0 && *n != total || *n < 0 {
