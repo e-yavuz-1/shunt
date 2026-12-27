@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [b8e8db6a950a3386022ba7e41ca95caf108dbe20, 99dee698131408807a046d43dbacf8844c66a7c6, f5247d681658788a30f2ac7e9f7c8bf1ef0927c1, 6de7025e666ca4798f0d469414596a1c45dfd161]
+        ref: [e96317a6798985409db3cab086c910a9e59295dd, 49aafe83dd9b2e20ed840729b15bad8c3da43cd9, 44c623954d5c831eed39aecef1185eabc0c7fe9f, 0b2fdf8ef16dd8e3d4a397d2da06a8d311581316]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -21,7 +21,7 @@ jobs:
       - name: Apply the cumulative series to the patched toolchain
         env:
           STEP: ${{ matrix.ref }}
-          GATES: b8e8db6a950a3386022ba7e41ca95caf108dbe20
+          GATES: e96317a6798985409db3cab086c910a9e59295dd
         run: |
           set -euo pipefail
           tree=$(git merge-tree --write-tree "$GATES" "$STEP")
@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [99dee698131408807a046d43dbacf8844c66a7c6, 6de7025e666ca4798f0d469414596a1c45dfd161]
+        ref: [49aafe83dd9b2e20ed840729b15bad8c3da43cd9, 0b2fdf8ef16dd8e3d4a397d2da06a8d311581316]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -106,8 +106,8 @@ jobs:
       - name: Compile identical fixtures
         run: |
           for rev in before after; do
-            ref=6d60344ff57d1871c8083e66d743dfe2de5ba25a
-            if [[ "$rev" == after ]]; then ref=f2c1c1c785555c446f05ec978afe752d840be888; fi
+            ref=f2c1c1c785555c446f05ec978afe752d840be888
+            if [[ "$rev" == after ]]; then ref=d5920697be064d8f54e97cb52d4d506159a7dfdb; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
@@ -130,7 +130,7 @@ jobs:
         run: |
           failed=0
           for order in "before after" "after before" "before after"; do
-            for profile in busy large legacy limited slow filtered counted; do
+            for profile in busy large legacy limited slow filtered counted wide; do
               for rev in $order; do
                 echo "$rev $profile"
                 REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1

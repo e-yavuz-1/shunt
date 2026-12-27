@@ -134,6 +134,7 @@ func TestOfferQueue(t *testing.T){
 	cfg:=forge.DefaultConfig()
 	cfg.RatePerSecond,cfg.RateBurst=1000000,1000000
 	switch mode{
+	case "wide":f.limit=100;fallthrough
 	case "large","filtered","lease":count,f.eligible,f.history=300,100,500
 	case "legacy":f.total,f.limit,f.history=false,20,120
 	case "slow": f.slow,f.fault=true,true
