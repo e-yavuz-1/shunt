@@ -135,6 +135,7 @@ type Engine struct {
 	active  []*activeBatch
 	now     func() time.Time
 
+	emptyScan      bool // admission confirmed an empty queue this pass
 	lingerSince    time.Time
 	queueFirstSeen map[int]time.Time
 	baseGen        int
@@ -189,6 +190,7 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
+	e.emptyScan = false
 	if c := e.cfg.Metrics; c != nil {
 		c.SetActivityDeadline(e.metricLabels(), time.Time{})
 	}
@@ -289,7 +291,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	e.observeQueue()
 	// Resolving a batch skips admission. An empty local list then proves
 	// nothing about the next batch until the next scan.
-	observed := !resolved || len(e.active)+len(e.pending) > 0
+	observed := e.emptyScan || len(e.active)+len(e.pending) > 0 || !e.lingerSince.IsZero()
 	if c := e.cfg.Metrics; c != nil && observed && err == nil && ctx.Err() == nil && e.leaseHeld {
 		c.SetActivityDeadline(e.metricLabels(), e.leaseUntil)
 	}
@@ -596,6 +598,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		e.observeReady(ready)
 		if len(ready) == 0 {
+			e.emptyScan = true
 			e.lingerSince = time.Time{}
 			return false, nil
 		}
@@ -1941,6 +1944,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 	}
 	if len(states) == 0 {
 		ready, err := e.readyNumbers(ctx)
+		e.emptyScan = e.emptyScan && err == nil && len(ready) == 0
 		if err != nil {
 			return nil, err
 		}

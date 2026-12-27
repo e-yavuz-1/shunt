@@ -86,3 +86,17 @@ func TestActivityAfterCommentRenewal(t *testing.T) {
 		checkActivity(t, c, "idle")
 	})
 }
+
+func TestActivityAfterStagingConflict(t *testing.T) {
+	c := metrics.New()
+	m := newMock(-1, 1, 2)
+	m.conflictPR, m.conflictFirst = 1, true
+	e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c, MaxBatch: 1}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !m.bounced[1] || !m.automerge[2] {
+		t.Fatal("expected only the first PR to bounce")
+	}
+	checkActivity(t, c, "unknown")
+}
