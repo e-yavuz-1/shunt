@@ -2,6 +2,9 @@ name: ci
 on:
   workflow_dispatch:
     inputs:
+      builds_only:
+        type: boolean
+        default: false
       baseline:
         type: boolean
         default: false
@@ -79,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [56ca2b652bab8890bd1d9b397c8ebb02767d6646, 6d0d887b6a06d23ca6ab3345b7d226004d24246e, 1c03dff19285650b7f70ee266373ce25008ea76b, afae8b749c14a5083f76f358e4dac595a01bbfe1]
+        ref: [56ca2b652bab8890bd1d9b397c8ebb02767d6646, 2f873db722d37b40470364aae47a4e5ad3af0629, aaa28a657cb3eb91a404d3d5f72273db2f783265, 199fae21bf222606ba25d68d39642819c37150a8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -119,12 +122,12 @@ jobs:
       - name: helm lint
         run: helm lint charts/shunt
   compatibility:
-    if: ${{ !inputs.baseline }}
+    if: ${{ !inputs.baseline && !inputs.builds_only }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        ref: [6d0d887b6a06d23ca6ab3345b7d226004d24246e, afae8b749c14a5083f76f358e4dac595a01bbfe1]
+        ref: [2f873db722d37b40470364aae47a4e5ad3af0629, 199fae21bf222606ba25d68d39642819c37150a8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -153,7 +156,7 @@ jobs:
           PATCH
           go test ./mq -run '^TestLegacyProtection$' -count=1
   measure:
-    if: ${{ !inputs.baseline }}
+    if: ${{ !inputs.baseline && !inputs.builds_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -178,7 +181,7 @@ jobs:
         run: |
           for rev in before after; do
             ref=65c24c2553995f62a2bda43c5e22284e9d132fd1
-            if [[ "$rev" == after ]]; then ref=0439aac3b22da1ef9024399903c8d27ac5edfce4; fi
+            if [[ "$rev" == after ]]; then ref=32f38eb8a0b6d4b044c502d1bcf9e87ed3f466c9; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
@@ -214,7 +217,7 @@ jobs:
       fail-fast: false
       matrix:
         open: [2500, 5000]
-    if: ${{ !inputs.baseline }}
+    if: ${{ !inputs.baseline && !inputs.builds_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -239,7 +242,7 @@ jobs:
         run: |
           for rev in before after; do
             ref=65c24c2553995f62a2bda43c5e22284e9d132fd1
-            if [[ "$rev" == after ]]; then ref=0439aac3b22da1ef9024399903c8d27ac5edfce4; fi
+            if [[ "$rev" == after ]]; then ref=32f38eb8a0b6d4b044c502d1bcf9e87ed3f466c9; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
