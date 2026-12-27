@@ -182,7 +182,7 @@ func (c *Client) requestChecked(ctx context.Context, method, path string, body a
 			return nil, 0, c.unavailableAfterFailure(err)
 		}
 
-		if status >= 200 && status < 300 {
+		if status >= 200 && status < 300 && status != http.StatusPartialContent {
 			if headers != nil {
 				*headers = header
 			}

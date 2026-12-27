@@ -98,22 +98,22 @@ var shuntWebhookEvents = []string{
 // pushes remain restricted. shunt only pushes staging branches, so any legacy
 // base-branch push grant for botUser is removed; other grants are preserved.
 func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, statusCtx, botUser string) (changed bool, err error) {
-	var bp BranchProtection
+	// The exact endpoint can return a rule shadowed by an earlier wildcard.
+	bp, err := c.ProtectedBranch(ctx, owner, repo, base)
+	if err != nil {
+		return false, err
+	}
 	path := repoPath(owner, repo)
 	branch := url.PathEscape(base)
-	getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
-	if getErr != nil {
+	if bp.RuleName == "" {
+		// Confirm absence before creating a rule.
+		getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
+		if getErr == nil {
+			return false, errors.New("inconsistent branch protection listing")
+		}
 		var status *httpStatusError
 		if !errors.As(getErr, &status) || status.status != http.StatusNotFound {
 			return false, getErr
-		}
-		// The exact lookup misses globs. A new rule can shadow their review requirements.
-		rule, err := c.ProtectedBranch(ctx, owner, repo, base)
-		if err != nil {
-			return false, err
-		}
-		if rule.RuleName != "" {
-			return false, fmt.Errorf("refusing to shadow protection %q for %q", rule.RuleName, base)
 		}
 		body := map[string]any{
 			"rule_name":                  base,
@@ -129,7 +129,7 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 		}
 		return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/branch_protections", path), body, nil)
 	}
-	if bp.RuleName != "" && bp.RuleName != base {
+	if bp.RuleName != base {
 		return false, fmt.Errorf("refusing to edit protection %q for %q", bp.RuleName, base)
 	}
 	ctxs := append([]string(nil), bp.StatusCheckContexts...)

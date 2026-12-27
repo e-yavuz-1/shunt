@@ -886,6 +886,9 @@ func latestTasks(tasks []workflowRun, sha, branch string) []workflowRun {
 	var matched []workflowRun
 	for _, task := range tasks {
 		if matches(task) && events.check(task.Event, task.TriggerEvent) == "push" && latest[task.WorkflowID] == (attempt{task.RunNumber, task.Attempt}) {
+			if task.Conclusion != "" && task.Conclusion != task.Status {
+				return nil
+			}
 			matched = append(matched, task)
 		}
 	}
