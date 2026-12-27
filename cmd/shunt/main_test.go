@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -15,6 +16,19 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestRuntimeErrorLog(t *testing.T) {
+	t.Setenv("SHUNT_LOG_LEVEL", "info")
+	var logs strings.Builder
+	logger, err := newLogger(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.With("repo", "example").Error("reconcile failed", "error", fmt.Errorf("push staging: private-output: %w", context.DeadlineExceeded))
+	if strings.Contains(logs.String(), "private-output") || !strings.Contains(logs.String(), "deadline exceeded") {
+		t.Fatal("expected a safe deadline diagnostic without Git output")
+	}
+}
 
 func TestLogLevel(t *testing.T) {
 	for value, minimum := range map[string]slog.Level{

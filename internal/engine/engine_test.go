@@ -2268,7 +2268,7 @@ func TestRequeueLogIdentifiesStagingAttempt(t *testing.T) {
 type failedCancelForge struct{ *mock }
 
 func (failedCancelForge) CancelAutomerge(context.Context, string, string, int) (bool, error) {
-	return false, forge.ErrUnavailable
+	return false, fmt.Errorf("private-driver-output: %w", forge.ErrUnavailable)
 }
 
 func TestRecoveryLogDoesNotClaimBounceAfterHeadChange(t *testing.T) {
@@ -2302,9 +2302,56 @@ func TestBounceLogDistinguishesFailedCancellation(t *testing.T) {
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
 		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, failedCancelForge{m}, m)
 	e.bounce(t.Context(), 1, "head-1", "gate failed", "failure", "")
+	if strings.Contains(logs.String(), "private-driver-output") {
+		t.Error("forwarded driver output to the queue logger")
+	}
 	if !strings.Contains(logs.String(), `"event":"cancel_failed"`) ||
 		!strings.Contains(logs.String(), `"head_sha":"head-1"`) || strings.Contains(logs.String(), `"event":"bounced"`) {
 		t.Errorf("ambiguous cancellation: %s", logs.String())
+	}
+}
+
+func TestNativeMergeFailureEvents(t *testing.T) {
+	for _, tc := range []struct{ operation, event, state string }{
+		{"release", "merge_release_failed", "success"},
+		{"block", "merge_recovery_failed", "error"},
+		{"schedule", "merge_recovery_failed", ""},
+		{"pending", "merge_recovery_failed", "pending"},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			m := newMock(-1, 1)
+			m.failNativeMerge = 1
+			var logs strings.Builder
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "staging",
+				Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+			now := time.Now()
+			e.now = func() time.Time { return now }
+			drive(e, 1)
+			a := e.active[0]
+			if tc.operation != "release" {
+				drive(e, 1)
+				now = now.Add(nativeMergeTimeout + time.Second)
+			}
+			m.scheduleRejected = tc.operation == "schedule"
+			m.failStatusState, m.failStatusCount = tc.state, 1
+			if err := e.Reconcile(t.Context()); err == nil {
+				t.Fatal("expected native merge error")
+			}
+			for line := range strings.Lines(logs.String()) {
+				var record map[string]any
+				if err := json.Unmarshal([]byte(line), &record); err != nil {
+					t.Fatal(err)
+				}
+				if record["event"] == tc.event {
+					if record["operation"] != tc.operation || record["pr"] != float64(1) || record["head_sha"] != "head-1" ||
+						record["staging_branch"] != a.stagingBranch || record["staging_sha"] != a.stagingSHA {
+						t.Errorf("wrong merge failure context: %s", line)
+					}
+					return
+				}
+			}
+			t.Errorf("missing %s", tc.event)
+		})
 	}
 }
 
