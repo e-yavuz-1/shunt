@@ -78,7 +78,9 @@ func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 		if os.Getenv("PROFILE")=="counted" { w.Header().Set("X-Total-Count","0"); if page==1 && n>len(f.prs)-f.eligible {w.Header().Set("X-Total-Count","1")} }
 		if page==1 && n>len(f.prs)-f.eligible {fmt.Fprint(w,`[{"id":1,"type":"pull_scheduled_merge"}]`)} else {fmt.Fprint(w,"[]")}
 	case parts[0]=="branch_protections":
-		fmt.Fprint(w,`{"enable_status_check":true,"status_check_contexts":["merge-queue","ci"]}`)
+		rule:=`{"rule_name":"main","enable_status_check":true,"status_check_contexts":["merge-queue","ci"]}`
+		if path=="branch_protections"{rule="["+rule+"]"}
+		fmt.Fprint(w,rule)
 	case parts[0]=="commits":
 		w.Header().Set("X-Total-Count","1")
 		fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)
