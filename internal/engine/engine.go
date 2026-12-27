@@ -870,8 +870,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		outstanding := a.releasedPR == staged.Number || a.uncertain
-		if outstanding && a.recovery == nil && !current.Merged && current.State != "open" {
-			// A closed PR can reopen on the same head. Do not leave a grant behind.
+		if outstanding && a.recovery == nil && !current.Merged && (current.State != "open" || current.Base.Ref != e.cfg.Base) {
+			// The old head may disappear from the open list on close or retarget.
 			if err := e.revokeRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA); err != nil {
 				return false, merged, err
 			}

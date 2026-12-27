@@ -6,7 +6,7 @@ import (
 )
 
 func TestReleaseFollowsTestedPR(t *testing.T) {
-	for _, mode := range []string{"moved", "shared", "merged", "restart", "rescheduled", "late", "foreign"} {
+	for _, mode := range []string{"moved", "retargeted", "retargeted-foreign", "shared", "merged", "restart", "rescheduled", "late", "foreign"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			cfg := Config{Base: "main", StatusCtx: "queue", Owner: "o", Repo: "r", StagingBranch: "mq/main/staging", Checkpoint: &memoryCheckpointStore{}}
@@ -46,7 +46,11 @@ func TestReleaseFollowsTestedPR(t *testing.T) {
 					cfg.Checkpoint.(*memoryCheckpointStore).saved.Active[0].Outcome = ""
 					e = New(cfg, m, m)
 				}
-				if mode == "foreign" {
+				if mode == "retargeted" || mode == "retargeted-foreign" {
+					m.prs[1].Base.Ref = "other"
+					m.prs[2].State = "closed"
+				}
+				if mode == "foreign" || mode == "retargeted-foreign" {
 					status := m.latestStatus[2]
 					status.TargetURL = "another-attempt"
 					m.latestStatus[2] = status
@@ -59,7 +63,7 @@ func TestReleaseFollowsTestedPR(t *testing.T) {
 				if !m.scheduleLive[1] || m.bounced[1] || m.latestStatus[1].Status == "success" {
 					t.Fatal("cancelled a replacement schedule")
 				}
-			} else if (m.latestStatus[2].Status == "success") != (mode == "foreign") {
+			} else if (m.latestStatus[2].Status == "success") != (mode == "foreign" || mode == "retargeted-foreign") {
 				t.Fatalf("unexpected inherited status: %+v", m.latestStatus[2])
 			}
 		})
