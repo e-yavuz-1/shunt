@@ -170,12 +170,14 @@ A merge advances the batch only when Shunt released that PR in this attempt
 and the forge reports the tested head and target branch. The built-in Git
 stager also pins the fetched heads and records the starting commit. Each
 native merge must have that commit (or the preceding native merge) as its
-first parent. After scanning open PRs for shared heads, shunt rechecks the
-staging result, PR and schedule. The built-in client reads the current
-base tip before granting success. A pending rerun waits. A
-superseded success or changed base sends the remaining PRs through staging
-again. These reads and the forge's merge are not atomic. Protect the target
-branch against out-of-band changes.
+first parent. Shunt reads the staging result immediately before and after
+one final scan of open PRs for shared heads. It then refreshes the PR and
+schedule. The built-in client reads the base tip before granting success.
+A pending rerun waits. A superseded success or changed base sends the
+remaining PRs through staging again. Each check can miss changes after its
+last read, including a new PR sharing the head during the second gate read.
+The forge offers no atomic snapshot across those requests and the merge.
+Protect the target branch against out-of-band changes.
 
 An unexpected merge or missing parent evidence sends the rest
 back for a fresh test. This can happen with multi-commit rebases.
@@ -186,8 +188,11 @@ the base branch and limits staging to 15 minutes or the caller's earlier
 deadline. A timeout is an infrastructure error, not a PR conflict.
 
 Embedded clients can implement `mq.CommitStatusWithTarget` to supply the
-staging URL with the latest status. Without that evidence shunt cannot
-withdraw an inherited success on behalf of a particular staging attempt.
+staging URL with the latest status. When revoking a queue success with no
+target URL, shunt returns an error and keeps the release pending verification.
+Supply the status target or supersede the success on the forge to unblock
+recovery. A different staging URL identifies a foreign grant, which shunt
+leaves untouched during revocation.
 
 Terminal outcomes are also written back to source PRs:
 
@@ -235,8 +240,8 @@ official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
 
 If a success write returns an error, the running worker still checks for
 shared heads and schedule changes. An ambiguous write cannot prove a merge.
-When the schedule is withdrawn, the worker retries failed revocation of its
-own success before dropping the batch.
+When the schedule is withdrawn or the PR closes without merging, the worker
+retries failed revocation of its own success before dropping the batch.
 
 During release, shunt renews its lease between validation steps. After a
 partial timeout recovery, the active worker retries the interrupted step
