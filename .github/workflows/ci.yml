@@ -1,27 +1,18 @@
 name: ci
-on:
-  workflow_dispatch:
-    inputs:
-      cancellation:
-        type: boolean
-        default: false
-      builds_only:
-        type: boolean
-        default: false
-      baseline:
-        type: boolean
-        default: false
-      patched:
-        type: boolean
-        default: false
-
+on: workflow_dispatch
 permissions:
   contents: read
-
 jobs:
-  cancellation:
-    if: inputs.cancellation
+  compare:
     runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [suite, rate20, protected20]
+    env:
+      GOMAXPROCS: "2"
+      PROFILE_SET: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -30,266 +21,45 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Check a later attempt after an uncounted short page
-        run: |
-          git worktree add --detach "$RUNNER_TEMP/source" 0e67be1ebc5e0df5f454f8d09d44931e95ad50dc
-          cat >> "$RUNNER_TEMP/source/internal/forge/cancel_test.go" <<'TEST'
-          func TestUncountedCancellationPages(t *testing.T) {
-              srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-                  switch r.URL.Query().Get("page") {
-                  case "1":
-                      fmt.Fprint(w, `{"workflow_runs":[{"id":7,"run_attempt":1,"commit_sha":"tip","prettyref":"stage","status":"cancelled"}]}`)
-                  case "2":
-                      fmt.Fprint(w, `{"workflow_runs":[{"id":7,"run_attempt":2,"commit_sha":"tip","prettyref":"stage","status":"running"}]}`)
-                  default:
-                      fmt.Fprint(w, `{"workflow_runs":[]}`)
-                  }
-              }))
-              defer srv.Close()
-              got, err := New(srv.URL, "").CancellationResult(t.Context(), "o", "r", "stage", "tip", 7)
-              if err != nil || got != "active" {
-                  t.Fatalf("cancellation = %q, %v, missed active retry", got, err)
-              }
-          }
-          TEST
-          cd "$RUNNER_TEMP/source"
-          go test ./internal/forge -run '^TestUncountedCancellationPages$' -count=1
-  patched:
-    if: inputs.patched
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: f9edef8ef1dc8b412c110d087f69566919cc6f5f
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - run: make lint test build
-      - run: go test -race ./...
-      - name: govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
-          govulncheck ./...
-      - name: Verify module files
-        run: |
-          go mod verify
-          go mod tidy -diff
-      - name: Cross-compile release targets without publishing
-        run: |
-          set -eu
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
-            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/shunt-${target%/*}-${target#*/}" ./cmd/shunt
-          done
-      - name: Check the pinned builder on both platforms without pushing
-        run: |
-          docker buildx create --use --driver docker-container
-          docker buildx build --platform linux/amd64,linux/arm64 --output type=oci,dest="$RUNNER_TEMP/shunt.tar" .
-  baseline:
-    if: inputs.baseline && !inputs.patched && !inputs.cancellation
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [fdc8548801e1450acf4a067fa77fb13a2dbbb330, 295abdfeefda864c7066a325c9658f889a81778f]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ matrix.ref }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Apply the independent gate change to the stacked series
-        if: matrix.ref == '295abdfeefda864c7066a325c9658f889a81778f'
-        run: |
-          tree=$(git merge-tree --write-tree HEAD b942bf8c51958a227fe55d40fa807212ea532dbd)
-          test "$tree" = f84a1ac67ec29b11b51f0d35a01925a4c822f809
-          git diff HEAD "$tree" | git apply --index
-          test "$(git write-tree)" = "$tree"
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.25.13"
-      - run: make lint test build
-      - run: go test -race ./...
-      - name: govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
-          govulncheck ./...
-  build:
-    if: ${{ !inputs.baseline }}
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [e353119ea7fd5652275638fa9046eee0587e2cb7, 999fab0b09e65adf844d19cf6fa6ba222f7c81e9]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: f9edef8ef1dc8b412c110d087f69566919cc6f5f
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Apply the cumulative series to the patched toolchain
-        env:
-          STEP: ${{ matrix.ref }}
-          GATES: cc5bab1a9c286fc591410f142921c9efe9094975
+      - name: Build both queue engines with the same fixture
         run: |
           set -euo pipefail
-          tree=$(git merge-tree --write-tree "$GATES" "$STEP")
-          git diff HEAD "$tree" | git apply --index
-          test "$(git write-tree)" = "$tree"
-          git diff --cached --check
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - name: gofmt
-        run: test -z "$(gofmt -l .)" || { echo 'gofmt needed:'; gofmt -l .; exit 1; }
-      - name: vet
-        run: go vet ./...
-      - name: build
-        run: go build ./...
-      - name: test
-        run: go test ./...
-      - name: Contribution checks
-        run: make lint test build
-      - name: race
-        run: go test -race ./...
-      - name: govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
-          govulncheck ./...
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e
-      - name: helm lint
-        run: helm lint charts/shunt
-  compatibility:
-    if: ${{ !inputs.baseline && !inputs.builds_only }}
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [999fab0b09e65adf844d19cf6fa6ba222f7c81e9]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ matrix.ref }}
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - name: Compile existing clients
-        run: |
-          git apply - <<'PATCH'
-          --- /dev/null
-          +++ b/mq/compatibility_test.go
-          @@ -0,0 +1,11 @@
-          +package mq
-          +
-          +import "testing"
-          +
-          +func TestLegacyProtection(t *testing.T) {
-          +	old := BranchProtection{1, false, true, false, true, false}
-          +	rules := map[BranchProtection]bool{old: true}
-          +	if old == (BranchProtection{}) || !rules[old] {
-          +		t.Fatal("legacy protection lost its value semantics")
-          +	}
-          +}
-          PATCH
-          go test ./mq -run '^TestLegacyProtection$' -count=1
-  measure:
-    if: ${{ !inputs.baseline && !inputs.builds_only }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: test-only
-        ports:
-          - 5432:5432
-        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
-    env:
-      GOMAXPROCS: "2"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - name: Compile identical fixtures
-        run: |
+          before=999fab0b09e65adf844d19cf6fa6ba222f7c81e9
+          recovery=3fff3df2c16033138541cc1ac577380ebe015943
+          gates=cf1b9429f381c13cddd6761210ffbe08aa77601d
+          landing=305df8c54bb7f2716c6789bee98ed6311acbefb8
+          logs=41bb7f04e6d53436b3b7d6e9ae44bda3e1c18805
+          git merge-base --is-ancestor 18af8207bd7a45ad48a6f62f1ae9dd56279d9d2a "$landing"
+          test "$(git merge-tree --write-tree "$gates" "$logs")" = "$(git rev-parse "$before^{tree}")"
+          test "$(git merge-tree --write-tree "$gates" "$landing")" = "$(git rev-parse "$recovery^{tree}")"
+          tree=$(git merge-tree --write-tree "$before" "$recovery")
+          echo "After: $tree"
+          test "$tree" = 9008ff65d9786d76047c28fe48119bac4a6ec985
+          git diff --stat "$before" "$tree"
           for rev in before after; do
-            ref=32f38eb8a0b6d4b044c502d1bcf9e87ed3f466c9
-            if [[ "$rev" == after ]]; then ref=16e5454686d9d0598adb2a24fc97bdaa26f753ee; fi
-            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
-            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
-            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
+            dst="$RUNNER_TEMP/$rev"
+            git worktree add --detach "$dst" "$before"
+            if [[ "$rev" == after ]]; then
+              git diff "$before" "$tree" | git -C "$dst" apply --index
+              test "$(git -C "$dst" write-tree)" = "$tree"
+            fi
+            git show HEAD:queue_load.go.txt > "$dst/internal/engine/load_linux_test.go"
+            (cd "$dst" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
           done
-      - name: Verify regression cases
+          "$RUNNER_TEMP/after.test" -test.run '^TestCleanupBatchRetainsProtectedStagingBranch$' -test.v
+      - name: Measure paired queue runs
         run: |
-          git show HEAD:review.go.txt > "$RUNNER_TEMP/after/internal/engine/acceptance_test.go"
-          (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/acceptance_test.go && go test ./internal/engine -run '^TestReview' -v -count=1)
-      - name: Verify lease expiry and takeover with two engines
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestPostgresLeaderTransfer$" -test.v -test.timeout 30s'
-      - name: Check default rate and lease with PostgreSQL
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-          PROFILE: lease
-        run: '"$RUNNER_TEMP/after.test" -test.run "^TestOfferQueue$" -test.timeout 5m'
-      - name: Compare workloads in alternating order
-        if: ${{ !cancelled() }}
-        run: |
-          failed=0
-          for order in "before after" "after before" "before after"; do
-            for profile in busy large legacy limited slow filtered counted wide 2500 5000; do
+          set -euo pipefail
+          profiles="$PROFILE_SET"
+          orders=("before after" "after before")
+          if [[ "$profiles" == suite ]]; then
+            profiles="busy protected large protectedLarge legacy limited slow filtered counted wide 2500 5000"
+            orders+=("after before" "before after")
+          fi
+          for order in "${orders[@]}"; do
+            for profile in $profiles; do
               for rev in $order; do
-                echo "$rev $profile"
-                REV=$rev PROFILE=$profile "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 100s || failed=1
+                REV="$rev" PROFILE="$profile" "$RUNNER_TEMP/$rev.test" -test.run '^TestOfferQueue$' -test.timeout 180s
               done
             done
-          done
-          exit "$failed"
-  scale:
-    strategy:
-      fail-fast: false
-      matrix:
-        open: [2500, 5000]
-    if: ${{ !inputs.baseline && !inputs.builds_only }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: test-only
-        ports:
-          - 5432:5432
-        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
-    env:
-      GOMAXPROCS: "2"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - name: Compile identical fixtures
-        run: |
-          for rev in before after; do
-            ref=65c24c2553995f62a2bda43c5e22284e9d132fd1
-            if [[ "$rev" == after ]]; then ref=16e5454686d9d0598adb2a24fc97bdaa26f753ee; fi
-            git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
-            git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
-            (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
-          done
-      - name: Verify multi-window scans and shared heads
-        env:
-          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
-          OPEN: ${{ matrix.open }}
-        run: |
-          for rev in before after; do
-            REV=$rev "$RUNNER_TEMP/$rev.test" -test.run '^TestLargeScan$' -test.v -test.timeout 9m
           done

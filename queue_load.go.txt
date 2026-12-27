@@ -34,6 +34,8 @@ type queueFixture struct {
 	start time.Time
 	stages, finishes []int64
 	calls, actions, lists, writes, faults, invalid int
+	protected bool
+	rules, deletes, denied int
 }
 
 func (f *queueFixture) BuildStaging(_ context.Context, _, branch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
@@ -79,7 +81,9 @@ func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 		if os.Getenv("PROFILE")=="counted" { w.Header().Set("X-Total-Count","0"); if page==1 && n>len(f.prs)-f.eligible {w.Header().Set("X-Total-Count","1")} }
 		if page==1 && n>len(f.prs)-f.eligible {fmt.Fprint(w,`[{"id":1,"type":"pull_scheduled_merge"}]`)} else {fmt.Fprint(w,"[]")}
 	case parts[0]=="branch_protections":
+		f.rules++
 		rule:=`{"rule_name":"main","enable_status_check":true,"status_check_contexts":["merge-queue","ci"]}`
+		if f.protected {rule+=`,{"rule_name":"mq/main/staging*"}`}
 		if path=="branch_protections"{rule="["+rule+"]"}
 		fmt.Fprint(w,rule)
 	case parts[0]=="commits":
@@ -87,7 +91,12 @@ func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 		fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)
 	case parts[0]=="branches" && r.Method=="GET":
 		fmt.Fprintf(w,`{"commit":{"id":%q}}`,f.tip)
-	case parts[0]=="branches" && r.Method=="DELETE", parts[2]=="comments",path=="/api/healthz":
+	case parts[0]=="branches" && r.Method=="DELETE":
+		if path!="branches/"+f.branch {f.invalid++;w.WriteHeader(400);return}
+		f.deletes++
+		if f.protected {f.denied++;w.WriteHeader(403);return}
+		fmt.Fprint(w,"[]")
+	case parts[2]=="comments",path=="/api/healthz":
 		fmt.Fprint(w,"[]")
 	case path=="actions/runs":
 		f.actions++
@@ -135,6 +144,11 @@ func TestOfferQueue(t *testing.T){
 	cfg:=forge.DefaultConfig()
 	cfg.RatePerSecond,cfg.RateBurst=1000000,1000000
 	switch mode{
+	case "rate20","protected20":
+		cfg.RatePerSecond,cfg.RateBurst=20,4
+		f.protected=mode=="protected20"
+	case "protected": f.protected=true
+	case "protectedLarge": count,f.eligible,f.history,f.protected=300,100,500,true
 	case "2500","5000": count,_=strconv.Atoi(mode)
 	case "wide":f.limit=100;fallthrough
 	case "large","filtered","lease":count,f.eligible,f.history=300,100,500
@@ -172,7 +186,7 @@ func TestOfferQueue(t *testing.T){
 		return
 	}
 	e:=New(ec,fc,f)
-	ctx,cancel:=context.WithTimeout(t.Context(),90*time.Second)
+	ctx,cancel:=context.WithTimeout(t.Context(),160*time.Second)
 	defer cancel()
 	runtime.GC()
 	var before,after runtime.MemStats
@@ -192,7 +206,10 @@ func TestOfferQueue(t *testing.T){
 	f.Lock()
 	defer f.Unlock()
 	if f.invalid!=0||len(f.finishes)!=f.eligible||len(f.stages)!=f.eligible/4{t.Fatalf("merged %d staged %d calls %d invalid %d",len(f.finishes),len(f.stages),f.calls,f.invalid)}
-	fmt.Println("RESULT",os.Getenv("REV"),mode,len(f.finishes),elapsed,end-cpu,rss,f.calls,f.actions,f.lists,f.writes,f.faults,f.finishes[0],f.stages[1],f.finishes[(f.eligible*95+99)/100-1],after.TotalAlloc-before.TotalAlloc)
+	wantDeletes:=len(f.stages)
+	if f.protected && os.Getenv("REV")=="after" {wantDeletes=0}
+	if f.deletes!=wantDeletes || f.protected && f.denied!=wantDeletes { t.Fatalf("cleanup calls: deletes=%d denied=%d want=%d", f.deletes,f.denied,wantDeletes) }
+	fmt.Println("RESULT",os.Getenv("REV"),mode,len(f.finishes),elapsed,end-cpu,rss,f.calls,f.actions,f.lists,f.writes,f.faults,f.finishes[0],f.stages[1],f.finishes[(f.eligible*95+99)/100-1],after.TotalAlloc-before.TotalAlloc,f.rules,f.deletes,f.denied,f.finishes[3],f.stages[1]-f.finishes[3])
 }
 
 // Exercise the real limiter and PostgreSQL across multiple lease windows.
