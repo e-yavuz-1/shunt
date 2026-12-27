@@ -76,8 +76,11 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    that omit events on all matching rows still rely on branch and SHA.
    Shunt requests runs by `head_sha` and filters locally even when the server
    ignores the filter. Overlapping pages or an incomplete staging identity
-   cannot authorize a merge. Shunt follows pagination to an empty page
-   when counts are absent. A short page can reflect a server-side limit.
+   cannot authorize a merge. Counts must be consistent across pages. If
+   no page provides a count, shunt follows pagination to an empty page
+   because a short page can reflect a server-side limit. The built-in client
+   reads the verdict and run link from the same listing. When that run has
+   no link, shunt links to the staging commit.
    A malformed run blocks release unless it belongs to another head or ref.
    This is intentionally run-level instead of task-level: Forgejo creates
    dependent job rows lazily, so a multi-job workflow can briefly show every

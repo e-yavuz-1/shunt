@@ -10,6 +10,11 @@ import (
 	"testing"
 )
 
+func aggregateMatchingRuns(runs []workflowRun, sha, branch string) string {
+	status, _ := gateVerdict(latestRuns(runs, sha, branch))
+	return status
+}
+
 func TestGiteaGateEvidence(t *testing.T) {
 	const identity = `"id":7,"path":".gitea/workflows/check.yml","run_number":3,"head_branch":"stage","head_sha":"tip"`
 	for _, tc := range []struct {
