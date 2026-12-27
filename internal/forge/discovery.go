@@ -151,12 +151,23 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 	if !need {
 		return false, nil
 	}
+	// Legacy responses without a name can establish a no-op, never a write.
+	if bp.RuleName == "" {
+		return false, errors.New("missing branch protection rule name")
+	}
 	rule, err := c.ProtectedBranch(ctx, owner, repo, base)
 	if err != nil {
 		return false, err
 	}
 	if rule.RuleName != base {
 		return false, fmt.Errorf("exact protection for %q is not effective", base)
+	}
+	// Compare every field the patch replaces against the later list read.
+	if bp.EnableStatusCheck != rule.EnableStatusCheck || bp.EnablePush != rule.EnablePush ||
+		bp.EnablePushWhitelist != rule.EnablePushWhitelist ||
+		!sameStringSet(bp.StatusCheckContexts, rule.StatusCheckContexts) ||
+		!sameStringSet(bp.PushWhitelistUsernames, rule.PushWhitelistUsernames) {
+		return false, fmt.Errorf("branch protection changed during discovery for %q", base)
 	}
 	body := map[string]any{
 		"enable_status_check":      true,
