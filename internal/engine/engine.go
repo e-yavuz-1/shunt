@@ -1788,7 +1788,8 @@ func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	if rule.RuleName != "" {
 		return
 	}
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
+	reader, _ := e.fc.(branchReader)
+	if err := e.deleteUnprotectedStaging(ctx, reader, a.stagingBranch, a.stagingSHA); err != nil {
 		e.batchLogger(a).Warn("failed to delete staging branch", "event", "branch_cleanup_failed",
 			"branch", a.stagingBranch, "error", logging.Error(err))
 	}

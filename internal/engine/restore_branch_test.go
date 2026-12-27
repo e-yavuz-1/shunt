@@ -69,3 +69,16 @@ func TestRestoreStagingBranch(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupMovedBranch(t *testing.T) {
+	for _, tip := range []string{"stage", "other"} {
+		f := &restoredForge{mock: newMock(-1, 1), tip: tip}
+		e := New(Config{Base: "main"}, f, f.mock)
+		a := &activeBatch{stagingBranch: "mq/main/staging-1", stagingSHA: "stage"}
+		e.active = []*activeBatch{a}
+		e.cleanupBatch(t.Context(), a)
+		if slices.Contains(f.calls, "delete:"+a.stagingBranch) != (tip == "stage") {
+			t.Errorf("tip=%s calls=%v", tip, f.calls)
+		}
+	}
+}

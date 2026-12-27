@@ -116,14 +116,20 @@ func (e *Engine) retireStaging(ctx context.Context, reader branchReader, batch c
 	if err != nil || rule.RuleName != "" {
 		return err
 	}
-	tip, err := reader.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, branch)
-	if errors.Is(err, forge.ErrNotFound) {
-		return nil
+	return e.deleteUnprotectedStaging(ctx, reader, branch, batch.StagingSHA)
+}
+
+func (e *Engine) deleteUnprotectedStaging(ctx context.Context, reader branchReader, branch, sha string) error {
+	if reader != nil {
+		tip, err := reader.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, branch)
+		if errors.Is(err, forge.ErrNotFound) {
+			return nil
+		}
+		if err != nil || sha == "" || tip != sha {
+			return err
+		}
 	}
-	if err != nil || tip != batch.StagingSHA {
-		return err
-	}
-	ctx, err = e.renewWindow(ctx)
+	ctx, err := e.renewWindow(ctx)
 	if err != nil {
 		return err
 	}
