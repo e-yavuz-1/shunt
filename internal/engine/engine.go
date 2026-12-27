@@ -225,6 +225,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		e.observeQueue()
 		return err
 	}
+	ctx = e.currentWindow(ctx)
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
@@ -704,7 +705,17 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					if stale, err := e.checkBase(ctx, a); stale || err != nil {
 						return stale, err
 					}
-					fresh, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+					var fresh string
+					if runs, ok := e.fc.(interface {
+						RunStatusWithTarget(context.Context, string, string, string, string) (string, string, error)
+					}); ok {
+						fresh, debugURL, err = runs.RunStatusWithTarget(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+						if debugURL == "" {
+							debugURL = e.commitURL(a.stagingSHA)
+						}
+					} else {
+						fresh, err = e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+					}
 					if err != nil {
 						return false, err
 					}

@@ -335,6 +335,11 @@ func (a *adapter) AutomergeState(ctx context.Context, owner, repo string, index 
 	}, nil
 }
 
+func (a *adapter) HasStatusTarget() bool {
+	_, ok := a.fc.(CommitStatusWithTarget)
+	return ok
+}
+
 func (a *adapter) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (forge.CommitStatus, bool, error) {
 	var cs CommitStatus
 	var target string
