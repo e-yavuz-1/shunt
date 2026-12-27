@@ -512,10 +512,15 @@ func TestRunStatusWaitsWhenRunEndpointHasNoMatchingRun(t *testing.T) {
 
 func TestRunStatusUnfilteredPages(t *testing.T) {
 	for _, tc := range []struct {
-		pageCap, calls int
-		strict         bool
-	}{{100, 3, false}, {50, 5, false}, {20, 11, false}, {50, 6, true}} {
-		t.Run(strconv.Itoa(tc.pageCap), func(t *testing.T) {
+		pageCap, calls, reject int
+	}{
+		{100, 3, 0},
+		{50, 5, 0},
+		{20, 11, 0},
+		{50, 6, http.StatusBadRequest},
+		{50, 6, http.StatusUnprocessableEntity},
+	} {
+		t.Run(fmt.Sprintf("limit%d/reject%d", tc.pageCap, tc.reject), func(t *testing.T) {
 			var rows []workflowRun
 			for i := 1; i <= 201; i++ {
 				rows = append(rows, workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i, WorkflowID: "ci", Status: "success"})
@@ -529,8 +534,8 @@ func TestRunStatusUnfilteredPages(t *testing.T) {
 				q := r.URL.Query()
 				limit, _ := strconv.Atoi(q.Get("limit"))
 				page, _ := strconv.Atoi(q.Get("page"))
-				if tc.strict && limit > tc.pageCap {
-					w.WriteHeader(http.StatusBadRequest)
+				if tc.reject != 0 && limit > tc.pageCap {
+					w.WriteHeader(tc.reject)
 					return
 				}
 				size := min(limit, tc.pageCap)
