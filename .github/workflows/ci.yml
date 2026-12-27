@@ -1,12 +1,46 @@
 name: ci
 on:
   workflow_dispatch:
+    inputs:
+      baseline:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  baseline:
+    if: inputs.baseline
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [fdc8548801e1450acf4a067fa77fb13a2dbbb330, 295abdfeefda864c7066a325c9658f889a81778f]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply the independent gate change to the stacked series
+        if: matrix.ref == '295abdfeefda864c7066a325c9658f889a81778f'
+        run: |
+          tree=$(git merge-tree --write-tree HEAD b942bf8c51958a227fe55d40fa807212ea532dbd)
+          test "$tree" = f84a1ac67ec29b11b51f0d35a01925a4c822f809
+          git diff HEAD "$tree" | git apply --index
+          test "$(git write-tree)" = "$tree"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.25.13"
+      - run: make lint test build
+      - run: go test -race ./...
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.4.0
+          govulncheck ./...
   build:
+    if: ${{ !inputs.baseline }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -50,6 +84,7 @@ jobs:
       - name: helm lint
         run: helm lint charts/shunt
   compatibility:
+    if: ${{ !inputs.baseline }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -83,6 +118,7 @@ jobs:
           PATCH
           go test ./mq -run '^TestLegacyProtection$' -count=1
   measure:
+    if: ${{ !inputs.baseline }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
