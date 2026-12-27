@@ -3,13 +3,36 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        ref: [7c7c750df41e71058a06f768b3e9892065851241, 999fab0b09e65adf844d19cf6fa6ba222f7c81e9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - name: Validate the PR and the combined series
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" == 999fab0b09e65adf844d19cf6fa6ba222f7c81e9 ]]; then
+            target=$(git merge-tree --write-tree HEAD 658e77771a3ea718572c6cff42111e43930476d3)
+            git diff HEAD "$target" | git apply --index
+            test "$(git write-tree)" = cb788bc2f7b0a9f6ce8bdead3e3f93c976c3cffa
+          fi
+          make lint test build GOTOOLCHAIN=local
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        profile: [suite, rate20, protected20]
+        profile: [suite, rate20, protected20, wide20]
     env:
       GOMAXPROCS: "2"
       PROFILE_SET: ${{ matrix.profile }}
@@ -25,24 +48,27 @@ jobs:
         run: |
           set -euo pipefail
           before=999fab0b09e65adf844d19cf6fa6ba222f7c81e9
-          recovery=3fff3df2c16033138541cc1ac577380ebe015943
+          previous=3fff3df2c16033138541cc1ac577380ebe015943
+          recovery=658e77771a3ea718572c6cff42111e43930476d3
           gates=cf1b9429f381c13cddd6761210ffbe08aa77601d
-          landing=305df8c54bb7f2716c6789bee98ed6311acbefb8
+          landing=7c7c750df41e71058a06f768b3e9892065851241
           logs=41bb7f04e6d53436b3b7d6e9ae44bda3e1c18805
           git merge-base --is-ancestor 18af8207bd7a45ad48a6f62f1ae9dd56279d9d2a "$landing"
           test "$(git merge-tree --write-tree "$gates" "$logs")" = "$(git rev-parse "$before^{tree}")"
           test "$(git merge-tree --write-tree "$gates" "$landing")" = "$(git rev-parse "$recovery^{tree}")"
+          baseline=$(git merge-tree --write-tree "$before" "$previous")
           tree=$(git merge-tree --write-tree "$before" "$recovery")
           echo "After: $tree"
-          test "$tree" = 9008ff65d9786d76047c28fe48119bac4a6ec985
-          git diff --stat "$before" "$tree"
+          test "$baseline" = 9008ff65d9786d76047c28fe48119bac4a6ec985
+          test "$tree" = cb788bc2f7b0a9f6ce8bdead3e3f93c976c3cffa
+          git diff --stat "$baseline" "$tree"
           for rev in before after; do
             dst="$RUNNER_TEMP/$rev"
             git worktree add --detach "$dst" "$before"
-            if [[ "$rev" == after ]]; then
-              git diff "$before" "$tree" | git -C "$dst" apply --index
-              test "$(git -C "$dst" write-tree)" = "$tree"
-            fi
+            target=$baseline
+            if [[ "$rev" == after ]]; then target=$tree; fi
+            git diff "$before" "$target" | git -C "$dst" apply --index
+            test "$(git -C "$dst" write-tree)" = "$target"
             git show HEAD:queue_load.go.txt > "$dst/internal/engine/load_linux_test.go"
             (cd "$dst" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
           done
@@ -53,7 +79,7 @@ jobs:
           profiles="$PROFILE_SET"
           orders=("before after" "after before")
           if [[ "$profiles" == suite ]]; then
-            profiles="busy protected large protectedLarge legacy limited slow filtered counted wide 2500 5000"
+            profiles="busy protected large protectedLarge legacy limited slow filtered counted wide 2500 5000 wide2500 wide5000"
             orders+=("after before" "before after")
           fi
           for order in "${orders[@]}"; do
