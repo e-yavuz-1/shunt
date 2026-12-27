@@ -2247,7 +2247,10 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		var status forge.CommitStatus
 		gate.release = &status
 		blocked, reason, gateErr := gate.blocks(ctx, e.fc, e.cfg.Owner, e.cfg.Repo, staged)
-		released := a.releasedPR == staged.Number || e.releaseStatus(status, a.stagingSHA, a.phaseSince)
+		// The last checkpoint may contain only the intent if delivery and
+		// timeout recovery both stopped before saving their results.
+		interrupted := !a.releasedAt.IsZero() && e.matchesRevocation(status, a.stagingSHA)
+		released := interrupted || a.releasedPR == staged.Number || e.releaseStatus(status, a.stagingSHA, a.phaseSince)
 		rerun := !blocked && gateErr == nil && !released && (scan || !checks.freshGate || merged > 0)
 		var result string
 		var runErr error
@@ -2371,7 +2374,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			e.retireRelease(ctx, a)
 			return true, merged, nil
 		}
-		if released && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
+		if released && !interrupted && !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
 			return false, merged, nil
 		}
 
@@ -2492,6 +2495,14 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
 				failed("schedule", err)
 				return false, merged, fmt.Errorf("restore auto-merge for PR #%d: %w", staged.Number, err)
+			}
+			// Scheduling can race a newer decision on this commit.
+			latest, found, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, current.Head.Sha, e.cfg.StatusCtx)
+			if err != nil {
+				return false, merged, err
+			}
+			if !found || !e.matchesRevocation(latest, a.stagingSHA) {
+				return true, merged, nil
 			}
 			if err := e.fc.SetCommitStatus(
 				ctx,
@@ -2848,6 +2859,10 @@ func (e *Engine) blockSkipped(ctx context.Context, a *activeBatch, pr forge.Pull
 	return false, e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "error", statusDescription("Skipped by merge queue"), a.debugURL)
 }
 
+func (e *Engine) matchesRevocation(status forge.CommitStatus, stage string) bool {
+	return status.Status == "error" && status.Description == statusDescription("Merge did not complete") && status.TargetURL == e.commitURL(stage)
+}
+
 // Recheck ownership after any repository scan before revoking a success.
 func (e *Engine) revokeRelease(ctx context.Context, pr forge.PullRequest, stage string, since time.Time, detached bool) (bool, error) {
 	if unique, err := e.uniqueHead(ctx, pr, detached); err != nil || !unique {
@@ -2857,15 +2872,13 @@ func (e *Engine) revokeRelease(ctx context.Context, pr forge.PullRequest, stage 
 	if err != nil || !ok {
 		return false, err
 	}
-	target := e.commitURL(stage)
-	description := statusDescription("Merge did not complete")
-	if status.Status == "error" && status.TargetURL == target && status.Description == description {
+	if e.matchesRevocation(status, stage) {
 		return true, nil // The previous write succeeded but its response may have been lost.
 	}
 	if !e.ownsSuccess(status, stage, since) {
 		return false, nil
 	}
-	err = e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "error", description, target)
+	err = e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "error", statusDescription("Merge did not complete"), e.commitURL(stage))
 	return err == nil, err
 }
 
