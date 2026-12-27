@@ -24,7 +24,7 @@ type verdictForge struct {
 func TestGateLinkUsesVerdictPoll(t *testing.T) {
 	for _, mode := range []string{"runs", "tasks", "missing link"} {
 		t.Run(mode, func(t *testing.T) {
-			m := newMock(-1, 2)
+			m := newMock(2, 2)
 			e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue"}, m, m)
 			if err := e.Reconcile(t.Context()); err != nil {
 				t.Fatal(err)
@@ -59,7 +59,8 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 			}
 			m.beforeRunURL = func(string) { t.Error("unexpected separate link lookup") }
 			e.fc = verdictForge{m, reader}
-			e.pending = [][]int{{1}} // Keep the verdict observable before resolution.
+			// Let this batch resolve first. A separate safety recheck can
+			// confirm the same failure without fetching a second link.
 			if _, err := e.checkActive(t.Context()); err != nil {
 				t.Fatal(err)
 			}
