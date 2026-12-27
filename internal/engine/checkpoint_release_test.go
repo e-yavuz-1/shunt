@@ -6,10 +6,26 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
+	"github.com/rbtr/shunt/internal/gitops"
 )
 
+type restartStager struct {
+	*mock
+	t *testing.T
+}
+
+func (s restartStager) BuildStaging(ctx context.Context, base, branch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
+	if s.latestStatus[1].Status != "pending" || !s.scheduleLive[1] {
+		s.t.Fatal("expected the old release to be withdrawn before restaging without cancelling the schedule")
+	}
+	stage, n, err := s.mock.BuildStaging(ctx, base, branch, refs)
+	s.batchOf[stage.SHA+"-restart"] = s.batchOf[stage.SHA]
+	stage.SHA += "-restart"
+	return stage, n, err
+}
+
 func TestRestoreWithdrawnRelease(t *testing.T) {
-	for _, mode := range []string{"cancelled", "closed", "foreign", "retry"} {
+	for _, mode := range []string{"cancelled", "closed", "foreign", "retry", "scheduled"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			store := &memoryCheckpointStore{}
@@ -26,7 +42,7 @@ func TestRestoreWithdrawnRelease(t *testing.T) {
 			}
 			if mode == "closed" {
 				m.prs[1].State = "closed"
-			} else {
+			} else if mode != "scheduled" {
 				m.automerge[1], m.scheduleLive[1] = false, false
 				m.automergeAt[1] = m.nextEventTime()
 			}
@@ -35,6 +51,9 @@ func TestRestoreWithdrawnRelease(t *testing.T) {
 				m.latestStatus[1] = status
 			}
 			e := New(cfg, m, m)
+			if mode == "scheduled" {
+				e = New(cfg, m, restartStager{m, t})
+			}
 			if mode == "retry" {
 				m.failStatusState, m.failStatusCount = "pending", 1
 				if err := e.Reconcile(t.Context()); err == nil || store.saved == nil || e.checkpointLoaded {
@@ -46,6 +65,21 @@ func TestRestoreWithdrawnRelease(t *testing.T) {
 			}
 			if (m.latestStatus[1].Status == "success") != (mode == "foreign") {
 				t.Fatalf("unexpected release after restart: %+v", m.latestStatus[1])
+			}
+			if mode == "scheduled" {
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if fresh := m.latestStatus[1]; fresh.Status != "success" || fresh.TargetURL == status.TargetURL {
+					t.Fatalf("missing fresh grant: %+v", fresh)
+				}
+				m.advanceNative()
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if len(m.staged) != 2 || len(m.merged) != 1 || m.merged[0] != 1 {
+					t.Fatalf("staged=%v merged=%v", m.staged, m.merged)
+				}
 			}
 		})
 	}
