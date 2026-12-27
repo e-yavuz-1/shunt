@@ -170,8 +170,9 @@ A merge advances the batch only when Shunt released that PR in this attempt
 and the forge reports the tested head and target branch. The built-in Git
 stager also pins the fetched heads and records the starting commit. Each
 native merge must have that commit (or the preceding native merge) as its
-first parent. Before granting success, shunt rechecks the staging result and
-the built-in client reads the current base tip. A pending rerun waits. A
+first parent. After scanning open PRs for shared heads, shunt rechecks the
+staging result, PR and schedule. The built-in client reads the current
+base tip before granting success. A pending rerun waits. A
 superseded success or changed base sends the remaining PRs through staging
 again. These reads and the forge's merge are not atomic. Protect the target
 branch against out-of-band changes.
@@ -217,6 +218,11 @@ pending until the target can be verified.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
+
+If a success write returns an error, the running worker still checks for
+shared heads and schedule changes. An ambiguous write cannot prove a merge.
+When the schedule is withdrawn, the worker retries failed revocation of its
+own success before dropping the batch.
 
 During release, shunt renews its lease between validation steps. After a
 partial timeout recovery, the active worker retries the interrupted step
