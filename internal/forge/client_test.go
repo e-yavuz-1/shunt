@@ -178,7 +178,7 @@ func TestScheduleAutomergeRejectsWithoutExposingResponse(t *testing.T) {
 			defer srv.Close()
 
 			result, err := New(srv.URL, "token").ScheduleAutomerge(t.Context(), "o", "r", 7, "merge", "tip")
-			if result.Eligible || (err == nil) != (status == http.StatusUnprocessableEntity) {
+			if result.Eligible || err == nil {
 				t.Fatalf("unexpected eligibility or error for HTTP %d", status)
 			}
 			if err != nil && (strings.Contains(err.Error(), "private-response") || !strings.Contains(err.Error(), strconv.Itoa(status))) {
