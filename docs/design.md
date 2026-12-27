@@ -158,6 +158,11 @@ keep matching `mq/**`.
 `land` releases only the first remaining PR. A commit status applies to every
 PR sharing that head, even across target branches. Shunt skips shared heads
 at admission and checks all open PRs again before publishing success.
+The built-in client requests 100 open PRs per page. If the first request
+returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
+client lifetime. Each scan starts from page one. When a released head
+changes, one scan checks ownership of the old head. The new head is checked
+separately after any write.
 If another PR inherits a released head, the built-in client marks its own
 success pending on the next check. It matches the queue context, successful
 result, description and staging URL before writing. This also applies when

@@ -838,6 +838,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
+		var releasePRs []forge.PullRequest
 		outstanding := a.releasedPR == staged.Number || a.uncertain
 		if outstanding && a.recovery == nil && !current.Merged && (current.State != "open" || current.Base.Ref != e.cfg.Base) {
 			// The old head may disappear from the open list on close or retarget.
@@ -845,8 +846,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, err
 			}
 		} else if outstanding && a.recovery == nil {
-			shared, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA)
+			releasePRs, err = e.openPRs(ctx, "")
 			ctx = e.currentWindow(ctx)
+			if err != nil {
+				return false, merged, err
+			}
+			shared, err := e.checkOpenRelease(ctx, releasePRs, staged.Number, staged.Head.Sha, a.stagingSHA)
 			if err != nil {
 				return false, merged, err
 			}
@@ -877,12 +882,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("an earlier PR failed to merge", a.prs[1:])
 		}
 		if current.Head.Sha != staged.Head.Sha {
-			open, err := e.openPRs(ctx, "")
-			ctx = e.currentWindow(ctx)
-			if err != nil {
-				return false, merged, err
+			// The release check already looked for owners of the old head.
+			// skipLand checks the new head separately after any status write.
+			if releasePRs == nil {
+				releasePRs, err = e.openPRs(ctx, "")
+				ctx = e.currentWindow(ctx)
+				if err != nil {
+					return false, merged, err
+				}
 			}
-			if !slices.ContainsFunc(open, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
+			if !slices.ContainsFunc(releasePRs, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
 				if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
 					return false, merged, err
 				}
