@@ -91,7 +91,10 @@ func (s *Stager) BuildStaging(ctx context.Context, base, baseAnchor, stagingBran
 			workDir = parent
 		}
 		cmd := gitCommand(ctx, workDir, auth, args...)
-		out, err := cmd.CombinedOutput()
+		out, err := cmd.Output()
+		if exit, ok := err.(*exec.ExitError); ok {
+			out = append(out, exit.Stderr...)
+		}
 		return strings.TrimSpace(string(out)), err
 	}
 

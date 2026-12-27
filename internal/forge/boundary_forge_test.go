@@ -10,6 +10,80 @@ import (
 	"testing"
 )
 
+func TestRejectPartialForgeReads(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"comments", `[{"id":1,"body":"first"}]`},
+		{"pull", `{"number":1,"head":{"sha":"tip"}}`},
+		{"pulls", `[{"number":1,"head":{"sha":"tip"}}]`},
+		{"statuses", `[{"id":1,"context":"gate","status":"success"}]`},
+		{"timeline", `[{"id":1,"type":"pull_scheduled_merge"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page") == "2" {
+					fmt.Fprint(w, "[]")
+					return
+				}
+				w.Header().Set("X-Total-Count", "1")
+				w.WriteHeader(http.StatusPartialContent)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			c := New(server.URL, "test")
+			var err error
+			switch tc.name {
+			case "comments":
+				_, err = c.listIssueComments(t.Context(), "o", "r", 1)
+			case "pull":
+				_, err = c.GetPRState(t.Context(), "o", "r", 1)
+			case "pulls":
+				_, err = c.ListOpenPRs(WithHeadCheck(t.Context(), 1, "tip"), "o", "r", "")
+			case "statuses":
+				_, err = c.CommitStatuses(t.Context(), "o", "r", "tip")
+			case "timeline":
+				_, err = c.AutomergeState(t.Context(), "o", "r", 1)
+			}
+			if err == nil {
+				t.Error("accepted partial HTTP response as complete evidence")
+			}
+		})
+	}
+}
+
+func TestContradictoryTaskConclusion(t *testing.T) {
+	c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{
+		{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", Event: "push", RunNumber: 1, Status: "success", Conclusion: "failure"},
+	}})
+	if status, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && status == "success" {
+		t.Error("task success overrode its failure conclusion")
+	}
+}
+
+func TestEnsureBranchProtectionRejectsShadowedExactRule(t *testing.T) {
+	const exact = `{"rule_name":"main","enable_push":true,"enable_push_whitelist":true,"enable_status_check":true,"status_check_contexts":["merge-queue"]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected protection write: %s", r.Method)
+		}
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/branch_protections/main":
+			fmt.Fprint(w, exact)
+		case "/api/v1/repos/o/r/branch_protections":
+			fmt.Fprintf(w, `[{"rule_name":"*"},%s]`, exact)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	changed, err := New(server.URL, "test").EnsureBranchProtection(t.Context(), "o", "r", "main", "merge-queue", "bot")
+	if changed || err == nil {
+		t.Errorf("accepted shadowed protection: changed=%t, err=%v", changed, err)
+	}
+}
+
 func TestGiteaGateEvidence(t *testing.T) {
 	const identity = `"id":7,"path":".gitea/workflows/check.yml","run_number":3,"head_branch":"stage","head_sha":"tip"`
 	for _, tc := range []struct {

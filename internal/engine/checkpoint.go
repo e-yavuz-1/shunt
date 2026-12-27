@@ -256,6 +256,7 @@ func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.P
 		stagingBranch:      snap.StagingBranch,
 		stagingSHA:         snap.StagingSHA,
 		savedStage:         snap.StagingSHA,
+		restoredSince:      snap.PhaseSince,
 		baseGen:            snap.BaseGeneration,
 		outcome:            snap.Outcome,
 		phase:              phase,

@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject partial HTTP responses and contradictory task results before
+  using them as evidence for a merge.
+- Check the effective branch protection rule during discovery, including
+  when an exact rule already appears configured.
+- Preserve a newer grant during timeout recovery. After an interrupted
+  revocation, require a fresh staging run before granting success again.
+- Keep Git diagnostics separate from staging commit and tree IDs.
+- Use the link from the final successful run when a rerun changes it
+  before release.
+
 ### Changed
 
 - Helm upgrades from topic discovery with both settings now require an

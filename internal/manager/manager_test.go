@@ -162,22 +162,23 @@ batch_linger: 20s
 batch_target: 3
 bisect_fanout: 2
 `))
-		case "/api/v1/repos/o/r/branch_protections/trunk":
+		case "/api/v1/repos/o/r/branch_protections":
 			if r.Method != http.MethodGet {
 				t.Fatalf("branch protection method = %s, want GET", r.Method)
 			}
 			protectedBranch = "trunk"
-			_ = json.NewEncoder(w).Encode(forge.BranchProtection{
+			_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{
+				RuleName:               "trunk",
 				EnableStatusCheck:      true,
 				StatusCheckContexts:    []string{"shunt"},
 				EnablePush:             true,
 				EnablePushWhitelist:    true,
 				PushWhitelistUsernames: []string{},
-			})
+			}})
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
-		if r.URL.Path == "/api/v1/repos/o/r/branch_protections/trunk" {
+		if r.URL.Path == "/api/v1/repos/o/r/branch_protections" {
 			protectedContext = "shunt"
 		}
 	}))
@@ -247,10 +248,10 @@ func TestIdleTopicReads(t *testing.T) {
 				case strings.HasSuffix(path, "/raw/.shunt.yml"):
 					configs.Add(1)
 					http.NotFound(w, r)
-				case strings.HasSuffix(path, "/branch_protections/main"):
+				case strings.HasSuffix(path, "/branch_protections"):
 					protections.Add(1)
-					_ = json.NewEncoder(w).Encode(forge.BranchProtection{EnablePush: true, EnablePushWhitelist: true,
-						EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}})
+					_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{RuleName: "main", EnablePush: true, EnablePushWhitelist: true,
+						EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}}})
 				case strings.HasSuffix(path, "/branch_protections/mq/main/staging*"):
 					protections.Add(1)
 					writeSatisfiedStagingProtection(t, w, r)
@@ -303,17 +304,18 @@ func TestRefreshUsesDefaultsWhenRepoConfigMissing(t *testing.T) {
 			}}})
 		case "/api/v1/repos/o/r/raw/.shunt.yml":
 			http.NotFound(w, r)
-		case "/api/v1/repos/o/r/branch_protections/main":
+		case "/api/v1/repos/o/r/branch_protections":
 			if r.Method != http.MethodGet {
 				t.Fatalf("branch protection method = %s, want GET", r.Method)
 			}
-			_ = json.NewEncoder(w).Encode(forge.BranchProtection{
+			_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{
+				RuleName:               "main",
 				EnableStatusCheck:      true,
 				StatusCheckContexts:    []string{"merge-queue"},
 				EnablePush:             true,
 				EnablePushWhitelist:    true,
 				PushWhitelistUsernames: []string{},
-			})
+			}})
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
@@ -360,14 +362,15 @@ func TestRefreshEnsuresWebhookWhenConfigured(t *testing.T) {
 			}}})
 		case "/api/v1/repos/o/r/raw/.shunt.yml":
 			http.NotFound(w, r)
-		case "/api/v1/repos/o/r/branch_protections/main":
-			_ = json.NewEncoder(w).Encode(forge.BranchProtection{
+		case "/api/v1/repos/o/r/branch_protections":
+			_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{
+				RuleName:               "main",
 				EnableStatusCheck:      true,
 				StatusCheckContexts:    []string{"merge-queue"},
 				EnablePush:             true,
 				EnablePushWhitelist:    true,
 				PushWhitelistUsernames: []string{},
-			})
+			}})
 		case "/api/v1/repos/o/r/hooks":
 			switch r.Method {
 			case http.MethodGet:
