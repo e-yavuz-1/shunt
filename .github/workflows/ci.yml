@@ -90,7 +90,6 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-    if: ${{ !inputs.compare_only }}
         image: postgres:16
         env:
           POSTGRES_PASSWORD: test-only
