@@ -59,10 +59,20 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 			}
 			m.beforeRunURL = func(string) { t.Error("unexpected separate link lookup") }
 			e.fc = verdictForge{m, reader}
+			headReads := 0
+			m.beforeGetPR = func(int) {
+				if reads.Load() > 0 && a.outcome == "" {
+					headReads++
+				}
+			}
+			wantReads := len(a.prs)
 			// Let this batch resolve first. A separate safety recheck can
 			// confirm the same failure without fetching a second link.
 			if _, err := e.checkActive(t.Context()); err != nil {
 				t.Fatal(err)
+			}
+			if headReads != wantReads {
+				t.Errorf("post-verdict head reads = %d, want %d", headReads, wantReads)
 			}
 			want := runURL
 			if mode == "missing link" {
