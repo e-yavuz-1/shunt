@@ -35,14 +35,16 @@ func TestLeaseDuringOpenPRPages(t *testing.T) {
 	for _, lose := range []bool{false, true} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			page := r.URL.Query().Get("page")
-			time.Sleep(600 * time.Millisecond)
+			// Cross the renewal threshold, leaving room for the shared
+			// limiter to wait half a second before the first request.
+			time.Sleep(1100 * time.Millisecond)
 			w.Header().Set("X-Total-Count", "2")
 			fmt.Fprintf(w, `[{"number":%s,"state":"open","base":{"ref":"main"},"head":{"sha":"head-%s"}}]`, page, page)
 		}))
 		m := newMock(-1, 1, 2)
 		lease := &scanLease{lose: lose}
 		store := &memoryCheckpointStore{}
-		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", Lease: lease, LeaseTTL: 2 * time.Second, Checkpoint: store}, pagedForge{m, forge.New(srv.URL, "token")}, m)
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", Lease: lease, LeaseTTL: 4 * time.Second, Checkpoint: store}, pagedForge{m, forge.New(srv.URL, "token")}, m)
 		err := e.Reconcile(t.Context())
 		srv.Close()
 		if lose {
