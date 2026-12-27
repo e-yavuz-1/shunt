@@ -81,15 +81,15 @@ type outageCircuit struct {
 	rateLimited time.Time
 }
 
-func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
-	return c.requestWithHeaders(ctx, method, path, body, nil)
-}
-
 type scanWindowKey struct{}
 
 // WithScanWindow gives each request in a paginated scan a bounded work window.
 func WithScanWindow(ctx context.Context, renew func(context.Context) (context.Context, error)) context.Context {
 	return context.WithValue(ctx, scanWindowKey{}, renew)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
+	return c.requestWithHeaders(ctx, method, path, body, nil)
 }
 
 func (c *Client) requestWithHeaders(ctx context.Context, method, path string, body any, headers *http.Header) ([]byte, int, error) {
