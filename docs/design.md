@@ -174,9 +174,17 @@ protection rule directly: `readyNumbers` reads the protection config once per
 admission pass and, when the rule requires approvals or blocks on reviews, the
 PR's review list. Insufficient approvals, live official changes requested or
 outstanding official review requests can block admission under these rules.
-Each required status on the returned rule, except shunt's own, must succeed
-on the current head. Names are exact. Shunt does not expand wildcard rules
-or status patterns. Embedded clients can supply these checks through
+The built-in client selects the first matching rule in the forge's ordered
+branch protection list. Plain branch names ignore case. In patterns, `*` and
+`?` match within one path segment and preserve case. Unsupported patterns
+(such as `**`, character classes, alternation or escapes) stop the lookup.
+Before creating or updating a base rule, topic discovery checks the ordered
+list and refuses to shadow or edit an effective shared rule. Single-repository
+mode leaves base protection to the operator.
+Admission, retries and release wait if the list is unavailable (including
+HTTP 404), no rule matches, or the effective rule does not explicitly require
+the configured queue status. Each other required status must succeed on the
+current head. Status names are exact. Embedded clients can supply checks through
 `mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
 implementations. If the combined lookup fails, admission waits.
 Shunt rechecks statuses and reviews before staging (including retries) and
