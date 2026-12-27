@@ -37,6 +37,30 @@ func (f *releaseFault) SetCommitStatus(ctx context.Context, owner, repo, sha, na
 	return nil
 }
 
+type shareOnWithdrawal struct{ *mock }
+
+func (f shareOnWithdrawal) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
+	if sha == "head-1" && state == "error" {
+		f.addPR(2)
+		f.prs[2].Head.Sha, f.prs[2].Base.Ref = "new", "other"
+	}
+	return f.mock.SetCommitStatus(ctx, owner, repo, sha, name, state, desc, target)
+}
+
+func TestNewHeadSharedDuringWithdrawal(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue"}, shareOnWithdrawal{m}, m)
+	for range 2 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.prs[1].Head.Sha = "new"
+	if err := e.Reconcile(t.Context()); err != nil || m.prs[2] == nil || len(m.statuses) != 3 || m.statuses[2] != "head-1:error" {
+		t.Fatalf("statuses=%v err=%v", m.statuses, err)
+	}
+}
+
 func TestReleaseChangedDuringFinalScan(t *testing.T) {
 	for _, change := range []string{"withdrawn", "replaced", "rerun"} {
 		t.Run(change, func(t *testing.T) {

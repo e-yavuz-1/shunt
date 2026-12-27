@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -96,6 +97,7 @@ type Client struct {
 	cfg          Config
 	limiter      *tokenBucket
 	outage       outageCircuit
+	smallPRPages atomic.Bool
 }
 
 func New(instanceURL, token string) *Client {
@@ -624,7 +626,7 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page) + filter
 		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
 		// Try the smaller page first, then drop an unsupported filter.
-		if page == 1 && filter != "" && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		if page == 1 && (limit > 50 || filter != "") && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
 			if limit > 50 {
 				limit = 50
 			} else {
@@ -780,6 +782,10 @@ func (c *Client) ListReviews(ctx context.Context, owner, repo string, index int)
 // or infer a live schedule from a truncated timeline.
 func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) int64) ([]T, error) {
 	timeline := strings.HasSuffix(path, "/timeline")
+	limit := issuePageLimit
+	if strings.HasSuffix(path, "/pulls?state=open") && !c.smallPRPages.Load() {
+		limit = 100
+	}
 	if strings.Contains(path, "?") {
 		path += "&"
 	} else {
@@ -791,8 +797,15 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 	var counted bool
 	for page := 1; ; page++ {
 		var header http.Header
-		url := fmt.Sprintf("%slimit=%d&page=%d", path, issuePageLimit, page)
-		data, _, err := c.requestWithHeaders(ctx, http.MethodGet, url, nil, &header)
+		url := fmt.Sprintf("%slimit=%d&page=%d", path, limit, page)
+		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, url, nil, &header)
+		// Remember only a rejected page size. Never mix offsets in one scan.
+		if page == 1 && limit > issuePageLimit && (status == 400 || status == 422) {
+			c.smallPRPages.Store(true)
+			limit = issuePageLimit
+			page--
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

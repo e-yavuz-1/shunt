@@ -53,3 +53,50 @@ func checkActivity(t *testing.T, c *metrics.Collector, want string) {
 		t.Errorf("want %s, got %s", want, data)
 	}
 }
+
+func TestActivityBetweenBatches(t *testing.T) {
+	for _, comments := range []bool{false, true} {
+		c := metrics.New()
+		m := newMock(-1, 1, 2)
+		e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c, MaxBatch: 1, QueueComments: comments}, m, m)
+		drive(e, 3)
+		if !m.prs[1].Merged || m.prs[2].Merged || c.StatusSnapshot().Queues[0].Activity == "idle" {
+			t.Errorf("comments=%v: staged=%v activity=%s", comments, m.staged, c.StatusSnapshot().Queues[0].Activity)
+		}
+	}
+}
+
+func TestActivityAfterCommentRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := metrics.New()
+		m := newMock(-1, 1, 2)
+		m.automerge[1], m.automerge[2] = false, false
+		reads := 0
+		m.beforeAutomergeState = func(int) {
+			reads++
+			if reads == 3 {
+				time.Sleep(12 * time.Second)
+			}
+		}
+		lease := &scanLease{}
+		e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c, Lease: lease, QueueComments: true}, m, m)
+		if err := e.Reconcile(t.Context()); err != nil || lease.calls < 2 {
+			t.Fatalf("calls=%d err=%v", lease.calls, err)
+		}
+		checkActivity(t, c, "idle")
+	})
+}
+
+func TestActivityAfterStagingConflict(t *testing.T) {
+	c := metrics.New()
+	m := newMock(-1, 1, 2)
+	m.conflictPR, m.conflictFirst = 1, true
+	e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c, MaxBatch: 1}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !m.bounced[1] || !m.automerge[2] {
+		t.Fatal("expected only the first PR to bounce")
+	}
+	checkActivity(t, c, "unknown")
+}

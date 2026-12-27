@@ -46,6 +46,10 @@ func TestEngineLiveCleanupIntegration(t *testing.T) {
 	if _, err := fc.EnsureStagingBranchProtection(ctx, owner, repo, scope, botUser); err != nil {
 		t.Fatalf("EnsureStagingBranchProtection: %v", err)
 	}
+	tip, err := fc.BranchHead(ctx, owner, repo, base)
+	if err != nil || tip == "" {
+		t.Fatalf("base tip: %q, %v", tip, err)
+	}
 	createdBranches := []string{}
 	t.Cleanup(func() {
 		// Remove the protection rule first so every created test branch is unprotected and deletable.
@@ -68,7 +72,7 @@ func TestEngineLiveCleanupIntegration(t *testing.T) {
 		var logBuf bytes.Buffer
 		e := New(Config{Owner: owner, Repo: repo, Base: base, StatusCtx: "merge-queue", StagingBranch: "mq/" + base + "/staging"}, fc, nil)
 		e.logger = slog.New(slog.NewTextHandler(&logBuf, nil))
-		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: protectedBranch, stagingSHA: "sha"}
+		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: protectedBranch, stagingSHA: tip}
 		e.active = []*activeBatch{a}
 
 		e.cleanupBatch(ctx, a)
@@ -98,7 +102,7 @@ func TestEngineLiveCleanupIntegration(t *testing.T) {
 		var logBuf bytes.Buffer
 		e := New(Config{Owner: owner, Repo: repo, Base: base, StatusCtx: "merge-queue", StagingBranch: "mq/" + base + "/staging"}, fc, nil)
 		e.logger = slog.New(slog.NewTextHandler(&logBuf, nil))
-		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: unprotectedBranch, stagingSHA: "sha"}
+		a := &activeBatch{prs: []forge.PullRequest{{Number: 1}}, stagingBranch: unprotectedBranch, stagingSHA: tip}
 		e.active = []*activeBatch{a}
 
 		e.cleanupBatch(ctx, a)

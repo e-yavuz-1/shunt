@@ -135,6 +135,7 @@ type Engine struct {
 	active  []*activeBatch
 	now     func() time.Time
 
+	emptyScan      bool // admission confirmed an empty queue this pass
 	lingerSince    time.Time
 	queueFirstSeen map[int]time.Time
 	baseGen        int
@@ -189,10 +190,13 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
+	e.emptyScan = false
 	if c := e.cfg.Metrics; c != nil {
 		c.SetActivityDeadline(e.metricLabels(), time.Time{})
 	}
 	if e.durableLease {
+		// Keep the renewal hook across pages and successive work windows.
+		ctx = forge.WithScanWindow(ctx, e.renewWindow)
 		e.window = &leaseWindow{parent: ctx}
 		ctx, e.window.cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
 		e.window.work = ctx
@@ -283,8 +287,12 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			e.logger.Error("queue status comment sync failed", "event", "queue_comment_sync_failed", "error", logging.Error(commentErr))
 		}
 	}
+	ctx = e.currentWindow(ctx)
 	e.observeQueue()
-	if c := e.cfg.Metrics; c != nil && err == nil && ctx.Err() == nil && e.leaseHeld {
+	// Resolving a batch skips admission. An empty local list then proves
+	// nothing about the next batch until the next scan.
+	observed := e.emptyScan || len(e.active)+len(e.pending) > 0 || !e.lingerSince.IsZero()
+	if c := e.cfg.Metrics; c != nil && observed && err == nil && ctx.Err() == nil && e.leaseHeld {
 		c.SetActivityDeadline(e.metricLabels(), e.leaseUntil)
 	}
 	return err
@@ -460,6 +468,11 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		if err != nil {
 			return false, "", err
 		}
+		// A previous staging attempt may still merge after a restart.
+		// Leave its grant alone and admit unrelated heads.
+		if ok && status.Status == "success" && status.Description == landingSuccessDescription && (status.TargetURL != "" || hasStatusTarget(fc)) {
+			return true, "awaiting native merge from an earlier staging attempt", nil
+		}
 		if ok && (status.Status == "error" || status.Status == "failure") &&
 			(status.Description == statusDescription("Merge did not complete") || status.Description == statusDescription("Bounced from merge queue")) &&
 			(status.CreatedAt.IsZero() || !schedule.UpdatedAt.After(status.CreatedAt)) {
@@ -585,6 +598,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		e.observeReady(ready)
 		if len(ready) == 0 {
+			e.emptyScan = true
 			e.lingerSince = time.Time{}
 			return false, nil
 		}
@@ -869,6 +883,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
+		var releasePRs []forge.PullRequest
 		outstanding := a.releasedPR == staged.Number || a.uncertain
 		if outstanding && a.recovery == nil && !current.Merged && (current.State != "open" || current.Base.Ref != e.cfg.Base) {
 			// The old head may disappear from the open list on close or retarget.
@@ -876,8 +891,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, err
 			}
 		} else if outstanding && a.recovery == nil {
-			shared, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA)
+			releasePRs, err = e.openPRs(ctx, "")
 			ctx = e.currentWindow(ctx)
+			if err != nil {
+				return false, merged, err
+			}
+			shared, err := e.checkOpenRelease(ctx, releasePRs, staged.Number, staged.Head.Sha, a.stagingSHA)
 			if err != nil {
 				return false, merged, err
 			}
@@ -908,12 +927,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("an earlier PR failed to merge", a.prs[1:])
 		}
 		if current.Head.Sha != staged.Head.Sha {
-			open, err := e.openPRs(ctx, "")
-			ctx = e.currentWindow(ctx)
-			if err != nil {
-				return false, merged, err
+			// The release check already looked for owners of the old head.
+			// skipLand checks the new head separately after any status write.
+			if releasePRs == nil {
+				releasePRs, err = e.openPRs(ctx, "")
+				ctx = e.currentWindow(ctx)
+				if err != nil {
+					return false, merged, err
+				}
 			}
-			if !slices.ContainsFunc(open, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
+			if !slices.ContainsFunc(releasePRs, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
 				if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
 					return false, merged, err
 				}
@@ -1280,7 +1303,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, nil
 			}
 			select {
-			case <-ctx.Done():
+			case <-e.currentWindow(ctx).Done():
 				return false, merged, nil
 			case <-time.After(nativeMergePoll):
 			}
@@ -1320,12 +1343,16 @@ func (e *Engine) timeoutTargetMatches(target, expected string) bool {
 	if target != "" {
 		return target == expected
 	}
-	// Only legacy embedded clients omit the target from their status API.
-	if _, builtIn := e.fc.(*forge.Client); builtIn {
-		return false
+	return !hasStatusTarget(e.fc)
+}
+
+// Only legacy embedded clients omit the target from their status API.
+func hasStatusTarget(fc ForgeAPI) bool {
+	if _, builtIn := fc.(*forge.Client); builtIn {
+		return true
 	}
-	reader, ok := e.fc.(interface{ HasStatusTarget() bool })
-	return !ok || !reader.HasStatusTarget()
+	reader, ok := fc.(interface{ HasStatusTarget() bool })
+	return ok && reader.HasStatusTarget()
 }
 
 func (e *Engine) nativeMergeTimedOut(a *activeBatch, statusCreatedAt time.Time) bool {
@@ -1770,13 +1797,14 @@ func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	e.removeActive(a)
 	rule, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch)
 	if err != nil {
-		e.batchLogger(a).Warn("cannot verify staging protection", "event", "branch_cleanup_failed", "error", logging.Error(err))
+		e.logger.Warn("cannot verify staging protection", "event", "branch_cleanup_failed", "branch", a.stagingBranch)
 		return
 	}
 	if rule.RuleName != "" {
 		return
 	}
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
+	reader, _ := e.fc.(branchReader)
+	if err := e.deleteUnprotectedStaging(ctx, reader, a.stagingBranch, a.stagingSHA); err != nil {
 		e.batchLogger(a).Warn("failed to delete staging branch", "event", "branch_cleanup_failed",
 			"branch", a.stagingBranch, "error", logging.Error(err))
 	}
@@ -1844,6 +1872,7 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ctx = e.currentWindow(ctx)
 	want := make(map[int]string, len(statuses))
 	for _, status := range statuses {
 		want[status.number] = e.queueCommentBody(status)
@@ -1915,6 +1944,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 	}
 	if len(states) == 0 {
 		ready, err := e.readyNumbers(ctx)
+		e.emptyScan = e.emptyScan && err == nil && len(ready) == 0
 		if err != nil {
 			return nil, err
 		}
