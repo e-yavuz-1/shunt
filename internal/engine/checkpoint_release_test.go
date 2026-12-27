@@ -14,7 +14,12 @@ func TestRestoreWithdrawnRelease(t *testing.T) {
 			m := newMock(-1, 1)
 			store := &memoryCheckpointStore{}
 			cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "mq/main/staging", Checkpoint: store}
-			drive(New(cfg, m, m), 2)
+			first := New(cfg, m, m)
+			for range 2 {
+				if err := first.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
 			status := m.latestStatus[1]
 			if status.Status != "success" || store.saved == nil {
 				t.Fatal("missing checkpointed release")
