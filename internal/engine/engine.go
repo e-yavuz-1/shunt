@@ -457,7 +457,7 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		}
 		// A previous staging attempt may still merge after a restart.
 		// Leave its grant alone and admit unrelated heads.
-		if ok && status.Status == "success" && status.Description == landingSuccessDescription && status.TargetURL != "" {
+		if ok && status.Status == "success" && status.Description == landingSuccessDescription && (status.TargetURL != "" || hasStatusTarget(fc)) {
 			return true, "awaiting native merge from an earlier staging attempt", nil
 		}
 		if ok && (status.Status == "error" || status.Status == "failure") &&
@@ -1302,12 +1302,16 @@ func (e *Engine) timeoutTargetMatches(target, expected string) bool {
 	if target != "" {
 		return target == expected
 	}
-	// Only legacy embedded clients omit the target from their status API.
-	if _, builtIn := e.fc.(*forge.Client); builtIn {
-		return false
+	return !hasStatusTarget(e.fc)
+}
+
+// Only legacy embedded clients omit the target from their status API.
+func hasStatusTarget(fc ForgeAPI) bool {
+	if _, builtIn := fc.(*forge.Client); builtIn {
+		return true
 	}
-	reader, ok := e.fc.(interface{ HasStatusTarget() bool })
-	return !ok || !reader.HasStatusTarget()
+	reader, ok := fc.(interface{ HasStatusTarget() bool })
+	return ok && reader.HasStatusTarget()
 }
 
 func (e *Engine) nativeMergeTimedOut(a *activeBatch, statusCreatedAt time.Time) bool {
