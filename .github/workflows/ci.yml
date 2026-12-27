@@ -1,9 +1,15 @@
 name: ci
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      compare_only:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   validate:
+    if: ${{ !inputs.compare_only }}
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -54,7 +60,9 @@ jobs:
             git worktree add --detach "$dst" "$before"
             target=$baseline
             if [[ "$rev" == after ]]; then target=$tree; fi
-            git diff "$before" "$target" | git -C "$dst" apply --index
+            if [[ "$target" != "$baseline" ]]; then
+              git diff "$before" "$target" | git -C "$dst" apply --index
+            fi
             test "$(git -C "$dst" write-tree)" = "$target"
             git show HEAD:queue_load.go.txt > "$dst/internal/engine/load_linux_test.go"
             (cd "$dst" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
@@ -77,10 +85,12 @@ jobs:
             done
           done
   postgres:
+    if: ${{ !inputs.compare_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
+    if: ${{ !inputs.compare_only }}
         image: postgres:16
         env:
           POSTGRES_PASSWORD: test-only
