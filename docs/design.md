@@ -180,7 +180,13 @@ An unexpected merge or missing parent evidence sends the rest
 back for a fresh test. This can happen with multi-commit rebases.
 A failed fetch is retried without treating the PR as a merge conflict. Hosts
 using the public `mq.Stager` interface supply only the staging tip, so the
-first-parent check does not apply there.
+first-parent check does not apply there. The built-in stager clones only
+the base branch and limits staging to 15 minutes or the caller's earlier
+deadline. A timeout is an infrastructure error, not a PR conflict.
+
+Embedded clients can implement `mq.CommitStatusWithTarget` to supply the
+staging URL with the latest status. Without that evidence shunt cannot
+withdraw an inherited success on behalf of a particular staging attempt.
 
 Terminal outcomes are also written back to source PRs:
 
