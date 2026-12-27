@@ -89,8 +89,8 @@ func TestActivityAfterCommentRenewal(t *testing.T) {
 
 func TestActivityAfterStagingConflict(t *testing.T) {
 	c := metrics.New()
-	m := newMock(1, 1, 2)
-	m.conflictFirst = true
+	m := newMock(-1, 1, 2)
+	m.conflictPR, m.conflictFirst = 1, true
 	e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c, MaxBatch: 1}, m, m)
 	if err := e.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
