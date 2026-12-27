@@ -869,6 +869,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
+		var releasePRs []forge.PullRequest
 		outstanding := a.releasedPR == staged.Number || a.uncertain
 		if outstanding && a.recovery == nil && !current.Merged && (current.State != "open" || current.Base.Ref != e.cfg.Base) {
 			// The old head may disappear from the open list on close or retarget.
@@ -876,8 +877,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return false, merged, err
 			}
 		} else if outstanding && a.recovery == nil {
-			shared, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA)
+			releasePRs, err = e.openPRs(ctx, "")
 			ctx = e.currentWindow(ctx)
+			if err != nil {
+				return false, merged, err
+			}
+			shared, err := e.checkOpenRelease(ctx, releasePRs, staged.Number, staged.Head.Sha, a.stagingSHA)
 			if err != nil {
 				return false, merged, err
 			}
@@ -908,12 +913,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("an earlier PR failed to merge", a.prs[1:])
 		}
 		if current.Head.Sha != staged.Head.Sha {
-			open, err := e.openPRs(ctx, "")
-			ctx = e.currentWindow(ctx)
-			if err != nil {
-				return false, merged, err
+			// The release check already looked for owners of the old head.
+			// skipLand checks the new head separately after any status write.
+			if releasePRs == nil {
+				releasePRs, err = e.openPRs(ctx, "")
+				ctx = e.currentWindow(ctx)
+				if err != nil {
+					return false, merged, err
+				}
 			}
-			if !slices.ContainsFunc(open, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
+			if !slices.ContainsFunc(releasePRs, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
 				if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
 					return false, merged, err
 				}
@@ -1764,11 +1773,18 @@ func (e *Engine) removeActive(a *activeBatch) {
 	}
 }
 
-// cleanupBatch removes the batch from the active list and deletes its staging
-// branch. Called on every path that finishes with a batch (land, skip, bounce).
+// cleanupBatch retires the batch even when the forge protects its staging ref.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
+	rule, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch)
+	if err != nil {
+		e.logger.Warn("cannot verify staging protection", "event", "branch_cleanup_failed", "branch", a.stagingBranch)
+		return
+	}
+	if rule.RuleName != "" {
+		return
+	}
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
 		e.batchLogger(a).Warn("failed to delete staging branch", "event", "branch_cleanup_failed",
 			"branch", a.stagingBranch, "error", logging.Error(err))
