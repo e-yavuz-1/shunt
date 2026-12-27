@@ -27,7 +27,7 @@ func (alwaysHeldLease) AcquireLease(context.Context, checkpoint.QueueKey, string
 	return true, nil
 }
 
-// A scan can span many rate-limited requests. Renew between PRs, while the
+// A scan can span many rate-limited requests. Renew between requests while the
 // previous work window is still valid. Individual operations stay bounded.
 type leaseWindow struct {
 	parent context.Context
@@ -36,9 +36,6 @@ type leaseWindow struct {
 }
 
 func (e *Engine) openPRs(ctx context.Context, base string) ([]forge.PullRequest, error) {
-	if e.window != nil {
-		ctx = forge.WithScanWindow(ctx, e.renewWindow)
-	}
 	return e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 }
 
