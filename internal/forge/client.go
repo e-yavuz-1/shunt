@@ -630,6 +630,8 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 				row.PrettyRef != "" && row.PrettyRef != ref ||
 				row.IndexInRepo != 0 && row.IndexInRepo != row.RunNumber {
 				return nil, errors.New("conflicting task identity")
+			} else if row.Conclusion != "" && row.Conclusion != row.Status {
+				return nil, errors.New("conflicting task result")
 			}
 			if head != sha || branch != "" && ref != branch {
 				return nil, errors.New("incomplete staging identity")
