@@ -83,6 +83,8 @@ batch_linger: 20s
 batch_target: 3
 bisect_fanout: 2
 `))
+		case "/api/v1/repos/o/r/branch_protections":
+			writeBaseRules(t, w, r, "trunk", "shunt")
 		case "/api/v1/repos/o/r/branch_protections/trunk":
 			if r.Method != http.MethodGet {
 				t.Fatalf("branch protection method = %s, want GET", r.Method)
@@ -160,6 +162,8 @@ func TestRefreshUsesDefaultsWhenRepoConfigMissing(t *testing.T) {
 			}}})
 		case "/api/v1/repos/o/r/raw/.shunt.yml":
 			http.NotFound(w, r)
+		case "/api/v1/repos/o/r/branch_protections":
+			writeBaseRules(t, w, r, "main", "merge-queue")
 		case "/api/v1/repos/o/r/branch_protections/main":
 			if r.Method != http.MethodGet {
 				t.Fatalf("branch protection method = %s, want GET", r.Method)
@@ -217,6 +221,8 @@ func TestRefreshEnsuresWebhookWhenConfigured(t *testing.T) {
 			}}})
 		case "/api/v1/repos/o/r/raw/.shunt.yml":
 			http.NotFound(w, r)
+		case "/api/v1/repos/o/r/branch_protections":
+			writeBaseRules(t, w, r, "main", "merge-queue")
 		case "/api/v1/repos/o/r/branch_protections/main":
 			_ = json.NewEncoder(w).Encode(forge.BranchProtection{
 				EnableStatusCheck:      true,
@@ -304,6 +310,20 @@ func TestRefreshRejectsInvalidRepoConfig(t *testing.T) {
 	if len(m.engines) != 0 {
 		t.Fatalf("engines = %#v, want none", m.engines)
 	}
+}
+
+func writeBaseRules(t *testing.T, w http.ResponseWriter, r *http.Request, base, status string) {
+	t.Helper()
+	if r.Method != http.MethodGet {
+		t.Errorf("branch protection list method = %s, want GET", r.Method)
+	}
+	_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{
+		RuleName:            base,
+		EnableStatusCheck:   true,
+		StatusCheckContexts: []string{status},
+		EnablePush:          true,
+		EnablePushWhitelist: true,
+	}})
 }
 
 func writeSatisfiedStagingProtection(t *testing.T, w http.ResponseWriter, r *http.Request) {

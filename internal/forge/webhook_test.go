@@ -142,16 +142,22 @@ func TestEnsureBranchProtectionRemovesOnlyBotFromBasePushWhitelist(t *testing.T)
 
 func TestEnsureBranchProtectionNoopWithoutBotBasePushAccess(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/o/r/branch_protections/main" {
-			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
-		}
-		_ = json.NewEncoder(w).Encode(BranchProtection{
+		rule := BranchProtection{
 			EnableStatusCheck:      true,
 			StatusCheckContexts:    []string{"merge-queue"},
 			EnablePush:             true,
 			EnablePushWhitelist:    true,
 			PushWhitelistUsernames: []string{"maintainer"},
-		})
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
+			_ = json.NewEncoder(w).Encode(rule)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			rule.RuleName = "main"
+			_ = json.NewEncoder(w).Encode([]BranchProtection{rule})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+		}
 	}))
 	defer srv.Close()
 

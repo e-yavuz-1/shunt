@@ -178,9 +178,11 @@ The built-in client selects the first matching rule in the forge's ordered
 branch protection list. Plain branch names ignore case. In patterns, `*` and
 `?` match within one path segment and preserve case. Unsupported patterns
 (such as `**`, character classes, alternation or escapes) stop the lookup.
-Before creating or updating a base rule, topic discovery checks the ordered
-list and refuses to shadow or edit an effective shared rule. Single-repository
-mode leaves base protection to the operator.
+Topic discovery checks the ordered list even when the exact rule needs no
+edits. It refuses to shadow or edit an effective shared rule. Single-repository
+mode leaves base protection to the operator. The built-in client requires
+HTTP 200 for API reads so a partial response (HTTP 206) cannot establish
+eligibility.
 Admission, retries and release wait if the list is unavailable (including
 HTTP 404), no rule matches, or the effective rule does not explicitly require
 the configured queue status. Each other required status must succeed on the
