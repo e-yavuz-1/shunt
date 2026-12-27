@@ -15,6 +15,8 @@ All notable changes to this project are documented here. The format is based on
 - Preserve a newer grant during timeout recovery. After an interrupted
   revocation, require a fresh staging run before granting success again.
 - Keep Git diagnostics separate from staging commit and tree IDs.
+- Use the link from the final successful run when a rerun changes it
+  before release.
 
 ### Changed
 

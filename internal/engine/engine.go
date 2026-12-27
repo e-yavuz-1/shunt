@@ -2259,7 +2259,16 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		var result string
 		var runErr error
 		if rerun {
-			result, runErr = e.runStatus(ctx, a)
+			var target forge.RunTarget
+			result, runErr = e.runStatus(forge.WithRunTarget(ctx, &target), a)
+			if runErr == nil && result == "success" {
+				if link, observed := target.URL(result); observed {
+					if link == "" {
+						link = e.commitURL(a.stagingSHA)
+					}
+					a.debugURL = link
+				}
+			}
 		}
 		// The ownership scan already matched this PR, base and head.
 		// Bracket one fresh PR read with both schedule checks, so a
