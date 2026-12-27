@@ -25,12 +25,20 @@ func TestShortFilteredActionPages(t *testing.T) {
 					fmt.Fprint(w, `{"total_count":0,"workflow_runs":[]}`)
 					return
 				}
-				fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[{"id":%[1]s,"index_in_repo":%[1]s,"run_number":%[1]s,"workflow_id":"ci","event":"push","commit_sha":"tip","head_sha":"tip","prettyref":"stage","head_branch":"stage","status":%[2]q}]}`, page, status)
+				identity := `"commit_sha":"tip","prettyref":"stage","index_in_repo"`
+				if mode == "tasks" {
+					identity = `"head_sha":"tip","head_branch":"stage","run_number"`
+				}
+				fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[{"id":%[1]s,%[2]s:%[1]s,"workflow_id":"ci","event":"push","status":%[3]q}]}`, page, identity, status)
 			}))
 			defer srv.Close()
 			c := New(srv.URL, "")
 			if mode == "required" {
-				c.cfg.Required, _ = ParseRequiredChecks("ci", "")
+				var err error
+				c.cfg.Required, err = ParseRequiredChecks("ci", "")
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err != nil || got != "failure" {
 				t.Fatalf("gate = %q, %v, want the newer failure", got, err)
