@@ -12,8 +12,10 @@ All notable changes to this project are documented here. The format is based on
   `event=push` to `webhook_event=push` before upgrading. Ignored webhooks no
   longer log the incoming event name.
 - Forge HTTP errors report the method, path and status without the response
-  body. Checkpoint restore logs use `saved_active` and `saved_pending` to
-  distinguish persisted counts from the resumed queue.
+  body. Runtime logs omit raw Git and driver errors. Failed native merge writes
+  identify the staging attempt and operation. Checkpoint restore logs use
+  `saved_active` and `saved_pending` to distinguish persisted counts from the
+  resumed queue.
 - Result comments no longer stall a batch when the forge returns all 50 or
   more comments on every page with a matching total.
 - Shunt checks required commit statuses before staging and native release.

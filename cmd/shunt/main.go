@@ -28,6 +28,7 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/manager"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
@@ -127,7 +128,15 @@ func newLogger(w io.Writer) (*slog.Logger, error) {
 		err = errors.New("SHUNT_LOG_LEVEL must be debug, info, warn, or error")
 	}
 	// Keep a working JSON logger for startup errors.
-	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})), err
+	opts := &slog.HandlerOptions{Level: level}
+	opts.ReplaceAttr = func(_ []string, a slog.Attr) slog.Attr {
+		// The log-level error above is static and names the invalid setting.
+		if cause, ok := a.Value.Any().(error); ok && cause != err {
+			return slog.String(a.Key, logging.Error(cause))
+		}
+		return a
+	}
+	return slog.New(slog.NewJSONHandler(w, opts)), err
 }
 
 func main() {
@@ -154,7 +163,7 @@ func main() {
 	statusCtx := env("SHUNT_STATUS_CONTEXT", "merge-queue")
 	mergeStyle, err := normalizeMergeStyle(env("SHUNT_MERGE_STYLE", "merge"))
 	if err != nil {
-		fatal(logger, "config error", "error", err)
+		fatal(logger, "bad SHUNT_MERGE_STYLE")
 	}
 	maxBatch, _ := strconv.Atoi(env("SHUNT_MAX_BATCH", "0"))
 	batchTarget, err := strconv.Atoi(env("SHUNT_BATCH_TARGET", "0"))
@@ -167,7 +176,7 @@ func main() {
 	}
 	queueComments, err := envBool("SHUNT_QUEUE_COMMENTS", false)
 	if err != nil {
-		fatal(logger, "config error", "error", err)
+		fatal(logger, "bad SHUNT_QUEUE_COMMENTS")
 	}
 	webhookURL := strings.TrimSpace(os.Getenv("SHUNT_WEBHOOK_URL"))
 	webhookSecret := os.Getenv("SHUNT_WEBHOOK_SECRET")
@@ -181,11 +190,13 @@ func main() {
 	}
 	forgeCfg, err := forgeConfigFromEnv()
 	if err != nil {
-		fatal(logger, "forge client config error", "error", err)
+		// Keep the setting name without the parser's copy of the input.
+		setting, _, _ := strings.Cut(err.Error(), ":")
+		fatal(logger, "forge client config error", "setting", setting)
 	}
 	leaseTTL, err := queueLeaseTTLFromEnv()
 	if err != nil {
-		fatal(logger, "config error", "error", err)
+		fatal(logger, "bad SHUNT_QUEUE_LEASE_TTL")
 	}
 	leaseHolderID, err := newLeaseHolderID()
 	if err != nil {

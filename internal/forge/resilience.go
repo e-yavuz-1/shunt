@@ -329,6 +329,8 @@ type httpStatusError struct {
 	body   []byte
 }
 
+func (e *httpStatusError) HTTPStatus() int { return e.status }
+
 func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("%s %s: http %d", e.method, e.path, e.status)
 }
