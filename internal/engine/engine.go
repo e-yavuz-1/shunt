@@ -455,6 +455,11 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		if err != nil {
 			return false, "", err
 		}
+		// A previous staging attempt may still merge after a restart.
+		// Leave its grant alone and admit unrelated heads.
+		if ok && status.Status == "success" && status.Description == landingSuccessDescription && status.TargetURL != "" {
+			return true, "awaiting native merge from an earlier staging attempt", nil
+		}
 		if ok && (status.Status == "error" || status.Status == "failure") &&
 			(status.Description == statusDescription("Merge did not complete") || status.Description == statusDescription("Bounced from merge queue")) &&
 			(status.CreatedAt.IsZero() || !schedule.UpdatedAt.After(status.CreatedAt)) {
