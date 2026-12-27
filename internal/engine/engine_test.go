@@ -2017,8 +2017,12 @@ func TestNativeLandingHandlesHeadChangeAfterRelease(t *testing.T) {
 	}
 	m.prs[1].Head.Sha = "head-1-new"
 	m.advanceNative()
+	before := m.listCalls
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("requeue changed PR: %v", err)
+	}
+	if scans := m.listCalls - before; scans != 2 {
+		t.Fatalf("got %d scans, want one per status write", scans)
 	}
 
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error head-1-new:error]" {
