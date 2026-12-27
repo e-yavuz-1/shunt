@@ -1065,30 +1065,26 @@ func (unreadableProtection) ProtectedBranch(context.Context, string, string, str
 }
 
 func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
-	m := newMock(-1, 1)
-	m.protection = forge.BranchProtection{RuleName: "mq/main/staging*"}
-	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	a := &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-1", stagingSHA: "stage-1"}
-	e.active = []*activeBatch{a}
-
-	e.cleanupBatch(context.Background(), a)
-	if got := fmt.Sprint(m.calls); strings.Contains(got, "delete:") {
-		t.Fatalf("calls = %s, want no DeleteBranch call for protected staging ref", got)
-	}
-	if len(e.active) != 0 {
-		t.Fatalf("active batches = %d, want 0 after cleanup", len(e.active))
-	}
-
-	m.protection = forge.BranchProtection{}
-	e.fc = unreadableProtection{m}
-	e.cleanupBatch(t.Context(), a)
-	if strings.Contains(fmt.Sprint(m.calls), "delete:") {
-		t.Fatal("deleted a branch without verifying protection")
-	}
-	e.fc = m
-	e.cleanupBatch(context.Background(), &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-2", stagingSHA: "stage-2"})
-	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:mq/main/staging-2") {
-		t.Fatalf("calls = %s, want DeleteBranch for unprotected staging ref", got)
+	for _, mode := range []string{"protected", "unavailable", "unprotected"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main"}, m, m)
+			a := &activeBatch{stagingBranch: "mq/main/staging-1"}
+			e.active = []*activeBatch{a}
+			want := "[]"
+			switch mode {
+			case "protected":
+				m.protection.RuleName = "mq/main/staging*"
+			case "unavailable":
+				e.fc = unreadableProtection{m}
+			case "unprotected":
+				want = "[delete:" + a.stagingBranch + "]"
+			}
+			e.cleanupBatch(t.Context(), a)
+			if len(e.active) != 0 || fmt.Sprint(m.calls) != want {
+				t.Fatalf("active=%d calls=%v, want no active batches and %s", len(e.active), m.calls, want)
+			}
+		})
 	}
 }
 
@@ -2023,8 +2019,12 @@ func TestNativeLandingHandlesHeadChangeAfterRelease(t *testing.T) {
 	}
 	m.prs[1].Head.Sha = "head-1-new"
 	m.advanceNative()
+	before := m.listCalls
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("requeue changed PR: %v", err)
+	}
+	if scans := m.listCalls - before; scans != 2 {
+		t.Fatalf("got %d scans, want one per status write", scans)
 	}
 
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error head-1-new:error]" {
