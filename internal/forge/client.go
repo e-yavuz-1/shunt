@@ -570,18 +570,24 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 	seen := make(map[identity]int)
 	byID := make(map[int64]int)
 	total, read := -1, 0
-	var more bool
+	var more, pageCounts bool
 	filter := ""
 	if kind == "runs" {
 		filter = "&head_sha=" + url.QueryEscape(sha)
 	}
-	for page := 1; ; page++ {
+	page := 1
+	for {
 		var header http.Header
 		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page) + filter
 		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
-		// Some servers reject a larger page instead of clamping it.
-		if page == 1 && kind == "runs" && limit > 50 && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
-			return listActions(ctx, c, owner, repo, sha, branch, kind, 50)
+		// Try the smaller page first, then drop an unsupported filter.
+		if page == 1 && filter != "" && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+			if limit > 50 {
+				limit = 50
+			} else {
+				filter = ""
+			}
+			continue
 		}
 		if status == http.StatusNotFound {
 			if page > 1 {
@@ -663,26 +669,34 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		if page > 1 && (body.TotalCount != nil) != (total >= 0) {
 			return nil, errors.New("inconsistent Actions count availability")
 		}
+		next := hasNext(header)
 		if n := body.TotalCount; n != nil {
-			if total >= 0 && *n != total || *n < 0 {
+			if page == 1 {
+				total = *n
+				// Probe common server caps (20, 50, 100) and visibly unfiltered runs.
+				unfiltered := kind == "runs" && (filter == "" || len(out) != read)
+				pageCounts = total == read && (next || read >= 20 || unfiltered)
+			}
+			if pageCounts && *n == len(body.WorkflowRuns) {
+				total = read
+			} else if *n < 0 || *n != total || pageCounts && read != total {
 				return nil, errors.New("inconsistent Actions count")
 			}
-			total = *n
 		}
-		next := hasNext(header)
 		if len(body.WorkflowRuns) == 0 {
 			if more || next || total >= 0 && total != read || read > 0 && body.WorkflowRuns == nil {
 				return nil, errors.New("incomplete Actions page")
 			}
 			return out, nil
 		}
-		if total >= 0 && read >= total {
+		if !pageCounts && total >= 0 && read >= total {
 			if next || read > total {
 				return nil, errors.New("unexpected Actions continuation")
 			}
 			return out, nil
 		}
 		more = next
+		page++
 	}
 }
 

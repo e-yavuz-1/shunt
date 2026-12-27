@@ -66,11 +66,15 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    matching push workflow counts. Skipped work can accompany a success, but
    a gate containing only skipped work cannot release a batch. Older servers
    that omit events on all matching rows still rely on branch and SHA.
-   Shunt requests runs by `head_sha` and filters locally even when the server
-   ignores the filter. Overlapping pages or an incomplete staging identity
-   cannot authorize a merge. Counts must be consistent across pages. If
-   no page provides a count, shunt follows pagination to an empty page
-   because a short page can reflect a server-side limit. The built-in client
+   Shunt filters runs locally even when the server ignores `head_sha`.
+   On a first-page 400 or 422 it retries at 50 rows, then without the
+   filter if rejected again. Overlap or incomplete staging identity blocks
+   release. A count larger than the first page must stay consistent. When
+   the count equals the first page size, shunt checks for more rows if
+   there are at least 20 rows, the filter was dropped or ignored, or a
+   next link is present. It reads to an empty page for per-page or absent
+   counts. A smaller filtered page with no next link relies on the
+   reported total. The built-in client
    reads the verdict and run link from the same listing. When that run has
    no link, shunt links to the staging commit.
    A malformed run blocks release unless it belongs to another head or ref.
