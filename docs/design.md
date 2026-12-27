@@ -68,8 +68,16 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    dependent job rows lazily, so a multi-job workflow can briefly show every
    materialized task as green while later jobs are not even present yet. shunt
    falls back to `GET /repos/{o}/{r}/actions/tasks` only when the run endpoint is
-   unavailable on older compatible forges. Scope your gate workflow to
+   unavailable on older compatible forges. If the first task page rejects a
+   limit of 100 with HTTP 400 or 422, shunt retries at 50. Gitea runs require
+   an event. Forgejo runs and legacy tasks may rely on branch and SHA when
+   all matching entries omit event information. Scope your gate workflow to
    `push: [mq/**]` so per-PR merges to the base don't re-trigger it.
+
+Before deleting an unprotected staging branch, shunt checks that its tip
+still matches the staged commit. This also applies to checkpoint cleanup.
+Reserve the staging namespace for shunt. A forge can change the branch
+between the tip check and deletion.
 
 ## The algorithm
 

@@ -1758,7 +1758,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				}
 				e.withdrawAttempt(a)
 				e.cancelStaleRuns(ctx, a)
-				e.deleteStagingBranch(ctx, a.stagingBranch)
+				e.deleteStagingBranch(ctx, a.stagingBranch, a.stagingSHA)
 				a.traceID = id
 				a.stagingBranch, a.stagingSHA = branch, sha
 				a.restoredSince = time.Time{}
@@ -3108,7 +3108,7 @@ func (e *Engine) reRootFinalizationSuffix(ctx context.Context, runID string, tre
 		for _, pr := range leaf.batch.prs {
 			suffix[pr.Number] = true
 		}
-		e.deleteStagingBranch(ctx, leaf.batch.stagingBranch)
+		e.deleteStagingBranch(ctx, leaf.batch.stagingBranch, leaf.batch.stagingSHA)
 		e.recordTransition(Transition{Kind: "bisected", StagingBranch: leaf.batch.stagingBranch, RunID: runID, LineagePath: leaf.batch.lineagePath})
 	}
 	nums := make([]int, 0, len(suffix))
@@ -3787,7 +3787,7 @@ func (e *Engine) reRootPreservingPrefix(ctx context.Context, oldRunID string, ch
 		for _, pr := range leaf.batch.prs {
 			suffix[pr.Number] = true
 		}
-		e.deleteStagingBranch(ctx, leaf.batch.stagingBranch)
+		e.deleteStagingBranch(ctx, leaf.batch.stagingBranch, leaf.batch.stagingSHA)
 		e.recordTransition(Transition{Kind: "bisected", StagingBranch: leaf.batch.stagingBranch, RunID: oldRunID, LineagePath: leaf.batch.lineagePath})
 	}
 	for _, a := range append([]*activeBatch(nil), e.active...) {
@@ -3885,7 +3885,7 @@ func (e *Engine) tearDownAndRequeueRoot(ctx context.Context, runID, reason, requ
 		for _, leaf := range tree.held {
 			add(numbersOf(leaf.batch.prs)...)
 			e.recordTransition(Transition{Kind: "bisected", StagingBranch: leaf.batch.stagingBranch, RunID: runID, LineagePath: leaf.batch.lineagePath})
-			e.deleteStagingBranch(ctx, leaf.batch.stagingBranch)
+			e.deleteStagingBranch(ctx, leaf.batch.stagingBranch, leaf.batch.stagingSHA)
 		}
 		delete(e.trees, runID)
 	}
@@ -4042,11 +4042,11 @@ func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	if e.trees[a.runID] == nil {
 		delete(e.rootAnchor, a.runID)
 	}
-	e.deleteStagingBranch(ctx, a.stagingBranch)
+	e.deleteStagingBranch(ctx, a.stagingBranch, a.stagingSHA)
 }
 
-func (e *Engine) deleteStagingBranch(ctx context.Context, branch string) {
-	if !e.ownsStagingBranch(branch) {
+func (e *Engine) deleteStagingBranch(ctx context.Context, branch, sha string) {
+	if branch == e.cfg.Base || !e.ownsStagingBranch(branch) {
 		e.logger.Warn("not deleting a branch outside the staging namespace", "event", "branch_cleanup_skipped", "staging_branch", branch, "branch", branch)
 		return
 	}
@@ -4057,6 +4057,11 @@ func (e *Engine) deleteStagingBranch(ctx context.Context, branch string) {
 		return
 	}
 	if bp.RuleName != "" {
+		return
+	}
+	tip, err := e.fc.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, branch)
+	if err != nil || sha == "" || tip != sha {
+		e.logger.Warn("cannot confirm staging branch ownership", "event", "branch_cleanup_skipped", "branch", branch)
 		return
 	}
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch); err != nil {
@@ -4123,6 +4128,9 @@ func (e *Engine) observeQueueResult(err error) {
 			activity = "held"
 		case len(pending) != 0 || !e.lingerSince.IsZero():
 			activity = "active"
+		case e.commentReady == nil:
+			// Finishing a batch can skip admission until the next pass.
+			activity = "unknown"
 		}
 		e.cfg.Metrics.ObserveBlockers(e.metricLabels(), e.treeHold, errors.Is(err, forge.ErrUnavailable), exhausted, lost, activity)
 		e.cfg.Metrics.ObserveQueueAge(e.metricLabels(), e.oldestQueueAge())

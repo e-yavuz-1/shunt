@@ -654,7 +654,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	for _, snap := range snapshot.Active {
 		prs := current.batch(snap.PRs)
 		if len(prs) == 0 {
-			e.deleteStagingBranch(ctx, snap.StagingBranch)
+			e.deleteStagingBranch(ctx, snap.StagingBranch, snap.StagingSHA)
 			continue
 		}
 		active = append(active, restore(snap, prs))
@@ -774,11 +774,11 @@ func (e *Engine) restoreHistory(raw json.RawMessage, merged []recoveredMerge) {
 
 func (e *Engine) discardSnapshotBranches(ctx context.Context, snapshot checkpoint.QueueSnapshot) {
 	for _, batch := range snapshot.Active {
-		e.deleteStagingBranch(ctx, batch.StagingBranch)
+		e.deleteStagingBranch(ctx, batch.StagingBranch, batch.StagingSHA)
 	}
 	for _, tree := range snapshot.Trees {
 		for _, leaf := range tree.Held {
-			e.deleteStagingBranch(ctx, leaf.Batch.StagingBranch)
+			e.deleteStagingBranch(ctx, leaf.Batch.StagingBranch, leaf.Batch.StagingSHA)
 		}
 	}
 }

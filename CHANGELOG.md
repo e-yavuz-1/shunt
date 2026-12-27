@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Report unknown activity between batches until admission confirms an empty queue.
+- Retain staging branches when their tip has moved or cannot be verified.
+- Retry legacy Actions task listings at 50 rows if the first page rejects 100.
 - Check for newer Actions results when a short first page reports its own
   size as the total, including required workflows and task-only servers.
 

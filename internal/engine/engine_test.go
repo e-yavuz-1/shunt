@@ -438,6 +438,10 @@ func (m *mock) BuildStaging(_ context.Context, _, baseAnchor, stagingBranch stri
 		return "", m.conflictPR, fmt.Errorf("staging conflict")
 	}
 	sha := fmt.Sprintf("stage-%v", nums)
+	if m.branchHeads == nil {
+		m.branchHeads = make(map[string]string)
+	}
+	m.branchHeads[stagingBranch] = sha
 	m.batchOf[sha] = nums
 	return sha, 0, nil
 }
@@ -2206,6 +2210,7 @@ func TestNativeLandingReleasesOnePRAtATime(t *testing.T) {
 
 func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	m := newMock(-1, 1, 3, 5)
+	m.branchHeads = map[string]string{"mq/main/staging-3": "stage-3", "mq/main/staging-5": "stage-5"}
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging", BisectFanout: 2}, m, m)
 	e.pending = [][]int{{1}}
 	e.active = []*activeBatch{
@@ -2253,6 +2258,7 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
 	a := &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-1", stagingSHA: "stage-1"}
 	e.active = []*activeBatch{a}
+	m.branchHeads = map[string]string{a.stagingBranch: a.stagingSHA, "mq/main/staging-2": "stage-2"}
 
 	e.cleanupBatch(context.Background(), a)
 	if got := fmt.Sprint(m.calls); strings.Contains(got, "delete:") {
@@ -2263,7 +2269,7 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	}
 
 	m.protection = forge.BranchProtection{}
-	m.branchHeads = map[string]string{a.stagingBranch: "moved", "mq/main/staging-2": "stage-2"}
+	m.branchHeads[a.stagingBranch] = "moved"
 	e.cleanupBatch(t.Context(), a)
 	if strings.Contains(fmt.Sprint(m.calls), "delete:") {
 		t.Fatal("deleted a staging branch after its tip changed")
@@ -2328,6 +2334,7 @@ func TestNativeMergeRequeuesSpeculativeBatchesFromOldBase(t *testing.T) {
 		stagingSHA:    "stage-later",
 		outcome:       "success",
 	}
+	m.branchHeads = map[string]string{later.stagingBranch: later.stagingSHA}
 	first.runID = "first"
 	e.rootAnchor[first.runID] = "anchor-main"
 	e.active = []*activeBatch{first, later}

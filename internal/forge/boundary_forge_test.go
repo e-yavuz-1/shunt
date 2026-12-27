@@ -397,17 +397,26 @@ func TestLegacyTaskPageSize(t *testing.T) {
 				w.WriteHeader(code)
 				return
 			}
-			var tasks []workflowTask
-			if r.URL.Query().Get("page") == "1" {
-				tasks = append(tasks, workflowTask{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success", ID: 1})
-			} else {
-				tasks = []workflowTask{}
+			tasks := []workflowTask{}
+			task := workflowTask{HeadSHA: "tip", HeadBranch: "stage", WorkflowID: "ci", RunNumber: 1, Status: "success", ID: 1}
+			switch r.URL.Query().Get("page") {
+			case "1":
+				tasks = append(tasks, task)
+			case "2":
+				if code == 422 {
+					task.RunNumber, task.ID, task.Status = 2, 2, "failure"
+					tasks = append(tasks, task)
+				}
 			}
 			json.NewEncoder(w).Encode(tasksResponse{WorkflowRuns: tasks})
 		}))
 		got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage")
 		srv.Close()
-		if !rejected.Load() || err != nil || got != "success" {
+		want := "success"
+		if code == 422 {
+			want = "failure"
+		}
+		if !rejected.Load() || err != nil || got != want {
 			t.Errorf("HTTP %d: got %q, %v", code, got, err)
 		}
 	}
