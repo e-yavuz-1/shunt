@@ -6,12 +6,21 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 type timeoutWriter struct {
 	*mock
 	loseBlock bool
 	legacy    bool
+}
+
+func (f *timeoutWriter) LatestCommitStatus(ctx context.Context, owner, repo, sha, name string) (forge.CommitStatus, bool, error) {
+	s, ok, err := f.mock.LatestCommitStatus(ctx, owner, repo, sha, name)
+	// A forge may decode the same offset into a new location on every read.
+	s.CreatedAt = s.CreatedAt.In(time.FixedZone("", 19800))
+	return s, ok, err
 }
 
 func (f *timeoutWriter) HasStatusTarget() bool { return !f.legacy }
