@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [b8e8db6a950a3386022ba7e41ca95caf108dbe20, 07cd854326212c25b2c4dcdd9efa49f8a9a10079, 4afa713e2e2edfd78a13119bbf4d52321c937d4e, 30987fa921ed49755e6c3dbf973800540ae59068]
+        ref: [b8e8db6a950a3386022ba7e41ca95caf108dbe20, 99dee698131408807a046d43dbacf8844c66a7c6, f5247d681658788a30f2ac7e9f7c8bf1ef0927c1, 6de7025e666ca4798f0d469414596a1c45dfd161]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [07cd854326212c25b2c4dcdd9efa49f8a9a10079, 30987fa921ed49755e6c3dbf973800540ae59068]
+        ref: [99dee698131408807a046d43dbacf8844c66a7c6, 6de7025e666ca4798f0d469414596a1c45dfd161]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -107,7 +107,7 @@ jobs:
         run: |
           for rev in before after; do
             ref=6d60344ff57d1871c8083e66d743dfe2de5ba25a
-            if [[ "$rev" == after ]]; then ref=3285a4571367aea120863df2431052c6e045968e; fi
+            if [[ "$rev" == after ]]; then ref=f2c1c1c785555c446f05ec978afe752d840be888; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
