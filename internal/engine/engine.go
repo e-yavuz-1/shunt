@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -691,9 +692,10 @@ func (e *Engine) recheckGate(ctx context.Context, a *activeBatch, target *string
 	status, link, err := reader.RunStatusWithTarget(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 	if err == nil {
 		if link == "" {
-			link = e.commitURL(a.stagingSHA)
+			*target = e.commitURL(a.stagingSHA)
+		} else {
+			*target = e.publicRunURL(link, a.stagingSHA)
 		}
-		*target = link
 	}
 	return status, err
 }
@@ -735,6 +737,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if changed {
 					return false, nil
 				}
+				debugURL = e.publicRunURL(debugURL, a.stagingSHA)
 				if status != "success" {
 					if stale, err := e.checkBase(ctx, a); stale || err != nil {
 						return stale, err
@@ -1792,6 +1795,7 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 
 	var firstErr error
 	for num, body := range want {
+		delete(e.terminalQueueComments, num)
 		if e.queueComments[num] == body {
 			continue
 		}
@@ -1819,9 +1823,8 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 				continue
 			}
 		}
-		if _, terminal := e.terminalQueueComments[num]; !terminal {
-			delete(e.queueComments, num)
-		}
+		delete(e.queueComments, num)
+		delete(e.terminalQueueComments, num)
 	}
 	return firstErr
 }
@@ -1838,15 +1841,15 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		state := "testing in active batch"
 		if a.outcome != "" {
 			state = "gate " + a.outcome + "; resolving"
-			if !e.readyToResolve(a) {
+			if a.releasedPR != 0 || !e.readyToResolve(a) {
 				state = "gate " + a.outcome + "; waiting for earlier queue entry"
-			} else if a.releasedPR != 0 {
-				state = "released to forge; waiting for merge"
 			}
 		}
 		for _, pr := range a.prs {
 			prState := state
-			if a.outcome == "" {
+			if pr.Number == a.releasedPR {
+				prState = "released to forge; waiting for merge"
+			} else if a.outcome == "" {
 				if requeueState, ok := e.requeueStates[pr.Number]; ok {
 					prState = requeueState + "; testing in active batch"
 				}
@@ -2110,6 +2113,38 @@ func (e *Engine) commitURL(sha string) string {
 		base = e.cfg.InstanceURL
 	}
 	return fmt.Sprintf("%s/%s/%s/commit/%s", base, e.cfg.Owner, e.cfg.Repo, sha)
+}
+
+// Rewrite forge run links without changing links to external CI providers.
+func (e *Engine) publicRunURL(link, sha string) string {
+	public := strings.TrimRight(e.cfg.PublicURL, "/")
+	instance := strings.TrimRight(e.cfg.InstanceURL, "/")
+	if public == "" || public == instance {
+		return link
+	}
+	base, err := url.Parse(instance)
+	if err != nil || base.Hostname() == "" {
+		return e.commitURL(sha)
+	}
+	run, err := url.Parse(link)
+	if err != nil || run.Hostname() == "" || run.User != nil || (run.Scheme != "https" && run.Scheme != "http") {
+		return e.commitURL(sha)
+	}
+	if !strings.EqualFold(strings.TrimSuffix(run.Hostname(), "."), strings.TrimSuffix(base.Hostname(), ".")) {
+		return link
+	}
+	// The public base can add a path prefix on the same host.
+	if strings.HasPrefix(link, public+"/") && !strings.HasPrefix(instance, public+"/") {
+		return link
+	}
+	path, ok := strings.CutPrefix(run.RequestURI(), strings.TrimRight(base.EscapedPath(), "/")+"/")
+	if !ok || !strings.EqualFold(run.Host, base.Host) {
+		return e.commitURL(sha)
+	}
+	if run.Fragment != "" {
+		path += "#" + run.EscapedFragment()
+	}
+	return public + "/" + path
 }
 
 func (e *Engine) debugURL(ctx context.Context, a *activeBatch) string {

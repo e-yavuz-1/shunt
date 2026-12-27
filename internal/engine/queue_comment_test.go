@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -18,6 +19,35 @@ func TestPublicQueueLinks(t *testing.T) {
 		got := strings.Join(bodies, "\n")
 		if strings.Contains(got, internal) || !strings.Contains(got, public+run) {
 			t.Errorf("expected a public run link in %q", got)
+		}
+	}
+}
+
+type finalRunLink struct {
+	*mock
+	link string
+}
+
+func (f finalRunLink) RunStatusWithTarget(context.Context, string, string, string, string) (string, string, error) {
+	return "success", f.link, nil
+}
+
+func TestRecheckedRunLink(t *testing.T) {
+	cfg := Config{Owner: "o", Repo: "r", InstanceURL: "https://forge.example.org/git/", PublicURL: "https://public.example.org/code"}
+	const fallback = "https://public.example.org/code/o/r/commit/tested"
+	for link, want := range map[string]string{
+		"https://forge.example.org/git/runs/2?job=a#step": "https://public.example.org/code/runs/2?job=a#step",
+		"https://ci.example.org/git/runs/2":               "https://ci.example.org/git/runs/2",
+		"https://forge.example.org/gitlab/runs/2":         fallback,
+		"https://forge.example.org:8443/git/runs/2":       fallback,
+		"https://forge.example.org/git/%xx":               fallback,
+		"https://public.example.org/code/runs/2":          "https://public.example.org/code/runs/2",
+	} {
+		m := newMock(-1, 1)
+		e := New(cfg, finalRunLink{m, link}, m)
+		var got string
+		if _, err := e.recheckGate(t.Context(), &activeBatch{stagingSHA: "tested"}, &got); err != nil || got != want {
+			t.Errorf("recheck %q: got %q, %v", link, got, err)
 		}
 	}
 }
