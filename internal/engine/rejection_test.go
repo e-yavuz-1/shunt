@@ -8,7 +8,7 @@ import (
 )
 
 func TestRejectionRetry(t *testing.T) {
-	for _, mode := range []string{"merged", "withdrawn", "replaced", "missing", "unchanged"} {
+	for _, mode := range []string{"merged", "withdrawn", "replaced", "missing", "new grant", "unchanged"} {
 		t.Run(mode, func(t *testing.T) {
 			m := &flakyCancel{newMock(-1, 1, 2), errors.New("cancel unavailable")}
 			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
@@ -29,6 +29,13 @@ func TestRejectionRetry(t *testing.T) {
 				m.automergeAt[1] = m.nextEventTime()
 			case "replaced":
 				m.automergeAt[1] = m.nextEventTime()
+			case "new grant":
+				grant := m.latestStatus[1]
+				grant.Status, grant.Description = "success", landingSuccessDescription
+				grant.TargetURL = e.commitURL("new-stage")
+				grant.ID++
+				grant.CreatedAt = now
+				m.latestStatus[1] = grant
 			case "missing":
 				m.scheduleLive[1] = false
 			}
@@ -40,6 +47,9 @@ func TestRejectionRetry(t *testing.T) {
 			}
 			if mode == "merged" && m.nativePending[2] == "" {
 				t.Fatal("PR 2 did not advance after PR 1 merged")
+			}
+			if mode == "new grant" && (!m.scheduleLive[1] || m.latestStatus[1].Status != "success" || slices.Contains(m.calls, "cancel:1")) {
+				t.Fatal("retried cancellation after a new grant")
 			}
 			if m.bounced[1] != (mode == "unchanged") {
 				t.Fatalf("unexpected bounce result for PR 1: %v", m.bounced[1])

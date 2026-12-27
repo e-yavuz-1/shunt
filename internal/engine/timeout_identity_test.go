@@ -70,6 +70,28 @@ func TestLostTimeoutBlockResponse(t *testing.T) {
 	}
 }
 
+func TestLostTimeoutBlockPreservesNewGrant(t *testing.T) {
+	for _, stage := range []string{"same", "different"} {
+		t.Run(stage, func(t *testing.T) {
+			f := &timeoutWriter{mock: newMock(-1, 1), loseBlock: true}
+			e := timedOutRelease(t, f)
+			newer := f.latestStatus[1]
+			if err := e.Reconcile(t.Context()); err == nil || f.latestStatus[1].Status != "error" {
+				t.Fatal("expected lost block response")
+			}
+			newer.ID = f.latestStatus[1].ID + 1
+			newer.CreatedAt = e.now()
+			if stage == "different" {
+				newer.TargetURL = e.commitURL("new-stage")
+			}
+			f.latestStatus[1] = newer
+			if err := e.Reconcile(t.Context()); err != nil || f.latestStatus[1] != newer || e.mergeStrikes["head-1"] != 0 {
+				t.Fatalf("recovered a newer grant: %v %v", err, f.statuses)
+			}
+		})
+	}
+}
+
 func TestTimeoutPreservesNewGrant(t *testing.T) {
 	for _, phase := range []string{"block", "restore", "retry"} {
 		t.Run(phase, func(t *testing.T) {
