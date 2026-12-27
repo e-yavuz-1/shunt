@@ -57,7 +57,7 @@ checks against a disposable repository and clean up their rules and branches:
   branch), and returns a zero rule for an unmatched branch.
 - `LatestCommitStatuses` returns the latest status per context after multiple posts
   on the same context.
-- `cleanupBatch` retains a protected `mq/<base>/staging*` branch without logging
+- `cleanupBatch` retains a protected `mq/it-<suffix>/staging*` branch without logging
   `failed to delete staging branch` and still deletes an unprotected branch. The
   cleanup test refuses to delete a branch that matches an unexpected rule.
 

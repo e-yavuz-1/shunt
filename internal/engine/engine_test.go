@@ -1058,6 +1058,12 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	}
 }
 
+type unreadableProtection struct{ *mock }
+
+func (unreadableProtection) ProtectedBranch(context.Context, string, string, string) (forge.BranchProtection, error) {
+	return forge.BranchProtection{}, forge.ErrUnavailable
+}
+
 func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	m := newMock(-1, 1)
 	m.protection = forge.BranchProtection{RuleName: "mq/main/staging*"}
@@ -1074,6 +1080,12 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	}
 
 	m.protection = forge.BranchProtection{}
+	e.fc = unreadableProtection{m}
+	e.cleanupBatch(t.Context(), a)
+	if strings.Contains(fmt.Sprint(m.calls), "delete:") {
+		t.Fatal("deleted a branch without verifying protection")
+	}
+	e.fc = m
 	e.cleanupBatch(context.Background(), &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-2", stagingSHA: "stage-2"})
 	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:mq/main/staging-2") {
 		t.Fatalf("calls = %s, want DeleteBranch for unprotected staging ref", got)
