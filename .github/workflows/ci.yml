@@ -79,21 +79,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [b942bf8c51958a227fe55d40fa807212ea532dbd, 23db08636b693a20a0e5557b2bb696be44615ee6, 782b64b72407a980a22e7086c5ac0a166dff1081, 295abdfeefda864c7066a325c9658f889a81778f]
+        ref: [b1027dff134025f57fa4f002bc8b4043698801b2, d4fa83a03926f2a2adbc3cfa9558121720ac9110, 8070e241aa078048ee3e5f4def37be8fa5ed7375, d45a37ed9a6366f15292ae21163e13419dd0404a]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 29a6ae5f6946741a552a9ca086684234e02c6e94
+          ref: f9edef8ef1dc8b412c110d087f69566919cc6f5f
           fetch-depth: 0
           persist-credentials: false
       - name: Apply the cumulative series to the patched toolchain
         env:
           STEP: ${{ matrix.ref }}
-          GATES: b942bf8c51958a227fe55d40fa807212ea532dbd
+          GATES: b1027dff134025f57fa4f002bc8b4043698801b2
         run: |
           set -euo pipefail
           tree=$(git merge-tree --write-tree "$GATES" "$STEP")
-          git diff fdc8548801e1450acf4a067fa77fb13a2dbbb330 "$tree" | git apply --index
+          git diff HEAD "$tree" | git apply --index
+          test "$(git write-tree)" = "$tree"
           git diff --cached --check
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
@@ -123,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [23db08636b693a20a0e5557b2bb696be44615ee6, 295abdfeefda864c7066a325c9658f889a81778f]
+        ref: [d4fa83a03926f2a2adbc3cfa9558121720ac9110, d45a37ed9a6366f15292ae21163e13419dd0404a]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -131,7 +132,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version: "1.25.13"
+          go-version: "1.26.12"
       - name: Compile existing clients
         run: |
           git apply - <<'PATCH'
@@ -176,8 +177,8 @@ jobs:
       - name: Compile identical fixtures
         run: |
           for rev in before after; do
-            ref=f513c902054f66335d80ec66ef2a267c72c4e7ae
-            if [[ "$rev" == after ]]; then ref=6f34e8daf6cece6d0a26fcada3386a6ac356bd41; fi
+            ref=6f34e8daf6cece6d0a26fcada3386a6ac356bd41
+            if [[ "$rev" == after ]]; then ref=65c24c2553995f62a2bda43c5e22284e9d132fd1; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
