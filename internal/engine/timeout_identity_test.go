@@ -6,12 +6,21 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 type timeoutWriter struct {
 	*mock
 	loseBlock bool
 	legacy    bool
+}
+
+func (f *timeoutWriter) LatestCommitStatus(ctx context.Context, owner, repo, sha, name string) (forge.CommitStatus, bool, error) {
+	s, ok, err := f.mock.LatestCommitStatus(ctx, owner, repo, sha, name)
+	// A forge may decode the same offset into a new location on every read.
+	s.CreatedAt = s.CreatedAt.In(time.FixedZone("", 19800))
+	return s, ok, err
 }
 
 func (f *timeoutWriter) HasStatusTarget() bool { return !f.legacy }
@@ -58,6 +67,39 @@ func TestLostTimeoutBlockResponse(t *testing.T) {
 	want := []string{"head-1:pending", "head-1:success", "head-1:error", "head-1:pending"}
 	if !slices.Equal(f.statuses, want) || len(f.staged) != 2 || e.mergeStrikes["head-1"] != 1 {
 		t.Fatalf("expected one recovery and fresh staging: %v %v %v", f.statuses, f.staged, e.mergeStrikes)
+	}
+}
+
+func TestTimeoutPreservesNewGrant(t *testing.T) {
+	for _, phase := range []string{"block", "restore", "retry"} {
+		t.Run(phase, func(t *testing.T) {
+			f := &timeoutWriter{mock: newMock(-1, 1)}
+			e := timedOutRelease(t, f)
+			newer := f.latestStatus[1]
+			newer.ID++
+			if phase != "block" {
+				newer.TargetURL = e.commitURL("new-stage")
+			}
+			if phase == "retry" {
+				f.failStatusState, f.failStatusCount = "pending", 1
+				if err := e.Reconcile(t.Context()); err == nil {
+					t.Fatal("expected pending write to fail")
+				}
+				f.latestStatus[1] = newer
+			} else {
+				reads := 0
+				f.beforeAutomergeState = func(n int) {
+					reads++
+					if phase == "block" && reads == 2 || phase == "restore" && slices.Contains(f.calls, "schedule:1") {
+						f.latestStatus[n] = newer
+						f.beforeAutomergeState = nil
+					}
+				}
+			}
+			if err := e.Reconcile(t.Context()); err != nil || f.latestStatus[1] != newer {
+				t.Fatalf("new grant lost during %s: %v, %+v", phase, err, f.latestStatus[1])
+			}
+		})
 	}
 }
 

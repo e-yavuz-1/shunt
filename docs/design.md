@@ -178,8 +178,9 @@ loading a saved active batch. Restore renews the lease between saved heads
 and withdraws grants it owns for unmerged PRs before discarding the old
 staging identity. It preserves the schedule so a fresh test can proceed.
 If the forge loses a timeout response, shunt checks the recorded block
-before retrying recovery. A different staging target blocks the timeout
-write. A forge that merges before the next check
+before retrying recovery. After each shared-head scan during timeout
+recovery, shunt checks that the release or its block still belongs to
+this attempt before writing. A forge that merges before the next check
 cannot be stopped by polling. Use distinct heads for independent releases.
 The built-in client checks every branch. Embedded `mq.ForgeClient` hosts
 continue to list PRs for the configured base only.
