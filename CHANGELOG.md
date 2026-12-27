@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Report queue activity in JSON and HTML status, including native merge waits
+  and unknown ownership.
+
 ### Fixed
 
 - Reject partial HTTP responses and contradictory task results before

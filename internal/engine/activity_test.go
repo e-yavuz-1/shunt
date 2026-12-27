@@ -5,11 +5,27 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rbtr/shunt/internal/hold"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestActivityExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMock(-1)
+		c := metrics.New()
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", Metrics: c}, m, m)
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(e.cfg.LeaseTTL)
+		if got := c.StatusSnapshot().Queues[0].Activity; got != "unknown" {
+			t.Fatalf("expired activity = %q", got)
+		}
+	})
+}
 
 func TestQueueActivity(t *testing.T) {
 	c := metrics.New()
@@ -49,6 +65,12 @@ func TestQueueActivity(t *testing.T) {
 	e.observeQueue()
 	e.leaseLost()
 	check("unknown")
+	e.observeQueue()
+	check("unknown")
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check("idle")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_ = e.Reconcile(ctx)
