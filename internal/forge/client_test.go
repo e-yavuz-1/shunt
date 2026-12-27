@@ -551,6 +551,39 @@ func TestRunStatusUnfilteredPages(t *testing.T) {
 	}
 }
 
+func TestRunStatusCompatibility(t *testing.T) {
+	for _, reject := range []int{0, http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(fmt.Sprintf("rejectFilter%d", reject), func(t *testing.T) {
+			rows := make([]workflowRun, 201)
+			for i := range rows {
+				rows[i] = workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i + 1, WorkflowID: "ci", Status: "success"}
+			}
+			rows[0].CommitSHA = "sha"
+			rows[200].CommitSHA, rows[200].Status = "sha", "failure"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if reject != 0 && q.Has("head_sha") {
+					w.WriteHeader(reject)
+					return
+				}
+				page, _ := strconv.Atoi(q.Get("page"))
+				start := min((page-1)*50, len(rows))
+				batch := rows[start:min(start+50, len(rows))]
+				total := len(rows)
+				if reject == 0 {
+					total = len(batch) // The forge reports this page's size.
+				}
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: &total, WorkflowRuns: batch})
+			}))
+			defer srv.Close()
+			got, err := newTestClient(t, srv.URL, testResilienceConfig()).RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != "failure" {
+				t.Fatalf("gate = %q, %v, want last-page failure", got, err)
+			}
+		})
+	}
+}
+
 func TestRunStatusReadsPaginatedRuns(t *testing.T) {
 	firstPage := make([]workflowRun, runPageLimit)
 	for i := range firstPage {
