@@ -833,7 +833,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		outstanding := a.releasedPR == staged.Number || a.uncertain
-		if outstanding && a.recovery == nil {
+		if outstanding && a.recovery == nil && !current.Merged && current.State != "open" {
+			// A closed PR can reopen on the same head. Do not leave a grant behind.
+			if err := e.revokeRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA); err != nil {
+				return false, merged, err
+			}
+		} else if outstanding && a.recovery == nil {
 			shared, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA)
 			if err != nil {
 				return false, merged, err
@@ -1089,29 +1094,33 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		// A second PR can start sharing the head during the final review checks.
-		if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
-			return stop, merged, err
-		}
-		ctx, err = e.renewWindow(ctx)
-		if err != nil {
-			return false, merged, err
-		}
-		// Refresh the gate, PR and schedule after the paginated head scan.
-		verdict, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
-		if err != nil {
-			return false, merged, err
-		}
-		switch verdict {
-		case "success":
-		case "failure", "cancelled", "error":
-			return requeue("staging result changed", a.prs)
-		default:
-			return false, merged, nil
-		}
-		ctx, err = e.renewWindow(ctx)
-		if err != nil {
-			return false, merged, err
+		// A second PR can appear during the gate read, and a rerun can start
+		// during the paginated head scan. Bracket one scan with two verdicts.
+		for pass := range 2 {
+			verdict, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			if err != nil {
+				return false, merged, err
+			}
+			switch verdict {
+			case "success":
+			case "failure", "cancelled", "error":
+				return requeue("staging result changed", a.prs)
+			default:
+				return false, merged, nil
+			}
+			ctx, err = e.renewWindow(ctx)
+			if err != nil {
+				return false, merged, err
+			}
+			if pass == 0 {
+				if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
+					return stop, merged, err
+				}
+				ctx, err = e.renewWindow(ctx)
+				if err != nil {
+					return false, merged, err
+				}
+			}
 		}
 		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 		if err != nil {
@@ -1313,8 +1322,14 @@ func (e *Engine) checkOpenRelease(ctx context.Context, open []forge.PullRequest,
 
 func (e *Engine) revokeRelease(ctx context.Context, number int, head, staging string) error {
 	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, head, e.cfg.StatusCtx)
-	if err != nil || !ok || status.Status != "success" || status.Description != landingSuccessDescription || status.TargetURL != e.commitURL(staging) {
+	if err != nil || !ok || status.Status != "success" || status.Description != landingSuccessDescription {
 		return err
+	}
+	if strings.TrimSpace(status.TargetURL) == "" {
+		return errors.New("cannot verify release ownership: missing status target URL")
+	}
+	if status.TargetURL != e.commitURL(staging) {
+		return nil
 	}
 	err = e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, head, e.cfg.StatusCtx,
 		"pending", "merge queue: release superseded", status.TargetURL)
