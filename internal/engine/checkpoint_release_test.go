@@ -85,6 +85,24 @@ func TestRestoreWithdrawnRelease(t *testing.T) {
 	}
 }
 
+type missingOnRestore struct{ *mock }
+
+func (f missingOnRestore) GetPR(context.Context, string, string, int) (forge.PullRequest, error) {
+	return forge.PullRequest{}, forge.ErrNotFound
+}
+
+func TestRestoreMissingPRWithoutGrant(t *testing.T) {
+	m := newMock(-1, 1)
+	store := &memoryCheckpointStore{}
+	cfg := Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", StagingBranch: "stage", Checkpoint: store}
+	drive(New(cfg, m, m), 1)
+	m.prs[1].State = "closed"
+	e := New(cfg, missingOnRestore{m}, m)
+	if err := e.Reconcile(t.Context()); err != nil || !store.deleted || len(e.active) != 0 {
+		t.Fatalf("missing PR blocked restore: %v", err)
+	}
+}
+
 type slowRestore struct{ *mock }
 
 func (f slowRestore) LatestCommitStatus(ctx context.Context, owner, repo, sha, name string) (forge.CommitStatus, bool, error) {
