@@ -81,6 +81,13 @@ type outageCircuit struct {
 	rateLimited time.Time
 }
 
+type scanWindowKey struct{}
+
+// WithScanWindow gives each request in a paginated scan a bounded work window.
+func WithScanWindow(ctx context.Context, renew func(context.Context) (context.Context, error)) context.Context {
+	return context.WithValue(ctx, scanWindowKey{}, renew)
+}
+
 func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
 	return c.requestWithHeaders(ctx, method, path, body, nil)
 }
@@ -88,6 +95,12 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 func (c *Client) requestWithHeaders(ctx context.Context, method, path string, body any, headers *http.Header) ([]byte, int, error) {
 	var payload []byte
 	var err error
+	if renew, ok := ctx.Value(scanWindowKey{}).(func(context.Context) (context.Context, error)); ok {
+		ctx, err = renew(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	if body != nil {
 		payload, err = json.Marshal(body)
 		if err != nil {
@@ -120,6 +133,10 @@ func (c *Client) requestWithHeaders(ctx context.Context, method, path string, bo
 			return nil, 0, c.unavailableAfterFailure(err)
 		}
 
+		// API reads request complete representations, never ranges.
+		if method == http.MethodGet && status > http.StatusOK && status < 300 {
+			return nil, status, &httpStatusError{method: method, path: path, status: status}
+		}
 		if status >= 200 && status < 300 {
 			if headers != nil {
 				*headers = header
@@ -334,5 +351,6 @@ func (e *httpStatusError) Error() string {
 }
 
 func (e *httpStatusError) Is(target error) bool {
-	return target == ErrRateLimited && e.status == http.StatusTooManyRequests
+	return target == ErrRateLimited && e.status == http.StatusTooManyRequests ||
+		target == ErrNotFound && e.status == http.StatusNotFound
 }
