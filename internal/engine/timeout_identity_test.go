@@ -61,6 +61,39 @@ func TestLostTimeoutBlockResponse(t *testing.T) {
 	}
 }
 
+func TestTimeoutPreservesNewGrant(t *testing.T) {
+	for _, phase := range []string{"block", "restore", "retry"} {
+		t.Run(phase, func(t *testing.T) {
+			f := &timeoutWriter{mock: newMock(-1, 1)}
+			e := timedOutRelease(t, f)
+			newer := f.latestStatus[1]
+			newer.ID++
+			if phase != "block" {
+				newer.TargetURL = e.commitURL("new-stage")
+			}
+			if phase == "retry" {
+				f.failStatusState, f.failStatusCount = "pending", 1
+				if err := e.Reconcile(t.Context()); err == nil {
+					t.Fatal("expected pending write to fail")
+				}
+				f.latestStatus[1] = newer
+			} else {
+				reads := 0
+				f.beforeAutomergeState = func(n int) {
+					reads++
+					if phase == "block" && reads == 2 || phase == "restore" && slices.Contains(f.calls, "schedule:1") {
+						f.latestStatus[n] = newer
+						f.beforeAutomergeState = nil
+					}
+				}
+			}
+			if err := e.Reconcile(t.Context()); err != nil || f.latestStatus[1] != newer {
+				t.Fatalf("new grant lost during %s: %v, %+v", phase, err, f.latestStatus[1])
+			}
+		})
+	}
+}
+
 func TestTimeoutReleaseOwnership(t *testing.T) {
 	for _, mode := range []string{"foreign", "missing", "legacy"} {
 		t.Run(mode, func(t *testing.T) {
