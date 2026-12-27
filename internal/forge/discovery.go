@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 )
 
@@ -64,6 +65,17 @@ type BranchProtection struct {
 	BlockOnOfficialReviewRequests bool  `json:"block_on_official_review_requests"`
 	IgnoreStaleApprovals          bool  `json:"ignore_stale_approvals"`
 	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
+}
+
+func matchBranchRule(name, branch string) (bool, error) {
+	if name == "" || strings.ContainsAny(name, `\[]{}`) || strings.Contains(name, "**") {
+		return false, fmt.Errorf("unsupported branch protection rule %q", name)
+	}
+	if strings.ContainsAny(name, "*?") {
+		// Wildcards are case-sensitive and cannot cross a slash.
+		return path.Match(name, branch)
+	}
+	return strings.EqualFold(name, branch), nil
 }
 
 // Hook is the subset of a Forgejo/Gitea repository webhook we manage.
