@@ -120,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [cc5bab1a9c286fc591410f142921c9efe9094975, 8c4d4f7340901aa66be09851fb5636d40177e622, b736bd2e4c7841dced992aa4ac6c829db147ca6a, b08cb979194eb0a73d186401fff0fdfd8208db50, 950c9837dde6f497505ff8520dfd93e956fc7f38]
+        ref: [e353119ea7fd5652275638fa9046eee0587e2cb7, 999fab0b09e65adf844d19cf6fa6ba222f7c81e9]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -165,7 +165,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [b736bd2e4c7841dced992aa4ac6c829db147ca6a, 950c9837dde6f497505ff8520dfd93e956fc7f38]
+        ref: [999fab0b09e65adf844d19cf6fa6ba222f7c81e9]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -219,7 +219,7 @@ jobs:
         run: |
           for rev in before after; do
             ref=32f38eb8a0b6d4b044c502d1bcf9e87ed3f466c9
-            if [[ "$rev" == after ]]; then ref=d7a4c6ea7e5f598d08a8b1cde1ec151f6b2afc2f; fi
+            if [[ "$rev" == after ]]; then ref=16e5454686d9d0598adb2a24fc97bdaa26f753ee; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
@@ -280,7 +280,7 @@ jobs:
         run: |
           for rev in before after; do
             ref=65c24c2553995f62a2bda43c5e22284e9d132fd1
-            if [[ "$rev" == after ]]; then ref=d7a4c6ea7e5f598d08a8b1cde1ec151f6b2afc2f; fi
+            if [[ "$rev" == after ]]; then ref=16e5454686d9d0598adb2a24fc97bdaa26f753ee; fi
             git worktree add --detach "$RUNNER_TEMP/$rev" "$ref"
             git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/$rev/internal/engine/load_linux_test.go"
             (cd "$RUNNER_TEMP/$rev" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/$rev.test" ./internal/engine)
