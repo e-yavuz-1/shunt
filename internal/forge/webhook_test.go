@@ -19,6 +19,10 @@ func TestEnsureBranchProtectionPreservesSharedRules(t *testing.T) {
 		{"", "truncated"},
 		{`{"rule_name":"*"}`, ""},
 		{`{"rule_name":"main"}`, `[{"rule_name":"*"},{"rule_name":"main"}]`},
+		{
+			`{"rule_name":"main","enable_status_check":true,"status_check_contexts":["queue"],"enable_push":true,"enable_push_whitelist":true}`,
+			`[{"rule_name":"*","enable_status_check":true,"status_check_contexts":["queue"],"enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["bot"]},{"rule_name":"main","enable_status_check":true,"status_check_contexts":["queue"],"enable_push":true,"enable_push_whitelist":true}]`,
+		},
 		{"forbidden", "[]"},
 		{"null", `[{"rule_name":"main"}]`},
 		{`{}`, `[{"rule_name":"main"}]`},
