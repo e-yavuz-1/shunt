@@ -771,6 +771,42 @@ func TestRunStatusWaitsWhenRunEndpointHasNoMatchingRun(t *testing.T) {
 	}
 }
 
+func TestRunStatusUnfilteredPages(t *testing.T) {
+	for _, tc := range []struct {
+		pageCap, calls int
+		strict         bool
+	}{{100, 3, false}, {50, 5, false}, {20, 11, false}, {50, 6, true}} {
+		t.Run(strconv.Itoa(tc.pageCap), func(t *testing.T) {
+			var rows []workflowRun
+			for i := 1; i <= 201; i++ {
+				rows = append(rows, workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i, WorkflowID: "ci", Status: "success"})
+			}
+			rows[0].CommitSHA = "sha"
+			rows[200].CommitSHA, rows[200].Status = "sha", "failure"
+			total := len(rows)
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				q := r.URL.Query()
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				page, _ := strconv.Atoi(q.Get("page"))
+				if tc.strict && limit > tc.pageCap {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				size := min(limit, tc.pageCap)
+				start := (page - 1) * size
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: &total, WorkflowRuns: rows[start:min(start+size, total)]})
+			}))
+			status, err := newTestClient(t, srv.URL, testResilienceConfig()).RunStatus(t.Context(), "o", "r", "sha", "stage")
+			srv.Close()
+			if err != nil || status != "failure" || calls != tc.calls {
+				t.Fatalf("status=%q err=%v calls=%d, want last-page failure in %d calls", status, err, calls, tc.calls)
+			}
+		})
+	}
+}
+
 func TestRunStatusReadsPaginatedRuns(t *testing.T) {
 	firstPage := make([]workflowRun, runPageLimit)
 	for i := range firstPage {

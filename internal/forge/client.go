@@ -249,7 +249,7 @@ type runsResponse struct {
 }
 
 const taskPageLimit = 100
-const runPageLimit = 50
+const runPageLimit = 100
 const issuePageLimit = 50
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
@@ -622,6 +622,10 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		var header http.Header
 		path := fmt.Sprintf("/repos/%s/actions/%s?limit=%d&page=%d", repoPath(owner, repo), kind, limit, page) + filter
 		data, status, err := c.requestWithHeaders(ctx, http.MethodGet, path, nil, &header)
+		// Some servers reject a larger page instead of clamping it.
+		if page == 1 && kind == "runs" && limit > 50 && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+			return listActions(ctx, c, owner, repo, sha, branch, kind, 50)
+		}
 		if status == http.StatusNotFound {
 			if page > 1 {
 				return nil, errors.New("missing Actions page")
