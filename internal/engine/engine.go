@@ -1723,11 +1723,18 @@ func (e *Engine) removeActive(a *activeBatch) {
 	}
 }
 
-// cleanupBatch removes the batch from the active list and deletes its staging
-// branch. Called on every path that finishes with a batch (land, skip, bounce).
+// cleanupBatch retires the batch even when the forge protects its staging ref.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
+	rule, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch)
+	if err != nil {
+		e.logger.Warn("cannot verify staging protection", "event", "branch_cleanup_failed", "branch", a.stagingBranch)
+		return
+	}
+	if rule.RuleName != "" {
+		return
+	}
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
 		e.logger.Warn("failed to delete staging branch",
 			"branch", a.stagingBranch, "error", err)

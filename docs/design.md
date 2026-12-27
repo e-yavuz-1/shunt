@@ -327,10 +327,12 @@ consumer-side store interface, and the concrete bbolt implementation lives in
 the more specific `checkpoint/bolt` package. Restored active batches are
 conservatively re-queued for fresh staging instead of resuming an old staging
 branch/run, so shunt does not release additional PRs from a result that may now
-be stale. On restore the built-in client retires a generated staging branch
-only if it is unprotected and its tip still matches the checkpoint. Read or
-cleanup failures leave the checkpoint available for retry. Reserve the staging
-namespace for shunt: the forge reads and deletes a branch in separate requests.
+be stale. On completion the built-in client retains protected staging refs
+and logs a warning if it cannot read protection. On restore it retires a
+generated staging branch only if it is unprotected and its tip still matches
+the checkpoint. Restore failures leave the checkpoint available for retry.
+Reserve the staging namespace for shunt. The forge reads and deletes a branch
+in separate requests.
 A PR released before the restart may still finish through the forge;
 it was released only after a passing batch, and the remaining PRs are re-staged
 on the resulting base. The production command wires the default bbolt
