@@ -226,13 +226,13 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	}
 }
 
-func TestProtectedBranchParsesRequirementsAnd404MeansNoRule(t *testing.T) {
+func TestProtectedBranchParsesRequirementsFromList(t *testing.T) {
 	var path string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Path
-		if r.URL.Path == "/api/v1/repos/o/r/branch_protections/main" {
+		if r.URL.Path == "/api/v1/repos/o/r/branch_protections" {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"required_approvals":2,"block_on_rejected_reviews":true,"block_on_official_review_requests":true,"ignore_stale_approvals":true}`)
+			fmt.Fprint(w, `[{"rule_name":"Main","required_approvals":2,"block_on_rejected_reviews":true,"block_on_official_review_requests":true,"ignore_stale_approvals":true}]`)
 			return
 		}
 		http.NotFound(w, r)
@@ -247,7 +247,7 @@ func TestProtectedBranchParsesRequirementsAnd404MeansNoRule(t *testing.T) {
 	if p.RequiredApprovals != 2 || !p.BlockOnRejectedReviews || !p.BlockOnOfficialReviewRequests || !p.IgnoreStaleApprovals {
 		t.Fatalf("protection = %+v", p)
 	}
-	if !strings.Contains(path, "branch_protections/main") {
+	if path != "/api/v1/repos/o/r/branch_protections" {
 		t.Fatalf("path = %s, want Forgejo branch-protection endpoint", path)
 	}
 
@@ -258,6 +258,43 @@ func TestProtectedBranchParsesRequirementsAnd404MeansNoRule(t *testing.T) {
 	}
 	if p.RequiredApprovals != 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests || p.IgnoreStaleApprovals {
 		t.Fatalf("protection (no rule) = %+v, want zero value", p)
+	}
+}
+
+func TestEffectiveBranchProtection(t *testing.T) {
+	for _, tc := range []struct {
+		branch string
+		want   int64
+	}{
+		{"release/v1", 2},
+		{"release/team/v2", 3},
+		{"release/team/v12", 0},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/o/r/branch_protections" || r.URL.RawQuery != "" {
+				t.Errorf("unexpected lookup: %s %s", r.Method, r.URL)
+			}
+			fmt.Fprint(w, `[{"rule_name":"release/*","required_approvals":2},
+				{"rule_name":"release/v1","required_approvals":1},
+				{"rule_name":"release/team/v?","required_approvals":3}]`)
+		}))
+		defer srv.Close()
+		p, err := New(srv.URL, "token").ProtectedBranch(t.Context(), "o", "r", tc.branch)
+		if err != nil || p.RequiredApprovals != tc.want {
+			t.Errorf("%s: got %d approvals, err %v, want %d", tc.branch, p.RequiredApprovals, err, tc.want)
+		}
+	}
+}
+
+func TestUncertainBranchProtection(t *testing.T) {
+	for _, body := range []string{"null", `[{}]`, `[{"rule_name":"a/**"}]`, `[{"rule_name":"[ab]"}]`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, body)
+		}))
+		defer srv.Close()
+		if _, err := New(srv.URL, "token").ProtectedBranch(t.Context(), "o", "r", "a"); err == nil {
+			t.Errorf("accepted ambiguous rules: %s", body)
+		}
 	}
 }
 

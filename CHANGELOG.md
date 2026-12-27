@@ -9,6 +9,8 @@ All notable changes to this project are documented here. The format is based on
 ### Changed
 
 - Shunt checks required commit statuses before staging and native release.
+  The built-in client checks the first matching branch rule and waits if it
+  cannot verify that the queue status is explicitly required.
   Embedded clients can opt in through `mq.BranchProtectionWithChecks`.
 
 ## [0.13.0] - 2026-08-12

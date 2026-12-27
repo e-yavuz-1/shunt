@@ -407,7 +407,15 @@ type admissionGate struct {
 
 func (e *Engine) admissionGate(ctx context.Context) (admissionGate, error) {
 	p, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
-	return admissionGate{protection: p, statusCtx: e.cfg.StatusCtx}, err
+	if err != nil {
+		return admissionGate{}, err
+	}
+	// Embedded clients may supply only review requirements.
+	if _, builtIn := e.fc.(*forge.Client); builtIn &&
+		(e.cfg.StatusCtx == "" || !p.EnableStatusCheck || !slices.Contains(p.StatusCheckContexts, e.cfg.StatusCtx)) {
+		return admissionGate{}, fmt.Errorf("base branch must require queue status %q", e.cfg.StatusCtx)
+	}
+	return admissionGate{protection: p, statusCtx: e.cfg.StatusCtx}, nil
 }
 
 // blocks reports whether the PR is barred from the queue by base-branch

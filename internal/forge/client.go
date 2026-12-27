@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -677,21 +678,44 @@ func issuePages[T any](ctx context.Context, c *Client, path string, id func(T) i
 	}
 }
 
-// ProtectedBranch returns the branch-protection rule for branch, or
-// (zero-value, nil) when the branch has no protection rule (not blocked).
+// ProtectedBranch returns the first matching rule in the forge's ordered
+// list. A lookup by name alone misses rules covering several branches.
 func (c *Client) ProtectedBranch(ctx context.Context, owner, repo, branch string) (BranchProtection, error) {
-	data, err := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", repoPath(owner, repo), url.PathEscape(branch)), nil)
-	if errors.Is(err, ErrNotFound) {
-		return BranchProtection{}, nil
-	}
+	var header http.Header
+	endpoint := fmt.Sprintf("/repos/%s/branch_protections", repoPath(owner, repo))
+	data, status, err := c.requestWithHeaders(ctx, http.MethodGet, endpoint, nil, &header)
 	if err != nil {
 		return BranchProtection{}, err
 	}
-	var p BranchProtection
-	if err := json.Unmarshal(data, &p); err != nil {
+	var rules []BranchProtection
+	if err := json.Unmarshal(data, &rules); err != nil {
 		return BranchProtection{}, err
 	}
-	return p, nil
+	// Both providers return the full list. Never infer a missing rule
+	// (and potentially create one) from a partial response.
+	counts := header.Values("X-Total-Count")
+	if status != http.StatusOK || rules == nil || hasNext(header) ||
+		len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(len(rules)) {
+		return BranchProtection{}, errors.New("incomplete branch protection rules")
+	}
+	for _, rule := range rules {
+		name := rule.RuleName
+		if name == "" || strings.ContainsAny(name, `\[]{}`) || strings.Contains(name, "**") {
+			return BranchProtection{}, fmt.Errorf("unsupported branch protection rule %q", name)
+		}
+		match := strings.EqualFold(name, branch)
+		if strings.ContainsAny(name, "*?") {
+			// Wildcards are case-sensitive and cannot cross a slash.
+			match, err = path.Match(name, branch)
+			if err != nil {
+				return BranchProtection{}, err
+			}
+		}
+		if match {
+			return rule, nil
+		}
+	}
+	return BranchProtection{}, nil
 }
 
 // CancelAutomerge reports whether a live scheduled merge was removed.
