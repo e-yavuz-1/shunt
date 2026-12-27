@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 // CheckpointStore persists queue snapshots for one engine-managed queue.
@@ -33,10 +36,97 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 	if snapshot.Key != e.queueKey() {
 		return fmt.Errorf("queue checkpoint key mismatch: got %s/%s@%s", snapshot.Key.Owner, snapshot.Key.Repo, snapshot.Key.Base)
 	}
+	// A release may have reached the forge before the next checkpoint.
+	if len(snapshot.Active) > 0 {
+		open, err := e.openPRs(ctx, "")
+		if err != nil {
+			return err
+		}
+		for _, batch := range snapshot.Active {
+			for _, pr := range batch.PRs {
+				ctx, err = e.renewWindow(ctx)
+				if err != nil {
+					return err
+				}
+				shared, err := e.checkOpenRelease(ctx, open, pr.Number, pr.HeadSHA, batch.StagingSHA)
+				if err != nil {
+					return err
+				}
+				if shared {
+					continue
+				}
+				// Restaging loses the identity needed to revoke the old
+				// release, even when the PR is still scheduled.
+				status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.HeadSHA, e.cfg.StatusCtx)
+				if err != nil {
+					return err
+				}
+				if !ok || status.Status != "success" || status.Description != landingSuccessDescription {
+					continue
+				}
+				current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+				if err != nil {
+					return err
+				}
+				if current.Merged {
+					continue
+				}
+				if err := e.revokeRelease(ctx, pr.HeadSHA, batch.StagingSHA); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if reader, ok := e.fc.(branchReader); ok {
+		for _, batch := range snapshot.Active {
+			if err := e.retireStaging(ctx, reader, batch, snapshot.StagingSequence); err != nil {
+				return fmt.Errorf("retire checkpoint branch %q: %w", batch.StagingBranch, err)
+			}
+		}
+	}
 	e.applySnapshot(snapshot)
 	e.checkpointLoaded = true
 	e.checkpointExists = true
 	return nil
+}
+
+type branchReader interface {
+	BranchHead(context.Context, string, string, string) (string, error)
+}
+
+// Only retire generated refs still pointing at the checkpointed commit.
+func (e *Engine) retireStaging(ctx context.Context, reader branchReader, batch checkpoint.ActiveBatchSnapshot, last int) error {
+	branch := batch.StagingBranch
+	suffix, ok := strings.CutPrefix(branch, e.cfg.StagingBranch+"-")
+	if !ok || e.cfg.StagingBranch == "" || branch == e.cfg.Base || batch.StagingSHA == "" {
+		return nil
+	}
+	var stamp int64
+	var seq int
+	if _, err := fmt.Sscanf(suffix, "%d-%d", &stamp, &seq); err != nil || stamp <= 0 || seq <= 0 || seq > last ||
+		suffix != fmt.Sprintf("%d-%d", stamp, seq) {
+		return nil
+	}
+	ctx, err := e.renewWindow(ctx)
+	if err != nil {
+		return err
+	}
+	rule, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch)
+	if err != nil || rule.RuleName != "" {
+		return err
+	}
+	tip, err := reader.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, branch)
+	if errors.Is(err, forge.ErrNotFound) {
+		return nil
+	}
+	if err != nil || tip != batch.StagingSHA {
+		return err
+	}
+	ctx, err = e.renewWindow(ctx)
+	if err != nil {
+		return err
+	}
+	return e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, branch)
 }
 
 func (e *Engine) saveCheckpoint(ctx context.Context) error {
