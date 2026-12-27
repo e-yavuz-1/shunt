@@ -39,7 +39,7 @@ func TestRestartAfterTimeoutRevokedUncheckpointedGrant(t *testing.T) {
 	f := &releaseForge{treeForge: treeForge{m}, store: store}
 	drive(t, New(cfg, f, m), 2)
 	if f.at == nil || len(f.at.Active) != 1 || f.at.Active[0].ReleasedPR != 0 || m.latestStatus(1).Status != "success" {
-		t.Fatal("expected release with a durable intent")
+		t.Fatal("expected release after staging was saved")
 	}
 
 	// Crash before checkpointing delivery. Recovery times out and revokes
@@ -52,10 +52,15 @@ func TestRestartAfterTimeoutRevokedUncheckpointedGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := f.at.Active[0]
+	if !b.ReleasedAt.IsZero() || b.PhaseSince.IsZero() {
+		t.Fatal("expected only the staging checkpoint")
+	}
 	if ok, err := e.revokeRelease(t.Context(), *m.prs[1], b.StagingSHA, b.PhaseSince, false); err != nil || !ok || m.latestStatus(1).Status != "error" {
 		t.Fatalf("revocation: %v statuses=%v", err, m.statuses)
 	}
 
+	// The mock forge otherwise stamps all writes in the same wall-clock second.
+	m.prStatuses[m.prs[1].Head.Sha][0].CreatedAt = b.PhaseSince.Add(nativeMergeTimeout)
 	e = New(cfg, f, m)
 	e.now = expired
 	drive(t, e, 2)
