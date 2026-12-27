@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        ref: [7c7c750df41e71058a06f768b3e9892065851241, 999fab0b09e65adf844d19cf6fa6ba222f7c81e9]
+        ref: [b66c9cab6a8af7899f186132ede4c8097a9e6c9c, 6ab2e419a64950220494fce97781b8988a2e213d, ca6c42abf0c8c8c8dee7e8934a032b683730ec8b, 1928d5827e245d5fef81bab83798867c85a06aab]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -20,11 +20,6 @@ jobs:
       - name: Validate the PR and the combined series
         run: |
           set -euo pipefail
-          if [[ "$(git rev-parse HEAD)" == 999fab0b09e65adf844d19cf6fa6ba222f7c81e9 ]]; then
-            target=$(git merge-tree --write-tree HEAD 658e77771a3ea718572c6cff42111e43930476d3)
-            git diff HEAD "$target" | git apply --index
-            test "$(git write-tree)" = cb788bc2f7b0a9f6ce8bdead3e3f93c976c3cffa
-          fi
           make lint test build GOTOOLCHAIN=local
   compare:
     runs-on: ubuntu-24.04
@@ -47,20 +42,12 @@ jobs:
       - name: Build both queue engines with the same fixture
         run: |
           set -euo pipefail
-          before=999fab0b09e65adf844d19cf6fa6ba222f7c81e9
-          previous=3fff3df2c16033138541cc1ac577380ebe015943
-          recovery=658e77771a3ea718572c6cff42111e43930476d3
-          gates=cf1b9429f381c13cddd6761210ffbe08aa77601d
-          landing=7c7c750df41e71058a06f768b3e9892065851241
-          logs=41bb7f04e6d53436b3b7d6e9ae44bda3e1c18805
-          git merge-base --is-ancestor 18af8207bd7a45ad48a6f62f1ae9dd56279d9d2a "$landing"
-          test "$(git merge-tree --write-tree "$gates" "$logs")" = "$(git rev-parse "$before^{tree}")"
-          test "$(git merge-tree --write-tree "$gates" "$landing")" = "$(git rev-parse "$recovery^{tree}")"
-          baseline=$(git merge-tree --write-tree "$before" "$previous")
-          tree=$(git merge-tree --write-tree "$before" "$recovery")
-          echo "After: $tree"
-          test "$baseline" = 9008ff65d9786d76047c28fe48119bac4a6ec985
-          test "$tree" = cb788bc2f7b0a9f6ce8bdead3e3f93c976c3cffa
+          before=4a48fba1c243de18e9b1318963372992f58d66eb
+          baseline=$(git rev-parse "$before^{tree}")
+          tree=$(git merge-tree --write-tree 46cec49f264aac9281d164f80e155b75c2b1371c fd4c7a7e2e0dd4c46669d2c39f4c1cfd5a1abc5e)
+          test "$baseline" = cb788bc2f7b0a9f6ce8bdead3e3f93c976c3cffa
+          test "$tree" = "$(git rev-parse 1928d5827e245d5fef81bab83798867c85a06aab^{tree})"
+          test "$tree" = fc1be648d4723cba65aa1af4bdbecc7469fad189
           git diff --stat "$baseline" "$tree"
           for rev in before after; do
             dst="$RUNNER_TEMP/$rev"
@@ -89,3 +76,38 @@ jobs:
               done
             done
           done
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test-only
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - name: Compile queue fixture
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/after" 1928d5827e245d5fef81bab83798867c85a06aab
+          git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/after/internal/engine/load_linux_test.go"
+          (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/after.test" ./internal/engine)
+      - name: Verify lease expiry and takeover with two engines
+        env:
+          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
+        run: '"$RUNNER_TEMP/after.test" -test.run "^TestPostgresLeaderTransfer$" -test.v -test.timeout 30s'
+      - name: Check default rate and lease with PostgreSQL
+        env:
+          TEST_DSN: postgres://postgres:test-only@127.0.0.1:5432/postgres?sslmode=disable
+          PROFILE: lease
+        run: '"$RUNNER_TEMP/after.test" -test.run "^TestOfferQueue$" -test.timeout 5m'

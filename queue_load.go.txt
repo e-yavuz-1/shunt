@@ -90,7 +90,9 @@ func (f *queueFixture) ServeHTTP(w http.ResponseWriter,r *http.Request) {
 		w.Header().Set("X-Total-Count","1")
 		fmt.Fprint(w,`[{"id":1,"context":"ci","status":"success"}]`)
 	case parts[0]=="branches" && r.Method=="GET":
-		fmt.Fprintf(w,`{"commit":{"id":%q}}`,f.tip)
+		tip:=f.tip
+		if path=="branches/"+f.branch {tip="stage"}
+		fmt.Fprintf(w,`{"commit":{"id":%q}}`,tip)
 	case parts[0]=="branches" && r.Method=="DELETE":
 		if path!="branches/"+f.branch {f.invalid++;w.WriteHeader(400);return}
 		f.deletes++
