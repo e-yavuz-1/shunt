@@ -312,6 +312,9 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
+	if c := e.cfg.Metrics; c != nil {
+		c.BeginReconcile(e.metricLabels(), e.cfg.LeaseTTL)
+	}
 	e.transitions = nil
 	e.commentReady = nil
 	parent := ctx
@@ -499,7 +502,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 			e.logger.Error("queue status comment sync failed", "event", "queue_comment_sync_failed", "error", logging.Error(commentErr))
 		}
 	}
-	e.observeQueue()
+	e.observeQueueResult(err)
 	return err
 }
 
@@ -508,7 +511,7 @@ func (e *Engine) reconcileContextErr(ctx context.Context) error {
 		if e.cfg.Metrics != nil {
 			e.cfg.Metrics.IncReconcileError(e.metricLabels())
 		}
-		e.observeQueue()
+		e.observeQueueResult(err)
 		return err
 	}
 	return nil
@@ -4109,7 +4112,19 @@ func (e *Engine) observeQueueResult(err error) {
 		for _, h := range e.holds.Holds {
 			exhausted = exhausted || h.Actor == "system:gate"
 		}
-		e.cfg.Metrics.ObserveBlockers(e.metricLabels(), e.treeHold, errors.Is(err, forge.ErrUnavailable), exhausted, e.durableLease && !e.leaseHeld)
+		lost := e.durableLease && !e.leaseHeld
+		activity := "idle"
+		switch {
+		case lost || err != nil || e.controlsChanged():
+			activity = "unknown"
+		case len(active) != 0 || len(e.holds.Pending) != 0 || len(e.orphanChecks) != 0:
+			activity = "active"
+		case e.treeHold != "" || e.holds.Drain != nil || e.holds.Outage != nil || e.holds.Match(0, "").Held:
+			activity = "held"
+		case len(pending) != 0 || !e.lingerSince.IsZero():
+			activity = "active"
+		}
+		e.cfg.Metrics.ObserveBlockers(e.metricLabels(), e.treeHold, errors.Is(err, forge.ErrUnavailable), exhausted, lost, activity)
 		e.cfg.Metrics.ObserveQueueAge(e.metricLabels(), e.oldestQueueAge())
 	}
 }

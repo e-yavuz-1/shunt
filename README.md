@@ -425,7 +425,22 @@ ops surfaces that need more detail than counters. `GET /status.html` serves the
 same data as a small human-readable page.
 
 The core JSON shape is stable: `active_batches` and `pending_batches` remain
-`[][]int`. Three additive fields extend each queue object for richer consumers:
+`[][]int`. Use `activity` on the current owner, not the operator's `batches` list.
+That list omits batches already released to the forge.
+
+- `active` includes testing, waiting for native merge, unconfirmed cancellation,
+  reservations under investigation and queued or lingering work.
+- `held` means a queue hold, drain, outage or tree check blocks new work.
+  Active batches take precedence. A hold on one PR does not stop the queue.
+- `idle` means the last successful pass saw no work or queue blocker.
+- `unknown` covers startup, reconciliation, errors, lease loss and observations
+  older than one lease TTL from the start of a pass. Treat missing queues
+  and missing fields as unknown.
+
+Only consider independent work on a fresh idle observation. This snapshot
+does not reserve capacity. Use mutual exclusion if work must never overlap.
+
+Additional fields include:
 
 - `active_batch_states` — per-active-batch phase detail:
   `{prs, phase, phase_since}`. Phase is one of `waiting_gate`,
