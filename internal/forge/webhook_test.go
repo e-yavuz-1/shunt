@@ -180,6 +180,10 @@ func TestStagingProtectionPriority(t *testing.T) {
 	}{
 		{"shadowed", []BranchProtection{shared, own}, false},
 		{"missing", []BranchProtection{shared}, false},
+		{"incomplete list", []BranchProtection{}, false},
+		{"literal", []BranchProtection{{RuleName: "mq/main/staging-1-2"}, own}, false},
+		{"question mark", []BranchProtection{{RuleName: "mq/m?in/staging-?"}, own}, false},
+		{"different depth", []BranchProtection{{RuleName: "mq/main/staging*/other"}, own}, true},
 		{"partial overlap", []BranchProtection{{RuleName: "mq/main/staging-1*"}, own}, false},
 		{"unsupported", []BranchProtection{{RuleName: "mq/**"}, own}, false},
 		{"first", []BranchProtection{own, shared}, true},

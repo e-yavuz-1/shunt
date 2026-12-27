@@ -153,8 +153,10 @@ health endpoint returns 404). A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
-shunt also creates bot-only protection for its staging ref pattern
-`mq/<base>/staging*`. Staging refs are immutable per attempt and retained for
+Topic discovery creates bot-only protection for `mq/<base>/staging*`.
+If another rule covers any part of this prefix first, discovery skips the
+repository. Place the bot-only rule before overlapping rules.
+Staging refs are immutable per attempt and retained for
 audit/debug links; do not point unrelated workflows or branches at that prefix.
 
 Repos can override safe queue tunables with `.shunt.yml` in the repo root. In
