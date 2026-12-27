@@ -193,12 +193,12 @@ or stale-run cancellation enabled, Shunt first checks that the previous
 run is no longer active. An unavailable run lookup delays the retry.
 Changing requirements invalidates cached staging work on restart.
 
-When the runs or tasks API reports a positive `total_count`, Shunt reads
-through short pages until it has that many entries. An incomplete or
-changing count stops the check. A conflicting `X-Total-Count` or a next
-link beyond the reported total also blocks release. If the server silently caps pages and
-omits the count, enable `SHUNT_STRICT_PAGINATION=true` so Shunt reads
-until an empty page. Verify that the server honors page numbers first.
+A runs or tasks count equal to the first page size may describe that page
+alone. Shunt checks through an empty page even for one filtered result.
+This costs one extra read for a single page. A larger total must remain
+consistent across pages. Conflicting headers, repeated pages and incomplete
+listings block release. Strict pagination also rejects rows beyond the
+reported total. Servers must honor page numbers.
 Shunt cannot order matching staging runs or tasks without their run numbers.
 It waits for clear evidence before accepting a pass. On task-only servers,
 the check for running siblings can see only tasks the server has listed.

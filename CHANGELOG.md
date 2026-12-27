@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Check for newer Actions results when a short first page reports its own
+  size as the total, including required workflows and task-only servers.
+
 - Reject partial HTTP responses and contradictory task results before
   using them as evidence for a merge.
 - Check the effective branch protection rule during discovery, including

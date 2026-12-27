@@ -1141,6 +1141,9 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
+		if emptyActionPage(w, r) {
+			return
+		}
 		if err := json.NewEncoder(w).Encode(payload); err != nil {
 			t.Fatal(err)
 		}
@@ -1157,10 +1160,16 @@ func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasks
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
+			if emptyActionPage(w, r) {
+				return
+			}
 			if err := json.NewEncoder(w).Encode(runs); err != nil {
 				t.Fatal(err)
 			}
 		case "/api/v1/repos/o/r/actions/tasks":
+			if emptyActionPage(w, r) {
+				return
+			}
 			if err := json.NewEncoder(w).Encode(tasks); err != nil {
 				t.Fatal(err)
 			}
@@ -1249,6 +1258,9 @@ func TestRunStatusAsksForTheCommitsRunsOnly(t *testing.T) {
 		if got := r.URL.Query().Get("head_sha"); got != "sha" {
 			t.Fatalf("head_sha = %q, want sha", got)
 		}
+		if emptyActionPage(w, r) {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
 			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
 			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 7, WorkflowID: "ci.yaml", Status: "failure"},
@@ -1261,8 +1273,8 @@ func TestRunStatusAsksForTheCommitsRunsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status != "success" || requests != 1 {
-		t.Fatalf("RunStatus = %q after %d requests, want success after 1", status, requests)
+	if status != "success" || requests != 2 {
+		t.Fatalf("RunStatus = %q after %d requests, want success after the filtered page and one terminal probe", status, requests)
 	}
 }
 
@@ -1399,6 +1411,9 @@ func TestRequiredJobCannotReuseOldAttempt(t *testing.T) {
 			fmt.Fprint(w, `[{"run_id":7,"name":"lint","attempt":1,"status":"success"},{"run_id":7,"name":"build","attempt":2,"status":"success"}]`)
 			return
 		}
+		if emptyActionPage(w, r) {
+			return
+		}
 		fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":7,"index_in_repo":1,"workflow_id":"check","prettyref":"stage","commit_sha":"tip","event":"push","status":"success"}]}`)
 	}))
 	defer srv.Close()
@@ -1433,6 +1448,9 @@ func TestGateAlternatives(t *testing.T) {
 			for i, id := range []string{"full", "fast", "other"} {
 				runs = append(runs, workflowRun{ID: int64(i + 1), IndexInRepo: i + 1, WorkflowID: id, Event: "push",
 					CommitSHA: "tip", PrettyRef: "stage", Status: []string{tc.full, tc.fast, tc.other}[i]})
+			}
+			if emptyActionPage(w, r) {
+				return
 			}
 			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: len(runs), WorkflowRuns: runs})
 		}))
@@ -1512,6 +1530,9 @@ func TestAlternativeOutcomes(t *testing.T) {
 		{"success", "running", "success"},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if emptyActionPage(w, r) {
+				return
+			}
 			_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: 2, WorkflowRuns: []workflowRun{
 				{ID: 1, IndexInRepo: 1, WorkflowID: "a", Event: "push", CommitSHA: "tip", PrettyRef: "stage", Status: tc.a},
 				{ID: 2, IndexInRepo: 2, WorkflowID: "b", Event: "push", CommitSHA: "tip", PrettyRef: "stage", Status: tc.b},

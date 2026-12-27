@@ -295,6 +295,7 @@ type actionPage[T any] struct {
 	WorkflowRuns []T `json:"workflow_runs"`
 	TotalCount   int `json:"total_count,omitempty"`
 	more         bool
+	pageCounts   bool
 }
 
 const taskPageLimit = 100
@@ -1018,7 +1019,7 @@ func actionPages[T any](ctx context.Context, c *Client, path string, limit int) 
 	}
 	next := pagesWithHeaders[response](ctx, c, path, limit, &header)
 	read := 0
-	var continuation bool
+	var continuation, pageCounts bool
 	return func() (actionPage[T], error) {
 		body, err := next()
 		if err != nil {
@@ -1033,12 +1034,25 @@ func actionPages[T any](ctx context.Context, c *Client, path string, limit int) 
 			page.TotalCount, err = strconv.Atoi(counts[0])
 		}
 		counted := body.TotalCount != nil || len(counts) != 0
+		size := len(page.WorkflowRuns)
+		if read == size {
+			// A matching first count may describe just this page, even for
+			// one filtered run. Strict mode rejects any count overrun.
+			pageCounts = !c.cfg.StrictPagination && counted && size > 0 && page.TotalCount == size
+		}
 		if err != nil || len(counts) > 1 || len(counts) == 1 && counts[0] != strconv.Itoa(page.TotalCount) ||
-			len(page.WorkflowRuns) == 0 && (continuation || page.more) ||
-			counted && (read > page.TotalCount || page.more && read == page.TotalCount) {
+			size == 0 && (continuation || page.more) {
 			return page, errors.New("inconsistent action pagination")
 		}
 		continuation = page.more
+		if pageCounts {
+			if !counted || body.WorkflowRuns == nil || page.TotalCount != size && (size != 0 || page.TotalCount != read) {
+				return page, errors.New("inconsistent action page count")
+			}
+			page.TotalCount, page.more, page.pageCounts = 0, size > 0, true
+		} else if counted && (read > page.TotalCount || page.more && read == page.TotalCount) {
+			return page, errors.New("inconsistent action pagination")
+		}
 		return page, nil
 	}
 }
