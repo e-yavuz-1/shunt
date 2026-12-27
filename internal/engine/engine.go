@@ -700,7 +700,6 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			switch status {
 			case "success", "failure", "cancelled", "error":
 				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
-				ctx = e.currentWindow(ctx)
 				if err != nil {
 					return false, err
 				}
@@ -2048,7 +2047,7 @@ func (e *Engine) commitURL(sha string) string {
 }
 
 func (e *Engine) debugURL(ctx context.Context, a *activeBatch) string {
-	targetURL, err := e.fc.RunTargetURL(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+	targetURL, err := e.fc.RunTargetURL(e.currentWindow(ctx), e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 	if err != nil {
 		if !errors.Is(err, forge.ErrUnavailable) {
 			e.batchLogger(a).Warn("run target lookup failed", "event", "run_target_lookup_failed", "sha", short(a.stagingSHA), "error", logging.Error(err))
