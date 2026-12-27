@@ -71,7 +71,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 				if current.Merged {
 					continue
 				}
-				if err := e.revokeRelease(ctx, pr.HeadSHA, batch.StagingSHA); err != nil {
+				if err := e.revokeRelease(ctx, pr.Number, pr.HeadSHA, batch.StagingSHA); err != nil {
 					return err
 				}
 			}
@@ -85,6 +85,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		}
 	}
 	e.applySnapshot(snapshot)
+	e.logger.Info("queue checkpoint restored", "event", "checkpoint_restored", "saved_active", len(snapshot.Active), "saved_pending", len(snapshot.Pending))
 	e.checkpointLoaded = true
 	e.checkpointExists = true
 	return nil

@@ -28,6 +28,7 @@ import (
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/manager"
 	"github.com/rbtr/shunt/internal/metrics"
 	"github.com/rbtr/shunt/internal/repoconfig"
@@ -112,10 +113,39 @@ func newLeaseHolderID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+func newLogger(w io.Writer) (*slog.Logger, error) {
+	level := slog.LevelInfo
+	var err error
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SHUNT_LOG_LEVEL"))) {
+	case "", "info":
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		err = errors.New("SHUNT_LOG_LEVEL must be debug, info, warn, or error")
+	}
+	// Keep a working JSON logger for startup errors.
+	opts := &slog.HandlerOptions{Level: level}
+	opts.ReplaceAttr = func(_ []string, a slog.Attr) slog.Attr {
+		// The log-level error above is static and names the invalid setting.
+		if cause, ok := a.Value.Any().(error); ok && cause != err {
+			return slog.String(a.Key, logging.Error(cause))
+		}
+		return a
+	}
+	return slog.New(slog.NewJSONHandler(w, opts)), err
+}
+
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	baseLogger := slog.Default()
+	baseLogger, err := newLogger(os.Stdout)
+	slog.SetDefault(baseLogger)
 	logger := baseLogger.With("component", "main")
+	if err != nil {
+		fatal(logger, "config error", "error", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -133,7 +163,7 @@ func main() {
 	statusCtx := env("SHUNT_STATUS_CONTEXT", "merge-queue")
 	mergeStyle, err := normalizeMergeStyle(env("SHUNT_MERGE_STYLE", "merge"))
 	if err != nil {
-		fatal(logger, "config error", "error", err)
+		fatal(logger, "bad SHUNT_MERGE_STYLE")
 	}
 	maxBatch, _ := strconv.Atoi(env("SHUNT_MAX_BATCH", "0"))
 	batchTarget, err := strconv.Atoi(env("SHUNT_BATCH_TARGET", "0"))
@@ -146,7 +176,7 @@ func main() {
 	}
 	queueComments, err := envBool("SHUNT_QUEUE_COMMENTS", false)
 	if err != nil {
-		fatal(logger, "config error", "error", err)
+		fatal(logger, "bad SHUNT_QUEUE_COMMENTS")
 	}
 	webhookURL := strings.TrimSpace(os.Getenv("SHUNT_WEBHOOK_URL"))
 	webhookSecret := os.Getenv("SHUNT_WEBHOOK_SECRET")
@@ -160,11 +190,13 @@ func main() {
 	}
 	forgeCfg, err := forgeConfigFromEnv()
 	if err != nil {
-		fatal(logger, "forge client config error", "error", err)
+		// Keep the setting name without the parser's copy of the input.
+		setting, _, _ := strings.Cut(err.Error(), ":")
+		fatal(logger, "forge client config error", "setting", setting)
 	}
 	leaseTTL, err := queueLeaseTTLFromEnv()
 	if err != nil {
-		fatal(logger, "config error", "error", err)
+		fatal(logger, "bad SHUNT_QUEUE_LEASE_TTL")
 	}
 	leaseHolderID, err := newLeaseHolderID()
 	if err != nil {
@@ -418,7 +450,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !webhookWakes(event) {
-		c.logger().Debug("webhook ignored", "event", event)
+		c.logger().Debug("webhook ignored", "event", "webhook_ignored")
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte("ignored\n"))
 		return
@@ -428,7 +460,7 @@ func (c webhookConfig) handler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Wake()
-	c.logger().Info("webhook wake requested", "event", event)
+	c.logger().Info("webhook wake requested", "event", "webhook_received", "webhook_event", event)
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("wake\n"))
 }

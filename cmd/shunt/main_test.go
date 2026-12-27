@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -15,6 +16,84 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/metrics"
 )
+
+func TestRuntimeErrorLog(t *testing.T) {
+	t.Setenv("SHUNT_LOG_LEVEL", "info")
+	var logs strings.Builder
+	logger, err := newLogger(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.With("repo", "example").Error("reconcile failed", "error", fmt.Errorf("push staging: private-output: %w", context.DeadlineExceeded))
+	if strings.Contains(logs.String(), "private-output") || !strings.Contains(logs.String(), "deadline exceeded") {
+		t.Fatal("expected a safe deadline diagnostic without Git output")
+	}
+}
+
+func TestLogLevel(t *testing.T) {
+	for value, minimum := range map[string]slog.Level{
+		"":       slog.LevelInfo,
+		"debug":  slog.LevelDebug,
+		"info":   slog.LevelInfo,
+		" WARN ": slog.LevelWarn,
+		"error":  slog.LevelError,
+	} {
+		t.Setenv("SHUNT_LOG_LEVEL", value)
+		logger, err := newLogger(io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := logger.With("component", "engine")
+		for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError} {
+			if child.Enabled(t.Context(), level) != (level >= minimum) {
+				t.Errorf("SHUNT_LOG_LEVEL=%q: unexpected threshold for %s", value, level)
+			}
+		}
+	}
+}
+
+func TestInvalidLogLevel(t *testing.T) {
+	for _, value := range []string{"private-input", "INFO+1"} {
+		t.Setenv("SHUNT_LOG_LEVEL", value)
+		var logs strings.Builder
+		logger, err := newLogger(&logs)
+		if err == nil {
+			t.Error("accepted invalid log level")
+			continue
+		}
+		logger.Error("config error", "error", err)
+		if !strings.Contains(logs.String(), "SHUNT_LOG_LEVEL") || strings.Contains(logs.String(), value) {
+			t.Error("expected the setting name without its value")
+		}
+	}
+}
+
+func TestWebhookWakeEvent(t *testing.T) {
+	var logs strings.Builder
+	woke := false
+	cfg := webhookConfig{
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Wake:   func() { woke = true },
+	}
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader("private-body"))
+	req.Header.Set("X-Forgejo-Event", "push")
+	cfg.handler(httptest.NewRecorder(), req)
+	if !woke || !strings.Contains(logs.String(), `"event":"webhook_received"`) ||
+		!strings.Contains(logs.String(), `"webhook_event":"push"`) || strings.Contains(logs.String(), "private-body") {
+		t.Errorf("unexpected wake log: %s", logs.String())
+	}
+}
+
+func TestIgnoredWebhookDoesNotLogInput(t *testing.T) {
+	var logs strings.Builder
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	req := httptest.NewRequest("POST", "/webhook", strings.NewReader("private-body"))
+	req.Header.Set("X-Forgejo-Event", "private-event")
+	webhookConfig{Logger: logger}.handler(httptest.NewRecorder(), req)
+	if !strings.Contains(logs.String(), `"event":"webhook_ignored"`) || strings.Contains(logs.String(), "private-") {
+		t.Errorf("expected an ignored event without request data, got %s", logs.String())
+	}
+}
 
 func TestForgeConfigFromEnv(t *testing.T) {
 	for _, name := range []string{
