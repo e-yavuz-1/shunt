@@ -112,7 +112,7 @@ releases keep the historical process-local state.
 When Postgres is configured, each `(owner, repo, base)` must first acquire its
 durable queue lease before loading a checkpoint or calling the forge. The lease
 is renewed at the start of each reconcile and, after a quarter of the TTL,
-between PRs and requests in the built-in open PR scan. Each work window ends at half the TTL. A renewal must
+between PRs and requests made by the built-in forge client. Each work window ends at half the TTL. A renewal must
 finish within the previous window or the worker stops. A single slow request
 or Git operation still has to fit in the remaining window. After a polling gap,
 Postgres renews an expired lease in place only if its holder ID still matches.
