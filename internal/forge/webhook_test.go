@@ -8,12 +8,55 @@ import (
 	"testing"
 )
 
+func TestEnsureBranchProtectionPreservesSharedRules(t *testing.T) {
+	for _, tc := range []struct {
+		exact string
+		list  string
+	}{
+		{"", `[{"rule_name":"*","required_approvals":2}]`},
+		{"", `[{"rule_name":"[abc]"}]`},
+		{"", "null"},
+		{"", "truncated"},
+		{`{"rule_name":"*"}`, ""},
+		{`{"rule_name":"main"}`, `[{"rule_name":"*"},{"rule_name":"main"}]`},
+		{"forbidden", "[]"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method != http.MethodGet:
+				t.Errorf("unexpected protection write: %s", r.Method)
+			case r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
+				switch tc.exact {
+				case "":
+					http.NotFound(w, r)
+				case "forbidden":
+					http.Error(w, "http 404", http.StatusForbidden)
+				default:
+					_, _ = w.Write([]byte(tc.exact))
+				}
+			case tc.list == "truncated":
+				w.Header().Set("X-Total-Count", "1")
+				_, _ = w.Write([]byte("[]"))
+			default:
+				_, _ = w.Write([]byte(tc.list))
+			}
+		}))
+		changed, err := New(srv.URL, "token").EnsureBranchProtection(t.Context(), "o", "r", "main", "queue", "bot")
+		srv.Close()
+		if changed || err == nil {
+			t.Errorf("exact=%q rules=%q changed=%t err=%v", tc.exact, tc.list, changed, err)
+		}
+	}
+}
+
 func TestEnsureBranchProtectionCreatesMissingRuleWithoutBotPushAccess(t *testing.T) {
 	var created map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
 			http.NotFound(w, r)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
 			if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
 				t.Fatalf("decode create body: %v", err)
@@ -57,6 +100,8 @@ func TestEnsureBranchProtectionRemovesOnlyBotFromBasePushWhitelist(t *testing.T)
 				PushWhitelistTeams:      []string{"release"},
 				PushWhitelistDeployKeys: true,
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			_, _ = w.Write([]byte(`[{"rule_name":"main"}]`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/branch_protections/main":
 			if err := json.NewDecoder(r.Body).Decode(&patched); err != nil {
 				t.Fatalf("decode patch body: %v", err)
