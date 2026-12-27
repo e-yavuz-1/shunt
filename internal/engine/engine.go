@@ -664,6 +664,24 @@ func (e *Engine) linger(ready []int) bool {
 	return now.Sub(e.lingerSince) < e.cfg.BatchLinger
 }
 
+// Keep the diagnostic URL tied to the decision without a separate API read.
+func (e *Engine) recheckGate(ctx context.Context, a *activeBatch, target *string) (string, error) {
+	reader, ok := e.fc.(interface {
+		RunStatusWithTarget(context.Context, string, string, string, string) (string, string, error)
+	})
+	if !ok {
+		return e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+	}
+	status, link, err := reader.RunStatusWithTarget(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+	if err == nil {
+		if link == "" {
+			link = e.commitURL(a.stagingSHA)
+		}
+		*target = link
+	}
+	return status, err
+}
+
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
 		// A rerun can supersede a failure while an earlier batch is active.
@@ -705,17 +723,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					if stale, err := e.checkBase(ctx, a); stale || err != nil {
 						return stale, err
 					}
-					var fresh string
-					if runs, ok := e.fc.(interface {
-						RunStatusWithTarget(context.Context, string, string, string, string) (string, string, error)
-					}); ok {
-						fresh, debugURL, err = runs.RunStatusWithTarget(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
-						if debugURL == "" {
-							debugURL = e.commitURL(a.stagingSHA)
-						}
-					} else {
-						fresh, err = e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
-					}
+					fresh, err := e.recheckGate(ctx, a, &debugURL)
 					if err != nil {
 						return false, err
 					}
@@ -1098,7 +1106,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		// A second PR can appear during the gate read, and a rerun can start
 		// during the paginated head scan. Bracket one scan with two verdicts.
 		for pass := range 2 {
-			verdict, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			verdict, err := e.recheckGate(ctx, a, &a.debugURL)
 			if err != nil {
 				return false, merged, err
 			}

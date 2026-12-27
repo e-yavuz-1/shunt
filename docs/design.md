@@ -162,7 +162,8 @@ If another PR inherits a released head, the built-in client marks its own
 success pending on the next check. It matches the queue context, successful
 result, description and staging URL before writing. This also applies when
 loading a saved active batch. Restore renews the lease between saved heads
-and withdraws its abandoned grants before dropping cancelled or closed PRs.
+and withdraws grants it owns for unmerged PRs before discarding the old
+staging identity. It preserves the schedule so a fresh test can proceed.
 If the forge loses a timeout response, shunt checks the recorded block
 before retrying recovery. A different staging target blocks the timeout
 write. A forge that merges before the next check
