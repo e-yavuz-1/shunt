@@ -190,6 +190,10 @@ func TestGateShortPages(t *testing.T) {
 func TestIncompleteRunOnAnotherHead(t *testing.T) {
 	for _, head := range []string{"other", "tip"} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `{"total_count":2,"workflow_runs":[]}`)
+				return
+			}
 			fmt.Fprintf(w, `{"total_count":2,"workflow_runs":[
 				{"commit_sha":"tip","prettyref":"stage","index_in_repo":1,"workflow_id":"ci","status":"success"},
 				{"id":2,"head_sha":%q,"head_branch":"stage","run_number":2,"event":"push"}

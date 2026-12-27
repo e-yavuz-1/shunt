@@ -154,8 +154,10 @@ health endpoint returns 404). A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
-shunt also creates bot-only protection for its staging ref pattern
-`mq/<base>/staging*`. Staging refs are immutable per attempt and retained for
+Topic discovery creates bot-only protection for `mq/<base>/staging*`.
+If another rule covers any part of this prefix first, discovery skips the
+repository. Place the bot-only rule before overlapping rules.
+Staging refs are immutable per attempt and retained for
 audit/debug links; do not point unrelated workflows or branches at that prefix.
 
 Repos can override safe queue tunables with `.shunt.yml` in the repo root. In
@@ -262,8 +264,11 @@ The core JSON shape is stable: `active_batches` and `pending_batches` remain
 
 Set `SHUNT_QUEUE_COMMENTS=true` to add a small PR-visible status surface. While a
 batch waits for the optional linger window, shunt posts a queued acknowledgement;
-otherwise it shows the active testing state directly. It keeps one sticky status
-comment per queued PR, identified by a stable hidden marker, and edits that comment
+otherwise it shows the active testing state directly. Only the PR released to
+the forge shows as waiting for merge. Later PRs wait for the earlier entry.
+
+Shunt keeps one sticky status comment per queued PR, identified by a stable
+hidden marker, and edits that comment
 only when the displayed queue state changes. The comment shows the repo, base branch,
 queue position, current state (including requeues and retries), and active batch when
 known. This is off by default because it adds issue-comment API reads/writes on
@@ -345,7 +350,11 @@ variables, Docker secrets, Kubernetes Secrets, or an equivalent secret manager.
 If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_WEBHOOK_SECRET`; managed repository hooks use the same secret. Set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
-comments link to a public-safe forge URL instead of private infrastructure names.
+comments link to the public forge URL. Run links under the configured
+`SHUNT_INSTANCE` base use the public base, including its path prefix.
+With a separate public base, malformed links and unexpected ports or paths
+on the internal host fall back to the public staging commit. Links to
+independent CI services keep their original URL.
 
 ## Status & roadmap
 

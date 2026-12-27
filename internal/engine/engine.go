@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -52,6 +53,7 @@ type Config struct {
 type rejection struct {
 	schedule forge.AutomergeState
 	retry    bool
+	timeout  bool
 }
 
 type timeoutRecovery struct {
@@ -72,10 +74,11 @@ type activeBatch struct {
 	releasedPR    int
 	releasedAt    time.Time
 	timeoutLogged bool
-	blockPending  bool      // timeout block write returned an error
 	uncertain     bool      // success write returned an error; never proof of a merge
 	phase         string    // "waiting_gate", "waiting_merge", or "bisecting"
 	phaseSince    time.Time // when the current phase started
+
+	blockPending *forge.CommitStatus // original grant if the timeout write failed
 }
 
 // ForgeAPI is the subset of the forge client the engine needs (interface so the
@@ -344,7 +347,8 @@ func (e *Engine) resetVolatileQueueState() {
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
 func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
-	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	prs, err := e.openPRs(ctx, "")
+	ctx = e.currentWindow(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +523,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if errors.Is(err, forge.ErrNotFound) {
 			// Confirm missing PRs with at most one listing per candidate.
 			if open == nil {
-				prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+				prs, err := e.openPRs(ctx, e.cfg.Base)
 				if err != nil {
 					return nil, err
 				}
@@ -601,7 +605,8 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if retry && len(prs) != 0 {
-		open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+		open, err := e.openPRs(ctx, "")
+		ctx = e.currentWindow(ctx)
 		if err != nil {
 			return false, err
 		}
@@ -691,9 +696,10 @@ func (e *Engine) recheckGate(ctx context.Context, a *activeBatch, target *string
 	status, link, err := reader.RunStatusWithTarget(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
 	if err == nil {
 		if link == "" {
-			link = e.commitURL(a.stagingSHA)
+			*target = e.commitURL(a.stagingSHA)
+		} else {
+			*target = e.publicRunURL(link, a.stagingSHA)
 		}
-		*target = link
 	}
 	return status, err
 }
@@ -743,6 +749,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 				if changed {
 					return false, nil
 				}
+				debugURL = e.publicRunURL(debugURL, a.stagingSHA)
 				if status != "success" {
 					if stale, err := e.checkBase(ctx, a); stale || err != nil {
 						return stale, err
@@ -867,6 +874,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 		} else if outstanding && a.recovery == nil {
 			shared, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA)
+			ctx = e.currentWindow(ctx)
 			if err != nil {
 				return false, merged, err
 			}
@@ -897,7 +905,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("an earlier PR failed to merge", a.prs[1:])
 		}
 		if current.Head.Sha != staged.Head.Sha {
-			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+			open, err := e.openPRs(ctx, "")
+			ctx = e.currentWindow(ctx)
 			if err != nil {
 				return false, merged, err
 			}
@@ -961,12 +970,17 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		release := ok && status.Status == "success" && status.Description == landingSuccessDescription
-		if (a.recovery != nil || a.blockPending && !release) && (!ok || !e.timeoutBlock(status, a.debugURL)) {
-			return requeue("timeout block changed", a.prs)
+		if a.blockPending != nil {
+			if release && !sameRelease(*a.blockPending, status) {
+				return requeue("release changed", a.prs)
+			}
+			if !release {
+				a.blockPending = nil
+				a.recovery = &timeoutRecovery{schedule: schedule}
+			}
 		}
-		if a.blockPending && !release {
-			a.blockPending = false
-			a.recovery = &timeoutRecovery{schedule: schedule}
+		if a.recovery != nil && (!ok || !e.timeoutBlock(status, a.debugURL)) {
+			return requeue("timeout block changed", a.prs)
 		}
 		if release {
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
@@ -1004,7 +1018,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				a.timeoutLogged = true
 			}
 			// Keep tracking the outstanding release until its head is unique.
-			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+			open, err := e.openPRs(ctx, "")
+			ctx = e.currentWindow(ctx)
 			if err != nil || !uniqueHead(open, current) {
 				return false, merged, err
 			}
@@ -1012,8 +1027,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if err != nil {
 				return false, merged, err
 			}
-			if !found || latest.ID != status.ID || !latest.CreatedAt.Equal(status.CreatedAt) ||
-				latest.Status != status.Status || latest.Description != status.Description || latest.TargetURL != status.TargetURL {
+			if !found || !sameRelease(status, latest) {
 				return requeue("release changed", a.prs)
 			}
 			if err := e.fc.SetCommitStatus(
@@ -1027,12 +1041,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				a.debugURL,
 			); err != nil {
 				e.logMergeFailure(a, staged, "block", err)
-				a.blockPending = true
+				a.blockPending = &latest
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
 			}
 			// Once blocked, this batch must never grant another success.
 			// Resume the interrupted step without counting a second timeout.
-			a.blockPending = false
+			a.blockPending = nil
 			a.recovery = &timeoutRecovery{schedule: state}
 		}
 		if recovery := a.recovery; recovery != nil {
@@ -1054,7 +1068,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if !recovery.restored {
 				if e.strikeMergeFailure(staged) {
 					e.batchLogger(a).Warn("native merge recovery limit reached", "event", "merge_recovery_exhausted", "head_sha", staged.Head.Sha, "pr", staged.Number, "head", short(staged.Head.Sha))
-					a.rejecting = &rejection{schedule: fresh}
+					a.rejecting = &rejection{schedule: fresh, timeout: true}
 					continue
 				}
 				if err := e.scheduleAutomerge(ctx, current); err != nil {
@@ -1074,7 +1088,8 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				}
 				recovery.schedule = restored
 			}
-			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+			open, err := e.openPRs(ctx, "")
+			ctx = e.currentWindow(ctx)
 			if err != nil || !uniqueHead(open, current) {
 				return false, merged, err
 			}
@@ -1118,6 +1133,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if stop, err := e.checkLandingHead(ctx, a); stop || err != nil {
 				return stop, merged, err
 			}
+			ctx = e.currentWindow(ctx)
 			if err := e.fc.SetCommitStatus(
 				ctx,
 				e.cfg.Owner,
@@ -1244,6 +1260,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				if _, err := e.checkRelease(ctx, staged.Number, staged.Head.Sha, a.stagingSHA); err != nil {
 					return false, merged, err
 				}
+				ctx = e.currentWindow(ctx)
 				merged++
 				if !e.confirmMerge(ctx, a, current) {
 					return true, merged, nil
@@ -1284,6 +1301,11 @@ func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) er
 		return fmt.Errorf("forge rejected auto-merge for PR #%d", pr.Number)
 	}
 	return nil
+}
+
+func sameRelease(a, b forge.CommitStatus) bool {
+	return a.ID == b.ID && a.CreatedAt.Equal(b.CreatedAt) && a.Status == b.Status &&
+		a.Description == b.Description && a.TargetURL == b.TargetURL
 }
 
 func (e *Engine) timeoutBlock(status forge.CommitStatus, target string) bool {
@@ -1376,7 +1398,8 @@ func (e *Engine) checkBase(ctx context.Context, a *activeBatch) (bool, error) {
 // A release belongs to a staging attempt, even though the forge applies it
 // to the whole commit. Withdraw only our own grant if another PR inherits it.
 func (e *Engine) checkRelease(ctx context.Context, number int, head, staging string) (bool, error) {
-	open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	open, err := e.openPRs(ctx, "")
+	ctx = e.currentWindow(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -1413,7 +1436,7 @@ func (e *Engine) revokeRelease(ctx context.Context, number int, head, staging st
 }
 
 func (e *Engine) checkLandingHead(ctx context.Context, a *activeBatch) (stop bool, err error) {
-	open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	open, err := e.openPRs(ctx, "")
 	if err != nil || uniqueHead(open, a.prs[0]) {
 		return false, err
 	}
@@ -1465,7 +1488,7 @@ func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge
 	a.releasedPR = 0
 	a.releasedAt = time.Time{}
 	a.timeoutLogged = false
-	a.blockPending = false
+	a.blockPending = nil
 	a.uncertain = false
 	return true
 }
@@ -1509,9 +1532,10 @@ func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest
 	e.logger.Info("PR skipped before merge", "event", "pr_skipped", "head_sha", staged.Head.Sha, "pr", num, "reason", reason, "hasRemainder", hasRemainder)
 	if current.State == "open" && !current.Merged {
 		sha := current.Head.Sha
-		if open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, ""); err != nil || !uniqueHead(open, current) {
+		if open, err := e.openPRs(ctx, ""); err != nil || !uniqueHead(open, current) {
 			sha = ""
 		}
+		ctx = e.currentWindow(ctx)
 		e.notifyPR(ctx, num, sha, "error", "Skipped by merge queue", "shunt skipped this PR before landing because "+reason+". It will be re-tested if it remains queued.", debugURL, true, !willRetry)
 	}
 }
@@ -1583,7 +1607,8 @@ func (e *Engine) bounceScheduled(ctx context.Context, reject *rejection, num int
 		e.logger.Info("PR requeued instead of bounced after head changed", "event", "pr_requeued", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
 		return false, nil
 	}
-	open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	open, err := e.openPRs(ctx, "")
+	ctx = e.currentWindow(ctx)
 	if err != nil || !uniqueHead(open, pr) {
 		return false, err
 	}
@@ -1595,6 +1620,16 @@ func (e *Engine) bounceScheduled(ctx context.Context, reject *rejection, num int
 		if !state.Scheduled || reject.schedule.Scheduled && !sameSchedule(reject.schedule, state) {
 			e.clearMergeFailure(pr.Head.Sha)
 			return false, nil
+		}
+		if reject.timeout {
+			status, found, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx)
+			if err != nil {
+				return false, err
+			}
+			if !found || !e.timeoutBlock(status, debugURL) {
+				e.clearMergeFailure(pr.Head.Sha)
+				return false, nil
+			}
 		}
 		reject.schedule = state
 	}
@@ -1731,6 +1766,7 @@ func (e *Engine) removeActive(a *activeBatch) {
 // cleanupBatch removes the batch from the active list and deletes its staging
 // branch. Called on every path that finishes with a batch (land, skip, bounce).
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
+	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
 	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
 		e.batchLogger(a).Warn("failed to delete staging branch", "event", "branch_cleanup_failed",
@@ -1800,6 +1836,7 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 
 	var firstErr error
 	for num, body := range want {
+		delete(e.terminalQueueComments, num)
 		if e.queueComments[num] == body {
 			continue
 		}
@@ -1827,9 +1864,8 @@ func (e *Engine) syncQueueComments(ctx context.Context) error {
 				continue
 			}
 		}
-		if _, terminal := e.terminalQueueComments[num]; !terminal {
-			delete(e.queueComments, num)
-		}
+		delete(e.queueComments, num)
+		delete(e.terminalQueueComments, num)
 	}
 	return firstErr
 }
@@ -1846,15 +1882,15 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		state := "testing in active batch"
 		if a.outcome != "" {
 			state = "gate " + a.outcome + "; resolving"
-			if !e.readyToResolve(a) {
+			if a.releasedPR != 0 || !e.readyToResolve(a) {
 				state = "gate " + a.outcome + "; waiting for earlier queue entry"
-			} else if a.releasedPR != 0 {
-				state = "released to forge; waiting for merge"
 			}
 		}
 		for _, pr := range a.prs {
 			prState := state
-			if a.outcome == "" {
+			if pr.Number == a.releasedPR {
+				prState = "released to forge; waiting for merge"
+			} else if a.outcome == "" {
 				if requeueState, ok := e.requeueStates[pr.Number]; ok {
 					prState = requeueState + "; testing in active batch"
 				}
@@ -2118,6 +2154,38 @@ func (e *Engine) commitURL(sha string) string {
 		base = e.cfg.InstanceURL
 	}
 	return fmt.Sprintf("%s/%s/%s/commit/%s", base, e.cfg.Owner, e.cfg.Repo, sha)
+}
+
+// Rewrite forge run links without changing links to external CI providers.
+func (e *Engine) publicRunURL(link, sha string) string {
+	public := strings.TrimRight(e.cfg.PublicURL, "/")
+	instance := strings.TrimRight(e.cfg.InstanceURL, "/")
+	if public == "" || public == instance {
+		return link
+	}
+	base, err := url.Parse(instance)
+	if err != nil || base.Hostname() == "" {
+		return e.commitURL(sha)
+	}
+	run, err := url.Parse(link)
+	if err != nil || run.Hostname() == "" || run.User != nil || (run.Scheme != "https" && run.Scheme != "http") {
+		return e.commitURL(sha)
+	}
+	if !strings.EqualFold(strings.TrimSuffix(run.Hostname(), "."), strings.TrimSuffix(base.Hostname(), ".")) {
+		return link
+	}
+	// The public base can add a path prefix on the same host.
+	if strings.HasPrefix(link, public+"/") && !strings.HasPrefix(instance, public+"/") {
+		return link
+	}
+	path, ok := strings.CutPrefix(run.RequestURI(), strings.TrimRight(base.EscapedPath(), "/")+"/")
+	if !ok || !strings.EqualFold(run.Host, base.Host) {
+		return e.commitURL(sha)
+	}
+	if run.Fragment != "" {
+		path += "#" + run.EscapedFragment()
+	}
+	return public + "/" + path
 }
 
 func (e *Engine) debugURL(ctx context.Context, a *activeBatch) string {

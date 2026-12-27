@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -17,6 +20,39 @@ type scanLease struct {
 func (l *scanLease) AcquireLease(context.Context, checkpoint.QueueKey, string, time.Duration) (bool, error) {
 	l.calls++
 	return !l.lose || l.calls == 1, nil
+}
+
+type pagedForge struct {
+	*mock
+	client *forge.Client
+}
+
+func (p pagedForge) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	return p.client.ListOpenPRs(ctx, owner, repo, base)
+}
+
+func TestLeaseDuringOpenPRPages(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			time.Sleep(600 * time.Millisecond)
+			w.Header().Set("X-Total-Count", "2")
+			fmt.Fprintf(w, `[{"number":%s,"state":"open","base":{"ref":"main"},"head":{"sha":"head-%s"}}]`, page, page)
+		}))
+		m := newMock(-1, 1, 2)
+		lease := &scanLease{lose: lose}
+		store := &memoryCheckpointStore{}
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue", Lease: lease, LeaseTTL: 2 * time.Second, Checkpoint: store}, pagedForge{m, forge.New(srv.URL, "token")}, m)
+		err := e.Reconcile(t.Context())
+		srv.Close()
+		if lose {
+			if err == nil || lease.calls < 2 || len(m.staged) != 0 || store.saves != 0 {
+				t.Fatalf("lost lease: calls=%d staged=%v saves=%d err=%v", lease.calls, m.staged, store.saves, err)
+			}
+		} else if err != nil || fmt.Sprint(m.staged) != "[[1 2]]" || store.saves != 1 {
+			t.Fatalf("paged scan: calls=%d staged=%v saves=%d err=%v", lease.calls, m.staged, store.saves, err)
+		}
+	}
 }
 
 type slowAdmission struct{ *mock }

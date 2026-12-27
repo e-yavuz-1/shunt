@@ -812,6 +812,44 @@ func TestRunStatusUnfilteredPages(t *testing.T) {
 	}
 }
 
+func TestRunStatusCompatibility(t *testing.T) {
+	for _, tc := range []struct{ size, reject int }{
+		{10, 0}, {20, 0}, {50, 0}, {50, http.StatusBadRequest}, {50, http.StatusUnprocessableEntity},
+	} {
+		t.Run(fmt.Sprintf("size%d/rejectFilter%d", tc.size, tc.reject), func(t *testing.T) {
+			rows := make([]workflowRun, 201)
+			for i := range rows {
+				rows[i] = workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i + 1, WorkflowID: "ci", Status: "success"}
+				if tc.size == 20 {
+					rows[i].CommitSHA = "sha"
+				}
+			}
+			rows[0].CommitSHA = "sha"
+			rows[200].CommitSHA, rows[200].Status = "sha", "failure"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if tc.reject != 0 && q.Has("head_sha") {
+					w.WriteHeader(tc.reject)
+					return
+				}
+				page, _ := strconv.Atoi(q.Get("page"))
+				start := min((page-1)*tc.size, len(rows))
+				batch := rows[start:min(start+tc.size, len(rows))]
+				total := len(rows)
+				if tc.reject == 0 {
+					total = len(batch) // The forge reports this page's size.
+				}
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: &total, WorkflowRuns: batch})
+			}))
+			defer srv.Close()
+			got, err := newTestClient(t, srv.URL, testResilienceConfig()).RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != "failure" {
+				t.Fatalf("gate = %q, %v, want last-page failure", got, err)
+			}
+		})
+	}
+}
+
 func TestRunStatusReadsPaginatedRuns(t *testing.T) {
 	firstPage := make([]workflowRun, runPageLimit)
 	for i := range firstPage {
@@ -937,7 +975,11 @@ func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasks
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
-			if err := json.NewEncoder(w).Encode(runs); err != nil {
+			page := runs
+			if r.URL.Query().Get("page") != "1" {
+				page.WorkflowRuns = []workflowRun{}
+			}
+			if err := json.NewEncoder(w).Encode(page); err != nil {
 				t.Fatal(err)
 			}
 		case "/api/v1/repos/o/r/actions/tasks":

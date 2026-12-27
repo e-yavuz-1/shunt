@@ -81,6 +81,13 @@ type outageCircuit struct {
 	rateLimited time.Time
 }
 
+type scanWindowKey struct{}
+
+// WithScanWindow gives each request in a paginated scan a bounded work window.
+func WithScanWindow(ctx context.Context, renew func(context.Context) (context.Context, error)) context.Context {
+	return context.WithValue(ctx, scanWindowKey{}, renew)
+}
+
 func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
 	return c.requestWithHeaders(ctx, method, path, body, nil)
 }
@@ -88,6 +95,12 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 func (c *Client) requestWithHeaders(ctx context.Context, method, path string, body any, headers *http.Header) ([]byte, int, error) {
 	var payload []byte
 	var err error
+	if renew, ok := ctx.Value(scanWindowKey{}).(func(context.Context) (context.Context, error)); ok {
+		ctx, err = renew(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	if body != nil {
 		payload, err = json.Marshal(body)
 		if err != nil {
