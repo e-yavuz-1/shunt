@@ -19,6 +19,7 @@ func (s restartStager) BuildStaging(ctx context.Context, base, branch string, re
 		s.t.Fatal("expected the old release to be withdrawn before restaging without cancelling the schedule")
 	}
 	stage, n, err := s.mock.BuildStaging(ctx, base, branch, refs)
+	s.batchOf[stage.SHA+"-restart"] = s.batchOf[stage.SHA]
 	stage.SHA += "-restart"
 	return stage, n, err
 }
@@ -73,7 +74,9 @@ func TestRestoreWithdrawnRelease(t *testing.T) {
 					t.Fatalf("missing fresh grant: %+v", fresh)
 				}
 				m.advanceNative()
-				drive(e, 2)
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
 				if len(m.staged) != 2 || len(m.merged) != 1 || m.merged[0] != 1 {
 					t.Fatalf("staged=%v merged=%v", m.staged, m.merged)
 				}
