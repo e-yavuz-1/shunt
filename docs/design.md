@@ -70,11 +70,9 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    On a first-page 400 or 422 it retries at 50 rows, then without the
    filter if rejected again. Overlap or incomplete staging identity blocks
    release. A count larger than the first page must stay consistent. When
-   the count equals the first page size, shunt checks for more rows if
-   there are at least 20 rows, the filter was dropped or ignored, or a
-   next link is present. It reads to an empty page for per-page or absent
-   counts. A smaller filtered page with no next link relies on the
-   reported total. The built-in client
+   the count equals the first page size, shunt reads through an empty
+   page, even for a single filtered run. The same applies when counts
+   are absent. The built-in client
    reads the verdict and run link from the same listing. When that run has
    no link, shunt links to the staging commit.
    A malformed run blocks release unless it belongs to another head or ref.

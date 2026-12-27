@@ -49,6 +49,10 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
+				if r.URL.Query().Get("page") == "2" {
+					fmt.Fprint(w, `{"total_count":0,"workflow_runs":[]}`)
+					return
+				}
 				status, link := "failure", runURL
 				if reads.Add(1) > 1 {
 					status, link = "success", "https://example.org/o/r/actions/runs/3"

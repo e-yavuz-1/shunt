@@ -7,6 +7,14 @@ import (
 	"testing"
 )
 
+func emptyActionPage(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Query().Get("page") != "2" {
+		return false
+	}
+	fmt.Fprint(w, `{"total_count":0,"workflow_runs":[]}`)
+	return true
+}
+
 func TestShortFilteredActionPages(t *testing.T) {
 	for _, mode := range []string{"runs", "tasks"} {
 		t.Run(mode, func(t *testing.T) {

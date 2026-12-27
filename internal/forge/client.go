@@ -673,9 +673,8 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 		if n := body.TotalCount; n != nil {
 			if page == 1 {
 				total = *n
-				// Probe common server caps (20, 50, 100) and visibly unfiltered runs.
-				unfiltered := kind == "runs" && (filter == "" || len(out) != read)
-				pageCounts = total == read && (next || read >= 20 || unfiltered)
+				// Even a single matching run can fill a server-capped page.
+				pageCounts = total == read
 			}
 			if pageCounts && *n == len(body.WorkflowRuns) {
 				total = read

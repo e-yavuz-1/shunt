@@ -227,10 +227,17 @@ func TestGateRequiresCompleteRunEvidence(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch mode {
 				case "filtered":
-					if r.URL.Query().Get("head_sha") != "tip" || r.URL.Query().Get("page") != "1" {
-						t.Error("expected a single head-scoped request")
+					if r.URL.Query().Get("head_sha") != "tip" {
+						t.Error("missing head filter")
 					}
-					fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[%s]}`, green)
+					switch r.URL.Query().Get("page") {
+					case "1":
+						fmt.Fprintf(w, `{"total_count":1,"workflow_runs":[%s]}`, green)
+					case "2":
+						fmt.Fprint(w, `{"total_count":1,"workflow_runs":[]}`)
+					default:
+						t.Error("read past the empty page")
+					}
 				case "overlap":
 					if r.URL.Query().Get("page") == "1" {
 						fmt.Fprintf(w, `{"total_count":4,"workflow_runs":[%s,%s]}`, green, other)
