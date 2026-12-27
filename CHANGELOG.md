@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Security
+
+- Building shunt now requires Go 1.26.12 or later for standard library
+  security fixes. Rebuild existing binaries to pick up the fixes.
+- Updated `golang.org/x/text` to v0.41.0 to address
+  [GO-2026-6629](https://pkg.go.dev/vuln/GO-2026-6629).
+
 ## [0.13.0] - 2026-08-12
 
 ### Fixed
