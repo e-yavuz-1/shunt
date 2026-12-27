@@ -54,6 +54,13 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 				}
 				// Restaging loses the identity needed to revoke the old
 				// release, even when the PR is still scheduled.
+				status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.HeadSHA, e.cfg.StatusCtx)
+				if err != nil {
+					return err
+				}
+				if !ok || status.Status != "success" || status.Description != landingSuccessDescription {
+					continue
+				}
 				current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
 				if err != nil {
 					return err
