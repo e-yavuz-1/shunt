@@ -148,13 +148,11 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 	if !bp.EnableStatusCheck || !bp.EnablePush || !bp.EnablePushWhitelist {
 		need = true
 	}
-	if !need {
-		return false, nil
-	}
 	// Legacy responses without a name can establish a no-op, never a write.
-	if bp.RuleName == "" {
+	if need && bp.RuleName == "" {
 		return false, errors.New("missing branch protection rule name")
 	}
+	// Even a compliant exact rule can be shadowed by a shared push grant.
 	rule, err := c.ProtectedBranch(ctx, owner, repo, base)
 	if err != nil {
 		return false, err
@@ -168,6 +166,9 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 		!sameStringSet(bp.StatusCheckContexts, rule.StatusCheckContexts) ||
 		!sameStringSet(bp.PushWhitelistUsernames, rule.PushWhitelistUsernames) {
 		return false, fmt.Errorf("branch protection changed during discovery for %q", base)
+	}
+	if !need {
+		return false, nil
 	}
 	body := map[string]any{
 		"enable_status_check":      true,
