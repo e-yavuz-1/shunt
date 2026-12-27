@@ -588,14 +588,10 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			}
 			switch status {
 			case "success", "failure", "cancelled", "error":
-				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
-				if err != nil {
-					return false, err
-				}
-				if changed {
-					return false, nil
-				}
 				if !combined {
+					if changed, err := e.requeueActiveIfHeadChanged(ctx, a); changed || err != nil {
+						return false, err
+					}
 					debugURL = e.debugURL(ctx, a)
 				} else if debugURL == "" {
 					debugURL = e.commitURL(a.stagingSHA)
