@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -29,6 +30,55 @@ func TestListOpenPRsFindsSharedHeadBeyondServerPageCap(t *testing.T) {
 	prs, err := New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "")
 	if err != nil || len(prs) != 2 || prs[1].Number != 2 {
 		t.Fatalf("open PRs = %v, %v", prs, err)
+	}
+}
+
+func TestOpenPRPageSize(t *testing.T) {
+	for _, reject := range []int{0, 400, 422} {
+		t.Run(strconv.Itoa(reject), func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				page, _ := strconv.Atoi(q.Get("page"))
+				mu.Lock()
+				calls = append(calls, fmt.Sprintf("%d/%d", limit, page))
+				mu.Unlock()
+				if reject != 0 && limit > 50 {
+					w.WriteHeader(reject)
+					return
+				}
+				w.Header().Set("X-Total-Count", "101")
+				var rows []PullRequest
+				for n := (page-1)*limit + 1; n <= min(page*limit, 101); n++ {
+					pr := PullRequest{Number: n}
+					pr.Head.Sha = strconv.Itoa(n)
+					if n == 101 {
+						pr.Head.Sha, pr.Base.Ref = "1", "other"
+					}
+					rows = append(rows, pr)
+				}
+				_ = json.NewEncoder(w).Encode(rows)
+			}))
+			defer srv.Close()
+			c := newTestClient(t, srv.URL, testResilienceConfig())
+			for range 2 {
+				prs, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+				if err != nil || len(prs) != 101 || prs[0].Head.Sha != prs[100].Head.Sha || prs[100].Base.Ref != "other" {
+					t.Fatalf("missing shared head: %d PRs, %v", len(prs), err)
+				}
+			}
+			want := "[100/1 100/2 100/1 100/2]"
+			if reject != 0 {
+				want = "[100/1 50/1 50/2 50/3 50/1 50/2 50/3]"
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if fmt.Sprint(calls) != want {
+				t.Fatalf("requests = %v, want %s", calls, want)
+			}
+		})
 	}
 }
 

@@ -158,6 +158,11 @@ keep matching `mq/**`.
 `land` releases only the first remaining PR. A commit status applies to every
 PR sharing that head, even across target branches. Shunt skips shared heads
 at admission and checks all open PRs again before publishing success.
+The built-in client requests 100 open PRs per page. If the first request
+returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
+client lifetime. Each scan starts from page one. When a released head
+changes, one scan checks ownership of the old head. The new head is checked
+separately after any write.
 If another PR inherits a released head, the built-in client marks its own
 success pending on the next check. It matches the queue context, successful
 result, description and staging URL before writing. This also applies when
@@ -198,7 +203,9 @@ staging URL with the latest status. When revoking a queue success with no
 target URL, shunt returns an error and keeps the release pending verification.
 Supply the status target or supersede the success on the forge to unblock
 recovery. A different staging URL identifies a foreign grant, which shunt
-leaves untouched during revocation.
+leaves untouched during revocation. Admission skips a head with an outstanding
+linked queue success until the forge merges it or the status is superseded.
+Other heads remain eligible.
 
 Terminal outcomes are also written back to source PRs:
 
@@ -312,10 +319,12 @@ consumer-side store interface, and the concrete bbolt implementation lives in
 the more specific `checkpoint/bolt` package. Restored active batches are
 conservatively re-queued for fresh staging instead of resuming an old staging
 branch/run, so shunt does not release additional PRs from a result that may now
-be stale. On restore the built-in client retires a generated staging branch
-only if it is unprotected and its tip still matches the checkpoint. Read or
-cleanup failures leave the checkpoint available for retry. Reserve the staging
-namespace for shunt: the forge reads and deletes a branch in separate requests.
+be stale. On completion the built-in client retains protected staging refs
+and logs a warning if it cannot read protection. On restore it retires a
+generated staging branch only if it is unprotected and its tip still matches
+the checkpoint. Restore failures leave the checkpoint available for retry.
+Reserve the staging namespace for shunt. The forge reads and deletes a branch
+in separate requests.
 A PR released before the restart may still finish through the forge;
 it was released only after a passing batch, and the remaining PRs are re-staged
 on the resulting base. The production command wires the default bbolt
