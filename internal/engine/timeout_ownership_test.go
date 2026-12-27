@@ -70,9 +70,11 @@ func TestRestartWithPreviousExternalRevocation(t *testing.T) {
 			m := newMock(-1, 1)
 			cfg := traceEngine(m, 4).cfg
 			cfg.Policy.ExternalMerger = true
+			cfg.Policy.VerifyMergeTrees = true
 			store := cfg.Checkpoint.(*memoryCheckpointStore)
 			f := &releaseForge{treeForge: treeForge{m}, store: store}
-			e := New(cfg, f, m)
+			st := &treeStager{mock: m}
+			e := New(cfg, f, st)
 			drive(t, e, 2)
 			now := time.Now().Add(2 * nativeMergeTimeout)
 			e.now = func() time.Time { return now }
@@ -102,7 +104,8 @@ func TestRestartWithPreviousExternalRevocation(t *testing.T) {
 				prior.CreatedAt = time.Time{}
 			}
 			m.prStatuses[m.prs[1].Head.Sha][0] = prior
-			e = New(cfg, f, m)
+			e = New(cfg, f, st)
+			now = now.Add(2 * nativeMergeTimeout)
 			e.now = func() time.Time { return now }
 			drive(t, e, 1)
 			if m.bounced[1] || e.mergeStrikes[1].Count != 1 || isRejection(m.latestStatus(1)) {
