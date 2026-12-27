@@ -1,0 +1,93 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/rbtr/shunt/internal/forge"
+)
+
+type releaseFault struct {
+	*mock
+	onScan      func()
+	loseSuccess bool
+	failRevoke  bool
+}
+
+func (f *releaseFault) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	if f.onScan != nil && f.latestStatus[1].Description == landingClaimDescription {
+		f.onScan()
+		f.onScan = nil
+	}
+	return f.mock.ListOpenPRs(ctx, owner, repo, base)
+}
+
+func (f *releaseFault) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
+	if f.failRevoke && state != "success" {
+		return errors.New("revocation unavailable")
+	}
+	if err := f.mock.SetCommitStatus(ctx, owner, repo, sha, name, state, desc, target); err != nil {
+		return err
+	}
+	if f.loseSuccess && state == "success" {
+		f.loseSuccess = false
+		return errors.New("lost response")
+	}
+	return nil
+}
+
+func TestReleaseChangedDuringFinalScan(t *testing.T) {
+	for _, change := range []string{"withdrawn", "replaced", "rerun"} {
+		t.Run(change, func(t *testing.T) {
+			f := &releaseFault{mock: newMock(-1, 1)}
+			e := New(Config{Base: "main", StatusCtx: "queue"}, f, f.mock)
+			drive(e, 1)
+			f.onScan = func() {
+				switch change {
+				case "withdrawn":
+					f.automerge[1], f.scheduleLive[1] = false, false
+				case "replaced":
+					f.automergeAt[1] = f.nextEventTime()
+				case "rerun":
+					f.runStatus = "failure"
+				}
+			}
+			if err := e.Reconcile(t.Context()); err != nil || f.onScan != nil || f.latestStatus[1].Status == "success" || len(f.nativePending) != 0 {
+				t.Fatalf("scan=%t statuses=%v pending=%v err=%v", f.onScan == nil, f.statuses, f.nativePending, err)
+			}
+		})
+	}
+}
+
+func TestLostReleaseResponseThenSharedHead(t *testing.T) {
+	f := &releaseFault{mock: newMock(-1, 1), loseSuccess: true}
+	e := New(Config{Base: "main", StatusCtx: "queue"}, f, f.mock)
+	drive(e, 1)
+	if err := e.Reconcile(t.Context()); err == nil || f.latestStatus[1].Status != "success" {
+		t.Fatalf("expected ambiguous release: %v %v", err, f.statuses)
+	}
+	f.addPR(2)
+	f.prs[2].Head.Sha, f.prs[2].Base.Ref = f.prs[1].Head.Sha, "other"
+	f.latestStatus[2] = f.latestStatus[1]
+	if err := e.Reconcile(t.Context()); err != nil || f.latestStatus[2].Status == "success" {
+		t.Fatalf("inherited release after response loss: %v %v", err, f.statuses)
+	}
+}
+
+func TestCancelledReleaseRetriesRevocation(t *testing.T) {
+	f := &releaseFault{mock: newMock(-1, 1)}
+	e := New(Config{Base: "main", StatusCtx: "queue"}, f, f.mock)
+	drive(e, 1)
+	if err := e.Reconcile(t.Context()); err != nil || f.latestStatus[1].Status != "success" {
+		t.Fatalf("missing release: %v %v", err, f.statuses)
+	}
+	f.automerge[1], f.scheduleLive[1], f.failRevoke = false, false, true
+	if err := e.Reconcile(t.Context()); err == nil || len(e.active) != 1 {
+		t.Fatalf("lost outstanding release: %v active=%d", err, len(e.active))
+	}
+	f.failRevoke = false
+	if err := e.Reconcile(t.Context()); err != nil || f.latestStatus[1].Status == "success" || len(e.active) != 0 {
+		t.Fatalf("revocation retry: %v active=%d statuses=%v", err, len(e.active), f.statuses)
+	}
+}
