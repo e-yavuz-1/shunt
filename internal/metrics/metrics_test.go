@@ -85,7 +85,7 @@ func TestStatusHandlerExposesSafeQueueSnapshot(t *testing.T) {
 	// Verify only safe fields appear. New fields active_batch_states, linger_since,
 	// and config are allowed; credentials and internal details are not.
 	allowed := map[string]bool{
-		"owner": true, "repo": true, "base": true, "queue_depth": true,
+		"owner": true, "repo": true, "base": true, "queue_depth": true, "activity": true,
 		"active_batch": true, "active_batches": true, "pending_batches": true,
 		"active_batch_states": true, "linger_since": true, "config": true,
 	}
