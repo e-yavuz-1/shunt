@@ -41,7 +41,27 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 		}
 		for _, batch := range snapshot.Active {
 			for _, pr := range batch.PRs {
-				if _, err := e.checkOpenRelease(ctx, open, pr.Number, pr.HeadSHA, batch.StagingSHA); err != nil {
+				ctx, err = e.renewWindow(ctx)
+				if err != nil {
+					return err
+				}
+				shared, err := e.checkOpenRelease(ctx, open, pr.Number, pr.HeadSHA, batch.StagingSHA)
+				if err != nil {
+					return err
+				}
+				if shared {
+					continue
+				}
+				// Restaging loses the identity needed to revoke the old
+				// release, even when the PR is still scheduled.
+				current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+				if err != nil {
+					return err
+				}
+				if current.Merged {
+					continue
+				}
+				if err := e.revokeRelease(ctx, pr.Number, pr.HeadSHA, batch.StagingSHA); err != nil {
 					return err
 				}
 			}

@@ -19,6 +19,18 @@ type verdictReader interface {
 type verdictForge struct {
 	*mock
 	verdictReader
+	headReads int
+	rechecked bool
+	link      string
+}
+
+func (f *verdictForge) RunStatusWithTarget(ctx context.Context, owner, repo, sha, branch string) (string, string, error) {
+	if f.headReads > 0 && !f.rechecked {
+		f.rechecked = true
+		status, err := f.mock.RunStatus(ctx, owner, repo, sha, branch)
+		return status, f.link, err
+	}
+	return f.verdictReader.RunStatusWithTarget(ctx, owner, repo, sha, branch)
 }
 
 func TestGateLinkUsesVerdictPoll(t *testing.T) {
@@ -58,11 +70,14 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 				t.Fatal("client cannot report verdict and link together")
 			}
 			m.beforeRunURL = func(string) { t.Error("unexpected separate link lookup") }
-			e.fc = verdictForge{m, reader}
-			headReads := 0
+			f := &verdictForge{mock: m, verdictReader: reader, link: runURL}
+			if mode == "missing link" {
+				f.link = ""
+			}
+			e.fc = f
 			m.beforeGetPR = func(int) {
 				if reads.Load() > 0 && a.outcome == "" {
-					headReads++
+					f.headReads++
 				}
 			}
 			wantReads := len(a.prs)
@@ -71,8 +86,8 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 			if _, err := e.checkActive(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if headReads != wantReads {
-				t.Errorf("post-verdict head reads = %d, want %d", headReads, wantReads)
+			if f.headReads != wantReads {
+				t.Errorf("post-verdict head reads = %d, want %d", f.headReads, wantReads)
 			}
 			want := runURL
 			if mode == "missing link" {

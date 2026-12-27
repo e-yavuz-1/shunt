@@ -36,9 +36,10 @@ func TestGateRejectsContradictoryRunAttempts(t *testing.T) {
 
 func TestGateRejectsContradictoryTaskFields(t *testing.T) {
 	task := workflowTask{HeadSHA: "tip", HeadBranch: "stage", RunNumber: 4, WorkflowID: "ci", Event: "push", Status: "success"}
-	head, branch, number := task, task, task
+	head, branch, number, result := task, task, task, task
 	head.CommitSHA, branch.PrettyRef, number.IndexInRepo = "other", "other", 3
-	for _, row := range []workflowTask{head, branch, number} {
+	result.Conclusion = "failure"
+	for _, row := range []workflowTask{head, branch, number, result} {
 		c := newRunStatusTestClient(t, tasksResponse{WorkflowRuns: []workflowTask{row}})
 		if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil && got == "success" {
 			t.Errorf("accepted contradictory task %+v", row)

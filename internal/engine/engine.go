@@ -72,6 +72,7 @@ type activeBatch struct {
 	releasedPR    int
 	releasedAt    time.Time
 	timeoutLogged bool
+	blockPending  bool      // timeout block write returned an error
 	uncertain     bool      // success write returned an error; never proof of a merge
 	phase         string    // "waiting_gate", "waiting_merge", or "bisecting"
 	phaseSince    time.Time // when the current phase started
@@ -226,6 +227,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		e.observeQueue()
 		return err
 	}
+	ctx = e.currentWindow(ctx)
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
@@ -678,6 +680,24 @@ func (e *Engine) linger(ready []int) bool {
 	return now.Sub(e.lingerSince) < e.cfg.BatchLinger
 }
 
+// Keep the diagnostic URL tied to the decision without a separate API read.
+func (e *Engine) recheckGate(ctx context.Context, a *activeBatch, target *string) (string, error) {
+	reader, ok := e.fc.(interface {
+		RunStatusWithTarget(context.Context, string, string, string, string) (string, string, error)
+	})
+	if !ok {
+		return e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+	}
+	status, link, err := reader.RunStatusWithTarget(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+	if err == nil {
+		if link == "" {
+			link = e.commitURL(a.stagingSHA)
+		}
+		*target = link
+	}
+	return status, err
+}
+
 func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 	for _, a := range e.active {
 		// A rerun can supersede a failure while an earlier batch is active.
@@ -727,7 +747,7 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 					if stale, err := e.checkBase(ctx, a); stale || err != nil {
 						return stale, err
 					}
-					fresh, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+					fresh, err := e.recheckGate(ctx, a, &debugURL)
 					if err != nil {
 						return false, err
 					}
@@ -940,9 +960,23 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		if a.recovery == nil && ok && status.Status == "success" && status.Description == landingSuccessDescription {
+		release := ok && status.Status == "success" && status.Description == landingSuccessDescription
+		if a.blockPending && !release {
+			// A lost response can leave the block committed. Never claim this
+			// head again from the old batch or restore an unverified block.
+			if !ok || status.Status != "error" || status.Description != statusDescription("Merge did not complete") ||
+				!e.timeoutTargetMatches(status.TargetURL, a.debugURL) {
+				return requeue("timeout block changed", a.prs)
+			}
+			a.blockPending = false
+			a.recovery = &timeoutRecovery{schedule: schedule}
+		}
+		if release {
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
 				return false, merged, nil
+			}
+			if a.recovery != nil || !e.timeoutTargetMatches(status.TargetURL, e.commitURL(a.stagingSHA)) {
+				return false, merged, errors.New("cannot verify timed-out release ownership")
 			}
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			if err != nil {
@@ -988,10 +1022,12 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				a.debugURL,
 			); err != nil {
 				e.logMergeFailure(a, staged, "block", err)
+				a.blockPending = true
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
 			}
 			// Once blocked, this batch must never grant another success.
 			// Resume the interrupted step without counting a second timeout.
+			a.blockPending = false
 			a.recovery = &timeoutRecovery{schedule: state}
 		}
 		if recovery := a.recovery; recovery != nil {
@@ -1104,7 +1140,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		// A second PR can appear during the gate read, and a rerun can start
 		// during the paginated head scan. Bracket one scan with two verdicts.
 		for pass := range 2 {
-			verdict, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			verdict, err := e.recheckGate(ctx, a, &a.debugURL)
 			if err != nil {
 				return false, merged, err
 			}
@@ -1236,6 +1272,18 @@ func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) er
 		return fmt.Errorf("forge rejected auto-merge for PR #%d", pr.Number)
 	}
 	return nil
+}
+
+func (e *Engine) timeoutTargetMatches(target, expected string) bool {
+	if target != "" {
+		return target == expected
+	}
+	// Only legacy embedded clients omit the target from their status API.
+	if _, builtIn := e.fc.(*forge.Client); builtIn {
+		return false
+	}
+	reader, ok := e.fc.(interface{ HasStatusTarget() bool })
+	return !ok || !reader.HasStatusTarget()
 }
 
 func (e *Engine) nativeMergeTimedOut(a *activeBatch, statusCreatedAt time.Time) bool {
@@ -1400,6 +1448,7 @@ func (e *Engine) confirmMerge(ctx context.Context, a *activeBatch, current forge
 	a.releasedPR = 0
 	a.releasedAt = time.Time{}
 	a.timeoutLogged = false
+	a.blockPending = false
 	a.uncertain = false
 	return true
 }
