@@ -935,13 +935,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		release := ok && status.Status == "success" && status.Description == landingSuccessDescription
+		if (a.recovery != nil || a.blockPending && !release) && (!ok || !e.timeoutBlock(status, a.debugURL)) {
+			return requeue("timeout block changed", a.prs)
+		}
 		if a.blockPending && !release {
-			// A lost response can leave the block committed. Never claim this
-			// head again from the old batch or restore an unverified block.
-			if !ok || status.Status != "error" || status.Description != statusDescription("Merge did not complete") ||
-				!e.timeoutTargetMatches(status.TargetURL, a.debugURL) {
-				return requeue("timeout block changed", a.prs)
-			}
 			a.blockPending = false
 			a.recovery = &timeoutRecovery{schedule: schedule}
 		}
@@ -949,7 +946,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
 				return false, merged, nil
 			}
-			if a.recovery != nil || !e.timeoutTargetMatches(status.TargetURL, e.commitURL(a.stagingSHA)) {
+			if !e.timeoutTargetMatches(status.TargetURL, e.commitURL(a.stagingSHA)) {
 				return false, merged, errors.New("cannot verify timed-out release ownership")
 			}
 			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
@@ -980,6 +977,14 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
 			if err != nil || !uniqueHead(open, current) {
 				return false, merged, err
+			}
+			latest, found, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
+			if err != nil {
+				return false, merged, err
+			}
+			if !found || latest.ID != status.ID || !latest.CreatedAt.Equal(status.CreatedAt) ||
+				latest.Status != status.Status || latest.Description != status.Description || latest.TargetURL != status.TargetURL {
+				return requeue("release changed", a.prs)
 			}
 			if err := e.fc.SetCommitStatus(
 				ctx,
@@ -1039,6 +1044,13 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			open, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
 			if err != nil || !uniqueHead(open, current) {
 				return false, merged, err
+			}
+			latest, found, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
+			if err != nil {
+				return false, merged, err
+			}
+			if !found || !e.timeoutBlock(latest, a.debugURL) {
+				return requeue("timeout block changed", a.prs)
 			}
 			if err := e.fc.SetCommitStatus(
 				ctx,
@@ -1236,6 +1248,11 @@ func (e *Engine) scheduleAutomerge(ctx context.Context, pr forge.PullRequest) er
 		return fmt.Errorf("forge rejected auto-merge for PR #%d", pr.Number)
 	}
 	return nil
+}
+
+func (e *Engine) timeoutBlock(status forge.CommitStatus, target string) bool {
+	return status.Status == "error" && status.Description == statusDescription("Merge did not complete") &&
+		e.timeoutTargetMatches(status.TargetURL, target)
 }
 
 func (e *Engine) timeoutTargetMatches(target, expected string) bool {
