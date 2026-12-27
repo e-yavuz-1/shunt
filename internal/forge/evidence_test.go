@@ -2,6 +2,20 @@ package forge
 
 import "testing"
 
+func TestGateRejectsChangingCountAvailability(t *testing.T) {
+	total := 2
+	for _, counts := range [][2]*int{{&total, nil}, {nil, &total}} {
+		c := newRunStatusPagedDualEndpointClient(t, []runsResponse{
+			{TotalCount: counts[0], WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 1, WorkflowID: "ci", Status: "success"}}},
+			{TotalCount: counts[1], WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 2, WorkflowID: "lint", Status: "success"}}},
+			{WorkflowRuns: []workflowRun{{CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 3, WorkflowID: "ci", Status: "failure"}}},
+		}, tasksResponse{})
+		if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil {
+			t.Errorf("accepted inconsistent pagination, status %q", got)
+		}
+	}
+}
+
 func TestGateRejectsContradictoryRunAttempts(t *testing.T) {
 	green := workflowRun{ID: 7, CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 4, Attempt: 1, WorkflowID: "ci", Event: "push", Status: "success"}
 	failed := green
