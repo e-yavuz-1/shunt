@@ -250,7 +250,14 @@ ops surfaces that need more detail than counters. `GET /status.html` serves the
 same data as a small human-readable page.
 
 The core JSON shape is stable: `active_batches` and `pending_batches` remain
-`[][]int`. Three additive fields extend each queue object for richer consumers:
+`[][]int`. The `activity` field is `active` for pending work, linger, tests
+and native merge waits. Only a successful, current observation without work
+reports `idle`. During reconciliation, on a failed pass or lost ownership,
+and after the lease deadline it is `unknown`. Treat a missing queue or
+field as unknown. Read the current owner. A snapshot cannot reserve a slot
+or prevent concurrent work.
+
+Additional fields include:
 
 - `active_batch_states` — per-active-batch phase detail:
   `{prs, phase, phase_since}`. Phase is one of `waiting_gate`,

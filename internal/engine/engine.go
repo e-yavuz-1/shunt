@@ -189,6 +189,9 @@ func New(cfg Config, fc ForgeAPI, st Stager) *Engine {
 
 // Reconcile advances the queue by one step. Safe to call on a fixed interval.
 func (e *Engine) Reconcile(ctx context.Context) error {
+	if c := e.cfg.Metrics; c != nil {
+		c.SetActivityDeadline(e.metricLabels(), time.Time{})
+	}
 	if e.durableLease {
 		e.window = &leaseWindow{parent: ctx}
 		ctx, e.window.cancel = context.WithTimeout(ctx, e.cfg.LeaseTTL/2)
@@ -202,15 +205,12 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		return err
 	}
 	held, err := e.acquireLease(ctx)
-	if err != nil {
-		if e.cfg.Metrics != nil {
+	if err != nil || !held {
+		if err != nil && e.cfg.Metrics != nil {
 			e.cfg.Metrics.IncReconcileError(e.metricLabels())
 		}
 		e.observeQueue()
 		return err
-	}
-	if !held {
-		return nil
 	}
 	// Record reconcile duration only for the instance that holds the lease,
 	// to avoid standby instances skewing the histogram in HA deployments.
@@ -284,6 +284,9 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		}
 	}
 	e.observeQueue()
+	if c := e.cfg.Metrics; c != nil && err == nil && ctx.Err() == nil && e.leaseHeld {
+		c.SetActivityDeadline(e.metricLabels(), e.leaseUntil)
+	}
 	return err
 }
 
@@ -1381,9 +1384,7 @@ func (e *Engine) checkBase(ctx context.Context, a *activeBatch) (bool, error) {
 	if a.baseSHA == "" {
 		return false, nil
 	}
-	reader, ok := e.fc.(interface {
-		BranchHead(context.Context, string, string, string) (string, error)
-	})
+	reader, ok := e.fc.(branchReader)
 	if !ok {
 		return false, errors.New("cannot verify staging base")
 	}
@@ -1782,6 +1783,13 @@ func firstPR(prs []forge.PullRequest) int {
 }
 
 func (e *Engine) observeQueue() {
+	if e.durableLease && !e.leaseHeld {
+		if c := e.cfg.Metrics; c != nil {
+			c.ObserveQueueStatus(e.metricLabels(), nil, nil, time.Time{}, nil)
+			c.ObserveQueueAge(e.metricLabels(), 0)
+		}
+		return
+	}
 	pending := make([][]int, 0, len(e.pending))
 	for _, cand := range e.pending {
 		pending = append(pending, append([]int(nil), cand...))
