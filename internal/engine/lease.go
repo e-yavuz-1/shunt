@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
+	"github.com/rbtr/shunt/internal/forge"
 )
 
 // QueueLease atomically acquires or renews exclusive ownership of one queue.
@@ -32,6 +33,13 @@ type leaseWindow struct {
 	parent context.Context
 	work   context.Context
 	cancel context.CancelFunc
+}
+
+func (e *Engine) openPRs(ctx context.Context, base string) ([]forge.PullRequest, error) {
+	if e.window != nil {
+		ctx = forge.WithScanWindow(ctx, e.renewWindow)
+	}
+	return e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 }
 
 func (e *Engine) currentWindow(ctx context.Context) context.Context {

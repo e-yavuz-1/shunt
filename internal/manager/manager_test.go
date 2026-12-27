@@ -323,6 +323,11 @@ func writeBaseRules(t *testing.T, w http.ResponseWriter, r *http.Request, base, 
 		StatusCheckContexts: []string{status},
 		EnablePush:          true,
 		EnablePushWhitelist: true,
+	}, {
+		RuleName:               "mq/" + base + "/staging*",
+		EnablePush:             true,
+		EnablePushWhitelist:    true,
+		PushWhitelistUsernames: []string{"bot"},
 	}})
 }
 

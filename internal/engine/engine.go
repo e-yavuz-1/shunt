@@ -344,7 +344,8 @@ func (e *Engine) resetVolatileQueueState() {
 // readyNumbers lists open PRs targeting base that currently have auto-merge
 // scheduled, ordered FIFO, capped to MaxBatch.
 func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
-	prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, "")
+	prs, err := e.openPRs(ctx, "")
+	ctx = e.currentWindow(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -518,7 +519,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if errors.Is(err, forge.ErrNotFound) {
 			// Confirm missing PRs with at most one listing per candidate.
 			if open == nil {
-				prs, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, e.cfg.Base)
+				prs, err := e.openPRs(ctx, e.cfg.Base)
 				if err != nil {
 					return nil, err
 				}
