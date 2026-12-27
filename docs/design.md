@@ -113,8 +113,9 @@ durable queue lease before loading a checkpoint or calling the forge. The lease
 is renewed at the start of each reconcile and, after a quarter of the TTL,
 between PRs and requests in the built-in open PR scan. Each work window ends at half the TTL. A renewal must
 finish within the previous window or the worker stops. A single slow request
-or Git operation still has to fit in the remaining window. Use a unique
-holder ID for each process. On takeover, the new holder drops
+or Git operation still has to fit in the remaining window. After a polling gap,
+Postgres renews an expired lease in place only if its holder ID still matches.
+Use a unique holder ID for each process. On takeover, the new holder drops
 process-local queue and comment caches, then reloads the
 durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not
