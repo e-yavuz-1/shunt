@@ -33,6 +33,10 @@ func TestOperatorControls(t *testing.T) {
 		case strings.Contains(path, "/collaborators/"):
 			fmt.Fprint(w, `{"permission":"write"}`)
 		case path == "/repos/o/r/actions/runs":
+			if r.URL.Query().Get("page") == "2" {
+				fmt.Fprint(w, `{"workflow_runs":[]}`)
+				return
+			}
 			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","trigger_user":{"login":"bot"},"trigger_event":"push","event":"push","status":"running"}]}`)
 		case path == "/repos/o/r/actions/runs/42/jobs":
 			jobsRead.Store(true)
@@ -242,7 +246,7 @@ func TestCancellationViews(t *testing.T) {
 	}
 	var visible atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if visible.Load() {
+		if visible.Load() && r.URL.Query().Get("page") == "1" {
 			fmt.Fprint(w, `{"workflow_runs":[{"id":42,"commit_sha":"tip","status":"running"}],"total_count":1}`)
 			return
 		}

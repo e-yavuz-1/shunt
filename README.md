@@ -198,7 +198,9 @@ alone. Shunt checks through an empty page even for one filtered result.
 This costs one extra read for a single page. A larger total must remain
 consistent across pages. Conflicting headers, repeated pages and incomplete
 listings block release. Strict pagination also rejects rows beyond the
-reported total. Servers must honor page numbers.
+reported total. Cancellation checks also read through an empty page when
+the count is missing so they can detect a retry on a later page. Servers
+must honor page numbers.
 Shunt cannot order matching staging runs or tasks without their run numbers.
 It waits for clear evidence before accepting a pass. On task-only servers,
 the check for running siblings can see only tasks the server has listed.

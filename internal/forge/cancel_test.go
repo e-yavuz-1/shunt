@@ -12,6 +12,24 @@ import (
 	"time"
 )
 
+func TestUncountedCancellationPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "1":
+			fmt.Fprint(w, `{"workflow_runs":[{"id":7,"run_attempt":1,"commit_sha":"tip","prettyref":"stage","status":"cancelled"}]}`)
+		case "2":
+			fmt.Fprint(w, `{"workflow_runs":[{"id":7,"run_attempt":2,"commit_sha":"tip","prettyref":"stage","status":"running"}]}`)
+		default:
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+		}
+	}))
+	defer srv.Close()
+	got, err := New(srv.URL, "").CancellationResult(t.Context(), "o", "r", "stage", "tip", 7)
+	if err != nil || got != "active" {
+		t.Fatalf("cancellation = %q, %v, missed active retry", got, err)
+	}
+}
+
 func TestCancellationResultTracksOriginalAttempt(t *testing.T) {
 	first := workflowRun{ID: 5, CommitSHA: "tip", PrettyRef: "stage", Attempt: 1, Status: "cancelled"}
 	active, done := first, first
@@ -69,6 +87,9 @@ func TestStaleCancellationRequiresPostBudgetBeforeRecording(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
+			if emptyActionPage(w, r) {
+				return
+			}
 			fmt.Fprint(w, `{"workflow_runs":[{"id":1,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"running"}]}`)
 		case "/api/v1/repos/o/r/actions/runs/1/jobs":
 			c.setRateLimited(time.Now(), http.Header{"Retry-After": {"60"}})
@@ -104,6 +125,9 @@ func TestCancellationRefreshesStaleEvidence(t *testing.T) {
 					switch r.URL.Path {
 					case "/repos/o/r/actions/runs":
 						body = `{"workflow_runs":[{"id":1,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"running"}]}`
+						if r.URL.Query().Get("page") == "2" {
+							body = `{"workflow_runs":[]}`
+						}
 					case "/repos/o/r/actions/runs/1/jobs":
 						jobs++
 						attempt := 1
@@ -146,6 +170,9 @@ func TestCancelSelectedRun(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
+			if emptyActionPage(w, r) {
+				return
+			}
 			fmt.Fprint(w, `{"workflow_runs":[`)
 			for i, workflow := range []string{"test", "release", "test", "test"} {
 				if i > 0 {
@@ -195,6 +222,9 @@ func TestCancelRequiresOriginalRunAndCompleteJobs(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/v1/repos/o/r/actions/runs":
+					if emptyActionPage(w, r) {
+						return
+					}
 					fmt.Fprintf(w, `{"workflow_runs":[{"id":1,"run_attempt":%d,"workflow_id":"test","commit_sha":"tip","prettyref":"stage","event":"push","trigger_event":"push","trigger_user":{"login":"bot"},"status":"running"}]}`, tc.attempt)
 				case "/api/v1/repos/o/r/actions/runs/1/jobs":
 					if tc.key != "" {
