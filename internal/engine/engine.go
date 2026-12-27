@@ -1747,6 +1747,9 @@ func (e *Engine) removeActive(a *activeBatch) {
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
+	if a.stagingBranch == e.cfg.Base {
+		return
+	}
 	rule, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch)
 	if err != nil {
 		e.logger.Warn("cannot verify staging protection", "event", "branch_cleanup_failed", "branch", a.stagingBranch)
