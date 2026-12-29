@@ -101,3 +101,19 @@ func TestQueueCommentDuringMergeRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestRunLinksWithoutPublicOverride(t *testing.T) {
+	const base = "https://forge.example.org"
+	for _, public := range []string{"", base} {
+		e := New(Config{Owner: "o", Repo: "r", InstanceURL: base, PublicURL: public}, nil, nil)
+		for _, link := range []string{"https://user@forge.example.org/runs/1", "file:///report", "//other.example.org/run"} {
+			if e.publicRunURL(link, "tip") != base+"/o/r/commit/tip" {
+				t.Error("unsafe run link escaped validation")
+			}
+		}
+		const external = "https://ci.example.org/runs/1"
+		if e.publicRunURL(external, "tip") != external {
+			t.Error("lost external CI link")
+		}
+	}
+}

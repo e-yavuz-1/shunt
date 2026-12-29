@@ -2269,15 +2269,22 @@ func (e *Engine) commitURL(sha string) string {
 func (e *Engine) publicRunURL(link, sha string) string {
 	public := strings.TrimRight(e.cfg.PublicURL, "/")
 	instance := strings.TrimRight(e.cfg.InstanceURL, "/")
+	run, err := url.Parse(link)
+	if err != nil || run.User != nil {
+		return e.commitURL(sha)
+	}
+	// Embedded clients without a forge URL can use relative run links.
+	if instance == "" && public == "" && !run.IsAbs() && run.Host == "" {
+		return link
+	}
+	if run.Hostname() == "" || (run.Scheme != "https" && run.Scheme != "http") {
+		return e.commitURL(sha)
+	}
 	if public == "" || public == instance {
 		return link
 	}
 	base, err := url.Parse(instance)
 	if err != nil || base.Hostname() == "" {
-		return e.commitURL(sha)
-	}
-	run, err := url.Parse(link)
-	if err != nil || run.Hostname() == "" || run.User != nil || (run.Scheme != "https" && run.Scheme != "http") {
 		return e.commitURL(sha)
 	}
 	if !strings.EqualFold(strings.TrimSuffix(run.Hostname(), "."), strings.TrimSuffix(base.Hostname(), ".")) {

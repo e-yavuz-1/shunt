@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -139,6 +140,12 @@ func newLogger(w io.Writer) (*slog.Logger, error) {
 	return slog.New(slog.NewJSONHandler(w, opts)), err
 }
 
+func validForgeBase(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https") &&
+		u.User == nil && u.RawQuery == "" && !u.ForceQuery && !strings.Contains(raw, "#")
+}
+
 func main() {
 	baseLogger, err := newLogger(os.Stdout)
 	slog.SetDefault(baseLogger)
@@ -154,6 +161,9 @@ func main() {
 		fatal(logger, "SHUNT_INSTANCE required")
 	}
 	publicURL := env("SHUNT_PUBLIC_URL", instance)
+	if !validForgeBase(instance) || !validForgeBase(publicURL) {
+		fatal(logger, "SHUNT_INSTANCE and SHUNT_PUBLIC_URL must be HTTP(S) base URLs without credentials, query or fragment")
+	}
 	token := os.Getenv("SHUNT_TOKEN")
 	if token == "" {
 		fatal(logger, "SHUNT_TOKEN required")
