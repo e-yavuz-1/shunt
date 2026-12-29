@@ -173,7 +173,7 @@ func TestRetryRequiresPRIdentity(t *testing.T) {
 			if _, err := e.startNext(t.Context()); err == nil || len(m.staged) != 0 || fmt.Sprint(e.pending) != "[[1 2]]" {
 				t.Fatalf("pending=%v staged=%v err=%v", e.pending, m.staged, err)
 			}
-			e.bounce(t.Context(), 1, pr.Head.Sha, "conflict", "error", "")
+			e.bounceScheduled(t.Context(), &rejection{}, 1, pr.Head.Sha, "conflict", "error", "")
 			if !m.scheduleLive[1] || len(m.statuses) != 0 {
 				t.Fatal("rejected a PR without verifying its identity")
 			}
