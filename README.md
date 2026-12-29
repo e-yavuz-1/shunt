@@ -280,7 +280,8 @@ The Forge client shares its rate limit across the process. It retries only
 never retried automatically. After retries are exhausted, the client quiets
 normal requests until its outage backoff expires, then sends one health probe to
 `/api/healthz` (falling back to authenticated `/api/v1/version` only when the
-health endpoint returns 404). After a repository-specific 5xx, a request
+health endpoint returns 404). A failed probe defers the original request.
+After a repository-specific 5xx, a request
 outside that repository may trigger an early health probe. Operator token
 lookups use background capacity. Stale workflow cleanup has a 30-second
 budget and can defer cancellation when evidence is unavailable.
@@ -288,9 +289,11 @@ A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
-shunt also creates bot-only protection for its staging ref pattern
-`mq/<base>/staging*`. Staging refs are immutable per attempt and retained for
-audit/debug links; do not point unrelated workflows or branches at that prefix.
+Topic discovery ensures bot-only protection for `mq/<base>/staging*` when
+registering a queue or replacing its configuration. It skips this step on
+unchanged refreshes. If setup fails, the existing queue for the same base
+keeps running. Reserve this prefix for shunt. Cleanup retains protected or
+moved branches and skips deletion when it cannot verify the rule or tip.
 
 Repos can override safe queue tunables with `.shunt.yml` in the repo root. In
 multi-repo mode, shunt reads it from the discovered default branch before
@@ -376,16 +379,17 @@ A successful batch normally logs `staged`, `gate_success`, then
 
 When the release time is known, `duration_ms` on `landed` measures the time
 from release until Shunt observes the merge. A failed release logs
-`merge_release_failed`. If a scheduled merge exceeds `timeout_ms`,
+`merge_release_failed` with `operation=release`. If a scheduled merge exceeds `timeout_ms`,
 Shunt logs `merge_timeout` at warning level before attempting recovery.
 `merge_restored` means the PR is queued for a fresh test.
 `merge_recovery_failed` identifies the failed `operation` (`block`,
-`check_schedule`, `schedule` or `pending`). `merge_recovery_exhausted`
+`check_schedule`, `schedule`, `pending` or `revoke`). `merge_recovery_exhausted`
 indicates that the retry limit was reached. Investigate
 `merge_parent_mismatch` immediately. It reports the expected and observed
 first parent of a merge that already happened. Embedded clients must
 return `target_url` on both commit status read paths so Shunt can
-recognize and revoke its release.
+recognize and revoke its release. Shunt recognizes the exact link generated
+by an older version with the same configured trailing slash.
 
 Filter by `pr` and `head_sha` to follow admission. `pr_queued` records entry
 into the queue. `pr_blocked` includes the reason and phase (admission,

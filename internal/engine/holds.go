@@ -81,7 +81,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 		since := r.At
 		if r.StagingSHA != "" {
 			// Only relax timestamp precision when the target identifies our attempt.
-			ok = ok && status.TargetURL == e.commitURL(r.StagingSHA)
+			ok = ok && e.matchesCommitURL(status.TargetURL, r.StagingSHA)
 			since = since.Truncate(time.Second)
 		}
 		confirmed := ok && status.Status == "success" && status.Description == landingSuccessDescription && !status.CreatedAt.Before(since)

@@ -247,7 +247,9 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 // restoreBatch is the inverse of snapshotBatch: the field mapping only, with
 // the caller supplying the re-fetched PRs.
 func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.PullRequest) *activeBatch {
-	if snap.DebugURL != "" {
+	if snap.DebugURL != "" && e.matchesCommitURL(snap.DebugURL, snap.StagingSHA) {
+		snap.DebugURL = e.commitURL(snap.StagingSHA)
+	} else if snap.DebugURL != "" {
 		snap.DebugURL = e.publicRunURL(snap.DebugURL, snap.StagingSHA)
 	}
 	phase := phaseForOutcome(snap.Outcome)
@@ -412,6 +414,9 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 		recovery.pending = b
 		return nil
 	}
+	if _, err := e.withdrawShared(ctx, pr, b.StagingSHA); err != nil {
+		return err
+	}
 	want := b.ReleaseTree
 	if want == "" {
 		// Older checkpoints persisted delivery but not the tested prefix.
@@ -473,6 +478,13 @@ func (e *Engine) recoverRelease(ctx context.Context, b *checkpoint.ActiveBatchSn
 		if !pr.Merged {
 			recovery.pending = delivered
 			return nil
+		}
+		// A stale suffix can lose parent evidence while another PR inherits
+		// our success. Withdraw it on the original head before discarding it.
+		staged := pr
+		staged.Head.Sha = p.HeadSHA
+		if _, err := e.withdrawShared(ctx, staged, b.StagingSHA); err != nil {
+			return err
 		}
 		if pr.Head.Sha == p.HeadSHA && pr.Base.Ref == e.cfg.Base {
 			e.checkParent(pr, anchor)
@@ -538,11 +550,6 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			if err := e.recoverRelease(ctx, b, b.BaseAnchor, current, &recovery); err != nil {
 				return err
 			}
-		}
-	}
-	for _, merged := range recovery.merged {
-		if _, err := e.withdrawShared(ctx, merged.pr, merged.batch.StagingSHA); err != nil {
-			return err
 		}
 	}
 	if b := recovery.pending; current == nil && b != nil {

@@ -67,7 +67,10 @@ func TestUnlinkedSuccessWithoutOwnership(t *testing.T) {
 		m := newMock(-1, 1, 2)
 		m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}}
 		e := traceEngine(m, 4)
-		e.cfg.Policy.builtInForge = true
+		if !restart {
+			e.cfg.Policy.builtInForge = true
+			e.cfg.Checkpoint = nil
+		}
 		drive(t, e, 1)
 		grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription}
 		if restart {
@@ -75,7 +78,6 @@ func TestUnlinkedSuccessWithoutOwnership(t *testing.T) {
 			grant.CreatedAt = e.now().Add(time.Second)
 			m.automergeAt[1] = grant.CreatedAt.Add(2 * time.Second)
 			e = New(e.cfg, m, m)
-			e.cfg.Policy.builtInForge = true
 			e.now = func() time.Time { return grant.CreatedAt.Add(3 * time.Second) }
 		} else {
 			m.automerge[1], m.scheduleLive[1] = false, false

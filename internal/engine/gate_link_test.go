@@ -131,7 +131,7 @@ func TestCommitLinkOwnership(t *testing.T) {
 		pr := *m.prs[1]
 		s := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: tc.target, CreatedAt: e.now()}
 		m.prStatuses[pr.Head.Sha] = []forge.CommitStatus{s}
-		if e.ownsSuccess(s, "tip", s.CreatedAt) != tc.owned || e.deliveryMatches(s, "tip", s.CreatedAt) != tc.owned {
+		if e.ownsSuccess(s, "tip", s.CreatedAt, s.CreatedAt) != tc.owned || e.deliveryMatches(s, "tip", s.CreatedAt) != tc.owned {
 			t.Errorf("target %q: want ownership %t", tc.target, tc.owned)
 		}
 		if err := e.withdrawGrant(t.Context(), pr, "tip"); err != nil || (m.latestStatus(1).Status == "pending") != tc.owned {

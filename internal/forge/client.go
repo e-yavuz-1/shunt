@@ -599,6 +599,18 @@ func (c *Client) GetPRState(ctx context.Context, owner, repo string, index int) 
 	return pr, err
 }
 
+// MergeParentError preserves the complete PR when only the commit read failed.
+type MergeParentError struct {
+	PR  PullRequest
+	Err error
+}
+
+func (e *MergeParentError) Error() string {
+	return fmt.Sprintf("read merge commit for PR #%d: %v", e.PR.Number, e.Err)
+}
+
+func (e *MergeParentError) Unwrap() error { return e.Err }
+
 // GetPR fetches a single pull request.
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	pr, err := c.GetPRState(ctx, owner, repo, index)
@@ -610,9 +622,14 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 	commit, err := c.gitCommit(ctx, owner, repo, pr.MergeCommitSHA)
 	if errors.Is(err, ErrNotFound) {
 		// The PR exists. A missing commit cannot prove it left the queue.
-		return PullRequest{}, fmt.Errorf("missing merge commit for PR #%d", index)
+		return PullRequest{}, &MergeParentError{pr, errors.New("missing merge commit")}
 	}
 	if err != nil {
+		// Outages, rate limits and interrupted requests still stop the tick.
+		switch err.(type) {
+		case *httpStatusError, *json.SyntaxError, *json.UnmarshalTypeError:
+			return PullRequest{}, &MergeParentError{pr, err}
+		}
 		return PullRequest{}, fmt.Errorf("read merge commit for PR #%d: %w", index, err)
 	}
 	if commit.SHA == pr.MergeCommitSHA && commit.Commit.Tree.SHA != commit.SHA {
