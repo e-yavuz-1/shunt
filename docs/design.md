@@ -206,7 +206,7 @@ eligibility.
 Admission, retries and release wait if the list is unavailable (including
 HTTP 404), no rule matches, or the effective rule does not explicitly require
 the configured queue status. Each other required status must succeed on the
-current head. Status names are exact. Embedded clients can supply checks through
+current head. Status names are exact. A `*` is literal, not a wildcard. Embedded clients can supply checks through
 `mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
 implementations. If the combined lookup fails, admission waits.
 Shunt rechecks statuses and reviews before staging (including retries) and
