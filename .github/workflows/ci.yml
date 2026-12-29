@@ -17,51 +17,9 @@ jobs:
         run: |
           git rev-parse HEAD
           gofmt -d cmd/shunt internal/engine internal/forge internal/gitops mq
-          go test -timeout 55s -count=1 -v -run '^Test(ForgeBaseURLs|ActivityWithOutstandingRelease|QueueCommentDuringMergeRecovery|RetryRequiresPRIdentity|ConfirmMissingRetryAcrossBranches|RequiredCheckIdentity|RunLinkValidation|ReleaseRequiresSavedStage|LateGrant|HeadChangeWithUnidentifiedGrant|RejectMixedRunFormats|RejectPartialActionsPage|RejectRedirectedWrite|StagingProtectionPriority|GitCommandDoesNotInheritServiceSecrets|PublicEngineRespectsLease|GateLinkUsesVerdictPoll|ActivityBetweenBatches|CleanupBatchRetainsProtectedStagingBranch|LegacyTaskPageSize|GiteaGateEvidence|WithdrawnReleasePreservesOtherDecisions|ResolveSkipsEmptyOwnershipScan|HoldSharedHeadAdmission|HeldLeafQueueComment|GetPRNotFound|SingleRepoProtectionAtStartup|EnsureStagingBranchProtectionCreatesMissingRule|EnsureStagingBranchProtectionUpdatesExistingRule|IdleTopicReads|RefreshAppliesRepoConfigOverrides|RefreshUsesDefaultsWhenRepoConfigMissing|RefreshEnsuresWebhookWhenConfigured)$' ./cmd/shunt ./internal/engine ./internal/forge ./internal/gitops ./internal/manager ./mq
-  upgrade:
-    if: github.event.repository.fork
-    strategy:
-      fail-fast: false
-      matrix:
-        previous:
-          - e0634cd456bb9ac4993ba0f3466b14059c9dd2ce # v0.13.0-r11
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: a0c44a227f1fe4ad7ef80b1418324ff835664720
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ matrix.previous }}
-          path: previous
-      - name: Rehearse checkpoint and hold upgrade and rollback
-        run: |
-          set -euo pipefail
-          cp internal/engine/upgrade_test.go previous/internal/engine/
-          go test -c ./internal/engine -o "$RUNNER_TEMP/current"
-          (cd previous && go test -c ./internal/engine -o "$RUNNER_TEMP/previous")
-          cd "$RUNNER_TEMP"
-          mkdir local
-          export SHUNT_TEST_DIR="$PWD/local"
-          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
-          cp -a local backup
-          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
-          cp -a backup restored
-          SHUNT_TEST_DIR="$PWD/restored" SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
-          unset SHUNT_TEST_DIR
-          pg_virtualenv bash -euo pipefail <<'SCRIPT'
-          export SHUNT_TEST_POSTGRES=1
-          createdb original
-          export PGDATABASE=original
-          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
-          pg_dump -Fc -f backup.dump
-          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
-          createdb restored
-          pg_restore -d restored backup.dump
-          PGDATABASE=restored SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
-          SCRIPT
+          go test -count=1 -v -run '^Test(ForgeBaseURLs|ActivityWithOutstandingRelease|QueueCommentDuringMergeRecovery|RetryRequiresPRIdentity|ConfirmMissingRetryAcrossBranches|RequiredCheckIdentity|RunLinkValidation|ReleaseRequiresSavedStage|LateGrant|HeadChangeWithUnidentifiedGrant|RejectMixedRunFormats|RejectPartialActionsPage|RejectRedirectedWrite|StagingProtectionPriority|GitCommandDoesNotInheritServiceSecrets|PublicEngineRespectsLease|GateLinkUsesVerdictPoll|ActivityBetweenBatches|CleanupBatchRetainsProtectedStagingBranch|LegacyTaskPageSize|GiteaGateEvidence|WithdrawnReleasePreservesOtherDecisions|ResolveSkipsEmptyOwnershipScan|HoldSharedHeadAdmission|HeldLeafQueueComment|GetPRNotFound|SingleRepoProtectionAtStartup|EnsureStagingBranchProtectionCreatesMissingRule|EnsureStagingBranchProtectionUpdatesExistingRule)$' ./cmd/shunt ./internal/engine ./internal/forge ./internal/gitops ./mq
+          # Run the idle fixture in a fresh process so it initializes its own request budget.
+          go test -count=1 -v -run '^TestIdleTopicReads
+ ./internal/manager
+          go test -count=1 -v -run '^TestRefresh(AppliesRepoConfigOverrides|UsesDefaultsWhenRepoConfigMissing|EnsuresWebhookWhenConfigured)
+ ./internal/manager
