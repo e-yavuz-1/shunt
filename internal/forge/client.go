@@ -129,9 +129,13 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 		apiBase:      instanceBase + "/api/v1",
 		instanceBase: instanceBase,
 		token:        token,
-		http:         &http.Client{Timeout: 30 * time.Second},
-		cfg:          cfg,
-		limiter:      sharedLimiter(cfg),
+		http: &http.Client{
+			Timeout: 30 * time.Second,
+			// A redirected write can turn into a successful GET.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		cfg:     cfg,
+		limiter: sharedLimiter(cfg),
 		outage: outageCircuit{
 			backoff: cfg.OutageInitial,
 		},
@@ -285,6 +289,14 @@ func (r *workflowRun) normalize() error {
 		r.Status = "running"
 	default:
 		r.Status = ""
+	}
+	return nil
+}
+
+// Forgejo and Gitea use different counters to order workflow runs.
+func (r *workflowRun) checkFormat(previous []workflowRun) error {
+	if len(previous) > 0 && (r.RunNumber == 0) != (previous[0].RunNumber == 0) {
+		return errors.New("inconsistent workflow run format")
 	}
 	return nil
 }
@@ -1127,6 +1139,9 @@ func gateRows(ctx context.Context, c *Client, owner, repo, sha, branch, kind str
 				if err := row.normalize(); err != nil {
 					return nil, err
 				}
+				if err := row.checkFormat(out); err != nil {
+					return nil, err
+				}
 				head, ref = row.CommitSHA, row.PrettyRef
 			} else if row.CommitSHA != "" && row.CommitSHA != head ||
 				row.PrettyRef != "" && row.PrettyRef != ref ||
@@ -1473,10 +1488,25 @@ func (c *Client) ProtectedBranch(ctx context.Context, owner, repo, branch string
 // nor '?' crosses it). Character classes, alternation, and escapes fail closed
 // via an error rather than risking selection of the wrong protection rule.
 func matchBranchRule(pattern, branch string) (bool, error) {
-	if strings.ContainsAny(pattern, `*?\[]{}`) {
-		if strings.ContainsAny(pattern, `\[]{}`) || strings.Contains(pattern, "**") {
-			return false, fmt.Errorf("unsupported special syntax in branch-protection rule %q", pattern)
+	if strings.ContainsAny(pattern, `\[]{}`) || strings.Contains(pattern, "**") {
+		return false, fmt.Errorf("unsupported special syntax in branch-protection rule %q", pattern)
+	}
+	glob := strings.ContainsAny(pattern, "*?")
+	// During discovery the entire staging prefix must be unshadowed.
+	// Only the last component can extend past that prefix.
+	if prefix, staging := strings.CutSuffix(branch, "*"); staging {
+		if !glob {
+			return matchRuneGlob(strings.ToLower(branch), strings.ToLower(pattern), '/'), nil
 		}
+		last := strings.LastIndexByte(pattern, '/') + 1
+		for i := range pattern[last:] {
+			if matchRuneGlob(pattern[:last+i], prefix, '/') {
+				return true, nil
+			}
+		}
+		branch = prefix
+	}
+	if glob {
 		return matchRuneGlob(pattern, branch, '/'), nil
 	}
 	return strings.EqualFold(pattern, branch), nil

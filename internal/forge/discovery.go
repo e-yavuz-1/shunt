@@ -162,15 +162,25 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 // staging branches for base.
 func (c *Client) EnsureStagingBranchProtection(ctx context.Context, owner, repo, base, botUser string) (changed bool, err error) {
 	rule := stagingBranchProtectionRule(base)
-	var bp BranchProtection
+	bp, err := c.ProtectedBranch(ctx, owner, repo, rule)
+	if err != nil {
+		return false, err
+	}
 	path := repoPath(owner, repo)
 	branch := url.PathEscape(rule)
-	getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
-	if getErr != nil {
-		if !strings.Contains(getErr.Error(), "http 404") {
-			return false, getErr
+	if bp.RuleName == "" {
+		// Confirm absence by name before creating a rule.
+		_, err := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil)
+		if err == nil {
+			return false, errors.New("inconsistent staging protection listing")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return false, err
 		}
 		return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/branch_protections", path), stagingBranchProtectionBody(rule, botUser, true), nil)
+	}
+	if bp.RuleName != rule {
+		return false, fmt.Errorf("protection %q overlaps staging rule %q", bp.RuleName, rule)
 	}
 	if bp.EnablePush &&
 		bp.EnablePushWhitelist &&

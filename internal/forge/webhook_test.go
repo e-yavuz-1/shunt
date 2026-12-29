@@ -139,6 +139,8 @@ func TestEnsureStagingBranchProtectionCreatesMissingRule(t *testing.T) {
 	var created map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Fmain%2Fstaging%2A":
 			http.NotFound(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
@@ -175,14 +177,15 @@ func TestEnsureStagingBranchProtectionUpdatesExistingRule(t *testing.T) {
 	var patched map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Frelease%2Fv1%2Fstaging%2A":
-			_ = json.NewEncoder(w).Encode(BranchProtection{
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+			_ = json.NewEncoder(w).Encode([]BranchProtection{{
+				RuleName:                "mq/release/v1/staging*",
 				EnablePush:              false,
 				EnablePushWhitelist:     false,
 				PushWhitelistUsernames:  []string{"existing"},
 				PushWhitelistTeams:      []string{"team"},
 				PushWhitelistDeployKeys: true,
-			})
+			}})
 		case r.Method == http.MethodPatch && r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Frelease%2Fv1%2Fstaging%2A":
 			if err := json.NewDecoder(r.Body).Decode(&patched); err != nil {
 				t.Fatalf("decode patch body: %v", err)

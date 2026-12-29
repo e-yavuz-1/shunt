@@ -342,10 +342,8 @@ func gitCommand(ctx context.Context, dir string, auth gitAuth, args ...string) *
 func filteredEnv() []string {
 	var out []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "SHUNT_EXPLAIN_TOKEN=") ||
-			strings.HasPrefix(kv, "SHUNT_TOKEN=") ||
-			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN=") ||
-			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN_FILE=") {
+		// gitCommand adds just the two settings required by askpass.
+		if strings.HasPrefix(kv, "SHUNT_") {
 			continue
 		}
 		out = append(out, kv)
