@@ -224,6 +224,27 @@ func TestTraceRetrySave(t *testing.T) {
 	}
 }
 
+func TestReleaseRequiresSavedStage(t *testing.T) {
+	m := newMock(-1, 1)
+	store := &retryCheckpoint{fail: true}
+	f := &releaseForge{treeForge: treeForge{m}, store: &store.memoryCheckpointStore}
+	cfg := traceEngine(m, 4).cfg
+	cfg.Checkpoint = store
+	e := New(cfg, f, m)
+	// Staging succeeds, but neither the first save nor the retry can commit.
+	for range 2 {
+		if err := e.Reconcile(t.Context()); err == nil || len(m.staged) != 1 || len(m.statuses) != 0 || store.saved != nil {
+			t.Fatalf("unsaved stage: err=%v staged=%v statuses=%v", err, m.staged, m.statuses)
+		}
+	}
+	store.fail = false
+	drive(t, e, 1)
+	if len(m.staged) != 1 || m.nativePending[1] == "" || f.at == nil || len(f.at.Active) != 1 ||
+		f.at.Active[0].StagingSHA != m.branchHeads[m.stagingBranches[0]] || f.at.Active[0].StagingBranch != m.stagingBranches[0] {
+		t.Fatalf("missing original stage at release: saved=%v pending=%v", f.at, m.nativePending)
+	}
+}
+
 func TestTraceGateTransitions(t *testing.T) {
 	m := newMock(-1, 1)
 	e := traceEngine(m, 8)

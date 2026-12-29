@@ -106,7 +106,7 @@ is discovered and managed automatically. For a single repo, set
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
+| `SHUNT_INSTANCE` | — (required) | Direct HTTP(S) forge base URL, e.g. `https://forge.example.com`. API redirects are rejected. |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_LOG_LEVEL` | `info` | Minimum log level for all daemon components. Accepts `debug`, `info`, `warn`, or `error` (case-insensitive). Invalid levels stop startup. |
 | `SHUNT_EXPLAIN_TOKEN` | unset | Dedicated bearer token for read-only reports across **all** managed queues. |
@@ -436,7 +436,8 @@ That list omits batches already released to the forge.
 - `unknown` covers startup, reconciliation, errors, lease loss and observations
   older than one lease TTL from the start of a pass. Treat missing queues
   and missing fields as unknown. Between batches, wait for a fresh admission
-  scan before treating the queue as idle.
+  scan before treating the queue as idle. A shared head or a release whose
+  owner cannot be verified can also leave activity unknown.
 
 Only consider independent work on a fresh idle observation. This snapshot
 does not reserve capacity. Use mutual exclusion if work must never overlap.
@@ -570,7 +571,15 @@ variables, Docker secrets, Kubernetes Secrets, or an equivalent secret manager.
 If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_WEBHOOK_SECRET`; managed repository hooks use the same secret. Set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
-comments link to a public-safe forge URL instead of private infrastructure names.
+comments use the public forge address. Both base URLs must omit credentials,
+queries and fragments. Use the final API address in `SHUNT_INSTANCE`. Links
+to external HTTP(S) CI services are preserved. Invalid run links fall back
+to the staging commit.
+
+Before changing staging protection, shunt checks the first rule matching
+any part of its staging pattern. Resolve overlapping rules on the forge
+if an earlier rule takes precedence. Git subprocesses receive the askpass
+settings for that command without inheriting other `SHUNT_*` variables.
 
 ## Pull request dependencies
 

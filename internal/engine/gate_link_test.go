@@ -26,7 +26,7 @@ func (f linkForge) RunTargetURL(ctx context.Context, owner, repo, sha, branch st
 }
 
 func TestGateLinkUsesVerdictPoll(t *testing.T) {
-	for _, mode := range []string{"runs", "missing link", "required", "tasks", "green rerun"} {
+	for _, mode := range []string{"runs", "missing link", "required", "tasks", "green rerun", "invalid rerun link"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 2)
 			e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
@@ -49,6 +49,8 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 					status, link = "cancelled", "https://example.org/o/r/actions/runs/3"
 					if mode == "green rerun" {
 						status = "success"
+					} else if mode == "invalid rerun link" {
+						status, link = "success", "file:///report"
 					}
 				} else if mode == "missing link" {
 					link = ""
@@ -93,8 +95,12 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 			if _, err := e.checkActive(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "green rerun" {
-				if reads.Load() != 2 || m.nativePending[2] == "" || e.active[0].debugURL != "https://example.org/o/r/actions/runs/3" {
+			if mode == "green rerun" || mode == "invalid rerun link" {
+				want = "https://example.org/o/r/actions/runs/3"
+				if mode == "invalid rerun link" {
+					want = e.commitURL(a.stagingSHA)
+				}
+				if reads.Load() != 2 || m.nativePending[2] == "" || e.active[0].debugURL != want {
 					t.Fatalf("green rerun: reads=%d grants=%v link=%q", reads.Load(), m.nativePending, e.active[0].debugURL)
 				}
 				return
@@ -103,5 +109,38 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 				t.Fatalf("cancelled rerun: reads=%d grants=%v", reads.Load(), m.nativePending)
 			}
 		})
+	}
+}
+
+func TestRunLinkValidation(t *testing.T) {
+	const base = "https://forge.example.org/git"
+	const external = "https://ci.example.org/runs/1"
+	m := newMock(-1, 1)
+	for _, public := range []string{"", base, "https://public.example.org", "https://forge.example.org", base + "/web"} {
+		e := New(Config{Owner: "o", Repo: "r", InstanceURL: base, PublicURL: public}, m, m)
+		a := &activeBatch{stagingSHA: "tip"}
+		root := public
+		if root == "" {
+			root = base
+		}
+		for link, want := range map[string]string{
+			"https://user@forge.example.org/runs/1": e.commitURL("tip"),
+			"file:///report":                        e.commitURL("tip"),
+			"//other.example.org/run":               e.commitURL("tip"),
+			base + "/o/r/actions/runs/1":            root + "/o/r/actions/runs/1",
+			external:                                external,
+		} {
+			m.runURLs["tip"] = link
+			got := e.debugURL(t.Context(), a, forge.RunTarget{}, "failure")
+			if got != want {
+				t.Errorf("public %q, link %q: got %q, want %q", public, link, got, want)
+			}
+			for _, saved := range []string{link, got} {
+				a.debugURL = saved
+				if restored := e.restoreBatch(e.snapshotBatch(a), nil); restored.debugURL != want {
+					t.Errorf("public %q, saved %q: restored %q, want %q", public, saved, restored.debugURL, want)
+				}
+			}
+		}
 	}
 }

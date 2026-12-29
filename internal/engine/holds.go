@@ -104,7 +104,7 @@ func (e *Engine) refreshHolds(ctx context.Context) error {
 			if _, seen := heads[h.PR]; seen || !h.OnPush || (!h.Until.IsZero() && !now.Before(h.Until)) {
 				continue
 			}
-			pr, err := e.fc.GetPR(ctx, q.Owner, q.Repo, h.PR)
+			pr, err := e.getPR(ctx, h.PR)
 			if err != nil {
 				// An unknown head cannot lift a hold. Still process deadlines.
 				heads[h.PR] = ""

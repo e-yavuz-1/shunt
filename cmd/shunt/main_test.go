@@ -282,10 +282,11 @@ func TestSingleRepoProtectionAtStartup(t *testing.T) {
 		{"merge-queue", ""},
 		{"unreadable", "base_protection_unavailable"},
 	} {
+		var reads atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
-			case strings.Contains(r.URL.Path, "/branch_protections/"):
-				_, _ = io.WriteString(w, `{"enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["mq-bot"]}`)
+			case strings.HasSuffix(r.URL.Path, "/branch_protections") && reads.Add(1) == 1:
+				_, _ = io.WriteString(w, `[{"rule_name":"mq/main/staging*","enable_push":true,"enable_push_whitelist":true,"push_whitelist_usernames":["mq-bot"]}]`)
 			case strings.HasSuffix(r.URL.Path, "/branch_protections") && tc.context != "unreadable":
 				_, _ = io.WriteString(w, `[{"rule_name":"main","enable_status_check":true,"status_check_contexts":["`+tc.context+`"]}]`)
 			default:
@@ -661,5 +662,21 @@ func TestScheduleActorsRequireExactTarget(t *testing.T) {
 	t.Setenv("SHUNT_SCHEDULE_ACTORS", `{"org/app":{"users":["operator"]}}`)
 	if _, err := forgeConfigFromEnv(); err == nil {
 		t.Fatal("accepted unscoped schedule policy")
+	}
+}
+
+func TestForgeBaseURLs(t *testing.T) {
+	for _, tc := range []struct{ instance, public, want string }{
+		{"http://localhost:3000", "https://forge.example.org/git/", "SHUNT_TOKEN required"},
+		{"https://user@forge.example.org", "", "SHUNT_INSTANCE"},
+		{"https://forge.example.org/?key=value", "", "SHUNT_INSTANCE"},
+		{"https://forge.example.org", "https://forge.example.org/#", "SHUNT_PUBLIC_URL"},
+		{"https://forge.example.org", "//forge.example.org", "SHUNT_PUBLIC_URL"},
+	} {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRejectStatusGlobAtStartup$")
+		cmd.Env = []string{"SHUNT_TEST_STATUS_GLOB=1", "SHUNT_INSTANCE=" + tc.instance, "SHUNT_PUBLIC_URL=" + tc.public}
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), tc.want) {
+			t.Errorf("expected %s for %+v, got %v %s", tc.want, tc, err, out)
+		}
 	}
 }

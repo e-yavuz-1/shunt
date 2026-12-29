@@ -13,6 +13,14 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Preserve other staging attempts' merge approvals when a gate fails.
+  Retain pending work if a PR lookup returns inconsistent data.
+- Report uncertain queue activity and show release and timeout recovery
+  on the affected PR, including after a split.
+- Reject mixed workflow run counters and check staging rule precedence.
+- Reject redirected API calls, validate forge URLs and keep service
+  configuration out of Git subprocesses.
+- Apply the public forge address to run links on reruns and restarts.
 - Report unknown activity between batches until admission confirms an empty queue.
 - Retain staging branches when their tip has moved or cannot be verified.
 - Retry legacy Actions task listings at 50 rows if the first page rejects 100.

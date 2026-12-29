@@ -164,6 +164,23 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	}
 }
 
+func TestGetPRNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/pulls/2" {
+			fmt.Fprint(w, `{"number":2,"merged":true,"merge_commit_sha":"tip"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "token")
+	for _, n := range []int{1, 2} {
+		if _, err := c.GetPR(t.Context(), "o", "r", n); err == nil || errors.Is(err, ErrNotFound) != (n == 1) {
+			t.Errorf("PR %d: expected only a missing PR to return ErrNotFound, got %v", n, err)
+		}
+	}
+}
+
 func TestGetPRReportsMergeParent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

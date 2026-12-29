@@ -140,10 +140,6 @@ func TestRefreshQuietlySkipsUnavailableForge(t *testing.T) {
 func TestRefreshAppliesRepoConfigOverrides(t *testing.T) {
 	var rawRef, protectedBranch, protectedContext string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Ftrunk%2Fstaging%2A" {
-			writeSatisfiedStagingProtection(t, w, r)
-			return
-		}
 		switch r.URL.Path {
 		case "/api/v1/repos/search":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{
@@ -163,18 +159,8 @@ batch_target: 3
 bisect_fanout: 2
 `))
 		case "/api/v1/repos/o/r/branch_protections":
-			if r.Method != http.MethodGet {
-				t.Fatalf("branch protection method = %s, want GET", r.Method)
-			}
 			protectedBranch = "trunk"
-			_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{
-				RuleName:               "trunk",
-				EnableStatusCheck:      true,
-				StatusCheckContexts:    []string{"shunt"},
-				EnablePush:             true,
-				EnablePushWhitelist:    true,
-				PushWhitelistUsernames: []string{},
-			}})
+			writeSatisfiedProtections(t, w, r, "trunk", "shunt")
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
@@ -250,11 +236,7 @@ func TestIdleTopicReads(t *testing.T) {
 					http.NotFound(w, r)
 				case strings.HasSuffix(path, "/branch_protections"):
 					protections.Add(1)
-					_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{RuleName: "main", EnablePush: true, EnablePushWhitelist: true,
-						EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}}})
-				case strings.HasSuffix(path, "/branch_protections/mq/main/staging*"):
-					protections.Add(1)
-					writeSatisfiedStagingProtection(t, w, r)
+					writeSatisfiedProtections(t, w, r, "main", "queue")
 				case strings.HasSuffix(path, "/pulls"):
 					pulls.Add(1)
 					_, _ = w.Write([]byte("[]"))
@@ -291,10 +273,6 @@ func TestIdleTopicReads(t *testing.T) {
 
 func TestRefreshUsesDefaultsWhenRepoConfigMissing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Fmain%2Fstaging%2A" {
-			writeSatisfiedStagingProtection(t, w, r)
-			return
-		}
 		switch r.URL.Path {
 		case "/api/v1/repos/search":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{
@@ -305,17 +283,7 @@ func TestRefreshUsesDefaultsWhenRepoConfigMissing(t *testing.T) {
 		case "/api/v1/repos/o/r/raw/.shunt.yml":
 			http.NotFound(w, r)
 		case "/api/v1/repos/o/r/branch_protections":
-			if r.Method != http.MethodGet {
-				t.Fatalf("branch protection method = %s, want GET", r.Method)
-			}
-			_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{
-				RuleName:               "main",
-				EnableStatusCheck:      true,
-				StatusCheckContexts:    []string{"merge-queue"},
-				EnablePush:             true,
-				EnablePushWhitelist:    true,
-				PushWhitelistUsernames: []string{},
-			}})
+			writeSatisfiedProtections(t, w, r, "main", "merge-queue")
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
@@ -349,10 +317,6 @@ func TestRefreshUsesDefaultsWhenRepoConfigMissing(t *testing.T) {
 func TestRefreshEnsuresWebhookWhenConfigured(t *testing.T) {
 	var createdHook map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Fmain%2Fstaging%2A" {
-			writeSatisfiedStagingProtection(t, w, r)
-			return
-		}
 		switch r.URL.Path {
 		case "/api/v1/repos/search":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{
@@ -363,14 +327,7 @@ func TestRefreshEnsuresWebhookWhenConfigured(t *testing.T) {
 		case "/api/v1/repos/o/r/raw/.shunt.yml":
 			http.NotFound(w, r)
 		case "/api/v1/repos/o/r/branch_protections":
-			_ = json.NewEncoder(w).Encode([]forge.BranchProtection{{
-				RuleName:               "main",
-				EnableStatusCheck:      true,
-				StatusCheckContexts:    []string{"merge-queue"},
-				EnablePush:             true,
-				EnablePushWhitelist:    true,
-				PushWhitelistUsernames: []string{},
-			}})
+			writeSatisfiedProtections(t, w, r, "main", "merge-queue")
 		case "/api/v1/repos/o/r/hooks":
 			switch r.Method {
 			case http.MethodGet:
@@ -452,17 +409,14 @@ func TestRefreshRejectsInvalidRepoConfig(t *testing.T) {
 	}
 }
 
-func writeSatisfiedStagingProtection(t *testing.T, w http.ResponseWriter, r *http.Request) {
+func writeSatisfiedProtections(t *testing.T, w http.ResponseWriter, r *http.Request, base, status string) {
 	t.Helper()
 	if r.Method != http.MethodGet {
-		t.Fatalf("staging branch protection method = %s, want GET", r.Method)
+		t.Fatalf("branch protection method = %s, want GET", r.Method)
 	}
-	_ = json.NewEncoder(w).Encode(forge.BranchProtection{
-		EnablePush:              true,
-		EnablePushWhitelist:     true,
-		PushWhitelistUsernames:  []string{"bot"},
-		PushWhitelistTeams:      []string{},
-		PushWhitelistDeployKeys: false,
+	_ = json.NewEncoder(w).Encode([]forge.BranchProtection{
+		{RuleName: base, EnablePush: true, EnablePushWhitelist: true, EnableStatusCheck: true, StatusCheckContexts: []string{status}},
+		{RuleName: "mq/" + base + "/staging*", EnablePush: true, EnablePushWhitelist: true, PushWhitelistUsernames: []string{"bot"}},
 	})
 }
 

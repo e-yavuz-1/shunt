@@ -247,6 +247,9 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 // restoreBatch is the inverse of snapshotBatch: the field mapping only, with
 // the caller supplying the re-fetched PRs.
 func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.PullRequest) *activeBatch {
+	if snap.DebugURL != "" {
+		snap.DebugURL = e.publicRunURL(snap.DebugURL, snap.StagingSHA)
+	}
 	phase := phaseForOutcome(snap.Outcome)
 	if snap.GateExhausted && snap.Outcome == "" {
 		phase = "gate_exhausted"
@@ -301,7 +304,7 @@ func (e *Engine) checkpointPRs(ctx context.Context, snapshot checkpoint.QueueSna
 			pr, ok := current[ps.Number]
 			if !ok {
 				var err error
-				pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, ps.Number)
+				pr, err = e.getPR(ctx, ps.Number)
 				if err != nil {
 					return false, fmt.Errorf("check checkpoint PR #%d: %w", ps.Number, err)
 				}
@@ -360,7 +363,7 @@ func (e *Engine) delivery(ctx context.Context, a *activeBatch, first forge.PullR
 	if !e.cfg.Policy.VerifyMergeTrees {
 		return nil, nil
 	}
-	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
+	pr, err := e.getPR(ctx, first.Number)
 	if err == nil && pr.Merged && pr.Head.Sha == first.Head.Sha && pr.Base.Ref == e.cfg.Base {
 		return nil, e.holdTrees(a, "merge_tree_unavailable", "cannot confirm release for this staging commit")
 	}
@@ -401,7 +404,7 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 	if b.ReleasedPR != first.Number {
 		return nil
 	}
-	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
+	pr, err := e.getPR(ctx, first.Number)
 	if err != nil {
 		return err
 	}
@@ -437,7 +440,7 @@ func (e *Engine) recoverRelease(ctx context.Context, b *checkpoint.ActiveBatchSn
 		pr, ok := current[p.Number]
 		if !ok {
 			var err error
-			pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, p.Number)
+			pr, err = e.getPR(ctx, p.Number)
 			if err != nil {
 				return err
 			}
@@ -544,7 +547,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 	}
 	if b := recovery.pending; current == nil && b != nil {
 		first := b.PRs[0]
-		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
+		pr, err := e.getPR(ctx, first.Number)
 		if err != nil {
 			return err
 		}
@@ -575,7 +578,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			if _, err := e.revokeRelease(ctx, pr, b.StagingSHA, b.PhaseSince, false); err != nil {
 				return err
 			}
-			pr, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, first.Number)
+			pr, err = e.getPR(ctx, first.Number)
 			if err != nil || pr.Merged {
 				return fmt.Errorf("cannot confirm stopped release of PR #%d", first.Number)
 			}

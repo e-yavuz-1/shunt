@@ -153,6 +153,9 @@ func (c *Client) requiredStatus(ctx context.Context, owner, repo, sha, branch st
 				case "":
 					return "", errors.New("conflicting staging events")
 				case "push":
+					if err := run.checkFormat(runs); err != nil {
+						return "", err
+					}
 					if indices[run.IndexInRepo] {
 						return "", errors.New("ambiguous staging run index")
 					}

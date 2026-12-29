@@ -6,6 +6,58 @@ import (
 	"github.com/rbtr/shunt/internal/forge"
 )
 
+func TestLateGrant(t *testing.T) {
+	for _, mode := range []string{"cancelled", "failed", "failed external", "passed"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Base: "main", StatusCtx: "queue", MaxBatch: 1}, m, m)
+			e.cfg.Policy.ExternalMerger = mode == "failed external"
+			drive(t, e, 1)
+			if len(m.staged) != 1 || m.staged[0][0] != 1 {
+				t.Fatalf("first batch = %v", m.staged)
+			}
+			grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: e.commitURL("other")}
+			m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{grant}
+			switch mode {
+			case "cancelled":
+				m.automerge[1], m.scheduleLive[1] = false, false
+			case "failed", "failed external":
+				m.runStatus = "failure"
+			}
+			drive(t, e, 1)
+			if m.latestStatus(1) != grant || m.bounced[1] || m.scheduleLive[1] != (mode != "cancelled") {
+				t.Fatalf("changed another release: %v, schedules %v", m.statuses, m.scheduleLive)
+			}
+			m.runStatus = ""
+			drive(t, e, 4)
+			if !m.prs[2].Merged || m.latestStatus(1) != grant {
+				t.Fatalf("staged %v, merged %v, statuses %v", m.staged, m.merged, m.statuses)
+			}
+		})
+	}
+}
+
+func TestHeadChangeWithUnidentifiedGrant(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Base: "main", StatusCtx: "queue"}, treeForge{m}, m)
+	drive(t, e, 2)
+	old := m.prs[1].Head.Sha
+	grant := m.latestStatus(1)
+	if grant.Status != "success" || grant.TargetURL == "" {
+		t.Fatal("expected a release with a staging target")
+	}
+	m.prs[1].Head.Sha = "replacement"
+	m.prStatuses[old][0].TargetURL = ""
+	if err := e.Reconcile(t.Context()); err == nil || len(e.active) != 1 || len(m.statuses) != 1 {
+		t.Fatalf("lost unidentified release: err=%v active=%d writes=%v", err, len(e.active), m.statuses)
+	}
+	m.prStatuses[old][0] = grant
+	drive(t, e, 1)
+	if m.prStatuses[old][0].Status != "error" || len(e.active) != 0 {
+		t.Fatalf("failed to withdraw original release: %v", m.statuses)
+	}
+}
+
 func TestUndatedForeignSuccessCannotCreditManualMerge(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	e := traceEngine(m, 4)
