@@ -157,6 +157,7 @@ func (e *Engine) saveCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("save queue checkpoint: %w", err)
 	}
 	e.checkpointExists = true
+	e.stageNeedsSave = false
 	return nil
 }
 

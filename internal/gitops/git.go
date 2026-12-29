@@ -169,6 +169,8 @@ func filteredEnv() []string {
 	var out []string
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "SHUNT_TOKEN=") ||
+			strings.HasPrefix(kv, "SHUNT_POSTGRES_DSN=") ||
+			strings.HasPrefix(kv, "SHUNT_WEBHOOK_SECRET=") ||
 			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN=") ||
 			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN_FILE=") {
 			continue
