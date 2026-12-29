@@ -373,8 +373,9 @@ func (e *Engine) delivery(ctx context.Context, a *activeBatch, first forge.PullR
 }
 
 type releaseRecovery struct {
-	pending *checkpoint.ActiveBatchSnapshot
-	merged  []recoveredMerge
+	snapshot *checkpoint.QueueSnapshot
+	pending  *checkpoint.ActiveBatchSnapshot
+	merged   []recoveredMerge
 }
 
 type recoveredMerge struct {
@@ -402,6 +403,16 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 			return nil
 		}
 		b.ReleasedPR, b.ReleasedAt = first.Number, status.CreatedAt
+		// Withdrawing a shared success can erase the only delivery evidence
+		// if a later read interrupts restoration. Save it before any withdrawal.
+		if e.cfg.Policy.guardHeads() && e.cfg.Checkpoint != nil {
+			if e.durableLease {
+				ctx = checkpoint.WithLeaseHolder(ctx, e.cfg.LeaseHolderID)
+			}
+			if err := e.cfg.Checkpoint.SaveQueue(ctx, *recovery.snapshot); err != nil {
+				return err
+			}
+		}
 	}
 	if b.ReleasedPR != first.Number {
 		return nil
@@ -505,7 +516,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
-	var recovery releaseRecovery
+	recovery := releaseRecovery{snapshot: &snapshot}
 	if e.cfg.Policy.VerifyMergeTrees {
 		for i := range snapshot.Active {
 			b := &snapshot.Active[i]

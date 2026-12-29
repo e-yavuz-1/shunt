@@ -196,3 +196,38 @@ func TestMergeParentMissingOnStaleRestore(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreSharedReleaseAfterReadFailure(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	cfg := traceEngine(m, 4).cfg
+	cfg.Policy.RejectBouncedHeads, cfg.Policy.VerifyMergeTrees = true, true
+	store := &retryCheckpoint{}
+	cfg.Checkpoint = store
+	f := &releaseForge{treeForge: treeForge{m}, store: &store.memoryCheckpointStore}
+	st := &treeStager{mock: m}
+	drive(t, New(cfg, f, st), 2)
+	if f.at == nil || f.at.Active[0].ReleasedPR != 0 || m.nativePending[1] == "" {
+		t.Fatal("expected a written approval with only the intent saved")
+	}
+	store.saved = f.at
+	m.advanceNative()
+	m.addPR(3)
+	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+	store.fail = true
+	if err := New(cfg, f, st).loadCheckpoint(t.Context()); err == nil || m.latestStatus(3).Status != "success" {
+		t.Fatalf("changed approval without saving delivery: %v, writes=%v", err, m.statuses)
+	}
+	store.fail = false
+	m.getPRErrors[2] = 1
+	if err := New(cfg, f, st).loadCheckpoint(t.Context()); err == nil || m.getPRErrors[2] != 0 {
+		t.Fatalf("expected interrupted suffix read, got %v", err)
+	}
+	e := New(cfg, f, st)
+	if err := e.loadCheckpoint(t.Context()); err != nil || e.treeHold != "" || m.latestStatus(3).Status != "pending" {
+		t.Fatalf("lost delivery after retry: %v, hold=%q, writes=%v", err, e.treeHold, m.statuses)
+	}
+	drive(t, e, 1)
+	if m.nativePending[2] == "" || len(m.staged) != 1 {
+		t.Fatalf("failed to resume the verified suffix: %v %v", m.nativePending, m.staged)
+	}
+}

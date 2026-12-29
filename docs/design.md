@@ -274,7 +274,10 @@ interface. The `checkpoint/bolt` package provides the bbolt store. On restart,
 Shunt resumes an active staging attempt only when its stored evidence is valid.
 Otherwise, Shunt derives fresh queue work and cleans up only unprotected
 staging branches whose tips still match. A PR released before restart can
-still merge through the forge.
+still merge through the forge. During tree verification, if the checkpoint
+only records an intent, Shunt saves confirmed delivery before withdrawing
+a shared approval. A later read failure can then be retried without losing
+the evidence for that merge.
 
 The bbolt store saves one snapshot for each `(owner, repo, base)` queue. The
 store keeps the binary static and free of CGO. Use persistent storage when queue
