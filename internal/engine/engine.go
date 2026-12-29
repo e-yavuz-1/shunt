@@ -726,7 +726,7 @@ func (e *Engine) batchLogger(a *activeBatch) *slog.Logger {
 
 func (e *Engine) logMergeFailure(a *activeBatch, pr forge.PullRequest, operation string, err error) {
 	logger := e.batchLogger(a).With("pr", pr.Number, "head_sha", pr.Head.Sha, "operation", operation, "error", logging.Error(err))
-	if operation == "release" {
+	if operation == "claim" || operation == "release" {
 		logger.Error("native merge release failed", "event", "merge_release_failed")
 	} else {
 		logger.Error("native merge recovery failed", "event", "merge_recovery_failed")
@@ -991,8 +991,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				if err != nil {
 					return false, merged, err
 				}
-				if target == "" || target == e.commitURL(a.stagingSHA) {
+				if target == "" || e.matchesCommitURL(target, a.stagingSHA) {
 					if err := e.setQueueStatus(ctx, staged.Head.Sha, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
+						e.logMergeFailure(a, staged, "revoke", err)
 						return false, merged, err
 					}
 				}
@@ -1071,13 +1072,14 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if release {
 			// A late grant we did not issue must not block unrelated heads.
 			missing := strings.TrimSpace(status.TargetURL) == ""
-			if !missing && status.TargetURL != e.commitURL(a.stagingSHA) || missing && !outstanding && hasStatusTarget(e.fc) {
+			owned := e.matchesCommitURL(status.TargetURL, a.stagingSHA)
+			if !missing && !owned || missing && !outstanding && hasStatusTarget(e.fc) {
 				return requeue("another attempt released this head", a.prs[1:])
 			}
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
 				return false, merged, nil
 			}
-			if !e.timeoutTargetMatches(status.TargetURL, e.commitURL(a.stagingSHA)) {
+			if !owned && (status.TargetURL != "" || hasStatusTarget(e.fc)) {
 				return false, merged, errors.New("cannot verify timed-out release ownership")
 			}
 			current, err = e.getPR(ctx, staged.Number)
@@ -1209,6 +1211,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 			ctx = e.currentWindow(ctx)
 			if err := e.setQueueStatus(ctx, staged.Head.Sha, "pending", landingClaimDescription, e.commitURL(a.stagingSHA)); err != nil {
+				e.logMergeFailure(a, staged, "claim", err)
 				return false, merged, err
 			}
 		}
@@ -1498,7 +1501,7 @@ func (e *Engine) releaseTarget(ctx context.Context, head string) (string, error)
 
 func (e *Engine) revokeRelease(ctx context.Context, number int, head, staging string) error {
 	target, err := e.releaseTarget(ctx, head)
-	if err != nil || target == "" || target != e.commitURL(staging) {
+	if err != nil || target == "" || !e.matchesCommitURL(target, staging) {
 		return err
 	}
 	err = e.setQueueStatus(ctx, head, "pending", "merge queue: release superseded", target)
@@ -2242,11 +2245,24 @@ func (e *Engine) oldestQueueAge() time.Duration {
 }
 
 func (e *Engine) commitURL(sha string) string {
+	canonical, _ := e.commitURLs(sha)
+	return canonical
+}
+
+// Older releases kept the configured trailing slash. Accept only the two
+// exact links for this staging commit, without normalizing a forge response.
+func (e *Engine) matchesCommitURL(target, sha string) bool {
+	canonical, legacy := e.commitURLs(sha)
+	return target == canonical || target == legacy
+}
+
+func (e *Engine) commitURLs(sha string) (canonical, legacy string) {
 	base := e.cfg.PublicURL
 	if base == "" {
 		base = e.cfg.InstanceURL
 	}
-	return fmt.Sprintf("%s/%s/%s/commit/%s", base, e.cfg.Owner, e.cfg.Repo, sha)
+	path := fmt.Sprintf("/%s/%s/commit/%s", e.cfg.Owner, e.cfg.Repo, sha)
+	return strings.TrimRight(base, "/") + path, base + path
 }
 
 // Rewrite forge run links without changing links to external CI providers.

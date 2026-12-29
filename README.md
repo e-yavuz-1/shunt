@@ -228,7 +228,7 @@ Logs are structured JSON on stdout, with stable fields such as `component`,
 Shunt reports `merge_timeout` once per release even if recovery takes several polls.
 Failed writes during release or recovery emit `merge_release_failed` or
 `merge_recovery_failed`. The `operation` field identifies the failed step
-(`release`, `block`, `schedule`, `pending`, or `revoke`). The
+(`claim`, `release`, `block`, `schedule`, `pending`, or `revoke`). The
 `queue_status_not_required` warning means the base branch rule needs
 to explicitly require the configured queue status. Runtime errors report
 the HTTP status, cancellation, deadline or error type without raw Git or
