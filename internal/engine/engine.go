@@ -493,7 +493,7 @@ func (g *admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo str
 		}
 		// A previous staging attempt may still merge after a restart.
 		// Leave its grant alone and admit unrelated heads.
-		if ok && status.Status == "success" && status.Description == landingSuccessDescription && (status.TargetURL != "" || hasStatusTarget(fc)) {
+		if ok && isLandingSuccess(status) && (status.TargetURL != "" || hasStatusTarget(fc)) {
 			g.uncertain = true
 			return true, "awaiting native merge from an earlier staging attempt", nil
 		}
@@ -548,8 +548,12 @@ func (g *admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo str
 
 func (e *Engine) getPR(ctx context.Context, n int) (forge.PullRequest, error) {
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
-	if err == nil && (pr.Number != n || pr.State == "open" && !pr.Merged && pr.Head.Sha == "") {
+	open := pr.State == "open" && !pr.Merged
+	if err == nil && (pr.Number != n || pr.State == "" || open && pr.Head.Sha == "") {
 		return forge.PullRequest{}, fmt.Errorf("cannot verify identity of PR #%d", n)
+	}
+	if err == nil && open && pr.Base.Ref == "" {
+		return forge.PullRequest{}, fmt.Errorf("cannot verify base branch for PR #%d", n)
 	}
 	return pr, err
 }
@@ -588,10 +592,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State == "open" && !pr.Merged && pr.Base.Ref == "" {
-			return nil, fmt.Errorf("cannot verify base branch for PR #%d", n)
-		}
-		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || pr.Head.Sha == "" {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
@@ -946,6 +947,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 		}
 		if current.Merged {
+			if e.waitForMergeParent(a, current) {
+				return false, merged, nil
+			}
 			merged++
 			if !e.confirmMerge(ctx, a, current) {
 				return true, merged, nil
@@ -983,7 +987,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 					return false, merged, err
 				}
 				if target == "" || target == e.commitURL(a.stagingSHA) {
-					if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
+					if err := e.setQueueStatus(ctx, staged.Head.Sha, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
 						return false, merged, err
 					}
 				}
@@ -1042,7 +1046,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if err != nil {
 			return false, merged, err
 		}
-		release := ok && status.Status == "success" && status.Description == landingSuccessDescription
+		release := ok && isLandingSuccess(status)
 		if a.blockPending != nil {
 			if release && !sameRelease(*a.blockPending, status) {
 				return requeue("release changed", a.prs)
@@ -1106,16 +1110,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if !found || !sameRelease(status, latest) {
 				return requeue("release changed", a.prs)
 			}
-			if err := e.fc.SetCommitStatus(
-				ctx,
-				e.cfg.Owner,
-				e.cfg.Repo,
-				staged.Head.Sha,
-				e.cfg.StatusCtx,
-				"error",
-				statusDescription("Merge did not complete"),
-				a.debugURL,
-			); err != nil {
+			if err := e.setQueueStatus(ctx, staged.Head.Sha, "error", statusDescription("Merge did not complete"), a.debugURL); err != nil {
 				e.logMergeFailure(a, staged, "block", err)
 				a.blockPending = &latest
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
@@ -1176,16 +1171,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if !found || !e.timeoutBlock(latest, a.debugURL) {
 				return requeue("timeout block changed", a.prs)
 			}
-			if err := e.fc.SetCommitStatus(
-				ctx,
-				e.cfg.Owner,
-				e.cfg.Repo,
-				current.Head.Sha,
-				e.cfg.StatusCtx,
-				"pending",
-				queueRestoreDescription,
-				a.debugURL,
-			); err != nil {
+			if err := e.setQueueStatus(ctx, current.Head.Sha, "pending", queueRestoreDescription, a.debugURL); err != nil {
 				e.logMergeFailure(a, staged, "pending", err)
 				return false, merged, fmt.Errorf("block restored auto-merge for PR #%d: %w", staged.Number, err)
 			}
@@ -1210,16 +1196,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				return stop, merged, err
 			}
 			ctx = e.currentWindow(ctx)
-			if err := e.fc.SetCommitStatus(
-				ctx,
-				e.cfg.Owner,
-				e.cfg.Repo,
-				staged.Head.Sha,
-				e.cfg.StatusCtx,
-				"pending",
-				landingClaimDescription,
-				e.commitURL(a.stagingSHA),
-			); err != nil {
+			if err := e.setQueueStatus(ctx, staged.Head.Sha, "pending", landingClaimDescription, e.commitURL(a.stagingSHA)); err != nil {
 				return false, merged, err
 			}
 		}
@@ -1297,16 +1274,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if stale, err := e.checkBase(ctx, a); stale || err != nil {
 			return stale, merged, err
 		}
-		if err := e.fc.SetCommitStatus(
-			ctx,
-			e.cfg.Owner,
-			e.cfg.Repo,
-			staged.Head.Sha,
-			e.cfg.StatusCtx,
-			"success",
-			landingSuccessDescription,
-			e.commitURL(a.stagingSHA),
-		); err != nil {
+		if err := e.setQueueStatus(ctx, staged.Head.Sha, "success", landingSuccessDescription, e.commitURL(a.stagingSHA)); err != nil {
 			e.logMergeFailure(a, staged, "release", err)
 			a.uncertain = true
 			return false, merged, err
@@ -1337,6 +1305,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 					return false, merged, err
 				}
 				ctx = e.currentWindow(ctx)
+				if e.waitForMergeParent(a, current) {
+					return false, merged, nil
+				}
 				merged++
 				if !e.confirmMerge(ctx, a, current) {
 					return true, merged, nil
@@ -1493,10 +1464,18 @@ func (e *Engine) checkOpenRelease(ctx context.Context, open []forge.PullRequest,
 	return false, nil
 }
 
+func (e *Engine) setQueueStatus(ctx context.Context, sha, state, description, target string) error {
+	return e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx, state, description, target)
+}
+
+func isLandingSuccess(status forge.CommitStatus) bool {
+	return status.Status == "success" && status.Description == landingSuccessDescription
+}
+
 // An empty target without an error means no queue release is present.
 func (e *Engine) releaseTarget(ctx context.Context, head string) (string, error) {
 	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, head, e.cfg.StatusCtx)
-	if err != nil || !ok || status.Status != "success" || status.Description != landingSuccessDescription {
+	if err != nil || !ok || !isLandingSuccess(status) {
 		return "", err
 	}
 	if strings.TrimSpace(status.TargetURL) == "" {
@@ -1510,8 +1489,7 @@ func (e *Engine) revokeRelease(ctx context.Context, number int, head, staging st
 	if err != nil || target == "" || target != e.commitURL(staging) {
 		return err
 	}
-	err = e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, head, e.cfg.StatusCtx,
-		"pending", "merge queue: release superseded", target)
+	err = e.setQueueStatus(ctx, head, "pending", "merge queue: release superseded", target)
 	if err != nil {
 		e.logger.Error("native merge recovery failed", "event", "merge_recovery_failed", "operation", "revoke",
 			"pr", number, "head_sha", head, "staging_sha", staging, "error", logging.Error(err))
@@ -1549,6 +1527,14 @@ func uniqueHead(open []forge.PullRequest, staged forge.PullRequest) bool {
 		}
 	}
 	return found
+}
+
+// The merge can be visible before its commit. Keep checking shared heads
+// on every pass, but never extend the original release deadline.
+func (e *Engine) waitForMergeParent(a *activeBatch, pr forge.PullRequest) bool {
+	return a.baseSHA != "" && a.releasedPR == pr.Number && pr.Head.Sha == a.prs[0].Head.Sha &&
+		pr.Base.Ref == e.cfg.Base && pr.MergeCommitSHA != "" && pr.MergeParentSHA == "" &&
+		!e.nativeMergeTimedOut(a, time.Time{})
 }
 
 // Only this batch's release can advance the tested prefix. A success status
@@ -1673,10 +1659,6 @@ func gateOutcomeStatus(status string) string {
 	return "error"
 }
 
-func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, statusState, debugURL string) (bool, error) {
-	return e.bounceScheduled(ctx, nil, num, expectedHeadSHA, reason, statusState, debugURL)
-}
-
 func sameSchedule(a, b forge.AutomergeState) bool {
 	if a.EventID != 0 || b.EventID != 0 {
 		return a.EventID == b.EventID
@@ -1699,43 +1681,36 @@ func (e *Engine) bounceScheduled(ctx context.Context, reject *rejection, num int
 	if err != nil || !uniqueHead(open, pr) {
 		return false, err
 	}
-	if reject == nil || !reject.timeout {
-		if target, err := e.releaseTarget(ctx, pr.Head.Sha); err != nil || target != "" {
-			return false, err
-		}
-		ctx = e.currentWindow(ctx)
+	state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, num)
+	if err != nil {
+		return false, err
 	}
-	if reject != nil {
-		state, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, num)
-		if err != nil {
-			return false, err
-		}
-		if !state.Scheduled || reject.schedule.Scheduled && !sameSchedule(reject.schedule, state) {
-			e.clearMergeFailure(pr.Head.Sha)
-			return false, nil
-		}
-		if reject.timeout {
-			status, found, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx)
-			if err != nil {
-				return false, err
-			}
-			if !found || !e.timeoutBlock(status, debugURL) {
-				e.clearMergeFailure(pr.Head.Sha)
-				return false, nil
-			}
-		}
-		reject.schedule = state
+	if !state.Scheduled || reject.schedule.Scheduled && !sameSchedule(reject.schedule, state) {
+		e.clearMergeFailure(pr.Head.Sha)
+		return false, nil
 	}
+	// Another attempt may have released this head during the timeline read.
+	status, found, err := e.fc.LatestCommitStatus(e.currentWindow(ctx), e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx)
+	if err != nil {
+		return false, err
+	}
+	if reject.timeout && (!found || !e.timeoutBlock(status, debugURL)) {
+		e.clearMergeFailure(pr.Head.Sha)
+		return false, nil
+	}
+	if found && isLandingSuccess(status) {
+		return false, nil
+	}
+	reject.schedule = state
+	ctx = e.currentWindow(ctx)
 	cancelled, err := e.fc.CancelAutomerge(ctx, e.cfg.Owner, e.cfg.Repo, num)
 	if err != nil {
-		if reject != nil {
-			reject.retry = true
-		}
+		reject.retry = true
 		e.logger.Warn("PR rejected but cancellation failed", "event", "cancel_failed", "pr", num, "head_sha", expectedHeadSHA, "reason", reason, "error", logging.Error(err))
 		return false, err
 	}
 	// A retry that finds no schedule cannot establish who withdrew it.
-	if !cancelled && reject != nil && reject.retry {
+	if !cancelled && reject.retry {
 		e.clearMergeFailure(pr.Head.Sha)
 		return false, nil
 	}
@@ -2000,7 +1975,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 		for i, pr := range a.prs {
 			prState := state
-			if i == 0 && (a.blockPending != nil || a.recovery != nil) {
+			if i == 0 && a.timeoutLogged {
 				prState = "recovering from merge timeout"
 			} else if pr.Number == a.releasedPR {
 				prState = "released to forge; waiting for merge"
@@ -2100,7 +2075,7 @@ func (e *Engine) queueCommentTerminalBody(title, detail, debugURL string) string
 
 func (e *Engine) notifyPR(ctx context.Context, num int, sha, statusState, title, detail, debugURL string, durableComment, terminal bool) {
 	if statusState != "" && sha != "" {
-		if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, sha, e.cfg.StatusCtx, statusState, statusDescription(title), debugURL); err != nil {
+		if err := e.setQueueStatus(ctx, sha, statusState, statusDescription(title), debugURL); err != nil {
 			if !errors.Is(err, forge.ErrUnavailable) {
 				e.logger.Warn("set source PR status failed", "event", "status_update_failed", "pr", num, "error", logging.Error(err))
 			}
@@ -2299,7 +2274,7 @@ func (e *Engine) publicRunURL(link, sha string) string {
 		return link
 	}
 	// The public base can add a path prefix on the same host.
-	if strings.HasPrefix(link, public+"/") && !strings.HasPrefix(instance, public+"/") {
+	if strings.HasPrefix(link, public+"/") && (!strings.HasPrefix(instance, public+"/") || !strings.HasPrefix(link, instance+"/")) {
 		return link
 	}
 	path, ok := strings.CutPrefix(run.RequestURI(), strings.TrimRight(base.EscapedPath(), "/")+"/")
