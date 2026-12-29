@@ -106,6 +106,10 @@ durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not
 coordinate replicas.
 
+The built-in client requests 100 open PRs per page. If the first request
+returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
+client lifetime. Each scan starts from page one.
+
 Each `Reconcile()` tick advances one step. Ticks are driven by relevant
 Forgejo/Gitea webhooks when available, with `SHUNT_POLL_INTERVAL` as the
 backstop so a missed webhook only delays progress:
@@ -186,7 +190,7 @@ eligibility.
 Admission, retries and release wait if the list is unavailable (including
 HTTP 404), no rule matches, or the effective rule does not explicitly require
 the configured queue status. Each other required status must succeed on the
-current head. Status names are exact. Embedded clients can supply checks through
+current head. Status names are exact. A `*` is literal, not a wildcard. Embedded clients can supply checks through
 `mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
 implementations. If the combined lookup fails, admission waits.
 Shunt rechecks statuses and reviews before staging (including retries) and

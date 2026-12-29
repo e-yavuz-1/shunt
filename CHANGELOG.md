@@ -12,6 +12,9 @@ All notable changes to this project are documented here. The format is based on
   The built-in client checks the first matching branch rule and waits if it
   cannot verify that the queue status is explicitly required.
   Embedded clients can opt in through `mq.BranchProtectionWithChecks`.
+- A positive `mq.Config.LeaseTTL` now enables queue ownership checks when
+  the checkpoint store implements `AcquireLease`. Hosts that manage their
+  own lock should leave this field at zero.
 
 ### Security
 
