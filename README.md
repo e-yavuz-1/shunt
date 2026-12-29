@@ -57,11 +57,13 @@ interval as a backstop):
    - **fail, >1 PR** → split in half and test sub-batches, up to the configured
      bisection fan-out. Innocent PRs are **never** bounced.
 
-Branch protection requires the `merge-queue` status on the base branch. shunt
-removes its bot from the base branch's direct-push allow-list and grants it
-direct-push access only to shunt-owned staging branches. Full detail and the
-validated Forgejo mechanics are in
-[`docs/design.md`](docs/design.md).
+The effective base branch rule must explicitly require `merge-queue` (or
+the configured queue status). If shunt cannot verify that requirement, it
+pauses admission and release. In single-repository mode, configure the
+base rule yourself. In topic mode, shunt removes its bot from the base
+branch's direct-push allow-list and refuses to override a shared rule.
+It grants the bot direct-push access only to shunt-owned staging branches.
+See [`docs/design.md`](docs/design.md) for details.
 
 ## Quickstart
 
@@ -119,7 +121,7 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_MAX_CONCURRENT_RECONCILES` | `1` | Maximum number of managed repos reconciled concurrently within a single poll tick. `1` (the default) preserves serial per-repo behaviour exactly and is safe for all deployments. Values greater than `1` improve throughput when many repos are managed and their reconciles are I/O-bound, but increase peak forge API usage proportionally. |
 | `SHUNT_STATE_PATH` | — | Optional path to a local bbolt database for durable queue checkpoints. Leave empty for in-memory state. |
 | `SHUNT_POSTGRES_DSN` | — | Optional Postgres DSN for durable queue checkpoints and replica coordination. Mutually exclusive with `SHUNT_STATE_PATH`; migrations are applied at startup. |
-| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`); renewed once per reconciliation tick, whose work is bounded to half this duration. |
+| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`); renewed at each tick and between requests on long scans. A work window lasts at most half the TTL. |
 | `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
 | `SHUNT_PUBLIC_URL` | = `SHUNT_INSTANCE` | Base URL for the links written into PR comments (set when the bot reaches the forge over an internal URL) |
 | `SHUNT_LISTEN` | `:8080` | Address for the `/healthz`, `/metrics`, `/status`, and `/webhook` endpoints |
@@ -151,8 +153,14 @@ health endpoint returns 404). A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
-shunt also creates bot-only protection for its staging ref pattern
-`mq/<base>/staging*`. Staging refs are immutable per attempt and retained for
+Topic discovery configures bot-only protection for `mq/<base>/staging*` when
+registering a queue or replacing it after a configuration change. If another
+rule covers any part of this prefix first, registration fails. An existing
+queue for the same repository and base keeps running. Refreshes with
+unchanged settings skip this check. Place the bot-only rule before
+overlapping rules.
+
+Staging refs are immutable per attempt and retained for
 audit/debug links; do not point unrelated workflows or branches at that prefix.
 
 Repos can override safe queue tunables with `.shunt.yml` in the repo root. In
