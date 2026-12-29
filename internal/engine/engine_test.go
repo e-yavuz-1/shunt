@@ -2017,7 +2017,7 @@ func TestNativeLandingHandlesHeadChangeAfterRelease(t *testing.T) {
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("release PR: %v", err)
 	}
-	m.prs[1].Head.Sha = "head-1-new"
+	m.changeReleasedHead("head-1-new")
 	m.advanceNative()
 	before := m.listCalls
 	if err := e.Reconcile(context.Background()); err != nil {

@@ -1056,6 +1056,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("timeout block changed", a.prs)
 		}
 		if release {
+			if strings.TrimSpace(status.TargetURL) != "" && status.TargetURL != e.commitURL(a.stagingSHA) {
+				return requeue("another attempt released this head", a.prs[1:])
+			}
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
 				return false, merged, nil
 			}
