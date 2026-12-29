@@ -2,6 +2,7 @@ package engine
 
 import (
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
@@ -158,6 +159,24 @@ func TestRestartWhileReleasedLeafIsMerging(t *testing.T) {
 		}
 	}
 	t.Fatal("lost merge confirmation for the first leaf")
+}
+
+func TestHeldLeafQueueComment(t *testing.T) {
+	e, m := readyPrefix()
+	m.beforeGetPR = nil
+	for i, want := range []string{"released to forge; waiting for merge", "recovering from merge timeout"} {
+		if i == 1 {
+			e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
+			m.failStatusState, m.failStatusCount = "error", 1
+		}
+		if _, err := e.finalizeReadyTree(t.Context()); (err != nil) != (i == 1) || m.nativePending[1] == "" || m.failStatusCount != 0 {
+			t.Fatalf("step %d: pending=%v err=%v", i, m.nativePending, err)
+		}
+		states, err := e.queueCommentStatuses(t.Context())
+		if err != nil || len(states) != 3 || states[0].state != want || states[1].state != "gate success; waiting for finalization" || states[2].state != states[1].state {
+			t.Errorf("want only PR 1 in %q, got %v (%v)", want, states, err)
+		}
+	}
 }
 
 func TestRetargetedPRCannotUseOldGate(t *testing.T) {

@@ -26,7 +26,7 @@ func (f linkForge) RunTargetURL(ctx context.Context, owner, repo, sha, branch st
 }
 
 func TestGateLinkUsesVerdictPoll(t *testing.T) {
-	for _, mode := range []string{"runs", "missing link", "required", "tasks", "green rerun"} {
+	for _, mode := range []string{"runs", "missing link", "required", "tasks", "green rerun", "invalid rerun link"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 2)
 			e := New(Config{Owner: "o", Repo: "r", Base: "main", StagingBranch: "stage", StatusCtx: "queue",
@@ -49,6 +49,8 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 					status, link = "cancelled", "https://example.org/o/r/actions/runs/3"
 					if mode == "green rerun" {
 						status = "success"
+					} else if mode == "invalid rerun link" {
+						status, link = "success", "file:///report"
 					}
 				} else if mode == "missing link" {
 					link = ""
@@ -93,8 +95,12 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 			if _, err := e.checkActive(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "green rerun" {
-				if reads.Load() != 2 || m.nativePending[2] == "" || e.active[0].debugURL != "https://example.org/o/r/actions/runs/3" {
+			if mode == "green rerun" || mode == "invalid rerun link" {
+				want = "https://example.org/o/r/actions/runs/3"
+				if mode == "invalid rerun link" {
+					want = e.commitURL(a.stagingSHA)
+				}
+				if reads.Load() != 2 || m.nativePending[2] == "" || e.active[0].debugURL != want {
 					t.Fatalf("green rerun: reads=%d grants=%v link=%q", reads.Load(), m.nativePending, e.active[0].debugURL)
 				}
 				return

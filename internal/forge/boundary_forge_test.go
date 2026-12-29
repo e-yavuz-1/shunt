@@ -427,9 +427,18 @@ func TestRejectMixedRunFormats(t *testing.T) {
 		{ID: 1, Event: "push", CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci.yml", IndexInRepo: 1, Status: "failure"},
 		{ID: 2, Event: "push", HeadSHA: "tip", HeadBranch: "stage", Path: ".gitea/workflows/ci.yml", RunNumber: 2, Status: "completed", Conclusion: "success"},
 	}}
-	c := newRunStatusDualEndpointClient(t, runs, tasksResponse{})
-	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
-		t.Fatalf("compared run numbers from different formats: %q, %v", got, err)
+	required, err := ParseRequiredChecks("ci.yml", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, checks := range map[string]*RequiredChecks{"default": nil, "required": required} {
+		t.Run(name, func(t *testing.T) {
+			c := newRunStatusDualEndpointClient(t, runs, tasksResponse{})
+			c.cfg.Required = checks
+			if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
+				t.Fatalf("compared run numbers from different formats: %q, %v", got, err)
+			}
+		})
 	}
 }
 
