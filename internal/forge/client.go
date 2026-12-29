@@ -146,6 +146,7 @@ type PullRequest struct {
 
 	MergeCommitSHA string         `json:"merge_commit_sha"`
 	MergeParentSHA string         `json:"-"`
+	MergeParentErr error          `json:"-"`
 	Schedule       AutomergeState `json:"-"`
 }
 
@@ -337,10 +338,16 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 		} `json:"parents"`
 	}
 	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(pr.MergeCommitSHA))
+	// Keep the PR visible for shared-head checks without trusting a partial
+	// commit response. Lease, cancellation and outage errors still propagate.
 	if err := c.do(ctx, http.MethodGet, path, nil, &commit); errors.Is(err, ErrNotFound) {
-		// Keep the PR visible so the engine can check shared heads while waiting for its parent.
 		return pr, nil
 	} else if err != nil {
+		switch err.(type) {
+		case *httpStatusError, *json.SyntaxError, *json.UnmarshalTypeError:
+			pr.MergeParentErr = err
+			return pr, nil
+		}
 		return pr, err
 	}
 	if commit.SHA == pr.MergeCommitSHA && len(commit.Parents) > 0 {
