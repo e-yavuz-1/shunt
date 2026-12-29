@@ -247,7 +247,9 @@ func (e *Engine) snapshotBatch(a *activeBatch) checkpoint.ActiveBatchSnapshot {
 // restoreBatch is the inverse of snapshotBatch: the field mapping only, with
 // the caller supplying the re-fetched PRs.
 func (e *Engine) restoreBatch(snap checkpoint.ActiveBatchSnapshot, prs []forge.PullRequest) *activeBatch {
-	if snap.DebugURL != "" {
+	if snap.DebugURL != "" && e.matchesCommitURL(snap.DebugURL, snap.StagingSHA) {
+		snap.DebugURL = e.commitURL(snap.StagingSHA)
+	} else if snap.DebugURL != "" {
 		snap.DebugURL = e.publicRunURL(snap.DebugURL, snap.StagingSHA)
 	}
 	phase := phaseForOutcome(snap.Outcome)
@@ -371,8 +373,9 @@ func (e *Engine) delivery(ctx context.Context, a *activeBatch, first forge.PullR
 }
 
 type releaseRecovery struct {
-	pending *checkpoint.ActiveBatchSnapshot
-	merged  []recoveredMerge
+	snapshot *checkpoint.QueueSnapshot
+	pending  *checkpoint.ActiveBatchSnapshot
+	merged   []recoveredMerge
 }
 
 type recoveredMerge struct {
@@ -400,6 +403,16 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 			return nil
 		}
 		b.ReleasedPR, b.ReleasedAt = first.Number, status.CreatedAt
+		// Withdrawing a shared success can erase the only delivery evidence
+		// if a later read interrupts restoration. Save it before any withdrawal.
+		if e.cfg.Policy.guardHeads() && e.cfg.Checkpoint != nil {
+			if e.durableLease {
+				ctx = checkpoint.WithLeaseHolder(ctx, e.cfg.LeaseHolderID)
+			}
+			if err := e.cfg.Checkpoint.SaveQueue(ctx, *recovery.snapshot); err != nil {
+				return err
+			}
+		}
 	}
 	if b.ReleasedPR != first.Number {
 		return nil
@@ -411,6 +424,9 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 	if !pr.Merged || pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base {
 		recovery.pending = b
 		return nil
+	}
+	if _, err := e.withdrawShared(ctx, pr, b.StagingSHA); err != nil {
+		return err
 	}
 	want := b.ReleaseTree
 	if want == "" {
@@ -474,6 +490,13 @@ func (e *Engine) recoverRelease(ctx context.Context, b *checkpoint.ActiveBatchSn
 			recovery.pending = delivered
 			return nil
 		}
+		// A stale suffix can lose parent evidence while another PR inherits
+		// our success. Withdraw it on the original head before discarding it.
+		staged := pr
+		staged.Head.Sha = p.HeadSHA
+		if _, err := e.withdrawShared(ctx, staged, b.StagingSHA); err != nil {
+			return err
+		}
 		if pr.Head.Sha == p.HeadSHA && pr.Base.Ref == e.cfg.Base {
 			e.checkParent(pr, anchor)
 		}
@@ -493,7 +516,7 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		// protection). Validate() normally catches this first.
 		return fmt.Errorf("queue checkpoint format %d is newer than this engine (%d)", snapshot.FormatVersion, checkpoint.CurrentFormatVersion)
 	}
-	var recovery releaseRecovery
+	recovery := releaseRecovery{snapshot: &snapshot}
 	if e.cfg.Policy.VerifyMergeTrees {
 		for i := range snapshot.Active {
 			b := &snapshot.Active[i]
@@ -538,11 +561,6 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 			if err := e.recoverRelease(ctx, b, b.BaseAnchor, current, &recovery); err != nil {
 				return err
 			}
-		}
-	}
-	for _, merged := range recovery.merged {
-		if _, err := e.withdrawShared(ctx, merged.pr, merged.batch.StagingSHA); err != nil {
-			return err
 		}
 	}
 	if b := recovery.pending; current == nil && b != nil {

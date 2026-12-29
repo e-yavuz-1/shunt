@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,37 @@ func TestTimeoutRestorePreservesNewGrant(t *testing.T) {
 	drive(t, e, 1)
 	if status := m.latestStatus(1); len(m.scheduled) != 1 || status.Status != "success" || status.TargetURL != "https://example.org/commit/other" {
 		t.Fatalf("restore replaced a concurrent grant: scheduled=%v statuses=%v", m.scheduled, m.statuses)
+	}
+}
+
+type interruptedRestore struct {
+	*mock
+	interrupted bool
+}
+
+func (f *interruptedRestore) AutomergeState(ctx context.Context, owner, repo string, n int) (forge.AutomergeState, error) {
+	if len(f.scheduled) > 0 && !f.interrupted {
+		f.interrupted = true
+		return forge.AutomergeState{}, forge.ErrUnavailable
+	}
+	return f.mock.AutomergeState(ctx, owner, repo, n)
+}
+
+func TestTimeoutRestoreRetriesTimeline(t *testing.T) {
+	f := &interruptedRestore{mock: newMock(-1, 1)}
+	f.failNativeMerge = 1
+	e := New(Config{Base: "main", StatusCtx: "queue"}, f, f)
+	drive(t, e, 2)
+	f.advanceNative()
+	e.now = func() time.Time { return time.Now().Add(2 * nativeMergeTimeout) }
+	drive(t, e, 2)
+	if !f.interrupted || len(f.staged) != 1 || f.latestStatus(1).Description != queueRestoreDescription {
+		t.Fatalf("expected interrupted read after restoration: %v %v", f.staged, f.calls)
+	}
+	drive(t, e, 1)
+	if len(e.active) != 1 || !e.active[0].prs[0].Schedule.UpdatedAt.Equal(f.automergeAt[1]) ||
+		len(f.staged) != 2 || strings.Count(strings.Join(f.calls, " "), "schedule:1") != 1 || e.mergeStrikes[1].Count != 1 || f.latestStatus(1).Status != "pending" {
+		t.Fatalf("expected one strike and a fresh test for the restored event: %v %v %v", f.staged, f.calls, e.mergeStrikes)
 	}
 }
 

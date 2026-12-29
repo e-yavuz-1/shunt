@@ -13,6 +13,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Keep a failed health probe from confirming a schedule or a missing resource.
+- Wait for delayed native merge evidence within the original timeout. Withdraw
+  a shared approval even when a stale checkpoint cannot prove the merge.
+- Preserve unidentified approvals posted during testing. Recognize previous
+  staging links and report failed status writes during recovery.
 - Preserve other staging attempts' merge approvals when a gate fails.
   Retain pending work if a PR lookup returns inconsistent data.
 - Report uncertain queue activity and show release and timeout recovery

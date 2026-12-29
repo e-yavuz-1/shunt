@@ -328,6 +328,7 @@ func TestUncertainReleaseDispatch(t *testing.T) {
 func TestReleaseTimestampPrecision(t *testing.T) {
 	m := newMock(-1, 1)
 	e, s, q := holdEngine(t, 0, m)
+	e.cfg.InstanceURL = "https://forge.example.org/git"
 	drive(t, e, 1)
 	stage := e.active[0].stagingSHA
 	for _, target := range []string{"", stage} {
@@ -351,6 +352,7 @@ func TestReleaseTimestampPrecision(t *testing.T) {
 			}
 			continue
 		}
+		e.cfg.InstanceURL += "/" // The configured slash must not change the release identity.
 		other := status
 		other.TargetURL = e.commitURL("other")
 		m.prStatuses[m.prs[1].Head.Sha] = []forge.CommitStatus{other}

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
@@ -34,6 +35,58 @@ func TestLateGrant(t *testing.T) {
 				t.Fatalf("staged %v, merged %v, statuses %v", m.staged, m.merged, m.statuses)
 			}
 		})
+	}
+}
+
+func TestUnlinkedSuccessDuringGate(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		e := New(Config{Base: "main", StatusCtx: "queue", MaxBatch: 1}, m, m)
+		drive(t, e, 1)
+		old := m.prs[1].Head.Sha
+		grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, CreatedAt: e.now()}
+		m.prStatuses[old] = []forge.CommitStatus{grant}
+		e.now = func() time.Time { return grant.CreatedAt.Add(time.Second) }
+		if moved {
+			m.beforeGetPR = func(n int) {
+				if n == 1 && len(e.active) > 0 && e.active[0].outcome == "success" {
+					m.beforeGetPR = nil
+					m.prs[1].Head.Sha = "replacement"
+				}
+			}
+		}
+		drive(t, e, 6)
+		if m.prStatuses[old][0] != grant || !m.prs[2].Merged || moved != m.prs[1].Merged {
+			t.Errorf("moved=%t old=%v merged=%v writes=%v", moved, m.prStatuses[old], m.merged, m.statuses)
+		}
+	}
+}
+
+func TestUnlinkedSuccessWithoutOwnership(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}}
+		e := traceEngine(m, 4)
+		if !restart {
+			e.cfg.Policy.builtInForge = true
+			e.cfg.Checkpoint = nil
+		}
+		drive(t, e, 1)
+		grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription}
+		if restart {
+			// The checkpoint has the tested head but not the original schedule.
+			grant.CreatedAt = e.now().Add(time.Second)
+			m.automergeAt[1] = grant.CreatedAt.Add(2 * time.Second)
+			e = New(e.cfg, m, m)
+			e.now = func() time.Time { return grant.CreatedAt.Add(3 * time.Second) }
+		} else {
+			m.automerge[1], m.scheduleLive[1] = false, false
+		}
+		m.prStatuses["head-1"] = []forge.CommitStatus{grant}
+		drive(t, e, 6)
+		if m.latestStatus(1) != grant || !m.prs[2].Merged {
+			t.Errorf("restart=%t merged=%v writes=%v", restart, m.merged, m.statuses)
+		}
 	}
 }
 

@@ -160,10 +160,19 @@ of `1` preserves serial bisection. Every staging attempt uses a fresh immutable
 branch such as `mq/main/staging-<run>-<attempt>-<path>`, so the gate workflow must
 keep matching `mq/**`.
 
-`land` releases only the first remaining PR. Once the forge reports it merged,
-shunt advances to the next PR. A later PR never receives a successful queue
-status while an earlier one is unresolved. Terminal outcomes are also written
-back to source PRs:
+`land` releases one PR at a time. Shunt checks the head, target and first
+parent before advancing. If the forge reports a merge before it can return
+its parent, shunt keeps checking for shared heads until the original
+five-minute deadline. Missing evidence at that deadline or a different
+parent sends the remaining PRs back for a fresh test. With tree verification
+enabled, Git must supply the parent and tree or the queue goes on hold.
+
+The built-in forge client leaves a linkless approval posted during testing
+untouched. Only stateless embedded adapters can recover legacy approvals
+on timeout. The approval must predate both the schedule and the merge
+phase. A missing or ambiguous timestamp cannot prove delivery.
+
+Shunt records terminal outcomes on source PRs.
 
 - landed PRs get a durable outcome comment with the staging commit/run link;
 - bounced PRs get auto-merge cancelled, a source-head `failure` status for gate
@@ -263,8 +272,12 @@ is missed.
 The `checkpoint` package defines the snapshot types. The engine owns the store
 interface. The `checkpoint/bolt` package provides the bbolt store. On restart,
 Shunt resumes an active staging attempt only when its stored evidence is valid.
-Otherwise, Shunt removes the staging branch and derives fresh queue work. A PR
-that Shunt released before restart can still merge through the forge.
+Otherwise, Shunt derives fresh queue work and cleans up only unprotected
+staging branches whose tips still match. A PR released before restart can
+still merge through the forge. During tree verification, if the checkpoint
+only records an intent, Shunt saves confirmed delivery before withdrawing
+a shared approval. A later read failure can then be retried without losing
+the evidence for that merge.
 
 The bbolt store saves one snapshot for each `(owner, repo, base)` queue. The
 store keeps the binary static and free of CGO. Use persistent storage when queue

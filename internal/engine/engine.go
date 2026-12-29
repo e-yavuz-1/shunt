@@ -1054,6 +1054,15 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 
 func (e *Engine) getPR(ctx context.Context, n int) (forge.PullRequest, error) {
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
+	return e.checkPR(n, pr, err)
+}
+
+func (e *Engine) checkPR(n int, pr forge.PullRequest, err error) (forge.PullRequest, error) {
+	if lookup, ok := err.(*forge.MergeParentError); ok {
+		pr, err = lookup.PR, nil
+		e.logger.Warn("merge parent lookup failed", "event", "merge_check_failed", "operation", "merge_parent",
+			"pr", n, "head_sha", pr.Head.Sha, "error", logging.Error(lookup.Err))
+	}
 	if err == nil && (pr.Number != n || pr.State == "" || pr.State == "open" && !pr.Merged && (pr.Head.Sha == "" || pr.Base.Ref == "")) {
 		return forge.PullRequest{}, fmt.Errorf("cannot verify identity of PR #%d", n)
 	}
@@ -2150,11 +2159,23 @@ func (e *Engine) withdrawShared(ctx context.Context, staged forge.PullRequest, s
 
 func (e *Engine) withdrawGrant(ctx context.Context, staged forge.PullRequest, stage string) error {
 	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx)
-	if err != nil || !ok || !isLandingSuccess(status) || stage == "" || status.TargetURL != e.commitURL(stage) {
+	if err != nil || !ok || !isLandingSuccess(status) || stage == "" || !e.matchesCommitURL(status.TargetURL, stage) {
 		return err
 	}
-	return e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx,
-		"pending", "merge queue: release superseded", status.TargetURL)
+	return e.writeWithdrawal(ctx, staged, stage, "pending", "merge queue: release superseded", status.TargetURL)
+}
+
+func (e *Engine) writeWithdrawal(ctx context.Context, pr forge.PullRequest, stage, state, desc, target string) error {
+	err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, state, desc, target)
+	if err != nil {
+		e.logRevocation(pr, stage, err)
+	}
+	return err
+}
+
+func (e *Engine) logRevocation(pr forge.PullRequest, stage string, err error) {
+	e.logger.Error("native merge recovery failed", "event", "merge_recovery_failed", "operation", "revoke",
+		"pr", pr.Number, "head_sha", pr.Head.Sha, "staging_sha", stage, "error", logging.Error(err))
 }
 
 // uniqueHead checks all targets because commit statuses apply to the SHA.
@@ -2266,7 +2287,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			if current.Merged {
 				ok, err := e.confirmMerge(ctx, rootID, a, current)
 				if err != nil || !ok {
-					return err == nil, merged, err
+					return stopLanding(merged, err)
 				}
 				merged++
 				continue
@@ -2325,7 +2346,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		if current.Merged {
 			ok, err := e.confirmMerge(ctx, rootID, a, current)
 			if err != nil || !ok {
-				return err == nil, merged, err
+				return stopLanding(merged, err)
 			}
 			merged++
 			continue
@@ -2354,7 +2375,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 				return false, merged, err
 			}
 			if ok {
-				if err := e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, staged.Head.Sha, e.cfg.StatusCtx, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
+				if err := e.writeWithdrawal(ctx, staged, a.stagingSHA, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
 					return false, merged, err
 				}
 			}
@@ -2419,7 +2440,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			return true, merged, nil
 		}
 
-		if a.releasedPR == 0 && isLandingSuccess(status) && !e.ownsSuccess(status, a.stagingSHA, a.phaseSince) {
+		if a.releasedPR == 0 && isLandingSuccess(status) && !e.ownsSuccess(status, a.stagingSHA, a.phaseSince, staged.Schedule.UpdatedAt) {
 			e.retireRelease(ctx, a)
 			return true, merged, nil
 		}
@@ -2486,7 +2507,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			failed := func(operation string, err error) {
 				recovery.Error("native merge recovery failed", "event", "merge_recovery_failed", "operation", operation, "error", logging.Error(err))
 			}
-			revoked, err := e.revokeRelease(ctx, current, a.stagingSHA, a.phaseSince, false)
+			revoked, err := e.revokeRelease(ctx, staged, a.stagingSHA, a.phaseSince, false)
 			if err != nil {
 				failed("block", err)
 				return false, merged, fmt.Errorf("block timed-out auto-merge for PR #%d: %w", staged.Number, err)
@@ -2637,7 +2658,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		}
 		if err != nil {
 			e.uncertain = a
-			e.batchLogger(a).Error("native merge release failed", "event", "merge_release_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
+			e.batchLogger(a).Error("native merge release failed", "event", "merge_release_failed", "operation", "release", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
 			return false, merged, err
 		}
 		a.releasedPR = staged.Number
@@ -2663,6 +2684,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		deadline := e.now().Add(nativeMergeGrace)
 		for {
 			current, err = get(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			current, err = e.checkPR(staged.Number, current, err)
 			if err != nil {
 				e.batchLogger(a).Warn("post-merge check failed", "event", "merge_check_failed", "pr", staged.Number, "head_sha", staged.Head.Sha, "error", logging.Error(err))
 				return false, merged, nil
@@ -2670,7 +2692,7 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 			if current.Merged {
 				ok, err := e.confirmMerge(ctx, rootID, a, current)
 				if err != nil || !ok {
-					return err == nil, merged, err
+					return stopLanding(merged, err)
 				}
 				merged++
 				break
@@ -2737,6 +2759,15 @@ func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current *
 	return nil
 }
 
+var errParentPending = errors.New("waiting for merge parent")
+
+func stopLanding(merged int, err error) (bool, int, error) {
+	if err == errParentPending {
+		return false, merged, nil
+	}
+	return err == nil, merged, err
+}
+
 // confirmMerge consumes one PR only if the forge merged the staged head
 // directly onto the expected base. A different parent means the remaining
 // PRs were tested against a different history.
@@ -2760,6 +2791,11 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 		}
 	}
 	if verified {
+		// The PR may become visible before its merge commit. Keep the original
+		// release deadline and keep checking for inherited grants meanwhile.
+		if expected != "" && current.MergeParentSHA == "" && !e.nativeMergeTimedOut(a, staged.Number, time.Time{}) {
+			return false, errParentPending
+		}
 		e.checkParent(current, expected)
 	}
 	if !verified || expected == "" || current.MergeCommitSHA == "" || current.MergeParentSHA != expected {
@@ -2904,11 +2940,11 @@ func (e *Engine) canSkip(ctx context.Context, a *activeBatch, pr forge.PullReque
 	}
 	// Before the first release, a legacy status on the original head may
 	// have neither a timestamp nor a target. Never apply this to a push.
-	if a.releasedPR == 0 && pr.Head.Sha == a.prs[0].Head.Sha && !detached && e.cfg.Policy.Holds == nil &&
+	if a.releasedPR == 0 && pr.Head.Sha == a.prs[0].Head.Sha && !detached && e.allowLegacyStatus() &&
 		status.TargetURL == "" && status.CreatedAt.IsZero() && status.ID == 0 {
 		return e.releaseStatus(status, a.stagingSHA, a.phaseSince), nil
 	}
-	return e.ownsSuccess(status, a.stagingSHA, a.phaseSince), nil
+	return e.ownsSuccess(status, a.stagingSHA, a.phaseSince, pr.Schedule.UpdatedAt), nil
 }
 
 // Keep the batch until the forge acknowledges the withdrawal.
@@ -2921,11 +2957,11 @@ func (e *Engine) blockSkipped(ctx context.Context, a *activeBatch, pr forge.Pull
 		e.retireRelease(ctx, a)
 		return true, nil
 	}
-	return false, e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "error", statusDescription("Skipped by merge queue"), a.debugURL)
+	return false, e.writeWithdrawal(ctx, pr, a.stagingSHA, "error", statusDescription("Skipped by merge queue"), a.debugURL)
 }
 
 func (e *Engine) matchesRevocation(status forge.CommitStatus, stage string) bool {
-	return status.Status == "error" && status.Description == statusDescription("Merge did not complete") && status.TargetURL == e.commitURL(stage)
+	return status.Status == "error" && status.Description == statusDescription("Merge did not complete") && e.matchesCommitURL(status.TargetURL, stage)
 }
 
 // Recheck ownership after any repository scan before revoking a success.
@@ -2940,17 +2976,28 @@ func (e *Engine) revokeRelease(ctx context.Context, pr forge.PullRequest, stage 
 	if e.matchesRevocation(status, stage) {
 		return true, nil // The previous write succeeded but its response may have been lost.
 	}
-	if !e.ownsSuccess(status, stage, since) {
+	if !e.ownsSuccess(status, stage, since, pr.Schedule.UpdatedAt) {
 		return false, nil
 	}
 	err = e.fc.SetCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx, "error", statusDescription("Merge did not complete"), e.commitURL(stage))
+	if detached && err != nil {
+		e.logRevocation(pr, stage, err)
+	}
 	return err == nil, err
 }
 
-func (e *Engine) ownsSuccess(status forge.CommitStatus, stage string, since time.Time) bool {
-	// Legacy successes without a link must predate this staging attempt.
-	legacy := status.TargetURL == "" && !status.CreatedAt.IsZero() && status.CreatedAt.Before(since) && e.cfg.Policy.Holds == nil
-	return e.releaseStatus(status, stage, since) && (status.TargetURL == e.commitURL(stage) || legacy)
+// A restored schedule can be newer than the original grant. Only stateless
+// embedded adapters may need compatibility with statuses without a target.
+func (e *Engine) allowLegacyStatus() bool {
+	return !e.cfg.Policy.builtInForge && e.cfg.Checkpoint == nil && e.cfg.Policy.Holds == nil
+}
+
+func (e *Engine) ownsSuccess(status forge.CommitStatus, stage string, since, scheduled time.Time) bool {
+	// A grant received during CI predates the merge phase too. Only recover
+	// an unlinked legacy success from before the schedule, at forge precision.
+	legacy := status.TargetURL == "" && !status.CreatedAt.IsZero() && status.CreatedAt.Before(since) &&
+		status.CreatedAt.Before(scheduled.Truncate(time.Second)) && e.allowLegacyStatus()
+	return e.releaseStatus(status, stage, since) && (e.matchesCommitURL(status.TargetURL, stage) || legacy)
 }
 
 func (e *Engine) releaseStatus(s forge.CommitStatus, stage string, since time.Time) bool {
@@ -2966,7 +3013,7 @@ func isLandingSuccess(s forge.CommitStatus) bool {
 
 func (e *Engine) deliveryMatches(s forge.CommitStatus, stage string, since time.Time) bool {
 	return stage != "" && isLandingSuccess(s) &&
-		s.TargetURL == e.commitURL(stage) && !s.CreatedAt.Before(since.Truncate(time.Second))
+		e.matchesCommitURL(s.TargetURL, stage) && !s.CreatedAt.Before(since.Truncate(time.Second))
 }
 
 func (e *Engine) requeue(logger *slog.Logger, state string, nums []int) {
@@ -4542,11 +4589,28 @@ func (e *Engine) oldestQueueAge() time.Duration {
 }
 
 func (e *Engine) commitURL(sha string) string {
+	canonical, _ := e.commitURLs(sha)
+	return canonical
+}
+
+// Older releases kept the configured trailing slash. Accept only the two
+// exact links for this staging commit, without normalizing a forge response.
+func (e *Engine) matchesCommitURL(target, sha string) bool {
+	canonical, legacy := e.commitURLs(sha)
+	return target == canonical || target == legacy
+}
+
+func (e *Engine) commitURLs(sha string) (canonical, legacy string) {
 	base := e.cfg.PublicURL
 	if base == "" {
 		base = e.cfg.InstanceURL
 	}
-	return fmt.Sprintf("%s/%s/%s/commit/%s", base, e.cfg.Owner, e.cfg.Repo, sha)
+	path := fmt.Sprintf("/%s/%s/commit/%s", e.cfg.Owner, e.cfg.Repo, sha)
+	canonical = strings.TrimRight(base, "/") + path
+	if strings.HasSuffix(base, "/") {
+		return canonical, base + path
+	}
+	return canonical, canonical
 }
 
 func (e *Engine) debugURL(ctx context.Context, a *activeBatch, target forge.RunTarget, status string) string {
