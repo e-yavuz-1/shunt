@@ -773,9 +773,9 @@ all open PRs in the repository for shared heads. It skips a shared commit
 until only one open PR uses it. The final batch check can also verify
 ownership for the first release. Each subsequent release needs a fresh
 scan, which can require extra pages on large repositories. During testing,
-a batch refresh can stop once it finds all its PRs unless strict pagination
-is enabled.
-This shortcut never establishes exclusive ownership of a commit.
+Shunt can request the oldest PRs first if they make up the running batch.
+A refresh can stop once it finds all its PRs unless strict pagination
+is enabled. This shortcut never establishes exclusive ownership of a commit.
 For frequent polls, Shunt checks the PR heads, targets and open state
 each time, but spaces full eligibility checks for a running batch at least
 five seconds apart. A cancellation or review change can take until the

@@ -225,13 +225,15 @@ func TestPendingBatchListCost(t *testing.T) {
 		{"sparse", 4, 100, 72, 1},
 		{"ignored sort", 4, 100, 76, 2},
 		{"rejected sort", 4, 100, 72, 2},
+		{"ignored sort", 50, 100, 72, 2},
+		{"rejected sort", 50, 100, 72, 2},
 		{"strict", 4, 100, 72, 2},
 		{"silent cap", 49, 20, 60, 3},
 		{"full page", 50, 50, 50, 1},
 		{"above boundary", 51, 100, 51, 1},
 	} {
 		mode := tc.mode
-		t.Run(mode, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%d", mode, tc.width), func(t *testing.T) {
 			m := newMock(-1)
 			for n := 1; n <= 72; n++ {
 				m.addPR(n)
@@ -278,6 +280,13 @@ func TestPendingBatchListCost(t *testing.T) {
 			drive(t, e, 1)
 			if len(e.active) != 1 || len(e.active[0].prs) != tc.width || int(rows.Load()) != tc.rows || int(gets.Load()) != tc.gets {
 				t.Fatalf("active=%d refreshed rows=%d requests=%d", len(e.active), rows.Load(), gets.Load())
+			}
+			if mode == "ignored sort" || mode == "rejected sort" {
+				gets.Store(0)
+				drive(t, e, 1)
+				if gets.Load() != 1 {
+					t.Fatalf("retried unsupported sort: %d requests", gets.Load())
+				}
 			}
 			// A new owner outside the refresh window must still prevent release.
 			m.prs[72].Head.Sha, m.prs[72].Base.Ref = m.prs[1].Head.Sha, "other"

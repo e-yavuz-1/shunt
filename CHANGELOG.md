@@ -48,6 +48,8 @@ All notable changes to this project are documented here. The format is based on
   Each subsequent release still checks all open PRs for shared heads.
 - Reuse cleared buffers for open PR pages and avoid scanning twice when
   recovering a release whose PR closed, changed head or moved branches.
+- Read fewer unrelated PRs when refreshing a batch of the oldest open
+  PRs across page boundaries.
 - Helm upgrades from topic discovery with both settings now require an
   explicit choice. Clear `config.repo` to keep discovery or `config.topic`
   to use a single repository. Offline rendering cannot inspect the old mode.
