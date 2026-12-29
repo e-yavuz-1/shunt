@@ -64,7 +64,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context) error {
 				if !ok || status.Status != "success" || status.Description != landingSuccessDescription {
 					continue
 				}
-				current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, pr.Number)
+				current, err := e.getPR(ctx, pr.Number)
 				if err != nil {
 					return err
 				}
