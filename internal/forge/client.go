@@ -634,6 +634,10 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 				if err := row.normalize(); err != nil {
 					return nil, err
 				}
+				// Forgejo and Gitea use different run counters.
+				if len(out) > 0 && (row.RunNumber == 0) != (out[0].RunNumber == 0) {
+					return nil, errors.New("inconsistent workflow run format")
+				}
 				head, ref = row.CommitSHA, row.PrettyRef
 			} else if row.CommitSHA != "" && row.CommitSHA != head ||
 				row.PrettyRef != "" && row.PrettyRef != ref ||
