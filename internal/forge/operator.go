@@ -12,7 +12,6 @@ func (c *Client) Operator(ctx context.Context, token string) (string, error) {
 	user := newClient(c.instanceBase, token, c.cfg)
 	// An unverified credential must yield to queue work.
 	user.background = true
-	user.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	var account struct{ Login string }
 	err := user.do(ctx, http.MethodGet, "/user", nil, &account)
 	return account.Login, err

@@ -4586,7 +4586,7 @@ func (e *Engine) publicRunURL(link, sha string) string {
 		return link
 	}
 	// The public base can add a path prefix on the same host.
-	if strings.HasPrefix(link, public+"/") && !strings.HasPrefix(instance, public+"/") {
+	if strings.HasPrefix(link, public+"/") && (!strings.HasPrefix(instance, public+"/") || !strings.HasPrefix(link, instance+"/")) {
 		return link
 	}
 	path, ok := strings.CutPrefix(run.RequestURI(), strings.TrimRight(base.EscapedPath(), "/")+"/")

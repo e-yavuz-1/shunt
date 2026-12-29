@@ -592,7 +592,10 @@ func (c *Client) StagingTrees(ctx context.Context, owner, repo, sha string, prs 
 // GetPRState reads the PR without resolving its merge commit.
 func (c *Client) GetPRState(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
-	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil, &pr)
+	data, err := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil)
+	if err == nil {
+		err = json.Unmarshal(data, &pr)
+	}
 	return pr, err
 }
 
@@ -605,6 +608,10 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 	// The branch may have advanced while native auto-merge was running.
 	// A tip match alone cannot tell us what the forge merged onto.
 	commit, err := c.gitCommit(ctx, owner, repo, pr.MergeCommitSHA)
+	if errors.Is(err, ErrNotFound) {
+		// The PR exists. A missing commit cannot prove it left the queue.
+		return PullRequest{}, fmt.Errorf("missing merge commit for PR #%d", index)
+	}
 	if err != nil {
 		return PullRequest{}, fmt.Errorf("read merge commit for PR #%d: %w", index, err)
 	}
