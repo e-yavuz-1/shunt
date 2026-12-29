@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -47,5 +48,46 @@ func TestFailedRevocationDiagnostic(t *testing.T) {
 		if !strings.Contains(logs.String(), field) || strings.Contains(logs.String(), "revocation unavailable") {
 			t.Fatalf("expected safe diagnostic with %s, got %s", field, logs.String())
 		}
+	}
+}
+
+type unavailableStatus struct{ *mock }
+
+func (f unavailableStatus) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
+	if err := f.mock.SetCommitStatus(ctx, owner, repo, sha, name, state, desc, target); err != nil {
+		return fmt.Errorf("private-driver-output: %w", forge.ErrUnavailable)
+	}
+	return nil
+}
+
+func TestDeferredReleaseWriteDiagnostic(t *testing.T) {
+	for _, tc := range []struct{ operation, event, state string }{
+		{"claim", "merge_release_failed", "pending"},
+		{"revoke", "merge_recovery_failed", "error"},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			var logs strings.Builder
+			m := newMock(-1, 1)
+			e := New(Config{Base: "main", StatusCtx: "queue",
+				Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, unavailableStatus{m}, m)
+			drive(e, 1)
+			if tc.operation == "revoke" {
+				if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1].Status != "success" {
+					t.Fatalf("missing release: %v %v", err, m.statuses)
+				}
+				m.changeReleasedHead("new")
+			}
+			logs.Reset()
+			m.failStatusState, m.failStatusCount = tc.state, 1
+			if err := e.Reconcile(t.Context()); err != nil || m.failStatusCount != 0 || len(e.active) != 1 {
+				t.Fatalf("expected deferred write: %v %v", err, m.statuses)
+			}
+			for _, field := range []string{`"event":"` + tc.event + `"`, `"operation":"` + tc.operation + `"`,
+				`"pr":1`, `"head_sha":"head-1"`, `"staging_sha":"` + e.active[0].stagingSHA + `"`} {
+				if !strings.Contains(logs.String(), field) || strings.Contains(logs.String(), "private-driver-output") {
+					t.Fatalf("expected safe diagnostic with %s, got %s", field, logs.String())
+				}
+			}
+		})
 	}
 }
