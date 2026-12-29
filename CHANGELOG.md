@@ -29,6 +29,11 @@ All notable changes to this project are documented here. The format is based on
 - On restart, shunt checks the saved staging branch before cleanup and
   requeues the batch for fresh tests. A closed or retargeted PR loses the
   release granted to its previous head by that staging attempt.
+- With persistence enabled, a failed checkpoint write must be retried
+  successfully before the new staging attempt can release a PR.
+- A positive `mq.Config.LeaseTTL` now enables queue ownership checks when
+  the checkpoint store implements `AcquireLease`. Hosts that manage their
+  own lock should leave this field at zero.
 
 ### Security
 
