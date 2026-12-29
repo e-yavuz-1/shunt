@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        ref: [61a51f46d15608be3cb2bf643aedd7583aea4780, cf87c323525fe0bd0c40328071fdd3e80bca66cb, 1c7aa2a66a2485280dfad3cbb87c6883594d0038, 3b47f9dc1e4df7d298ba32eb4dfa3411e74d9628]
+        ref: [1ef9406446be8dda2a059120104f35a610ef87f7, fe6e4b0a217bb04ce50489c6af8aba64f7156860, e14d0fdf57f97638a313ce22228c1faf228ddb9c, 73ec1f41c8938994b9aff7ae74c9a27e78d4fe09, 67dcb9def8fb3a61781126daeed11127a8aba4fd, b78076e5f70a3ffd643e8df7d5790d58425cf9f8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -48,12 +48,12 @@ jobs:
       - name: Build both queue engines with the same fixture
         run: |
           set -euo pipefail
-          before=7c72c8feb6ddf868498a9ed69a11633e8f7b375f
+          before=1c7aa2a66a2485280dfad3cbb87c6883594d0038
           baseline=$(git rev-parse "$before^{tree}")
-          tree=$(git merge-tree --write-tree 070f4790e2b5f51ed19a02881addd948f573b493 8b252e57c2de48ad5e1bdcd50bfb4d81ccf42848)
-          test "$baseline" = 1d2a72c779bfa82c7b2b1f8bfad0a1870af55e0b
-          test "$tree" = "$(git rev-parse 1c7aa2a66a2485280dfad3cbb87c6883594d0038^{tree})"
-          test "$tree" = 314bd0a55c6519288d0d693b9ca37818f9b822e0
+          tree=$(git merge-tree --write-tree 070f4790e2b5f51ed19a02881addd948f573b493 46c56508867b12815984e295f2e339ae2c4d48a0)
+          test "$baseline" = 314bd0a55c6519288d0d693b9ca37818f9b822e0
+          test "$tree" = "$(git rev-parse 67dcb9def8fb3a61781126daeed11127a8aba4fd^{tree})"
+          test "$tree" = 32ae273d51fa154dda5fc43cd3018e5c7d72709c
           git diff --stat "$baseline" "$tree"
           for rev in before after; do
             dst="$RUNNER_TEMP/$rev"
@@ -108,7 +108,7 @@ jobs:
           go-version: "1.26.12"
       - name: Compile queue fixture
         run: |
-          git worktree add --detach "$RUNNER_TEMP/after" 1c7aa2a66a2485280dfad3cbb87c6883594d0038
+          git worktree add --detach "$RUNNER_TEMP/after" 67dcb9def8fb3a61781126daeed11127a8aba4fd
           git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/after/internal/engine/load_linux_test.go"
           (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/after.test" ./internal/engine)
       - name: Verify lease expiry and takeover with two engines
