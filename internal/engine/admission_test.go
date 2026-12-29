@@ -19,6 +19,13 @@ type missingPRForge struct {
 	client *forge.Client
 }
 
+func (m missingPRForge) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	if base != "" {
+		return nil, nil
+	}
+	return m.mock.ListOpenPRs(ctx, owner, repo, base)
+}
+
 func (m missingPRForge) GetPR(ctx context.Context, owner, repo string, n int) (forge.PullRequest, error) {
 	if n == 1 {
 		return m.client.GetPR(ctx, owner, repo, n)
@@ -38,6 +45,7 @@ func TestRetryConfirmsMissingPR(t *testing.T) {
 		t.Errorf("failed confirmation: %v", err)
 	}
 	m.listErr = nil
+	m.prs[1].Base.Ref = "other"
 	if _, err := e.startNext(t.Context()); err == nil || fmt.Sprint(e.pending) != "[[1 2]]" {
 		t.Fatalf("dropped a listed PR: pending %v, err %v", e.pending, err)
 	}
@@ -143,17 +151,25 @@ func TestAdmissionReadsTimelineOnceThenRechecksBeforeStaging(t *testing.T) {
 }
 
 func TestRetryRequiresPRIdentity(t *testing.T) {
-	for _, field := range []string{"number", "head"} {
+	for _, field := range []string{"number", "head", "state", "base"} {
 		t.Run(field, func(t *testing.T) {
 			m := newMock(-1, 1, 2)
 			pr := *m.prs[1]
-			if field == "number" {
+			switch field {
+			case "number":
 				m.prs[1].Number = 9
-			} else {
+			case "head":
 				m.prs[1].Head.Sha = ""
+			case "state":
+				m.prs[1].State = ""
+			case "base":
+				m.prs[1].Base.Ref = ""
 			}
 			e := New(Config{Base: "main"}, m, m)
 			e.enqueue([]int{1, 2})
+			if _, err := e.getPR(t.Context(), 1); err == nil {
+				t.Error("accepted incomplete PR identity")
+			}
 			if _, err := e.startNext(t.Context()); err == nil || len(m.staged) != 0 || fmt.Sprint(e.pending) != "[[1 2]]" {
 				t.Fatalf("pending=%v staged=%v err=%v", e.pending, m.staged, err)
 			}
