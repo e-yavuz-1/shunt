@@ -116,7 +116,7 @@ func TestRunLinkValidation(t *testing.T) {
 	const base = "https://forge.example.org/git"
 	const external = "https://ci.example.org/runs/1"
 	m := newMock(-1, 1)
-	for _, public := range []string{"", base, "https://public.example.org"} {
+	for _, public := range []string{"", base, "https://public.example.org", "https://forge.example.org", base + "/web"} {
 		e := New(Config{Owner: "o", Repo: "r", InstanceURL: base, PublicURL: public}, m, m)
 		a := &activeBatch{stagingSHA: "tip"}
 		root := public
@@ -132,10 +132,14 @@ func TestRunLinkValidation(t *testing.T) {
 		} {
 			m.runURLs["tip"] = link
 			got := e.debugURL(t.Context(), a, forge.RunTarget{}, "failure")
-			a.debugURL = link
-			restored := e.restoreBatch(e.snapshotBatch(a), nil)
-			if got != want || restored.debugURL != want {
-				t.Errorf("public %q, link %q: got %q, restored %q, want %q", public, link, got, restored.debugURL, want)
+			if got != want {
+				t.Errorf("public %q, link %q: got %q, want %q", public, link, got, want)
+			}
+			for _, saved := range []string{link, got} {
+				a.debugURL = saved
+				if restored := e.restoreBatch(e.snapshotBatch(a), nil); restored.debugURL != want {
+					t.Errorf("public %q, saved %q: restored %q, want %q", public, saved, restored.debugURL, want)
+				}
 			}
 		}
 	}
