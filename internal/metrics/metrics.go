@@ -42,6 +42,7 @@ type EffectiveConfig struct {
 }
 
 type queueMetrics struct {
+	activityUntil         time.Time
 	QueueDepth            int
 	ActiveBatch           bool
 	PendingBatches        [][]int
@@ -135,6 +136,14 @@ func (c *Collector) StatusPageHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
+}
+
+// SetActivityDeadline invalidates the previous observation at the start of
+// a pass. Only a completed pass can publish a nonzero deadline.
+func (c *Collector) SetActivityDeadline(labels Labels, until time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureLocked(labels).activityUntil = until
 }
 
 // ObserveQueue records the current in-memory queue state.
@@ -554,6 +563,7 @@ type EffectiveConfigJSON struct {
 }
 
 type QueueStatus struct {
+	Activity       string  `json:"activity"`
 	Owner          string  `json:"owner"`
 	Repo           string  `json:"repo"`
 	Base           string  `json:"base"`
@@ -586,11 +596,12 @@ code{white-space:pre-wrap}
 <h1>shunt queue status</h1>
 {{if .Queues}}
 <table>
-<thead><tr><th>Queue</th><th>Depth</th><th>Active</th><th>Active batches</th><th>Pending batches</th></tr></thead>
+<thead><tr><th>Queue</th><th>Activity</th><th>Depth</th><th>Active</th><th>Active batches</th><th>Pending batches</th></tr></thead>
 <tbody>
 {{range .Queues}}
 <tr>
 <td><code>{{.Owner}}/{{.Repo}}@{{.Base}}</code></td>
+<td>{{.Activity}}</td>
 <td>{{.QueueDepth}}</td>
 <td>{{.ActiveBatch}}</td>
 <td><code>{{batchList .ActiveBatches}}</code></td>
@@ -612,7 +623,15 @@ func (c *Collector) StatusSnapshot() StatusSnapshot {
 	queues := c.snapshot()
 	out := StatusSnapshot{Queues: make([]QueueStatus, 0, len(queues))}
 	for _, q := range queues {
+		activity := "unknown"
+		if time.Now().Before(q.metrics.activityUntil) {
+			activity = "idle"
+			if q.metrics.ActiveBatch || q.metrics.QueueDepth != 0 || !q.metrics.LingerSince.IsZero() {
+				activity = "active"
+			}
+		}
 		qs := QueueStatus{
+			Activity:       activity,
 			Owner:          q.labels.Owner,
 			Repo:           q.labels.Repo,
 			Base:           q.labels.Base,

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ func TestRerunDuringReview(t *testing.T) {
 
 func TestSharedHeadTimeoutKeepsRecovery(t *testing.T) {
 	m := newMock(-1, 1)
-	e := New(Config{Base: "main", StatusCtx: "merge-queue"}, m, m)
+	e := New(Config{Base: "main", StatusCtx: "merge-queue", QueueComments: true}, m, m)
 	drive(e, 1)
 	m.addPR(2)
 	m.prs[2].Base.Ref = "other"
@@ -40,6 +41,9 @@ func TestSharedHeadTimeoutKeepsRecovery(t *testing.T) {
 	}
 	if len(e.active) != 1 || len(m.statuses) != 0 {
 		t.Fatalf("lost recovery while shared: active=%d writes=%v", len(e.active), m.statuses)
+	}
+	if got := e.queueComments[1]; !strings.Contains(got, "recovering from merge timeout") {
+		t.Errorf("missing recovery during shared-head check: %s", got)
 	}
 	m.prs[2].Head.Sha = "new"
 	if err := e.Reconcile(t.Context()); err != nil || len(m.statuses) == 0 {
