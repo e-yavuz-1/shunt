@@ -61,6 +61,16 @@ func TestNewHeadSharedDuringWithdrawal(t *testing.T) {
 	}
 }
 
+func (m *mock) changeReleasedHead(head string) {
+	// The mock indexes statuses by PR. Keep a closed PR on the old
+	// SHA so its status remains readable without an open owner.
+	m.addPR(2)
+	m.prs[2].State, m.prs[2].Head.Sha = "closed", m.prs[1].Head.Sha
+	m.latestStatus[2] = m.latestStatus[1]
+	m.prs[1].Head.Sha = head
+	delete(m.latestStatus, 1)
+}
+
 func TestHeadChangePreservesOtherReleases(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -84,13 +94,7 @@ func TestHeadChangePreservesOtherReleases(t *testing.T) {
 			if grant.Status != "success" || grant.TargetURL == "" {
 				t.Fatal("expected an identified release")
 			}
-			// The mock indexes statuses by PR. Keep a closed PR on the old
-			// SHA so its status remains readable without an open owner.
-			m.addPR(2)
-			m.prs[2].State, m.prs[2].Head.Sha = "closed", m.prs[1].Head.Sha
-			m.latestStatus[2] = grant
-			m.prs[1].Head.Sha = "new"
-			delete(m.latestStatus, 1)
+			m.changeReleasedHead("new")
 			grant.ID++
 			grant.TargetURL = tc.target
 			m.latestStatus[tc.pr] = grant
@@ -257,5 +261,23 @@ func TestLateGrantSurvivesRejection(t *testing.T) {
 				t.Fatalf("err=%v statuses=%v bounced=%v active=%d", err, m.statuses, m.bounced, len(e.active))
 			}
 		})
+	}
+}
+
+func TestLateGrantDoesNotBlockOtherPRs(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StatusCtx: "queue", MaxBatch: 1}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 || m.staged[0][0] != 1 {
+		t.Fatalf("first batch=%v err=%v", m.staged, err)
+	}
+	grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: "other-stage"}
+	m.latestStatus[1] = grant
+	for range 4 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.latestStatus[1] != grant || m.latestStatus[2].Status != "success" {
+		t.Fatalf("expected only PR 2 to be released, got %v", m.statuses)
 	}
 }
