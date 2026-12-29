@@ -381,7 +381,11 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 	var nums []int
 	for _, p := range prs {
-		if p.Base.Ref != e.cfg.Base || p.Head.Sha == "" || heads[p.Head.Sha] != 1 {
+		if p.Base.Ref != e.cfg.Base {
+			continue
+		}
+		if p.Head.Sha == "" || heads[p.Head.Sha] != 1 {
+			gate.uncertain = true
 			continue
 		}
 		// Quick check: if the PR is not scheduled, it was likely a bounced
@@ -412,6 +416,8 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 			break
 		}
 	}
+	// A release from a previous attempt can still merge after a restart.
+	e.emptyScan = len(nums) == 0 && !gate.uncertain
 	return nums, nil
 }
 
@@ -422,6 +428,7 @@ func (e *Engine) readyNumbers(ctx context.Context) ([]int, error) {
 type admissionGate struct {
 	protection forge.BranchProtection
 	statusCtx  string
+	uncertain  bool
 }
 
 func (e *Engine) admissionGate(ctx context.Context) (admissionGate, error) {
@@ -442,7 +449,7 @@ func (e *Engine) admissionGate(ctx context.Context) (admissionGate, error) {
 // protection. Required statuses other than shunt's own must be successful.
 // Review semantics mirror HasEnoughApprovals, MergeBlockedByRejectedReview,
 // and MergeBlockedByOfficialReviewRequests.
-func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, sha string, schedule *forge.AutomergeState) (bool, string, error) {
+func (g *admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo string, num int, sha string, schedule *forge.AutomergeState) (bool, string, error) {
 	// Share one fresh scan within this decision, never across releases.
 	var statuses map[string]forge.CommitStatus
 	read := func(name string) (forge.CommitStatus, bool, error) {
@@ -471,6 +478,7 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 		// A previous staging attempt may still merge after a restart.
 		// Leave its grant alone and admit unrelated heads.
 		if ok && status.Status == "success" && status.Description == landingSuccessDescription && (status.TargetURL != "" || hasStatusTarget(fc)) {
+			g.uncertain = true
 			return true, "awaiting native merge from an earlier staging attempt", nil
 		}
 		if ok && (status.Status == "error" || status.Status == "failure") &&
@@ -598,7 +606,6 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		}
 		e.observeReady(ready)
 		if len(ready) == 0 {
-			e.emptyScan = true
 			e.lingerSince = time.Time{}
 			return false, nil
 		}
@@ -1925,9 +1932,11 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 				state = "gate " + a.outcome + "; waiting for earlier queue entry"
 			}
 		}
-		for _, pr := range a.prs {
+		for i, pr := range a.prs {
 			prState := state
-			if pr.Number == a.releasedPR {
+			if i == 0 && (a.blockPending != nil || a.recovery != nil) {
+				prState = "recovering from merge timeout"
+			} else if pr.Number == a.releasedPR {
 				prState = "released to forge; waiting for merge"
 			} else if a.outcome == "" {
 				if requeueState, ok := e.requeueStates[pr.Number]; ok {
@@ -1938,8 +1947,10 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 	}
 	if len(states) == 0 {
+		// A comment scan can invalidate an idle observation, never establish one.
+		admissionEmpty := e.emptyScan
 		ready, err := e.readyNumbers(ctx)
-		e.emptyScan = e.emptyScan && err == nil && len(ready) == 0
+		e.emptyScan = admissionEmpty && err == nil && e.emptyScan
 		if err != nil {
 			return nil, err
 		}
