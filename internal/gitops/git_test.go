@@ -57,3 +57,15 @@ func TestGitCommandAllowsAskpassWhenAmbientConfigDisablesPrompts(t *testing.T) {
 		t.Fatal("git credential fill did not return the askpass password")
 	}
 }
+
+func TestGitCommandDoesNotInheritServiceSecrets(t *testing.T) {
+	for _, name := range []string{"SHUNT_TOKEN", "SHUNT_WEBHOOK_SECRET", "SHUNT_POSTGRES_DSN"} {
+		t.Setenv(name, "example")
+		cmd := gitCommand(t.Context(), t.TempDir(), gitAuth{}, "version")
+		for _, entry := range cmd.Env {
+			if strings.HasPrefix(entry, name+"=") {
+				t.Errorf("git inherited %s", name)
+			}
+		}
+	}
+}

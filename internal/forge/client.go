@@ -118,9 +118,13 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 		apiBase:      instanceBase + "/api/v1",
 		instanceBase: instanceBase,
 		token:        token,
-		http:         &http.Client{Timeout: 30 * time.Second},
-		cfg:          cfg,
-		limiter:      sharedLimiter(cfg),
+		http: &http.Client{
+			Timeout: 30 * time.Second,
+			// A redirected write can turn into a successful GET.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		cfg:     cfg,
+		limiter: sharedLimiter(cfg),
 		outage: outageCircuit{
 			backoff: cfg.OutageInitial,
 		},
@@ -675,6 +679,10 @@ func listActions(ctx context.Context, c *Client, owner, repo, sha, branch, kind 
 			if kind == "runs" {
 				if err := row.normalize(); err != nil {
 					return nil, err
+				}
+				// Forgejo and Gitea use different run counters.
+				if len(out) > 0 && (row.RunNumber == 0) != (out[0].RunNumber == 0) {
+					return nil, errors.New("inconsistent workflow run format")
 				}
 				head, ref = row.CommitSHA, row.PrettyRef
 			} else if row.CommitSHA != "" && row.CommitSHA != head ||
