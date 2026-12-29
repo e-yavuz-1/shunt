@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
@@ -245,7 +246,7 @@ func TestSharedHeadDuringAdmission(t *testing.T) {
 }
 
 func TestLateGrantSurvivesRejection(t *testing.T) {
-	for _, mode := range []string{"cancelled", "failed"} {
+	for _, mode := range []string{"cancelled", "failed", "during schedule read", "without target"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
@@ -256,8 +257,19 @@ func TestLateGrantSurvivesRejection(t *testing.T) {
 				m.runStatus = "failure"
 			}
 			grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: "other-stage"}
-			m.latestStatus[1] = grant
-			if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1] != grant || m.bounced[1] || len(e.active) != 0 {
+			if mode == "without target" {
+				e.fc = &timeoutWriter{mock: m}
+				grant.TargetURL = ""
+			}
+			if mode == "during schedule read" {
+				m.beforeAutomergeState = func(int) {
+					m.beforeAutomergeState = nil
+					m.latestStatus[1] = grant
+				}
+			} else {
+				m.latestStatus[1] = grant
+			}
+			if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1] != grant || m.bounced[1] || len(e.active) != 0 || m.scheduleLive[1] != (mode != "cancelled") {
 				t.Fatalf("err=%v statuses=%v bounced=%v active=%d", err, m.statuses, m.bounced, len(e.active))
 			}
 		})
@@ -279,5 +291,48 @@ func TestLateGrantDoesNotBlockOtherPRs(t *testing.T) {
 	}
 	if m.latestStatus[1] != grant || m.latestStatus[2].Status != "success" {
 		t.Fatalf("expected only PR 2 to be released, got %v", m.statuses)
+	}
+}
+
+func TestWaitForMergeParent(t *testing.T) {
+	for _, mode := range []string{"visible later", "timeout", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
+			drive(e, 2)
+			if !m.prs[1].Merged || len(e.active) != 1 || e.active[0].releasedPR != 1 {
+				t.Fatal("expected a released prefix")
+			}
+			e.fc = movedBase{m}
+			a := e.active[0]
+			a.baseSHA = "base"
+			m.prs[1].MergeCommitSHA = "advanced"
+			if mode == "shared" {
+				m.addPR(3)
+				m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+				m.latestStatus[3] = m.latestStatus[1]
+			}
+			if err := e.Reconcile(t.Context()); err != nil || len(e.active) != 1 || e.active[0] != a || len(m.nativePending) != 0 {
+				t.Fatalf("lost or advanced an unverified batch: %v, %v", m.statuses, err)
+			}
+			if mode == "shared" && m.latestStatus[3].Status != "pending" {
+				t.Fatal("another PR inherited the release")
+			}
+			if mode == "timeout" {
+				e.now = func() time.Time { return a.releasedAt.Add(nativeMergeTimeout) }
+			} else {
+				m.prs[1].MergeParentSHA = "base"
+			}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "timeout" {
+				if len(e.active) != 0 || len(e.pending) != 1 || len(e.pending[0]) != 1 || e.pending[0][0] != 2 || len(m.nativePending) != 0 {
+					t.Fatalf("unverified suffix: %v, %v", e.pending, m.statuses)
+				}
+			} else if m.nativePending[2] == "" || len(m.staged) != 1 {
+				t.Fatalf("verified suffix did not continue: %v, %v", m.staged, m.statuses)
+			}
+		})
 	}
 }

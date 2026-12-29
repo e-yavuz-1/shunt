@@ -310,6 +310,7 @@ func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (Pull
 	}
 	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(pr.MergeCommitSHA))
 	if err := c.do(ctx, http.MethodGet, path, nil, &commit); errors.Is(err, ErrNotFound) {
+		// Keep the PR visible so the engine can check shared heads while waiting for its parent.
 		return pr, nil
 	} else if err != nil {
 		return pr, err

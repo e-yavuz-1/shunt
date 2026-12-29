@@ -153,7 +153,7 @@ func TestMissingMergeCommitIsNotAMissingPR(t *testing.T) {
 	}))
 	defer srv.Close()
 	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 1)
-	if err != nil || !pr.Merged || pr.MergeParentSHA != "" {
+	if err != nil || !pr.Merged || pr.MergeCommitSHA != "gone" || pr.MergeParentSHA != "" {
 		t.Fatalf("missing merge evidence: %+v, %v", pr, err)
 	}
 }

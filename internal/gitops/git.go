@@ -168,11 +168,7 @@ func gitCommand(ctx context.Context, dir string, auth gitAuth, args ...string) *
 func filteredEnv() []string {
 	var out []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "SHUNT_TOKEN=") ||
-			strings.HasPrefix(kv, "SHUNT_POSTGRES_DSN=") ||
-			strings.HasPrefix(kv, "SHUNT_WEBHOOK_SECRET=") ||
-			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN=") ||
-			strings.HasPrefix(kv, "SHUNT_GIT_TOKEN_FILE=") {
+		if strings.HasPrefix(kv, "SHUNT_") {
 			continue
 		}
 		out = append(out, kv)
