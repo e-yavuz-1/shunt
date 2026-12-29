@@ -159,6 +159,12 @@ of `1` preserves serial bisection. Every staging attempt uses a fresh immutable
 branch such as `mq/main/staging-<timestamp>-<sequence>`, so the gate workflow must
 keep matching `mq/**`.
 
+The built-in Git stager pins the fetched heads and records the starting
+commit. A failed fetch is retried without treating the PR as a merge conflict.
+The built-in stager clones only the base branch and limits staging to 15
+minutes or the caller's earlier deadline. A timeout is an infrastructure
+error, not a PR conflict.
+
 `land` releases only the first remaining PR. Once the forge reports it merged,
 shunt advances to the next PR. A later PR never receives a successful queue
 status while an earlier one is unresolved. Terminal outcomes are also written
@@ -255,7 +261,13 @@ consumer-side store interface, and the concrete bbolt implementation lives in
 the more specific `checkpoint/bolt` package. Restored active batches are
 conservatively re-queued for fresh staging instead of resuming an old staging
 branch/run, so shunt does not release additional PRs from a result that may now
-be stale. A PR released before the restart may still finish through the forge;
+be stale. On completion the built-in client retains protected or moved staging refs
+and logs a warning if it cannot read protection or the branch tip. On restore it retires a
+generated staging branch only if it is unprotected and its tip still matches
+the checkpoint. Restore failures leave the checkpoint available for retry.
+Reserve the staging namespace for shunt. The forge reads and deletes a branch
+in separate requests.
+A PR released before the restart may still finish through the forge;
 it was released only after a passing batch, and the remaining PRs are re-staged
 on the resulting base. The production command wires the default bbolt
 implementation when `SHUNT_STATE_PATH` is set. That store persists one snapshot

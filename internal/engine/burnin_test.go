@@ -63,6 +63,16 @@ func TestBurnInBisectionWithRealGitStaging(t *testing.T) {
 	}
 }
 
+func TestFetchFailureIsNotAConflict(t *testing.T) {
+	configureBurnInGitEnv(t)
+	dir := initBurnInRepo(t)
+	st := gitops.NewStager(dir, "bot", "unused-token", "bot", "bot@example.invalid")
+	_, conflict, err := st.BuildStaging(t.Context(), "main", "stage", []gitops.MergedRef{{PR: 1, Ref: "refs/pull/1/head"}})
+	if err == nil || conflict != 0 {
+		t.Fatalf("missing ref: conflict %d, err %v", conflict, err)
+	}
+}
+
 type burnInForge struct {
 	t         *testing.T
 	repoDir   string
@@ -144,6 +154,10 @@ func (b *burnInForge) ProtectedBranch(_ context.Context, _, _, _ string) (forge.
 
 func (b *burnInForge) LatestCommitStatus(_ context.Context, _, _, _, _ string) (forge.CommitStatus, bool, error) {
 	return forge.CommitStatus{}, false, nil
+}
+
+func (b *burnInForge) BranchHead(_ context.Context, _, _, branch string) (string, error) {
+	return gitOutputErr(b.repoDir, "rev-parse", branch)
 }
 
 func (b *burnInForge) RunStatus(_ context.Context, _, _, sha, _ string) (string, error) {
