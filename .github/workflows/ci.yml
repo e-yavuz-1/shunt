@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a7b105cc7f9036a73567e0b5da5368be4cdc9e7b
+          ref: fdd6fd6136bf99695d8bf77023ee898d2d40e758
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
@@ -17,4 +17,4 @@ jobs:
         run: |
           git rev-parse HEAD
           gofmt -d cmd/shunt internal/engine internal/forge internal/gitops mq
-          go test -count=1 -v -run '^Test(HeldLeafQueueComment|GateLinkUsesVerdictPoll|RejectMixedRunFormats)$' ./internal/engine ./internal/forge
+          go test -count=1 -v -run '^Test(ForgeBaseURLs|ActivityWithOutstandingRelease|QueueCommentDuringMergeRecovery|RetryRequiresPRIdentity|ConfirmMissingRetryAcrossBranches|RequiredCheckIdentity|RunLinkValidation|ReleaseRequiresSavedStage|LateGrant|HeadChangeWithUnidentifiedGrant|RejectMixedRunFormats|RejectPartialActionsPage|RejectRedirectedWrite|StagingProtectionPriority|GitCommandDoesNotInheritServiceSecrets|PublicEngineRespectsLease|GateLinkUsesVerdictPoll|ActivityBetweenBatches|CleanupBatchRetainsProtectedStagingBranch|LegacyTaskPageSize|GiteaGateEvidence|WithdrawnReleasePreservesOtherDecisions|ResolveSkipsEmptyOwnershipScan|HoldSharedHeadAdmission|HeldLeafQueueComment|GetPRNotFound|SingleRepoProtectionAtStartup|EnsureStagingBranchProtectionCreatesMissingRule|EnsureStagingBranchProtectionUpdatesExistingRule|IdleTopicReads|RefreshAppliesRepoConfigOverrides|RefreshUsesDefaultsWhenRepoConfigMissing|RefreshEnsuresWebhookWhenConfigured)$' ./cmd/shunt ./internal/engine ./internal/forge ./internal/gitops ./internal/manager ./mq
