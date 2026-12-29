@@ -1931,7 +1931,7 @@ func TestBounceNeedsCurrentTarget(t *testing.T) {
 		} else {
 			m.getPRErrors[1] = 1
 		}
-		if bounced, _ := e.bounce(t.Context(), 1, "head-1", "failure", "error", ""); bounced || m.bounced[1] || len(m.statuses) != 0 {
+		if bounced, _ := e.bounceScheduled(t.Context(), &rejection{}, 1, "head-1", "failure", "error", ""); bounced || m.bounced[1] || len(m.statuses) != 0 {
 			t.Errorf("rejected an unverified PR after %s", mode)
 		}
 	}
@@ -2335,7 +2335,7 @@ func TestBounceLogDistinguishesFailedCancellation(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
 		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, failedCancelForge{m}, m)
-	e.bounce(t.Context(), 1, "head-1", "gate failed", "failure", "")
+	e.bounceScheduled(t.Context(), &rejection{}, 1, "head-1", "gate failed", "failure", "")
 	if strings.Contains(logs.String(), "private-driver-output") {
 		t.Error("forwarded driver output to the queue logger")
 	}
