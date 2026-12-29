@@ -93,7 +93,7 @@ func TestForgeAdmissionIntegration(t *testing.T) {
 			t.Fatalf("post other context status: %v", err)
 		}
 
-		statuses, err := client.CommitStatuses(ctx, cfg.owner, cfg.repo, br.Commit.ID)
+		statuses, err := client.LatestCommitStatuses(ctx, cfg.owner, cfg.repo, br.Commit.ID)
 		if err != nil {
 			t.Fatalf("CommitStatuses: %v", err)
 		}

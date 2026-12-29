@@ -81,9 +81,26 @@ type outageCircuit struct {
 	rateLimited time.Time
 }
 
+type scanWindowKey struct{}
+
+// WithScanWindow gives each request in a paginated scan a bounded work window.
+func WithScanWindow(ctx context.Context, renew func(context.Context) (context.Context, error)) context.Context {
+	return context.WithValue(ctx, scanWindowKey{}, renew)
+}
+
 func (c *Client) request(ctx context.Context, method, path string, body any) ([]byte, int, error) {
+	return c.requestWithHeaders(ctx, method, path, body, nil)
+}
+
+func (c *Client) requestWithHeaders(ctx context.Context, method, path string, body any, headers *http.Header) ([]byte, int, error) {
 	var payload []byte
 	var err error
+	if renew, ok := ctx.Value(scanWindowKey{}).(func(context.Context) (context.Context, error)); ok {
+		ctx, err = renew(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	if body != nil {
 		payload, err = json.Marshal(body)
 		if err != nil {
@@ -116,7 +133,14 @@ func (c *Client) request(ctx context.Context, method, path string, body any) ([]
 			return nil, 0, c.unavailableAfterFailure(err)
 		}
 
+		// API reads request complete representations, never ranges.
+		if method == http.MethodGet && status > http.StatusOK && status < 300 {
+			return nil, status, &httpStatusError{method: method, path: path, status: status}
+		}
 		if status >= 200 && status < 300 {
+			if headers != nil {
+				*headers = header
+			}
 			return data, status, nil
 		}
 		statusErr := &httpStatusError{method: method, path: path, status: status, body: data}
@@ -244,35 +268,37 @@ func (c *Client) probe(ctx context.Context) error {
 	if err := c.limiter.wait(ctx); err != nil {
 		return err
 	}
-	data, status, header, err := c.send(ctx, http.MethodGet, c.instanceBase+"/api/healthz", nil, false)
+	_, status, header, err := c.send(ctx, http.MethodGet, c.instanceBase+"/api/healthz", nil, false)
 	if err != nil {
 		return err
-	}
-	if status == http.StatusTooManyRequests {
-		c.setRateLimited(time.Now(), header)
-		return &httpStatusError{method: http.MethodGet, path: "/api/healthz", status: status, body: data}
 	}
 	if status >= 200 && status < 300 {
 		return nil
 	}
 	if status != http.StatusNotFound {
-		return &httpStatusError{method: http.MethodGet, path: "/api/healthz", status: status, body: data}
+		return c.probeFailure("/api/healthz", status, header)
 	}
 
 	if err := c.limiter.wait(ctx); err != nil {
 		return err
 	}
-	data, status, header, err = c.send(ctx, http.MethodGet, c.apiBase+"/version", nil, true)
+	_, status, header, err = c.send(ctx, http.MethodGet, c.apiBase+"/version", nil, true)
 	if err != nil {
 		return err
 	}
-	if status == http.StatusTooManyRequests {
-		c.setRateLimited(time.Now(), header)
-	}
 	if status < 200 || status >= 300 {
-		return &httpStatusError{method: http.MethodGet, path: "/version", status: status, body: data}
+		return c.probeFailure("/version", status, header)
 	}
 	return nil
+}
+
+func (c *Client) probeFailure(path string, status int, header http.Header) error {
+	if status == http.StatusTooManyRequests {
+		c.setRateLimited(time.Now(), header)
+		return ErrRateLimited
+	}
+	// The resource request has not been sent. A probe cannot confirm its result.
+	return fmt.Errorf("health probe %s: http %d", path, status)
 }
 
 func (c *Client) unavailableAfterFailure(cause error) error {
@@ -322,10 +348,13 @@ type httpStatusError struct {
 	body   []byte
 }
 
+func (e *httpStatusError) HTTPStatus() int { return e.status }
+
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("%s %s: http %d: %s", e.method, e.path, e.status, strings.TrimSpace(string(e.body)))
+	return fmt.Sprintf("%s %s: http %d", e.method, e.path, e.status)
 }
 
 func (e *httpStatusError) Is(target error) bool {
-	return target == ErrRateLimited && e.status == http.StatusTooManyRequests
+	return target == ErrRateLimited && e.status == http.StatusTooManyRequests ||
+		target == ErrNotFound && e.status == http.StatusNotFound
 }

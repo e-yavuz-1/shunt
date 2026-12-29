@@ -14,13 +14,14 @@ package mq
 
 import (
 	"context"
-	"github.com/rbtr/shunt/mq/checkpoint"
+	"crypto/rand"
 	"log/slog"
 	"time"
 
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/mq/checkpoint"
 )
 
 // Config holds the configuration for a single merge queue instance.
@@ -30,7 +31,7 @@ import (
 //	StatusCtx:     "merge-queue"
 //	MergeStyle:    "merge"
 //	StagingBranch: "mq/{base}/staging"
-//	LeaseTTL:      45s
+//	LeaseTTL:      0
 //	BisectFanout:  1
 //	Logger:        slog.Default()
 type Config struct {
@@ -48,9 +49,11 @@ type Config struct {
 	BisectFanout  int           // max concurrent bisection staging runs (0 = 1)
 	QueueComments bool          // post sticky queue-status comments on PRs
 	BotUser       string        // bot username for comments and status updates
-	LeaseTTL      time.Duration // lease TTL for distributed locking (0 = 45s)
-	Checkpoint    checkpoint.Store
-	Logger        *slog.Logger // engine logger (defaults to slog.Default)
+	// A positive LeaseTTL enables locking on stores with AcquireLease.
+	// Otherwise the host must ensure a single active engine per queue.
+	LeaseTTL   time.Duration
+	Checkpoint checkpoint.Store
+	Logger     *slog.Logger // engine logger (defaults to slog.Default)
 }
 
 // Engine wraps shunt's merge queue engine with a simplified public API.
@@ -90,15 +93,26 @@ type Review struct {
 // BranchProtection is the subset of a base-branch protection rule the
 // admission gate needs. Absent fields mean the rule does not gate on them.
 type BranchProtection struct {
-	RuleName                      string   `json:"rule_name"`
-	EnableStatusCheck             bool     `json:"enable_status_check"`
-	StatusCheckContexts           []string `json:"status_check_contexts"`
-	RequiredApprovals             int64    `json:"required_approvals"`
-	EnableApprovalsWhitelist      bool     `json:"enable_approvals_whitelist"`
-	BlockOnRejectedReviews        bool     `json:"block_on_rejected_reviews"`
-	BlockOnOfficialReviewRequests bool     `json:"block_on_official_review_requests"`
-	IgnoreStaleApprovals          bool     `json:"ignore_stale_approvals"`
-	DismissStaleApprovals         bool     `json:"dismiss_stale_approvals"`
+	RequiredApprovals             int64 `json:"required_approvals"`
+	EnableApprovalsWhitelist      bool  `json:"enable_approvals_whitelist"`
+	BlockOnRejectedReviews        bool  `json:"block_on_rejected_reviews"`
+	BlockOnOfficialReviewRequests bool  `json:"block_on_official_review_requests"`
+	IgnoreStaleApprovals          bool  `json:"ignore_stale_approvals"`
+	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
+}
+
+// BranchProtectionWithChecks optionally replaces ForgeClient.ProtectedBranch.
+// Return the same review policy and the exact required status names in one
+// lookup. An empty list disables status checks.
+type BranchProtectionWithChecks interface {
+	ProtectedBranchWithChecks(ctx context.Context, owner, repo, branch string) (BranchProtection, []string, error)
+}
+
+// CommitStatusWithTarget lets embedded clients identify the staging attempt
+// that owns a success without changing existing CommitStatus literals.
+// Return the target URL from the same status record, never a second lookup.
+type CommitStatusWithTarget interface {
+	LatestCommitStatusWithTarget(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, string, bool, error)
 }
 
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
@@ -162,14 +176,15 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 	if eCfg.StagingBranch == "" {
 		eCfg.StagingBranch = "mq/" + eCfg.Base + "/staging"
 	}
-	if eCfg.LeaseTTL == 0 {
-		eCfg.LeaseTTL = 45 * time.Second
+	// Zero retains host-managed ownership for existing embedders.
+	if lease, ok := cfg.Checkpoint.(engine.QueueLease); ok && cfg.LeaseTTL > 0 {
+		eCfg.Lease, eCfg.LeaseTTL, eCfg.LeaseHolderID = lease, cfg.LeaseTTL, rand.Text()
 	}
 	if eCfg.BisectFanout == 0 {
 		eCfg.BisectFanout = 1
 	}
 
-	return &Engine{e: engine.New(eCfg, &adapter{fc}, &stagerAdapter{st})}
+	return &Engine{e: engine.New(eCfg, &adapter{fc: fc, base: eCfg.Base}, &stagerAdapter{st})}
 }
 
 // mqLogger returns the configured engine logger, defaulting to slog.Default
@@ -185,7 +200,7 @@ func mqLogger(cfg *Config) *slog.Logger {
 //
 // Safe to call on a fixed interval (e.g., every 10-30 seconds). The engine
 // handles:
-//   - Lease acquisition (distributed locking)
+//   - Lease acquisition when configured
 //   - Checkpoint loading/saving
 //   - PR discovery and batch construction
 //   - Staging branch creation and CI monitoring
@@ -208,7 +223,6 @@ type ForgeClient interface {
 	ListReviews(ctx context.Context, owner, repo string, index int) ([]Review, error)
 	ProtectedBranch(ctx context.Context, owner, repo, branch string) (BranchProtection, error)
 	LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, bool, error)
-	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error)
 	RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	RunTargetURL(ctx context.Context, owner, repo, sha, branch string) (string, error)
 	SetCommitStatus(ctx context.Context, owner, repo, sha, context, state, desc, targetURL string) error
@@ -226,10 +240,15 @@ type Stager interface {
 
 // adapter wraps a mq.ForgeClient to satisfy engine.ForgeAPI.
 type adapter struct {
-	fc ForgeClient
+	fc   ForgeClient
+	base string
 }
 
 func (a *adapter) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	// Existing hosts only implement listings scoped to the configured base.
+	if base == "" {
+		base = a.base
+	}
 	prs, err := a.fc.ListOpenPRs(ctx, owner, repo, base)
 	if err != nil {
 		return nil, err
@@ -266,14 +285,20 @@ func (a *adapter) ListReviews(ctx context.Context, owner, repo string, index int
 }
 
 func (a *adapter) ProtectedBranch(ctx context.Context, owner, repo, branch string) (forge.BranchProtection, error) {
-	p, err := a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	var p BranchProtection
+	var checks []string
+	var err error
+	if fc, ok := a.fc.(BranchProtectionWithChecks); ok {
+		p, checks, err = fc.ProtectedBranchWithChecks(ctx, owner, repo, branch)
+	} else {
+		p, err = a.fc.ProtectedBranch(ctx, owner, repo, branch)
+	}
 	if err != nil {
 		return forge.BranchProtection{}, err
 	}
 	return forge.BranchProtection{
-		RuleName:                      p.RuleName,
-		EnableStatusCheck:             p.EnableStatusCheck,
-		StatusCheckContexts:           p.StatusCheckContexts,
+		EnableStatusCheck:             len(checks) > 0,
+		StatusCheckContexts:           checks,
 		RequiredApprovals:             p.RequiredApprovals,
 		EnableApprovalsWhitelist:      p.EnableApprovalsWhitelist,
 		BlockOnRejectedReviews:        p.BlockOnRejectedReviews,
@@ -314,36 +339,32 @@ func (a *adapter) AutomergeState(ctx context.Context, owner, repo string, index 
 	}, nil
 }
 
+func (a *adapter) HasStatusTarget() bool {
+	_, ok := a.fc.(CommitStatusWithTarget)
+	return ok
+}
+
 func (a *adapter) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (forge.CommitStatus, bool, error) {
-	cs, found, err := a.fc.LatestCommitStatus(ctx, owner, repo, sha, statusContext)
+	var cs CommitStatus
+	var target string
+	var found bool
+	var err error
+	if fc, ok := a.fc.(CommitStatusWithTarget); ok {
+		cs, target, found, err = fc.LatestCommitStatusWithTarget(ctx, owner, repo, sha, statusContext)
+	} else {
+		cs, found, err = a.fc.LatestCommitStatus(ctx, owner, repo, sha, statusContext)
+	}
 	if err != nil {
 		return forge.CommitStatus{}, false, err
 	}
 	return forge.CommitStatus{
+		TargetURL:   target,
 		ID:          cs.ID,
 		Status:      cs.Status,
 		Description: cs.Description,
 		Context:     cs.Context,
 		CreatedAt:   cs.CreatedAt,
 	}, found, nil
-}
-
-func (a *adapter) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]forge.CommitStatus, error) {
-	list, err := a.fc.CommitStatuses(ctx, owner, repo, sha)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]forge.CommitStatus, len(list))
-	for i, cs := range list {
-		out[i] = forge.CommitStatus{
-			ID:          cs.ID,
-			Status:      cs.Status,
-			Description: cs.Description,
-			Context:     cs.Context,
-			CreatedAt:   cs.CreatedAt,
-		}
-	}
-	return out, nil
 }
 
 func (a *adapter) RunStatus(ctx context.Context, owner, repo, sha, branch string) (string, error) {
@@ -383,10 +404,11 @@ type stagerAdapter struct {
 	st Stager
 }
 
-func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (s *stagerAdapter) BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	refs2 := make([]MergedRef, len(refs))
 	for i, r := range refs {
 		refs2[i] = MergedRef{PR: r.PR, Ref: r.Ref}
 	}
-	return s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	sha, conflict, err := s.st.BuildStaging(ctx, base, stagingBranch, refs2)
+	return gitops.Staging{SHA: sha}, conflict, err
 }

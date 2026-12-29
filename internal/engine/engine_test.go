@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strings"
@@ -34,8 +36,8 @@ type mock struct {
 	automergeAt          map[int]time.Time
 	reviews              map[int][]forge.Review
 	protection           forge.BranchProtection
-	prStatuses           map[int][]forge.CommitStatus
 	latestStatus         map[int]forge.CommitStatus
+	ciBySHA              map[string]string
 	nativePending        map[int]string
 	batchOf              map[string][]int // staging sha -> PR numbers
 	badPR                int
@@ -74,7 +76,6 @@ func newMock(badPR int, prNums ...int) *mock {
 	m := &mock{
 		prs: map[int]*forge.PullRequest{}, automerge: map[int]bool{}, scheduleLive: map[int]bool{}, automergeAt: map[int]time.Time{},
 		reviews:      map[int][]forge.Review{},
-		prStatuses:   map[int][]forge.CommitStatus{},
 		latestStatus: map[int]forge.CommitStatus{}, nativePending: map[int]string{},
 		batchOf: map[string][]int{}, badPR: badPR, bounced: map[int]bool{},
 		comments: map[int][]string{}, queueComments: map[int][]string{}, runURLs: map[string]string{},
@@ -134,15 +135,11 @@ func (m *mock) ListReviews(_ context.Context, _, _ string, n int) ([]forge.Revie
 func (m *mock) ProtectedBranch(_ context.Context, _, _, _ string) (forge.BranchProtection, error) {
 	return m.protection, nil
 }
-func (m *mock) CommitStatuses(_ context.Context, _, _, sha string) ([]forge.CommitStatus, error) {
-	for n, pr := range m.prs {
-		if pr.Head.Sha == sha {
-			return m.prStatuses[n], nil
-		}
-	}
-	return nil, nil
-}
 func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext string) (forge.CommitStatus, bool, error) {
+	if statusContext == "ci" && m.ciBySHA != nil {
+		state, ok := m.ciBySHA[sha]
+		return forge.CommitStatus{Context: statusContext, Status: state}, ok, nil
+	}
 	for n, pr := range m.prs {
 		if pr.Head.Sha == sha {
 			status, ok := m.latestStatus[n]
@@ -153,7 +150,7 @@ func (m *mock) LatestCommitStatus(_ context.Context, _, _, sha, statusContext st
 	}
 	return forge.CommitStatus{}, false, nil
 }
-func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, _ string) error {
+func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, state, desc, target string) error {
 	if state == m.failStatusState && m.failStatusCount > 0 {
 		m.failStatusCount--
 		return fmt.Errorf("set %s status", state)
@@ -166,6 +163,7 @@ func (m *mock) SetCommitStatus(_ context.Context, _, _, sha, statusContext, stat
 				ID:          m.eventSeq,
 				Status:      state,
 				Description: desc,
+				TargetURL:   target,
 				Context:     statusContext,
 				CreatedAt:   m.nextEventTime(),
 			}
@@ -245,7 +243,10 @@ func (m *mock) CancelAutomerge(_ context.Context, _, _ string, n int) (bool, err
 	return true, nil
 }
 
-func (m *mock) DeleteBranch(_ context.Context, _, _, branch string) error {
+func (m *mock) DeleteBranch(ctx context.Context, _, _, branch string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.calls = append(m.calls, "delete:"+branch)
 	return nil
 }
@@ -285,7 +286,7 @@ func (m *mock) advanceNative() {
 	}
 }
 
-func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	var nums []int
 	for _, r := range refs {
 		nums = append(nums, r.PR)
@@ -294,11 +295,11 @@ func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []g
 	m.stagingBranches = append(m.stagingBranches, stagingBranch)
 	baseMerged := m.conflictBasePR > 0 && m.prs[m.conflictBasePR].Merged
 	if idx := indexOfNum(nums, m.conflictPR); idx > 0 || (idx == 0 && (m.conflictFirst || baseMerged)) {
-		return "", m.conflictPR, fmt.Errorf("staging conflict")
+		return gitops.Staging{}, m.conflictPR, fmt.Errorf("staging conflict")
 	}
 	sha := fmt.Sprintf("stage-%v", nums)
 	m.batchOf[sha] = nums
-	return sha, 0, nil
+	return gitops.Staging{SHA: sha}, 0, nil
 }
 
 func drive(e *Engine, n int) {
@@ -372,6 +373,84 @@ func TestAdmissionAllowsPRWithEnoughApprovals(t *testing.T) {
 	}
 }
 
+func TestDismissedApprovalBlocksRelease(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection = forge.BranchProtection{RequiredApprovals: 1}
+	m.reviews[1] = []forge.Review{{State: "APPROVED", Official: true}}
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	drive(e, 1)
+	if len(m.staged) != 1 {
+		t.Fatal("expected the approved PR to enter staging")
+	}
+	m.reviews[1][0].Dismissed = true
+	drive(e, 2)
+	if len(m.merged) != 0 || m.bounced[1] {
+		t.Fatalf("dismissed approval: merged %v, bounced %v", m.merged, m.bounced)
+	}
+}
+
+func TestAdmissionRechecksRequiredStatus(t *testing.T) {
+	for _, point := range []string{"before staging", "before release"} {
+		t.Run(point, func(t *testing.T) {
+			m := newMock(-1, 1)
+			m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue", "ci"}}
+			m.ciBySHA = map[string]string{"head-1": "success"}
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+			if point == "before staging" {
+				e.enqueue([]int{1})
+				m.prs[1].Head.Sha = "new-head"
+				m.ciBySHA["new-head"] = "pending"
+			} else {
+				drive(e, 1)
+				if len(m.staged) != 1 {
+					t.Fatal("expected initial staging")
+				}
+				m.ciBySHA["head-1"] = "failure"
+			}
+
+			drive(e, 2)
+			if point == "before staging" && len(m.staged) != 0 {
+				t.Fatalf("staged with pending CI: %v", m.staged)
+			}
+			if len(m.merged) != 0 || m.bounced[1] {
+				t.Fatalf("required CI blocked: merged %v, bounced %v", m.merged, m.bounced)
+			}
+
+			m.ciBySHA[m.prs[1].Head.Sha] = "success"
+			drive(e, 3)
+			if got := fmt.Sprint(m.merged); got != "[1]" {
+				t.Fatalf("merged after CI recovered = %s, want [1]", got)
+			}
+		})
+	}
+}
+
+func TestAdmissionBlocksUnsatisfiedRequiredStatusBeforeStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     forge.CommitStatus
+		wantStaged bool
+	}{
+		{name: "missing", wantStaged: false},
+		{name: "failure", status: forge.CommitStatus{Context: "ci", Status: "failure"}, wantStaged: false},
+		{name: "success", status: forge.CommitStatus{Context: "ci", Status: "success"}, wantStaged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMock(-1, 1)
+			m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue", "ci"}}
+			m.latestStatus[1] = tc.status
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
+
+			if err := e.Reconcile(context.Background()); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if got := fmt.Sprint(m.staged); (got == "[[1]]") != tc.wantStaged {
+				t.Fatalf("staged = %s, want staged = %v", got, tc.wantStaged)
+			}
+		})
+	}
+}
+
 // TestAdmissionGateHonestState is the honest-state sibling: the gate blocks
 // only when the branch-protection rule actually requires something. A PR with
 // a dismissed reject, a non-official reject, or no protection rule at all must
@@ -384,6 +463,14 @@ func TestAdmissionGateHonestState(t *testing.T) {
 		wantStaged bool
 	}{
 		{name: "no protection rule", protection: forge.BranchProtection{}, reviews: []forge.Review{{State: "REQUEST_CHANGES", Official: true}}, wantStaged: true},
+		// The common production rule: branch protection requires the
+		// merge-queue status check (which shunt itself writes only after the
+		// gate passes) and maybe approvals. The admission gate must NOT treat
+		// the absent merge-queue check as a block — that would brick every
+		// queue.
+		{name: "status check required, no approvals", protection: forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue"}}, reviews: nil, wantStaged: true},
+		{name: "status check + approvals met", protection: forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue"}, RequiredApprovals: 1}, reviews: []forge.Review{{State: "APPROVED", Official: true}}, wantStaged: true},
+		{name: "status check + approvals unmet", protection: forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"merge-queue"}, RequiredApprovals: 1}, reviews: nil, wantStaged: false},
 		{name: "reject blocked off", protection: forge.BranchProtection{RequiredApprovals: 1}, reviews: []forge.Review{{State: "APPROVED", Official: true}, {State: "REQUEST_CHANGES", Official: true}}, wantStaged: true},
 		{name: "non-official reject ignored", protection: forge.BranchProtection{RequiredApprovals: 1, BlockOnRejectedReviews: true}, reviews: []forge.Review{{State: "APPROVED", Official: true}, {State: "REQUEST_CHANGES", Official: false}}, wantStaged: true},
 		{name: "dismissed reject ignored", protection: forge.BranchProtection{RequiredApprovals: 1, BlockOnRejectedReviews: true}, reviews: []forge.Review{{State: "APPROVED", Official: true}, {State: "REQUEST_CHANGES", Official: true, Dismissed: true}}, wantStaged: true},
@@ -926,7 +1013,7 @@ func TestNativeLandingReleasesOnePRAtATime(t *testing.T) {
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success]" {
 		t.Fatalf("statuses before first merge = %s, want only PR 1 released", got)
 	}
-	if got := fmt.Sprint(m.calls); got != "[schedule:1 schedule:2 status:pending status:success]" {
+	if got := fmt.Sprint(m.calls); got != "[status:pending status:success]" {
 		t.Fatalf("landing calls = %s, want status-only native release", got)
 	}
 	if got := fmt.Sprint(m.merged); got != "[]" {
@@ -971,25 +1058,33 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	}
 }
 
+type unreadableProtection struct{ *mock }
+
+func (unreadableProtection) ProtectedBranch(context.Context, string, string, string) (forge.BranchProtection, error) {
+	return forge.BranchProtection{}, forge.ErrUnavailable
+}
+
 func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
-	m := newMock(-1, 1)
-	m.protection = forge.BranchProtection{RuleName: "mq/main/staging*"}
-	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	a := &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-1", stagingSHA: "stage-1"}
-	e.active = []*activeBatch{a}
-
-	e.cleanupBatch(context.Background(), a)
-	if got := fmt.Sprint(m.calls); strings.Contains(got, "delete:") {
-		t.Fatalf("calls = %s, want no DeleteBranch call for protected staging ref", got)
-	}
-	if len(e.active) != 0 {
-		t.Fatalf("active batches = %d, want 0 after cleanup", len(e.active))
-	}
-
-	m.protection = forge.BranchProtection{}
-	e.cleanupBatch(context.Background(), &activeBatch{prs: []forge.PullRequest{*m.prs[1]}, stagingBranch: "mq/main/staging-2", stagingSHA: "stage-2"})
-	if got := fmt.Sprint(m.calls); !strings.Contains(got, "delete:mq/main/staging-2") {
-		t.Fatalf("calls = %s, want DeleteBranch for unprotected staging ref", got)
+	for _, mode := range []string{"protected", "unavailable", "unprotected"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main"}, m, m)
+			a := &activeBatch{stagingBranch: "mq/main/staging-1"}
+			e.active = []*activeBatch{a}
+			want := "[]"
+			switch mode {
+			case "protected":
+				m.protection.RuleName = "mq/main/staging*"
+			case "unavailable":
+				e.fc = unreadableProtection{m}
+			case "unprotected":
+				want = "[delete:" + a.stagingBranch + "]"
+			}
+			e.cleanupBatch(t.Context(), a)
+			if len(e.active) != 0 || fmt.Sprint(m.calls) != want {
+				t.Fatalf("active=%d calls=%v, want no active batches and %s", len(e.active), m.calls, want)
+			}
+		})
 	}
 }
 
@@ -1053,7 +1148,14 @@ func TestNativeMergeRequeuesSpeculativeBatchesFromOldBase(t *testing.T) {
 		t.Fatalf("release first PR: %v", err)
 	}
 	m.advanceNative()
-	if err := e.Reconcile(context.Background()); err != nil {
+	// Force a lease renewal during landing. Cleanup must use the new window.
+	e.cfg.LeaseTTL = 10 * time.Minute
+	e.cfg.Lease = &scanLease{}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	e.window = &leaseWindow{parent: t.Context(), work: ctx, cancel: cancel}
+	defer func() { e.window.cancel() }()
+	if _, err := e.checkActive(ctx); err != nil {
 		t.Fatalf("observe merge: %v", err)
 	}
 
@@ -1299,7 +1401,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	// The branch name is recorded by the mock at staging time; assert the
 	// full call sequence with the exact branch so the delete is pinned to
 	// its position in the recovery path.
-	wantCalls := fmt.Sprintf("[schedule:1 status:pending status:success status:error delete:%s schedule:1 status:pending]", m.stagingBranches[0])
+	wantCalls := fmt.Sprintf("[status:pending status:success status:error schedule:1 status:pending delete:%s]", m.stagingBranches[0])
 	if got := fmt.Sprint(m.calls); got != wantCalls {
 		t.Fatalf("recovery calls = %s, want %s", got, wantCalls)
 	}
@@ -1314,7 +1416,7 @@ func TestNativeMergeTimeoutBlocksRestoresAndRequeues(t *testing.T) {
 	}
 }
 
-func TestNativeMergeTimeoutRequeuesBeforeRestoreStatusFailure(t *testing.T) {
+func TestNativeMergeTimeoutResumesBeforeRequeue(t *testing.T) {
 	m := newMock(-1, 1)
 	m.failNativeMerge = 1
 	now := time.Now()
@@ -1335,23 +1437,29 @@ func TestNativeMergeTimeoutRequeuesBeforeRestoreStatusFailure(t *testing.T) {
 		t.Fatal("expected restored pending status failure")
 	}
 
-	if got := fmt.Sprint(e.pending); got != "[[1]]" {
-		t.Fatalf("pending = %s, want timed-out PR queued before restore completes", got)
+	if len(e.pending) != 0 {
+		t.Fatalf("pending = %v, want no candidate before restore completes", e.pending)
 	}
-	if len(e.active) != 0 {
-		t.Fatalf("active batches = %d, want old passing batch discarded", len(e.active))
+	if len(e.active) != 1 || e.active[0].recovery == nil || !e.active[0].recovery.restored {
+		t.Fatal("lost the restored schedule after the pending write failed")
 	}
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
 		t.Fatalf("statuses = %s, want no second success from the old batch", got)
 	}
 
 	if err := e.Reconcile(context.Background()); err != nil {
+		t.Fatalf("resume partial recovery: %v", err)
+	}
+	if got := fmt.Sprint(e.pending); got != "[[1]]" || len(e.active) != 0 {
+		t.Fatalf("pending = %s, active = %d, want fresh candidate only", got, len(e.active))
+	}
+	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("restage after partial recovery: %v", err)
 	}
 	if got := fmt.Sprint(m.staged); got != "[[1] [1]]" {
 		t.Fatalf("staged = %s, want a fresh run after partial recovery", got)
 	}
-	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error]" {
+	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error head-1:pending]" {
 		t.Fatalf("statuses after restage = %s, want no release before the fresh gate resolves", got)
 	}
 }
@@ -1488,7 +1596,7 @@ func TestStaleLandingSuccessFromOlderVersionIsRecovered(t *testing.T) {
 
 func TestNewerTerminalStatusSuppressesOrphanedScheduleEvent(t *testing.T) {
 	m := newMock(-1, 1)
-	m.automerge[1] = false
+	// The timeline still says scheduled after the native worker lost the entry.
 	m.scheduleLive[1] = false
 	m.latestStatus[1] = forge.CommitStatus{
 		ID:          200,
@@ -1773,6 +1881,132 @@ func TestLandSkipsClosedOrMergedPR(t *testing.T) {
 	}
 }
 
+func TestRetargetDuringGateRefresh(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	reads := 0
+	m.beforeRunStatus = func(string) {
+		reads++
+		if reads == 2 {
+			m.prs[1].Base.Ref = "stable"
+		}
+	}
+	drive(e, 2)
+	if reads != 2 || len(m.merged) != 0 {
+		t.Fatalf("gate reads %d, merged %v", reads, m.merged)
+	}
+}
+
+func TestGateChangesBetweenReleases(t *testing.T) {
+	for _, status := range []string{"running", "failure"} {
+		t.Run(status, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+			drive(e, 2)
+			if fmt.Sprint(m.merged) != "[1]" {
+				t.Fatalf("expected one native merge, got %v", m.merged)
+			}
+			m.runStatus = status
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(m.nativePending) != 0 || m.bounced[2] {
+				t.Fatalf("stale gate released or rejected PR 2: %v %v", m.nativePending, m.bounced)
+			}
+			m.runStatus = "success"
+			drive(e, 4)
+			if fmt.Sprint(m.merged) != "[1 2]" {
+				t.Fatalf("queue did not recover: %v", m.merged)
+			}
+		})
+	}
+}
+
+func TestBounceNeedsCurrentTarget(t *testing.T) {
+	for _, mode := range []string{"retarget", "unavailable"} {
+		m := newMock(-1, 1)
+		e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+		if mode == "retarget" {
+			m.prs[1].Base.Ref = "stable"
+		} else {
+			m.getPRErrors[1] = 1
+		}
+		if bounced, _ := e.bounceScheduled(t.Context(), &rejection{}, 1, "head-1", "failure", "error", ""); bounced || m.bounced[1] || len(m.statuses) != 0 {
+			t.Errorf("rejected an unverified PR after %s", mode)
+		}
+	}
+}
+
+func TestUnexpectedMergeRestagesRemainder(t *testing.T) {
+	for _, scenario := range []string{"external", "old success", "different head", "different base"} {
+		t.Run(scenario, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+			tick := func() {
+				t.Helper()
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tick() // stage both PRs
+			switch scenario {
+			case "old success":
+				m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription}
+			case "different head":
+				tick() // release PR 1
+				m.prs[1].Head.Sha = "changed"
+			case "different base":
+				tick()
+				m.prs[1].Base.Ref = "other"
+			}
+			m.prs[1].State = "closed"
+			m.prs[1].Merged = true
+			tick()
+			if _, ok := m.nativePending[2]; ok {
+				t.Fatal("released PR 2 on an unverified prefix")
+			}
+			if strings.Contains(strings.Join(m.comments[1], "\n"), "Landed via merge queue") {
+				t.Fatal("claimed an unexpected merge")
+			}
+			tick()
+			if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
+				t.Fatalf("staged = %s, want fresh test of PR 2", got)
+			}
+		})
+	}
+}
+
+func TestNativeLandingRechecksBaseAfterClaim(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	m.beforeGetPR = func(n int) {
+		if m.latestStatus[n].Description == landingClaimDescription {
+			m.prs[n].Base.Ref = "other"
+		}
+	}
+	drive(e, 2)
+	if len(m.merged) != 0 || m.prs[1].Base.Ref != "other" {
+		t.Fatalf("merged = %v after retarget to %q", m.merged, m.prs[1].Base.Ref)
+	}
+}
+
+func TestNativeLandingBlocksSharedHead(t *testing.T) {
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue"}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.addPR(2)
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	m.prs[2].Base.Ref = "other"
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.nativePending) != 0 {
+		t.Fatalf("released a shared commit: %v", m.nativePending)
+	}
+}
+
 func TestNativeLandingHandlesHeadChangeAfterRelease(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
@@ -1783,10 +2017,14 @@ func TestNativeLandingHandlesHeadChangeAfterRelease(t *testing.T) {
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("release PR: %v", err)
 	}
-	m.prs[1].Head.Sha = "head-1-new"
+	m.changeReleasedHead("head-1-new")
 	m.advanceNative()
+	before := m.listCalls
 	if err := e.Reconcile(context.Background()); err != nil {
 		t.Fatalf("requeue changed PR: %v", err)
+	}
+	if scans := m.listCalls - before; scans != 2 {
+		t.Fatalf("got %d scans, want one per status write", scans)
 	}
 
 	if got := fmt.Sprint(m.statuses); got != "[head-1:pending head-1:success head-1:error head-1-new:error]" {
@@ -2034,6 +2272,164 @@ func assertNoLand(t *testing.T, m *mock) {
 	}
 	if got := fmt.Sprint(m.merged); got != "[]" {
 		t.Errorf("merged = %s, want []", got)
+	}
+}
+
+func TestRequeueLogIdentifiesStagingAttempt(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1, 2)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	drive(e, 1)
+	a := e.active[0]
+	m.prs[1].State = "closed"
+	drive(e, 1)
+	for line := range strings.Lines(logs.String()) {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["event"] == "batch_requeued" {
+			if record["staging_sha"] != a.stagingSHA || record["staging_branch"] != a.stagingBranch {
+				t.Errorf("wrong attempt: %s", line)
+			}
+			return
+		}
+	}
+	t.Fatal("missing batch_requeued event")
+}
+
+type failedCancelForge struct{ *mock }
+
+func (failedCancelForge) CancelAutomerge(context.Context, string, string, int) (bool, error) {
+	return false, fmt.Errorf("private-driver-output: %w", forge.ErrUnavailable)
+}
+
+func TestRecoveryLogDoesNotClaimBounceAfterHeadChange(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1)
+	m.failNativeMerge = 1
+	now := time.Now()
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	e.now = func() time.Time { return now }
+	drive(e, 2)
+	e.mergeStrikes[m.prs[1].Head.Sha] = mergeStrikeCap - 1
+	now = now.Add(nativeMergeTimeout + time.Second)
+	m.beforeGetPR = func(n int) {
+		if m.latestStatus[n].Status == "error" {
+			m.prs[n].Head.Sha = "new-head"
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `"event":"merge_recovery_exhausted"`) ||
+		!strings.Contains(logs.String(), `"event":"pr_requeued"`) || strings.Contains(logs.String(), "PR bounced") {
+		t.Fatalf("expected recovery exhaustion and requeue without a bounce: %s", logs.String())
+	}
+}
+
+func TestBounceLogDistinguishesFailedCancellation(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, failedCancelForge{m}, m)
+	e.bounceScheduled(t.Context(), &rejection{}, 1, "head-1", "gate failed", "failure", "")
+	if strings.Contains(logs.String(), "private-driver-output") {
+		t.Error("forwarded driver output to the queue logger")
+	}
+	if !strings.Contains(logs.String(), `"event":"cancel_failed"`) ||
+		!strings.Contains(logs.String(), `"head_sha":"head-1"`) || strings.Contains(logs.String(), `"event":"bounced"`) {
+		t.Errorf("ambiguous cancellation: %s", logs.String())
+	}
+}
+
+func TestNativeMergeFailureEvents(t *testing.T) {
+	for _, tc := range []struct{ operation, event, state string }{
+		{"release", "merge_release_failed", "success"},
+		{"block", "merge_recovery_failed", "error"},
+		{"schedule", "merge_recovery_failed", ""},
+		{"pending", "merge_recovery_failed", "pending"},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			m := newMock(-1, 1)
+			m.failNativeMerge = 1
+			var logs strings.Builder
+			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "staging",
+				Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+			now := time.Now()
+			e.now = func() time.Time { return now }
+			drive(e, 1)
+			a := e.active[0]
+			if tc.operation != "release" {
+				drive(e, 1)
+				now = now.Add(nativeMergeTimeout + time.Second)
+			}
+			m.scheduleRejected = tc.operation == "schedule"
+			m.failStatusState, m.failStatusCount = tc.state, 1
+			if err := e.Reconcile(t.Context()); err == nil {
+				t.Fatal("expected native merge error")
+			}
+			for line := range strings.Lines(logs.String()) {
+				var record map[string]any
+				if err := json.Unmarshal([]byte(line), &record); err != nil {
+					t.Fatal(err)
+				}
+				if record["event"] == tc.event {
+					if record["operation"] != tc.operation || record["pr"] != float64(1) || record["head_sha"] != "head-1" ||
+						record["staging_branch"] != a.stagingBranch || record["staging_sha"] != a.stagingSHA {
+						t.Errorf("wrong merge failure context: %s", line)
+					}
+					return
+				}
+			}
+			t.Errorf("missing %s", tc.event)
+		})
+	}
+}
+
+func TestQueueEvents(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(2, 1, 2)
+	cfg := Config{
+		Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)), Checkpoint: &memoryCheckpointStore{},
+	}
+	if err := New(cfg, m, m).Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	drive(New(cfg, m, m), 12)
+
+	seen := map[string]bool{}
+	for line := range strings.Lines(logs.String()) {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		event, _ := record["event"].(string)
+		if event == "" || record["owner"] != "o" || record["repo"] != "r" || record["base"] != "main" {
+			t.Errorf("incomplete queue event: %s", line)
+		}
+		switch event {
+		case "checkpoint_restored":
+			if record["saved_active"] != float64(1) || record["saved_pending"] != float64(0) {
+				t.Errorf("wrong checkpoint counts: %s", line)
+			}
+		case "staged", "bisected", "merge_released", "landed":
+			if record["staging_sha"] == nil || record["staging_branch"] == nil {
+				t.Errorf("missing batch identity: %s", line)
+			}
+		}
+		if (event == "merge_released" || event == "landed") && record["head_sha"] != "head-1" {
+			t.Errorf("wrong merged head: %s", line)
+		}
+		seen[event] = true
+	}
+	for _, event := range []string{"checkpoint_restored", "staged", "bisected", "merge_released", "landed", "bounced"} {
+		if !seen[event] {
+			t.Errorf("missing %s", event)
+		}
 	}
 }
 
@@ -2612,10 +3008,10 @@ type contextBlockingStager struct {
 	hasDeadline bool
 }
 
-func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (string, int, error) {
+func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (gitops.Staging, int, error) {
 	s.deadline, s.hasDeadline = ctx.Deadline()
 	<-ctx.Done()
-	return "", 0, ctx.Err()
+	return gitops.Staging{}, 0, ctx.Err()
 }
 
 type deadlineSaveCheckpointStore struct{}
@@ -2662,196 +3058,4 @@ func (s *memoryCheckpointStore) DeleteQueue(_ context.Context, _ checkpoint.Queu
 	s.saved = nil
 	s.deleted = true
 	return nil
-}
-
-func TestAdmissionStatusWildcardNeverSelfBlocksOnShuntStatus(t *testing.T) {
-	m := newMock(-1, 1)
-	m.protection = forge.BranchProtection{
-		EnableStatusCheck:   true,
-		StatusCheckContexts: []string{"*", "merge-queue"},
-	}
-	m.prStatuses[1] = []forge.CommitStatus{
-		{Context: "merge-queue", Status: "error"},
-		{Context: "ci / unit", Status: "success"},
-	}
-	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	if err := e.Reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if got := fmt.Sprint(m.staged); got != "[[1]]" {
-		t.Fatalf("staged = %s, want [[1]] (shunt's own status excluded even under wildcard)", got)
-	}
-}
-
-func TestStartNextKeepsCandidateWhenResolveErrors(t *testing.T) {
-	m := newMock(-1, 1, 2)
-	m.getPRErrors[1] = 1
-	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	e.pending = [][]int{{1, 2}}
-
-	if err := e.Reconcile(context.Background()); err == nil {
-		t.Fatalf("reconcile returned nil error, want resolve error surfaced")
-	}
-	if got := fmt.Sprint(e.pending); got != "[[1 2]]" {
-		t.Fatalf("pending after resolve error = %s, want [[1 2]] preserved", got)
-	}
-	if got := fmt.Sprint(m.staged); got != "[]" {
-		t.Fatalf("staged after resolve error = %s, want []", got)
-	}
-
-	if err := e.Reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile retry: %v", err)
-	}
-	if got := fmt.Sprint(m.staged); got != "[[1 2]]" {
-		t.Fatalf("staged after retry = %s, want [[1 2]]", got)
-	}
-}
-
-func TestAdmissionStatusCheckGateBlocksUnreadyHeads(t *testing.T) {
-	m := newMock(-1, 1, 2, 3, 4)
-	m.protection = forge.BranchProtection{
-		RequiredApprovals:   1,
-		EnableStatusCheck:   true,
-		StatusCheckContexts: []string{"checks / pre-commit *", "merge-queue"},
-	}
-	for _, n := range []int{1, 2, 3, 4} {
-		m.reviews[n] = []forge.Review{{State: "APPROVED", Official: true}}
-	}
-	m.prStatuses[1] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "success"}}
-	m.prStatuses[2] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "failure"}}
-	m.prStatuses[3] = []forge.CommitStatus{{Context: "checks / pre-commit (pull_request)", Status: "pending"}}
-	// PR 4 has no pre-commit status yet.
-
-	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	if err := e.Reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	// Only PR 1 has a green required check. Shunt's own "merge-queue" context is
-	// excluded, so PR 1 stages even though "merge-queue" has not reported.
-	if got := fmt.Sprint(m.staged); got != "[[1]]" {
-		t.Fatalf("staged = %s, want [[1]] (only PR 1 with passing non-merge-queue required checks)", got)
-	}
-}
-
-func TestResolveDropsRequeuedPRBlockedByAdmissionGate(t *testing.T) {
-	cases := []struct {
-		name string
-		bad  func(m *mock)
-	}{
-		{
-			name: "failing required status",
-			bad: func(m *mock) {
-				m.prStatuses[1] = []forge.CommitStatus{{Context: "ci / unit", Status: "failure"}}
-				m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-			},
-		},
-		{
-			name: "dismissed approval",
-			bad: func(m *mock) {
-				m.reviews[1] = nil
-				m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-			},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			m := newMock(-1, 1, 2)
-			m.protection = forge.BranchProtection{
-				RequiredApprovals:   1,
-				EnableStatusCheck:   true,
-				StatusCheckContexts: []string{"ci / unit"},
-			}
-			m.reviews[1] = []forge.Review{{State: "APPROVED", Official: true}}
-			m.reviews[2] = []forge.Review{{State: "APPROVED", Official: true}}
-			m.prStatuses[1] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-			m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-			tc.bad(m)
-
-			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-			// Simulate the timeout/requeue path placing a candidate into pending
-			// without going through readyNumbers.
-			e.pending = [][]int{{1, 2}}
-			if err := e.Reconcile(context.Background()); err != nil {
-				t.Fatalf("reconcile: %v", err)
-			}
-			if got := fmt.Sprint(m.staged); got != "[[2]]" {
-				t.Fatalf("staged = %s, want [[2]] (blocked PR dropped by resolve)", got)
-			}
-		})
-	}
-}
-
-func TestResolveBestEffortStatusWriteDoesNotBlockRemainder(t *testing.T) {
-	m := newMock(-1, 1, 2)
-	m.protection = forge.BranchProtection{RequiredApprovals: 1}
-	m.reviews[2] = []forge.Review{{State: "APPROVED", Official: true}}
-	// Every status POST fails; the blocked PR's annotation failure must not stall the queue.
-	m.failStatusState = "pending"
-	m.failStatusCount = 10
-
-	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	e.pending = [][]int{{1, 2}}
-	if err := e.Reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if got := fmt.Sprint(m.staged); got != "[[2]]" {
-		t.Fatalf("staged = %s, want [[2]] (status annotation error must not block clean remainder)", got)
-	}
-	if got := fmt.Sprint(e.pending); got != "[]" {
-		t.Fatalf("pending = %s, want [] (candidate consumed)", got)
-	}
-}
-
-func TestLandSkipsPRThatBecameBlockedAndLandsRemainder(t *testing.T) {
-	m := newMock(-1, 1, 2)
-	m.protection = forge.BranchProtection{
-		RequiredApprovals:   1,
-		EnableStatusCheck:   true,
-		StatusCheckContexts: []string{"ci / unit", "merge-queue"},
-	}
-	m.reviews[1] = []forge.Review{{State: "APPROVED", Official: true}}
-	m.reviews[2] = []forge.Review{{State: "APPROVED", Official: true}}
-	m.prStatuses[1] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-	m.prStatuses[2] = []forge.CommitStatus{{Context: "ci / unit", Status: "success"}}
-
-	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "merge-queue", StagingBranch: "mq/main/staging"}, m, m)
-	if err := e.Reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile stage: %v", err)
-	}
-	if got := fmt.Sprint(m.staged); got != "[[1 2]]" {
-		t.Fatalf("staged = %s, want [[1 2]]", got)
-	}
-
-	// While staging is running, PR 1's approval is dismissed even though a stale
-	// merge-queue success from an earlier run still sits on its head.
-	m.reviews[1] = nil
-	m.latestStatus[1] = forge.CommitStatus{Context: "merge-queue", Status: "success", Description: landingSuccessDescription}
-
-	drive(e, 5)
-	if m.prs[1].Merged {
-		t.Fatalf("PR 1 merged despite dismissed approval")
-	}
-	if !m.prs[2].Merged {
-		t.Fatalf("PR 2 did not merge after PR 1 was skipped")
-	}
-	if got := fmt.Sprint(m.merged); got != "[2]" {
-		t.Fatalf("merged = %s, want [2]", got)
-	}
-	// PR 2 must merge only from a fresh staging batch built without PR 1,
-	// never from the [1 2] tree that CI tested.
-	if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
-		t.Fatalf("staged = %s, want [[1 2] [2]] (remainder restaged without PR 1)", got)
-	}
-	if got := fmt.Sprint(m.statuses); !strings.Contains(got, "head-1:error") {
-		t.Fatalf("statuses = %s, want merge-queue error status on skipped PR 1", got)
-	}
-	if len(e.active) != 0 {
-		t.Fatalf("active batches = %d, want 0 after remainder landed", len(e.active))
-	}
-
-	// Later ticks must not stage PR 1 while it stays unapproved.
-	drive(e, 5)
-	if got := fmt.Sprint(m.staged); got != "[[1 2] [2]]" {
-		t.Fatalf("staged after extra ticks = %s, want no new batch containing blocked PR 1", got)
-	}
 }

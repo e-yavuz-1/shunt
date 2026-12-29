@@ -55,9 +55,9 @@ checks against a disposable repository and clean up their rules and branches:
   approval policy, and status check contexts (guards against branch-protection
   URL routes that return 404 and would otherwise look like an unprotected
   branch), and returns a zero rule for an unmatched branch.
-- `CommitStatuses` returns the latest status per context after multiple posts
+- `LatestCommitStatuses` returns the latest status per context after multiple posts
   on the same context.
-- `cleanupBatch` retains a protected `mq/<base>/staging*` branch without logging
+- `cleanupBatch` retains a protected `mq/it-<suffix>/staging*` branch without logging
   `failed to delete staging branch` and still deletes an unprotected branch. The
   cleanup test refuses to delete a branch that matches an unexpected rule.
 
@@ -67,17 +67,16 @@ Run them with:
 SHUNT_FORGE_INTEGRATION=1 \
 SHUNT_FORGE_LIVE_WRITE=1 \
 SHUNT_FORGE_INSTANCE=http://127.0.0.1:3000 \
-SHUNT_FORGE_TOKEN=<bot-token> \
-SHUNT_FORGE_OWNER=<owner> \
-SHUNT_FORGE_REPO=<repo> \
-SHUNT_FORGE_BOT_USER=<bot-user> \
+SHUNT_FORGE_TOKEN="$TEST_TOKEN" \
+SHUNT_FORGE_OWNER=example \
+SHUNT_FORGE_REPO=disposable \
+SHUNT_FORGE_BOT_USER=example \
 GOTOOLCHAIN=go1.26.12 go test ./internal/forge ./internal/engine \
   -run '^(TestForgeAdmissionIntegration|TestEngineLiveCleanupIntegration)$' -count=1 -v
 ```
 
-The GitHub Actions `forge-integration` job runs this exact command automatically
-on every pull request against an ephemeral Forgejo container started on the
-runner, so no external forge credentials are needed in CI.
+Use a fresh repository with no existing staging rules. The cleanup test
+creates a staging rule and removes it at the end of the test.
 
 Use a disposable repo for write-enabled subtests. The harness intentionally does
 not schedule, cancel, or release auto-merge because those flows mutate PR state;

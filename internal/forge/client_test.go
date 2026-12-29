@@ -9,9 +9,173 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestListOpenPRsFindsSharedHeadBeyondServerPageCap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "", "1":
+			fmt.Fprint(w, `[{"number":1,"head":{"sha":"same"},"base":{"ref":"main"}}]`)
+		case "2":
+			fmt.Fprint(w, `[{"number":2,"head":{"sha":"same"},"base":{"ref":"other"}}]`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+
+	prs, err := New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "")
+	if err != nil || len(prs) != 2 || prs[1].Number != 2 {
+		t.Fatalf("open PRs = %v, %v", prs, err)
+	}
+}
+
+func TestOpenPRPageSize(t *testing.T) {
+	for _, reject := range []int{0, 400, 422} {
+		t.Run(strconv.Itoa(reject), func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				page, _ := strconv.Atoi(q.Get("page"))
+				mu.Lock()
+				calls = append(calls, fmt.Sprintf("%d/%d", limit, page))
+				mu.Unlock()
+				if reject != 0 && limit > 50 {
+					w.WriteHeader(reject)
+					return
+				}
+				w.Header().Set("X-Total-Count", "101")
+				var rows []PullRequest
+				for n := (page-1)*limit + 1; n <= min(page*limit, 101); n++ {
+					pr := PullRequest{Number: n}
+					pr.Head.Sha = strconv.Itoa(n)
+					if n == 101 {
+						pr.Head.Sha, pr.Base.Ref = "1", "other"
+					}
+					rows = append(rows, pr)
+				}
+				_ = json.NewEncoder(w).Encode(rows)
+			}))
+			defer srv.Close()
+			c := newTestClient(t, srv.URL, testResilienceConfig())
+			for range 2 {
+				prs, err := c.ListOpenPRs(t.Context(), "o", "r", "")
+				if err != nil || len(prs) != 101 || prs[0].Head.Sha != prs[100].Head.Sha || prs[100].Base.Ref != "other" {
+					t.Fatalf("missing shared head: %d PRs, %v", len(prs), err)
+				}
+			}
+			want := "[100/1 100/2 100/1 100/2]"
+			if reject != 0 {
+				want = "[100/1 50/1 50/2 50/3 50/1 50/2 50/3]"
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if fmt.Sprint(calls) != want {
+				t.Fatalf("requests = %v, want %s", calls, want)
+			}
+		})
+	}
+}
+
+func TestOpenPRPageEvidence(t *testing.T) {
+	for _, mode := range []string{"empty next", "recover head", "missing head", "wrong PR"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/repos/o/r/pulls/1" {
+					switch mode {
+					case "recover head":
+						fmt.Fprint(w, `{"number":1,"state":"open","head":{"sha":"tip"},"base":{"ref":"other"}}`)
+					case "wrong PR":
+						fmt.Fprint(w, `{"number":2,"state":"open","head":{"sha":"tip"},"base":{"ref":"main"}}`)
+					default:
+						fmt.Fprint(w, `{"number":1,"state":"open"}`)
+					}
+					return
+				}
+				if r.URL.Query().Get("page") != "1" {
+					fmt.Fprint(w, "[]")
+				} else if mode == "empty next" {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+					fmt.Fprint(w, `[{"number":1,"head":{"sha":"shared"}}]`)
+				} else {
+					fmt.Fprint(w, `[{"number":1}]`)
+				}
+			}))
+			defer srv.Close()
+			prs, err := New(srv.URL, "token").ListOpenPRs(t.Context(), "o", "r", "")
+			if mode == "recover head" {
+				if err != nil || len(prs) != 1 || prs[0].Head.Sha != "tip" {
+					t.Fatalf("head lookup: %v, %v", prs, err)
+				}
+			} else if err == nil {
+				t.Fatal("accepted an incomplete listing")
+			}
+		})
+	}
+}
+
+func TestBranchHeadReturnsTipCommit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/branches/main" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"name":"main","commit":{"id":"abc123def456","message":"x"}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "token")
+	sha, err := c.BranchHead(context.Background(), "o", "r", "main")
+	if err != nil {
+		t.Fatalf("BranchHead: %v", err)
+	}
+	if sha != "abc123def456" {
+		t.Fatalf("BranchHead = %q, want abc123def456", sha)
+	}
+	if _, err := c.BranchHead(context.Background(), "o", "r", "gone"); err == nil {
+		t.Fatal("BranchHead on a missing branch returned no error")
+	}
+}
+
+func TestMissingMergeCommitIsNotAMissingPR(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/r/pulls/1" {
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"gone"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 1)
+	if err != nil || !pr.Merged || pr.MergeCommitSHA != "gone" || pr.MergeParentSHA != "" {
+		t.Fatalf("missing merge evidence: %+v, %v", pr, err)
+	}
+}
+
+func TestGetPRUsesFirstParentOfReportedMerge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"merged":true,"merge_commit_sha":"merge"}`)
+		case "/api/v1/repos/o/r/git/commits/merge":
+			fmt.Fprint(w, `{"sha":"merge","parents":[{"sha":"base"},{"sha":"tip"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pr, err := New(srv.URL, "token").GetPR(t.Context(), "o", "r", 1)
+	if err != nil || pr.MergeCommitSHA != "merge" || pr.MergeParentSHA != "base" {
+		t.Fatalf("merge evidence = %v, %v", pr, err)
+	}
+}
 
 func TestScheduleAutomergeSendsQueuedMergeRequest(t *testing.T) {
 	var got map[string]any
@@ -55,6 +219,25 @@ func TestScheduleAutomergeTreatsAlreadyScheduledAsSuccess(t *testing.T) {
 	}
 }
 
+func TestScheduleAutomergeRejectsWithoutExposingResponse(t *testing.T) {
+	for _, status := range []int{http.StatusUnprocessableEntity, http.StatusForbidden, http.StatusConflict} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "private-response", status)
+			}))
+			defer srv.Close()
+
+			result, err := New(srv.URL, "token").ScheduleAutomerge(t.Context(), "o", "r", 7, "merge", "tip")
+			if result.Eligible || err == nil {
+				t.Fatalf("unexpected eligibility or error for HTTP %d", status)
+			}
+			if err != nil && (strings.Contains(err.Error(), "private-response") || !strings.Contains(err.Error(), strconv.Itoa(status))) {
+				t.Error("expected HTTP status without response body")
+			}
+		})
+	}
+}
+
 func TestCancelAutomergeReportsWhetherScheduleExisted(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -87,11 +270,12 @@ func TestCancelAutomergeReportsWhetherScheduleExisted(t *testing.T) {
 
 func TestListReviewsParsesReviewFlags(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "3")
 		if r.URL.Path != "/api/v1/repos/o/r/pulls/7/reviews" {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.String())
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `[{"state":"APPROVED","official":true,"dismissed":false,"stale":true},{"state":"REQUEST_CHANGES","official":true},{"state":"COMMENT","official":false}]`)
+		fmt.Fprint(w, `[{"id":1,"state":"APPROVED","official":true,"dismissed":false,"stale":true},{"id":2,"state":"REQUEST_CHANGES","official":true},{"id":3,"state":"COMMENT","official":false}]`)
 	}))
 	defer srv.Close()
 
@@ -103,170 +287,82 @@ func TestListReviewsParsesReviewFlags(t *testing.T) {
 	if len(reviews) != 3 {
 		t.Fatalf("reviews = %d, want 3", len(reviews))
 	}
-	if reviews[0] != (Review{State: "APPROVED", Official: true, Stale: true}) {
+	if reviews[0] != (Review{ID: 1, State: "APPROVED", Official: true, Stale: true}) {
 		t.Fatalf("review[0] = %+v", reviews[0])
 	}
-	if reviews[1] != (Review{State: "REQUEST_CHANGES", Official: true}) {
+	if reviews[1] != (Review{ID: 2, State: "REQUEST_CHANGES", Official: true}) {
 		t.Fatalf("review[1] = %+v", reviews[1])
 	}
 }
 
-func TestProtectedBranchMatchesFirstRuleFromListAndFailsClosed(t *testing.T) {
-	rules := `[
-		{"rule_name":"Main","required_approvals":2,"block_on_rejected_reviews":true,"ignore_stale_approvals":true},
-		{"rule_name":"release/*","required_approvals":0},
-		{"rule_name":"release/team/*","required_approvals":3}
-	]`
-	mode := "ok"
-	calls := 0
+func TestProtectedBranchParsesRequirementsFromList(t *testing.T) {
+	var path string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.URL.Path != "/api/v1/repos/o/r/branch_protections" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-			http.NotFound(w, r)
+		path = r.URL.Path
+		if r.URL.Path == "/api/v1/repos/o/r/branch_protections" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `[{"rule_name":"Main","required_approvals":2,"block_on_rejected_reviews":true,"block_on_official_review_requests":true,"ignore_stale_approvals":true}]`)
 			return
 		}
-		if r.URL.RawQuery != "" {
-			t.Errorf("unexpected query %q: list endpoint is unpaginated", r.URL.RawQuery)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		if mode == "error" {
-			w.WriteHeader(http.StatusForbidden)
-			fmt.Fprint(w, `{"message":"forbidden"}`)
-			return
-		}
-		fmt.Fprint(w, rules)
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 
 	c := New(srv.URL, "token")
-	// Plain rule names match case-insensitively.
 	p, err := c.ProtectedBranch(context.Background(), "o", "r", "main")
 	if err != nil {
 		t.Fatalf("ProtectedBranch: %v", err)
 	}
-	if p.RuleName != "Main" || p.RequiredApprovals != 2 || !p.IgnoreStaleApprovals {
-		t.Fatalf("protection = %+v, want plain Main rule via EqualFold", p)
+	if p.RequiredApprovals != 2 || !p.BlockOnRejectedReviews || !p.BlockOnOfficialReviewRequests || !p.IgnoreStaleApprovals {
+		t.Fatalf("protection = %+v", p)
+	}
+	if path != "/api/v1/repos/o/r/branch_protections" {
+		t.Fatalf("path = %s, want Forgejo branch-protection endpoint", path)
 	}
 
-	// 'release/*' does not cross '/': release/team/1.2 must match release/team/*,
-	// not the earlier release/* rule.
-	p, err = c.ProtectedBranch(context.Background(), "o", "r", "release/team/1.2")
+	// A branch with no rule returns a zero-value rule, not an error.
+	p, err = c.ProtectedBranch(context.Background(), "o", "r", "other")
 	if err != nil {
-		t.Fatalf("ProtectedBranch (nested glob): %v", err)
+		t.Fatalf("ProtectedBranch (no rule): %v", err)
 	}
-	if p.RuleName != "release/team/*" || p.RequiredApprovals != 3 {
-		t.Fatalf("nested protection = %+v, want release/team/* rule", p)
-	}
-
-	// A 403 listing error must fail closed, never read as an unprotected branch.
-	mode = "error"
-	if _, err := c.ProtectedBranch(context.Background(), "o", "r", "main"); err == nil {
-		t.Fatalf("ProtectedBranch (403) returned nil error, want fail-closed error")
+	if p.RequiredApprovals != 0 || p.BlockOnRejectedReviews || p.BlockOnOfficialReviewRequests || p.IgnoreStaleApprovals {
+		t.Fatalf("protection (no rule) = %+v, want zero value", p)
 	}
 }
 
-func TestProtectedBranchNoMatchSingleRequestAndUnsupportedGlobFailsClosed(t *testing.T) {
-	calls := 0
-	body := "[]"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, body)
-	}))
-	defer srv.Close()
-
-	var rows []string
-	for i := 0; i < 60; i++ {
-		rows = append(rows, fmt.Sprintf(`{"rule_name":"other-%d","required_approvals":1}`, i))
-	}
-	body = "[" + strings.Join(rows, ",") + "]"
-	p, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "main")
-	if err != nil {
-		t.Fatalf("ProtectedBranch (60 non-matching rules): %v", err)
-	}
-	if calls != 1 {
-		t.Fatalf("requests = %d, want exactly 1 (list endpoint is unpaginated)", calls)
-	}
-	if p.RuleName != "" || p.RequiredApprovals != 0 {
-		t.Fatalf("protection (no match) = %+v, want zero value", p)
-	}
-
-	body = `[{"rule_name":"main-[0-9]","required_approvals":1}]`
-	if _, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "main-1"); err == nil {
-		t.Fatalf("character-class rule returned nil error, want fail-closed error")
-	}
-
-	body = `[{"rule_name":"release/**","required_approvals":1}]`
-	if _, err := New(srv.URL, "token").ProtectedBranch(context.Background(), "o", "r", "release/team/1.2"); err == nil {
-		t.Fatalf("'**' super-glob rule returned nil error, want fail-closed error")
-	}
-}
-
-func TestCommitStatusesPaginatesAndPicksLatestPerContext(t *testing.T) {
-	base := time.Date(2026, 7, 17, 10, 0, 0, 0, time.UTC)
-	var pages []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/repos/o/r/commits/abc123/statuses" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		pages = append(pages, r.URL.Query().Get("page"))
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Query().Get("page") == "1" {
-			rows := make([]string, 0, 50)
-			rows = append(rows, fmt.Sprintf(`{"id":11,"context":"ci / unit","status":"failure","created_at":%q}`, base.Add(time.Minute).Format(time.RFC3339)))
-			for i := 0; i < 49; i++ {
-				rows = append(rows, fmt.Sprintf(`{"id":%d,"context":"other-%d","status":"success","created_at":%q}`, 20+i, i, base.Format(time.RFC3339)))
-			}
-			fmt.Fprintf(w, `[%s]`, strings.Join(rows, ","))
-			return
-		}
-		// Higher index wins even if its created_at timestamp is earlier.
-		fmt.Fprintf(w, `[{"id":12,"context":"ci / unit","status":"success","created_at":%q}]`, base.Format(time.RFC3339))
-	}))
-	defer srv.Close()
-
-	c := New(srv.URL, "token")
-	statuses, err := c.CommitStatuses(context.Background(), "o", "r", "abc123")
-	if err != nil {
-		t.Fatalf("CommitStatuses: %v", err)
-	}
-	if strings.Join(pages, ",") != "1,2" {
-		t.Fatalf("pages fetched = %v, want [1 2]", pages)
-	}
-	if len(statuses) != 50 {
-		t.Fatalf("len(statuses) = %d, want 50 distinct contexts", len(statuses))
-	}
-	for _, s := range statuses {
-		if s.Context == "ci / unit" && s.Status != "success" {
-			t.Fatalf("ci / unit status = %+v, want highest-index success", s)
-		}
-	}
-}
-
-func TestMatchGlob(t *testing.T) {
-	cases := []struct {
-		pattern, s string
-		want       bool
+func TestEffectiveBranchProtection(t *testing.T) {
+	for _, tc := range []struct {
+		branch string
+		want   int64
 	}{
-		{"ci / unit", "ci / unit", true},
-		{"ci / unit", "ci / unit extra", false},
-		{"checks / pre-commit *", "checks / pre-commit (pull_request)", true},
-		{"checks / pre-commit *", "checks / c4 (pull_request)", false},
-		{"*", "checks / c4 (pull_request)", true},
-		{"release/*", "release/1.2/notes", true},
-		{"ci/*/unit*", "ci/amd64/unit/matrix", true},
-		{"a?c", "abc", true},
-		{"?", "é", true},
-		{"??", "é", false},
-		{"a*b*c", "aXbYc", true},
-		{"a*b*c", "abcX", false},
+		{"release/v1", 2},
+		{"release/team/v2", 3},
+		{"release/team/v12", 0},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/api/v1/repos/o/r/branch_protections" || r.URL.RawQuery != "" {
+				t.Errorf("unexpected lookup: %s %s", r.Method, r.URL)
+			}
+			fmt.Fprint(w, `[{"rule_name":"release/*","required_approvals":2},
+				{"rule_name":"release/v1","required_approvals":1},
+				{"rule_name":"release/team/v?","required_approvals":3}]`)
+		}))
+		defer srv.Close()
+		p, err := New(srv.URL, "token").ProtectedBranch(t.Context(), "o", "r", tc.branch)
+		if err != nil || p.RequiredApprovals != tc.want {
+			t.Errorf("%s: got %d approvals, err %v, want %d", tc.branch, p.RequiredApprovals, err, tc.want)
+		}
 	}
-	for _, tc := range cases {
-		if got := MatchGlob(tc.pattern, tc.s); got != tc.want {
-			t.Errorf("MatchGlob(%q, %q) = %v, want %v", tc.pattern, tc.s, got, tc.want)
+}
+
+func TestUncertainBranchProtection(t *testing.T) {
+	for _, body := range []string{"null", `[{}]`, `[{"rule_name":"a/**"}]`, `[{"rule_name":"[ab]"}]`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, body)
+		}))
+		defer srv.Close()
+		if _, err := New(srv.URL, "token").ProtectedBranch(t.Context(), "o", "r", "a"); err == nil {
+			t.Errorf("accepted ambiguous rules: %s", body)
 		}
 	}
 }
@@ -283,12 +379,17 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 		}
 		switch r.URL.Query().Get("page") {
 		case "1":
-			comments := make([]timelineComment, issuePageLimit)
+			w.Header().Set("Link", `<?page=2>; rel="next"`)
+			comments := make([]timelineComment, 20)
+			for i := range comments {
+				comments[i].ID = int64(i + 1)
+			}
 			comments[0] = timelineComment{ID: 1, Type: "pull_scheduled_merge", CreatedAt: scheduledAt}
 			if err := json.NewEncoder(w).Encode(comments); err != nil {
 				t.Fatal(err)
 			}
 		case "2":
+			w.Header().Set("X-Total-Count", "21")
 			if err := json.NewEncoder(w).Encode([]timelineComment{{
 				ID:        51,
 				Type:      "pull_cancel_scheduled_merge",
@@ -296,12 +397,8 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
-		case "3":
-			if err := json.NewEncoder(w).Encode([]timelineComment{}); err != nil {
-				t.Fatal(err)
-			}
 		default:
-			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
+			t.Errorf("unexpected page %q", r.URL.Query().Get("page"))
 		}
 	}))
 	defer srv.Close()
@@ -311,43 +408,43 @@ func TestAutomergeStatePaginatesTimeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AutomergeState: %v", err)
 	}
-	if state.Scheduled || !state.UpdatedAt.Equal(cancelledAt) {
+	if state.Scheduled || state.EventID != 51 || !state.UpdatedAt.Equal(cancelledAt) {
 		t.Fatalf("state = %#v, want latest cancellation", state)
 	}
 }
 
-// Forgejo filters a timeline page after paging, so page 1 of a long timeline can hold
-// fewer than limit entries while the schedule sits on page 2 (zeta-reticuli/platform#1195:
-// 49 entries on page 1, its pull_scheduled_merge on page 2).
-func TestAutomergeStateReadsPastShortTimelinePage(t *testing.T) {
-	scheduledAt := time.Date(2026, 12, 20, 19, 25, 0, 0, time.UTC)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var comments []timelineComment
-		switch r.URL.Query().Get("page") {
-		case "1":
-			comments = make([]timelineComment, issuePageLimit-1)
-			for i := range comments {
-				comments[i] = timelineComment{ID: int64(i + 1), Type: "comment"}
+func TestRequiredStatusOnCappedPage(t *testing.T) {
+	for _, mode := range []string{"link", "total", "legacy", "overlap"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("page") {
+				case "1":
+					if mode == "link" {
+						w.Header().Set("Link", `<?page=2>; rel="next"`)
+					} else if mode == "total" {
+						w.Header().Set("X-Total-Count", "2")
+					}
+					fmt.Fprint(w, `[{"id":2,"context":"other","status":"success"}]`)
+				case "2":
+					if mode == "overlap" {
+						fmt.Fprint(w, `[{"id":2,"context":"other","status":"success"}]`)
+					} else {
+						fmt.Fprint(w, `[{"id":1,"context":"ci","status":"success"}]`)
+					}
+				default:
+					fmt.Fprint(w, "[]")
+				}
+			}))
+			defer srv.Close()
+			status, ok, err := New(srv.URL, "token").LatestCommitStatus(t.Context(), "o", "r", "tip", "ci")
+			if mode == "overlap" {
+				if err == nil {
+					t.Error("accepted duplicate status page")
+				}
+			} else if err != nil || !ok || status.Status != "success" {
+				t.Fatalf("status = %+v, found %t, err %v", status, ok, err)
 			}
-		case "2":
-			comments = []timelineComment{{ID: 62, Type: "pull_scheduled_merge", CreatedAt: scheduledAt}}
-		case "3":
-			comments = []timelineComment{}
-		default:
-			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
-		}
-		if err := json.NewEncoder(w).Encode(comments); err != nil {
-			t.Fatal(err)
-		}
-	}))
-	defer srv.Close()
-
-	state, err := New(srv.URL, "token").AutomergeState(context.Background(), "o", "r", 7)
-	if err != nil {
-		t.Fatalf("AutomergeState: %v", err)
-	}
-	if !state.Scheduled || !state.UpdatedAt.Equal(scheduledAt) {
-		t.Fatalf("state = %#v, want the schedule on page 2", state)
+		})
 	}
 }
 
@@ -376,6 +473,8 @@ func TestLatestCommitStatusPaginates(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
+		case "3":
+			fmt.Fprint(w, "[]")
 		default:
 			t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 		}
@@ -462,6 +561,7 @@ func TestUpsertCommentEditsExistingBotComment(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/issues/comments/42":
 			if err := json.NewDecoder(r.Body).Decode(&patched); err != nil {
@@ -489,6 +589,7 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/7/comments":
+			w.Header().Set("X-Total-Count", "1")
 			_, _ = w.Write([]byte(`[{"id":42,"body":"<!-- marker --> old","user":{"username":"someone-else"}}]`))
 		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/issues/comments/42"):
 			sawPatch = true
@@ -516,6 +617,50 @@ func TestUpsertCommentDoesNotEditAnotherUsersMarker(t *testing.T) {
 	}
 }
 
+func TestUpsertCommentWhenPaginationIsIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		size    int
+		counted bool
+		badID   bool
+	}{
+		{issuePageLimit, true, false},
+		{issuePageLimit + 1, true, false},
+		{issuePageLimit + 1, false, false},
+		{1, true, true}, // missing ID
+		{2, true, true}, // duplicate ID
+	} {
+		comments := make([]IssueComment, tc.size)
+		for i := range comments {
+			comments[i].ID = int64(i + 1)
+		}
+		if tc.badID {
+			comments[tc.size-1].ID--
+		}
+		if tc.counted {
+			comments[tc.size-1].Body = "marker"
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page")
+			if r.Method != http.MethodGet || page != "1" && (tc.counted || page != "2") {
+				t.Errorf("unexpected %s %s", r.Method, r.URL)
+				http.NotFound(w, r)
+				return
+			}
+			if tc.counted {
+				w.Header().Set("X-Total-Count", strconv.Itoa(tc.size))
+			}
+			if err := json.NewEncoder(w).Encode(comments); err != nil {
+				t.Error(err)
+			}
+		}))
+		defer srv.Close()
+		err := New(srv.URL, "token").UpsertComment(t.Context(), "o", "r", 7, "marker", "", "marker")
+		if (err == nil) != (tc.counted && !tc.badID) {
+			t.Errorf("size %d, counted %t: %v", tc.size, tc.counted, err)
+		}
+	}
+}
+
 func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 	var patched map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -533,6 +678,8 @@ func TestUpsertCommentFindsMarkerOnLaterPage(t *testing.T) {
 				}
 			case "2":
 				_, _ = w.Write([]byte(`[{"id":99,"body":"<!-- marker --> old","user":{"username":"mq-bot"}}]`))
+			case "3":
+				fmt.Fprint(w, "[]")
 			default:
 				t.Fatalf("unexpected page %q", r.URL.Query().Get("page"))
 			}
@@ -608,6 +755,33 @@ func TestRunStatusSucceedsWhenNewestMatchingTasksAreTerminalGreen(t *testing.T) 
 	}
 }
 
+func TestRunStatusFailsWhenAnyLatestMatchingWorkflowFails(t *testing.T) {
+	c := newRunStatusDualEndpointClient(t,
+		runsResponse{WorkflowRuns: []workflowRun{
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 9, WorkflowID: "gate.yaml", Status: "failure"},
+			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
+		}},
+		tasksResponse{},
+	)
+	status, err := c.RunStatus(context.Background(), "o", "r", "sha", "mq/main/staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "failure" {
+		t.Fatalf("RunStatus = %q, want failure", status)
+	}
+}
+
+func TestRunStatusWaitsForWorkflowWithoutStatus(t *testing.T) {
+	status := aggregateMatchingRuns([]workflowRun{
+		{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 9, WorkflowID: "gate.yaml"},
+		{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
+	}, "sha", "mq/main/staging")
+	if status != "" {
+		t.Fatalf("aggregateMatchingRuns = %q, want empty status", status)
+	}
+}
+
 func TestRunStatusUsesRunAggregateBeforeMaterializedTaskRows(t *testing.T) {
 	c := newRunStatusDualEndpointClient(t,
 		runsResponse{WorkflowRuns: []workflowRun{
@@ -644,6 +818,85 @@ func TestRunStatusWaitsWhenRunEndpointHasNoMatchingRun(t *testing.T) {
 	}
 	if status != "" {
 		t.Fatalf("RunStatus = %q, want wait/unknown", status)
+	}
+}
+
+func TestRunStatusUnfilteredPages(t *testing.T) {
+	for _, tc := range []struct {
+		pageCap, calls, reject int
+	}{
+		{100, 3, 0},
+		{50, 5, 0},
+		{20, 11, 0},
+		{50, 6, http.StatusBadRequest},
+		{50, 6, http.StatusUnprocessableEntity},
+	} {
+		t.Run(fmt.Sprintf("limit%d/reject%d", tc.pageCap, tc.reject), func(t *testing.T) {
+			var rows []workflowRun
+			for i := 1; i <= 201; i++ {
+				rows = append(rows, workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i, WorkflowID: "ci", Status: "success"})
+			}
+			rows[0].CommitSHA = "sha"
+			rows[200].CommitSHA, rows[200].Status = "sha", "failure"
+			total := len(rows)
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				q := r.URL.Query()
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				page, _ := strconv.Atoi(q.Get("page"))
+				if tc.reject != 0 && limit > tc.pageCap {
+					w.WriteHeader(tc.reject)
+					return
+				}
+				size := min(limit, tc.pageCap)
+				start := (page - 1) * size
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: &total, WorkflowRuns: rows[start:min(start+size, total)]})
+			}))
+			status, err := newTestClient(t, srv.URL, testResilienceConfig()).RunStatus(t.Context(), "o", "r", "sha", "stage")
+			srv.Close()
+			if err != nil || status != "failure" || calls != tc.calls {
+				t.Fatalf("status=%q err=%v calls=%d, want last-page failure in %d calls", status, err, calls, tc.calls)
+			}
+		})
+	}
+}
+
+func TestRunStatusCompatibility(t *testing.T) {
+	for _, tc := range []struct{ size, reject int }{
+		{10, 0}, {20, 0}, {50, 0}, {50, http.StatusBadRequest}, {50, http.StatusUnprocessableEntity},
+	} {
+		t.Run(fmt.Sprintf("size%d/rejectFilter%d", tc.size, tc.reject), func(t *testing.T) {
+			rows := make([]workflowRun, 201)
+			for i := range rows {
+				rows[i] = workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i + 1, WorkflowID: "ci", Status: "success"}
+				if tc.size == 20 {
+					rows[i].CommitSHA = "sha"
+				}
+			}
+			rows[0].CommitSHA = "sha"
+			rows[200].CommitSHA, rows[200].Status = "sha", "failure"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if tc.reject != 0 && q.Has("head_sha") {
+					w.WriteHeader(tc.reject)
+					return
+				}
+				page, _ := strconv.Atoi(q.Get("page"))
+				start := min((page-1)*tc.size, len(rows))
+				batch := rows[start:min(start+tc.size, len(rows))]
+				total := len(rows)
+				if tc.reject == 0 {
+					total = len(batch) // The forge reports this page's size.
+				}
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: &total, WorkflowRuns: batch})
+			}))
+			defer srv.Close()
+			got, err := newTestClient(t, srv.URL, testResilienceConfig()).RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != "failure" {
+				t.Fatalf("gate = %q, %v, want last-page failure", got, err)
+			}
+		})
 	}
 }
 
@@ -747,6 +1000,8 @@ func TestRunTargetURLFallsBackToTargetURL(t *testing.T) {
 
 func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 	t.Helper()
+	total := len(payload.WorkflowRuns)
+	payload.TotalCount = &total
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
 			w.WriteHeader(http.StatusNotFound)
@@ -754,6 +1009,9 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 		}
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if emptyActionPage(w, r) {
+			return
 		}
 		if err := json.NewEncoder(w).Encode(payload); err != nil {
 			t.Fatal(err)
@@ -765,13 +1023,22 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 
 func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasksResponse) *Client {
 	t.Helper()
+	runCount, taskCount := len(runs.WorkflowRuns), len(tasks.WorkflowRuns)
+	runs.TotalCount, tasks.TotalCount = &runCount, &taskCount
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
-			if err := json.NewEncoder(w).Encode(runs); err != nil {
+			page := runs
+			if r.URL.Query().Get("page") != "1" {
+				page.WorkflowRuns = []workflowRun{}
+			}
+			if err := json.NewEncoder(w).Encode(page); err != nil {
 				t.Fatal(err)
 			}
 		case "/api/v1/repos/o/r/actions/tasks":
+			if emptyActionPage(w, r) {
+				return
+			}
 			if err := json.NewEncoder(w).Encode(tasks); err != nil {
 				t.Fatal(err)
 			}
@@ -798,7 +1065,7 @@ func newRunStatusPagedDualEndpointClient(t *testing.T, runs []runsResponse, task
 			}
 			idx := pageNum - 1
 			if idx < 0 || idx >= len(runs) {
-				if err := json.NewEncoder(w).Encode(runsResponse{}); err != nil {
+				if err := json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{}}); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -828,15 +1095,17 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		page := r.URL.Query().Get("page")
-		index := 0
-		if page == "2" {
-			index = 1
+		page, err := strconv.Atoi(r.URL.Query().Get("page"))
+		if err != nil || page < 1 || page > len(pages)+1 {
+			t.Errorf("unexpected page %d", page)
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+			return
 		}
-		if index >= len(pages) {
-			t.Fatalf("unexpected page %s", page)
+		if page > len(pages) {
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+			return
 		}
-		if err := json.NewEncoder(w).Encode(pages[index]); err != nil {
+		if err := json.NewEncoder(w).Encode(pages[page-1]); err != nil {
 			t.Fatal(err)
 		}
 	}))
@@ -844,51 +1113,100 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 	return New(srv.URL, "token")
 }
 
-func TestRunStatusAsksForTheCommitsRunsOnly(t *testing.T) {
-	requests := 0
+func TestReviewBeyondShortPage(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/repos/o/r/actions/runs" {
-			t.Fatalf("unexpected path %s", r.URL.Path)
+		switch r.URL.Query().Get("page") {
+		case "2":
+			fmt.Fprint(w, `[{"id":2,"official":true,"state":"REQUEST_CHANGES"}]`)
+		case "3":
+			fmt.Fprint(w, "[]")
+		default:
+			fmt.Fprint(w, `[{"id":1,"official":true,"state":"APPROVED"}]`)
 		}
-		requests++
-		if got := r.URL.Query().Get("head_sha"); got != "sha" {
-			t.Fatalf("head_sha = %q, want sha", got)
-		}
-		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{
-			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, WorkflowID: "ci.yaml", Status: "success"},
-			{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 7, WorkflowID: "ci.yaml", Status: "failure"},
-		}})
 	}))
-	t.Cleanup(srv.Close)
-	c := New(srv.URL, "token")
-
-	status, err := c.RunStatus(context.Background(), "o", "r", "sha", "mq/main/staging")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status != "success" || requests != 1 {
-		t.Fatalf("RunStatus = %q after %d requests, want success after 1", status, requests)
+	defer srv.Close()
+	reviews, err := New(srv.URL, "token").ListReviews(t.Context(), "o", "r", 7)
+	if err != nil || len(reviews) != 2 || reviews[1].State != "REQUEST_CHANGES" {
+		t.Fatalf("reviews = %v, err = %v", reviews, err)
 	}
 }
 
-func TestRunStatusWalksAllRunsWhenTheForgeIgnoresTheFilter(t *testing.T) {
-	var pages []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pages = append(pages, r.URL.RawQuery)
-		runs := []workflowRun{{CommitSHA: "other", PrettyRef: "mq/main/staging", IndexInRepo: 9, Status: "running"}}
-		if r.URL.Query().Get("page") == "1" {
-			runs = append(runs, workflowRun{CommitSHA: "sha", PrettyRef: "mq/main/staging", IndexInRepo: 8, Status: "success"})
-		}
-		_ = json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: runs})
-	}))
-	t.Cleanup(srv.Close)
-	c := New(srv.URL, "token")
-
-	status, err := c.RunStatus(context.Background(), "o", "r", "sha", "mq/main/staging")
-	if err != nil {
-		t.Fatal(err)
+func TestTimelinePageLocalCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  string
+		last   string
+		queued bool
+	}{
+		{"late schedule", "comment", "pull_scheduled_merge", true},
+		{"rescheduled", "pull_cancel_scheduled_merge", "pull_scheduled_merge", true},
+		{"cancelled", "pull_scheduled_merge", "pull_cancel_scheduled_merge", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var events []timelineComment
+				switch r.URL.Query().Get("page") {
+				case "1":
+					for i := 1; i <= issuePageLimit; i++ {
+						events = append(events, timelineComment{ID: int64(i), Type: "comment"})
+					}
+					events[10].Type = tc.first
+				case "2":
+					events = []timelineComment{{ID: 51, Type: "comment"}, {ID: 52, Type: tc.last}, {ID: 53, Type: "comment"}}
+				default:
+					if tc.queued {
+						events = []timelineComment{}
+					}
+				}
+				w.Header().Set("X-Total-Count", strconv.Itoa(len(events)))
+				if err := json.NewEncoder(w).Encode(events); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+			state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1)
+			if err != nil || state.Scheduled != tc.queued {
+				t.Fatalf("scheduled = %v, want %v, err = %v", state.Scheduled, tc.queued, err)
+			}
+		})
 	}
-	if status != "success" || len(pages) != 2 {
-		t.Fatalf("RunStatus = %q after requests %v, want success after the filtered try and one page", status, pages)
+}
+
+func TestIncompleteTimeline(t *testing.T) {
+	const scheduled = `[{"id":1,"type":"pull_scheduled_merge"}]`
+	const comment = `[{"id":2,"type":"comment"}]`
+	type page struct {
+		count, body string
+		next        bool
+	}
+	for name, pages := range map[string][]page{
+		"first null":      {{"0", "null", false}},
+		"uncounted null":  {{"", scheduled, false}, {"0", "null", false}},
+		"missing count":   {{"1", scheduled, false}, {"", "null", false}},
+		"advertised page": {{"1", scheduled, true}, {"0", "null", false}},
+		"late total":      {{"1", scheduled, false}, {"3", comment, false}},
+		"changed total":   {{"2", scheduled, false}, {"1", comment, false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				if n < 1 || n > len(pages) {
+					fmt.Fprint(w, "[]")
+					return
+				}
+				p := pages[n-1]
+				if p.count != "" {
+					w.Header().Set("X-Total-Count", p.count)
+				}
+				if p.next {
+					w.Header().Set("Link", `<?page=2>; rel="next"`)
+				}
+				fmt.Fprint(w, p.body)
+			}))
+			defer srv.Close()
+			if state, err := New(srv.URL, "token").AutomergeState(t.Context(), "o", "r", 1); err == nil || state.Scheduled {
+				t.Fatalf("accepted incomplete timeline: %+v, %v", state, err)
+			}
+		})
 	}
 }

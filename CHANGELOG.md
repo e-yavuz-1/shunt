@@ -6,6 +6,44 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Queue status now includes `activity`. Treat `unknown` as inconclusive,
+  including after lease loss or an expired observation.
+- Webhook wake logs now use `event=webhook_received`. Update filters such as
+  `event=push` to `webhook_event=push` before upgrading. Ignored webhooks no
+  longer log the incoming event name.
+- Forge HTTP errors report the method, path and status without the response
+  body. Runtime logs omit raw Git and driver errors. Failed native merge writes
+  identify the staging attempt and operation. Checkpoint restore logs use
+  `saved_active` and `saved_pending` to distinguish persisted counts from the
+  resumed queue.
+- Result comments no longer stall a batch when the forge returns all 50 or
+  more comments on every page with a matching total.
+- Shunt checks required commit statuses before staging and native release.
+  The built-in client checks the first matching branch rule and waits if it
+  cannot verify that the queue status is explicitly required.
+  Embedded clients can opt in through `mq.BranchProtectionWithChecks`.
+- A positive `mq.Config.LeaseTTL` now enables queue ownership checks when
+  the checkpoint store implements `AcquireLease`. Hosts that manage their
+  own lock should leave this field at zero.
+- The built-in client retains staging branches when a protection rule
+  matches or the forge cannot confirm that the branch is unprotected.
+- On restart, shunt checks the saved staging branch before cleanup and
+  requeues the batch for fresh tests. A closed or retargeted PR loses the
+  release granted to its previous head by that staging attempt.
+- With persistence enabled, a failed checkpoint write must be retried
+  successfully before the new staging attempt can release a PR.
+
+### Security
+
+- Use a direct HTTP(S) forge base URL without credentials, query or fragment.
+  Shunt rejects redirected API requests and unsafe run links in PR comments.
+- Building shunt now requires Go 1.26.12 or later for standard library
+  security fixes. Rebuild existing binaries to pick up the fixes.
+- Updated `golang.org/x/text` to v0.41.0 to address
+  [GO-2026-6629](https://pkg.go.dev/vuln/GO-2026-6629).
+
 ## [0.13.0] - 2026-08-12
 
 ### Fixed

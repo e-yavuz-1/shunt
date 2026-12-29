@@ -3,7 +3,6 @@ package forge
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -166,6 +165,55 @@ func TestHealthProbeUsesRootURLAndVersionFallback(t *testing.T) {
 	}
 }
 
+func TestMissingProbeDoesNotConfirmDeletion(t *testing.T) {
+	resetProcessLimiter(t)
+	var versions, deletes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			deletes++
+		case r.URL.Path == "/api/v1/version":
+			versions++
+		case r.URL.Path != "/api/healthz":
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL, testResilienceConfig())
+	if err := c.DeleteBranch(t.Context(), "o", "r", "topic"); err != nil {
+		t.Fatalf("already deleted branch: %v", err)
+	}
+	expireCircuit(c)
+	if ok, err := c.CancelAutomerge(t.Context(), "o", "r", 7); ok || !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotFound) {
+		t.Errorf("CancelAutomerge = %v, %v, want false and unavailable", ok, err)
+	}
+	expireCircuit(c)
+	if err := c.DeleteBranch(t.Context(), "o", "r", "topic"); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotFound) {
+		t.Errorf("DeleteBranch = %v, want unavailable", err)
+	}
+	if versions != 2 || deletes != 1 {
+		t.Fatalf("version probes/deletes = %d/%d, want 2/1", versions, deletes)
+	}
+}
+
+func TestProbeConflictDoesNotConfirmSchedule(t *testing.T) {
+	resetProcessLimiter(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/healthz" {
+			t.Errorf("unexpected request to %s", r.URL.Path)
+		}
+		http.Error(w, "already scheduled", http.StatusConflict)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL, testResilienceConfig())
+	expireCircuit(c)
+	got, err := c.ScheduleAutomerge(t.Context(), "o", "r", 7, "merge", "head")
+	if got.Eligible || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("ScheduleAutomerge = %+v, %v, want ineligible and unavailable", got, err)
+	}
+}
+
 func TestHealthProbeDoesNotFallbackAfterNon404(t *testing.T) {
 	resetProcessLimiter(t)
 	var versionRequests int
@@ -291,41 +339,16 @@ func resetProcessLimiter(t *testing.T) {
 	})
 }
 
-func TestListOpenPRsReadsEveryPage(t *testing.T) {
-	resetProcessLimiter(t)
-	var pages []string
+func TestRejectRedirectedWrite(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		page := r.URL.Query().Get("page")
-		pages = append(pages, page)
-		var n, first int
-		switch page {
-		case "1":
-			n, first = issuePageLimit, 1
-		case "2":
-			n, first = 3, issuePageLimit+1
-		default:
-			t.Fatalf("unexpected page %q", page)
+		if r.URL.Path == "/login" {
+			t.Error("followed redirect from status endpoint")
+			return
 		}
-		body := "["
-		for i := 0; i < n; i++ {
-			if i > 0 {
-				body += ","
-			}
-			body += fmt.Sprintf(`{"number":%d,"base":{"ref":"main"}}`, first+i)
-		}
-		_, _ = w.Write([]byte(body + "]"))
+		http.Redirect(w, r, "/login", http.StatusFound)
 	}))
 	defer srv.Close()
-
-	client := newTestClient(t, srv.URL, testResilienceConfig())
-	prs, err := client.ListOpenPRs(context.Background(), "o", "r", "main")
-	if err != nil {
-		t.Fatalf("ListOpenPRs: %v", err)
-	}
-	if len(prs) != issuePageLimit+3 {
-		t.Fatalf("got %d pull requests, want %d", len(prs), issuePageLimit+3)
-	}
-	if len(pages) != 2 {
-		t.Fatalf("pages requested = %v, want [1 2]", pages)
+	if err := New(srv.URL, "token").SetCommitStatus(t.Context(), "o", "r", "tip", "queue", "success", "", ""); err == nil {
+		t.Fatal("accepted login page as a successful status write")
 	}
 }

@@ -57,11 +57,13 @@ interval as a backstop):
    - **fail, >1 PR** → split in half and test sub-batches, up to the configured
      bisection fan-out. Innocent PRs are **never** bounced.
 
-Branch protection requires the `merge-queue` status on the base branch. shunt
-removes its bot from the base branch's direct-push allow-list and grants it
-direct-push access only to shunt-owned staging branches. Full detail and the
-validated Forgejo mechanics are in
-[`docs/design.md`](docs/design.md).
+The effective base branch rule must explicitly require `merge-queue` (or
+the configured queue status). If shunt cannot verify that requirement, it
+pauses admission and release. In single-repository mode, configure the
+base rule yourself. In topic mode, shunt removes its bot from the base
+branch's direct-push allow-list and refuses to override a shared rule.
+It grants the bot direct-push access only to shunt-owned staging branches.
+See [`docs/design.md`](docs/design.md) for details.
 
 ## Quickstart
 
@@ -102,7 +104,7 @@ is discovered and managed automatically. For a single repo, set
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
+| `SHUNT_INSTANCE` | — (required) | Canonical forge base URL, e.g. `https://forge.example.com`. API redirects are rejected. |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
@@ -119,9 +121,10 @@ is discovered and managed automatically. For a single repo, set
 | `SHUNT_MAX_CONCURRENT_RECONCILES` | `1` | Maximum number of managed repos reconciled concurrently within a single poll tick. `1` (the default) preserves serial per-repo behaviour exactly and is safe for all deployments. Values greater than `1` improve throughput when many repos are managed and their reconciles are I/O-bound, but increase peak forge API usage proportionally. |
 | `SHUNT_STATE_PATH` | — | Optional path to a local bbolt database for durable queue checkpoints. Leave empty for in-memory state. |
 | `SHUNT_POSTGRES_DSN` | — | Optional Postgres DSN for durable queue checkpoints and replica coordination. Mutually exclusive with `SHUNT_STATE_PATH`; migrations are applied at startup. |
-| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`); renewed once per reconciliation tick, whose work is bounded to half this duration. |
+| `SHUNT_QUEUE_LEASE_TTL` | `45s` | Postgres queue-ownership lease duration (at least `1µs`); renewed at each tick and between requests on long scans. A work window lasts at most half the TTL. |
 | `SHUNT_POLL_INTERVAL` | `10s` | Reconcile cadence |
 | `SHUNT_PUBLIC_URL` | = `SHUNT_INSTANCE` | Base URL for the links written into PR comments (set when the bot reaches the forge over an internal URL) |
+| `SHUNT_LOG_LEVEL` | `info` | Minimum JSON log level (`debug`, `info`, `warn`, or `error`). Invalid levels stop startup. |
 | `SHUNT_LISTEN` | `:8080` | Address for the `/healthz`, `/metrics`, `/status`, and `/webhook` endpoints |
 | `SHUNT_WEBHOOK_URL` | — | Public URL Forgejo/Gitea should call, usually `https://shunt.example.com/webhook`. When set, shunt creates/updates a repository webhook for each managed repo. |
 | `SHUNT_WEBHOOK_SECRET` | — | Optional shared secret for Forgejo/Gitea HMAC-SHA256 webhook signature validation |
@@ -151,9 +154,16 @@ health endpoint returns 404). A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
-shunt also creates bot-only protection for its staging ref pattern
-`mq/<base>/staging*`. Staging refs are immutable per attempt and retained for
-audit/debug links; do not point unrelated workflows or branches at that prefix.
+Topic discovery configures bot-only protection for `mq/<base>/staging*` when
+registering a queue or replacing it after a configuration change. If another
+rule covers any part of this prefix first, registration fails. An existing
+queue for the same repository and base keeps running. Refreshes with
+unchanged settings skip this check. Place the bot-only rule before
+overlapping rules.
+
+Use this prefix only for shunt. The built-in client retains protected or
+moved staging branches. It can remove an unprotected branch if the tip
+still matches the staging commit.
 
 Repos can override safe queue tunables with `.shunt.yml` in the repo root. In
 multi-repo mode, shunt reads it from the discovered default branch before
@@ -212,7 +222,29 @@ Forgejo/Gitea events and wakes reconciliation promptly.
 - `shunt_reconcile_seconds` — histogram of per-queue `Reconcile` call duration.
 
 Logs are structured JSON on stdout, with stable fields such as `component`,
-`owner`, `repo`, and `base` where they apply. Metrics are process-local and
+`owner`, `repo`, and `base` where they apply. Filter queue records by `event`
+(e.g. `pr_blocked`, `checkpoint_restored`, `staged`, `gate_success`, `bisected`,
+`batch_requeued`, `merge_released`, `merge_timeout`, `merge_restored`, or `landed`).
+Shunt reports `merge_timeout` once per release even if recovery takes several polls.
+Failed writes during release or recovery emit `merge_release_failed` or
+`merge_recovery_failed`. The `operation` field identifies the failed step
+(`claim`, `release`, `block`, `schedule`, `pending`, or `revoke`). The
+`queue_status_not_required` warning means the base branch rule needs
+to explicitly require the configured queue status. Runtime errors report
+the HTTP status, cancellation, deadline or error type without raw Git or
+driver output.
+Use `staging_branch` and `staging_sha` to follow a test attempt and `pr` and
+`head_sha` to follow a release. Set `SHUNT_LOG_LEVEL=debug` to see unscheduled
+PRs during admission. Webhook wake logs carry the forge event in `webhook_event`
+and use `event=webhook_received`.
+`checkpoint_restored` reports `saved_active` and `saved_pending` from the
+snapshot before any active groups return to the pending queue.
+Each `batch_requeued` record identifies the original staging attempt.
+When a PR is rejected, `bounced` reports whether the forge cancelled a
+schedule (`cancelled=true`) or found none. If cancellation fails, look for
+`cancel_failed` and check the schedule on the forge.
+
+Metrics are process-local and
 restart when the process restarts; queue-age and time-in-queue observations
 start when the current process first sees a PR, and persisted history remains
 a roadmap item. Forge API rate limiting and health circuits are also
@@ -223,7 +255,16 @@ ops surfaces that need more detail than counters. `GET /status.html` serves the
 same data as a small human-readable page.
 
 The core JSON shape is stable: `active_batches` and `pending_batches` remain
-`[][]int`. Three additive fields extend each queue object for richer consumers:
+`[][]int`. The `activity` field is `active` for pending work, linger, tests
+and native merge waits. Only a successful, current observation without work
+reports `idle`. Between batches before the next admission scan, during
+reconciliation, on a failed pass or lost ownership,
+and after the lease deadline it is `unknown`. An ambiguous head or a release
+from an earlier attempt also prevents an idle report. Treat a missing queue or
+field as unknown. Read the current owner. A snapshot cannot reserve a slot
+or prevent concurrent work.
+
+Additional fields include:
 
 - `active_batch_states` — per-active-batch phase detail:
   `{prs, phase, phase_since}`. Phase is one of `waiting_gate`,
@@ -237,8 +278,12 @@ The core JSON shape is stable: `active_batches` and `pending_batches` remain
 
 Set `SHUNT_QUEUE_COMMENTS=true` to add a small PR-visible status surface. While a
 batch waits for the optional linger window, shunt posts a queued acknowledgement;
-otherwise it shows the active testing state directly. It keeps one sticky status
-comment per queued PR, identified by a stable hidden marker, and edits that comment
+otherwise it shows the active testing state directly. Only the PR released to
+the forge shows as waiting for merge. A timed-out entry reports recovery
+while shunt restores its schedule. Later PRs wait for the earlier entry.
+
+Shunt keeps one sticky status comment per queued PR, identified by a stable
+hidden marker, and edits that comment
 only when the displayed queue state changes. The comment shows the repo, base branch,
 queue position, current state (including requeues and retries), and active batch when
 known. This is off by default because it adds issue-comment API reads/writes on
@@ -313,6 +358,8 @@ scope name:
   changes are made by the forge's scheduled auto-merge worker after the queue
   status passes.
 
+Use HTTP(S) base URLs without credentials, queries or fragments for
+`SHUNT_INSTANCE` and `SHUNT_PUBLIC_URL`. Use the final API host directly.
 Keep tokens in your runtime secret store, never in the repository. The examples
 use placeholders only; real tokens should be supplied through environment
 variables, Docker secrets, Kubernetes Secrets, or an equivalent secret manager.
@@ -320,7 +367,11 @@ variables, Docker secrets, Kubernetes Secrets, or an equivalent secret manager.
 If `/webhook` is exposed beyond a trusted private network, set
 `SHUNT_WEBHOOK_SECRET`; managed repository hooks use the same secret. Set
 `SHUNT_PUBLIC_URL` when shunt reaches the forge over an internal URL so PR
-comments link to a public-safe forge URL instead of private infrastructure names.
+comments link to the public forge URL. Run links under the configured
+`SHUNT_INSTANCE` base use the public base, including its path prefix.
+With a separate public base, malformed links and unexpected ports or paths
+on the internal host fall back to the public staging commit. Links to
+independent CI services keep their original URL.
 
 ## Status & roadmap
 

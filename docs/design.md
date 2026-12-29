@@ -31,9 +31,17 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
 1. **Auto-merge is detected from the PR timeline, not the PR object.** The PR
    API object does not expose a pending "merge when checks succeed". Instead the
    issue timeline (`GET /repos/{o}/{r}/issues/{n}/timeline`) contains
-   `pull_scheduled_merge` / `pull_cancel_scheduled_merge` events. shunt scans all
-   pages and uses the latest transition. A newer terminal `merge-queue` status
-   invalidates an orphaned schedule event left behind by a failed native merge.
+   `pull_scheduled_merge` / `pull_cancel_scheduled_merge` events. shunt follows
+   the timeline until an empty page or a confirmed collection total, then
+   uses the latest transition. A short page or `X-Total-Count` equal to the page
+   length does not prove the end of the history. The engine checks the schedule
+   again before staging and release.
+   Admission reads the schedule without issuing a merge request. If some
+   schedule transitions have timestamps and others do not, the scan stops
+   with an error. When all timestamps are absent, event IDs determine order.
+   After a terminal queue failure, a new schedule must have a strictly later
+   timestamp. The built-in client reads all status contexts in one pass per
+   decision. It does not reuse that result for the next decision.
 
 2. **A fast-forward does NOT auto-mark PRs merged.** Pushing the base branch to
    a tested staging commit (the classic bors trick) leaves the PRs *open* even
@@ -61,6 +69,22 @@ These are the facts shunt is built on. Several differ from how GitHub behaves.
    pollable commit *status*; shunt reads the newest matching workflow run from
    `GET /repos/{o}/{r}/actions/runs`, matched on `(commit_sha, prettyref)`, and
    uses that run's aggregate `status` (`success` / `failure` / `running` / …).
+   Gitea identifies the same push by `(head_sha, head_branch)` and reports its
+   `conclusion` once `status` is `completed`. Only the latest attempt of each
+   matching push workflow counts. Skipped work can accompany a success, but
+   a gate containing only skipped work cannot release a batch. Gitea runs require an
+   event. Forgejo runs and legacy tasks can rely on branch and SHA when
+   all matching rows omit events.
+   Shunt filters runs locally even when the server ignores `head_sha`.
+   On a first-page 400 or 422 it retries at 50 rows, then without the
+   filter if rejected again. Overlap or incomplete staging identity blocks
+   release. A count larger than the first page must stay consistent. When
+   the count equals the first page size, shunt reads through an empty
+   page, even for a single filtered run. The same applies when counts
+   are absent. The built-in client
+   reads the verdict and run link from the same listing. When that run has
+   no link, shunt links to the staging commit.
+   A malformed run blocks release unless it belongs to another head or ref.
    This is intentionally run-level instead of task-level: Forgejo creates
    dependent job rows lazily, so a multi-job workflow can briefly show every
    materialized task as green while later jobs are not even present yet. shunt
@@ -87,13 +111,20 @@ releases keep the historical process-local state.
 
 When Postgres is configured, each `(owner, repo, base)` must first acquire its
 durable queue lease before loading a checkpoint or calling the forge. The lease
-is renewed once per `Reconcile()` call, and that call receives a deadline at
-half the configured lease TTL so no holder keeps mutating after its lease can
-expire. A replica that cannot acquire it does nothing for that queue; one that
-takes it over drops process-local queue and comment caches, then reloads the
+is renewed at the start of each reconcile and, after a quarter of the TTL,
+between PRs and requests made by the built-in forge client. Each work window ends at half the TTL. A renewal must
+finish within the previous window or the worker stops. A single slow request
+or Git operation still has to fit in the remaining window. After a polling gap,
+Postgres renews an expired lease in place only if its holder ID still matches.
+Use a unique holder ID for each process. On takeover, the new holder drops
+process-local queue and comment caches, then reloads the
 durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not
 coordinate replicas.
+
+The built-in client requests 100 open PRs per page. If the first request
+returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
+client lifetime. Each scan starts from page one.
 
 Each `Reconcile()` tick advances one step. Ticks are driven by relevant
 Forgejo/Gitea webhooks when available, with `SHUNT_POLL_INTERVAL` as the
@@ -144,10 +175,62 @@ of `1` preserves serial bisection. Every staging attempt uses a fresh immutable
 branch such as `mq/main/staging-<timestamp>-<sequence>`, so the gate workflow must
 keep matching `mq/**`.
 
-`land` releases only the first remaining PR. Once the forge reports it merged,
-shunt advances to the next PR. A later PR never receives a successful queue
-status while an earlier one is unresolved. Terminal outcomes are also written
-back to source PRs:
+The built-in Git stager pins the fetched heads and records the starting
+commit. A failed fetch is retried without treating the PR as a merge conflict.
+The built-in stager clones only the base branch and limits staging to 15
+minutes or the caller's earlier deadline. A timeout is an infrastructure
+error, not a PR conflict.
+
+`land` releases only the first remaining PR. A commit status applies to every
+PR sharing that head, even across target branches. Shunt skips shared heads
+at admission and checks all open PRs again before publishing success.
+When a released head changes, one scan checks ownership of the old head.
+The new head is checked separately after any write.
+If another PR inherits a released head, the built-in client marks its own
+success pending on the next check. It matches the queue context, successful
+result, description and staging URL before writing. This also applies when
+loading a saved active batch. Restore renews the lease between saved heads
+and withdraws grants it owns for unmerged PRs before discarding the old
+staging identity. It preserves the schedule so a fresh test can proceed.
+If the forge loses a timeout response, shunt checks the recorded block
+before retrying recovery. After each shared-head scan during timeout
+recovery, shunt checks that the release or its block still belongs to
+this attempt before writing. A forge that merges before the next check
+cannot be stopped by polling. Use distinct heads for independent releases.
+The built-in client checks every branch. Embedded `mq.ForgeClient` hosts
+continue to list PRs for the configured base only.
+
+A merge advances the batch only when Shunt released that PR in this attempt
+and the forge reports the tested head and target branch. The built-in Git
+stager also pins the fetched heads and records the starting commit. Each
+native merge must have that commit (or the preceding native merge) as its
+first parent. Shunt reads the staging result immediately before and after
+one final scan of open PRs for shared heads. It then refreshes the PR and
+schedule. The built-in client reads the base tip before granting success.
+A pending rerun waits. A superseded success or changed base sends the
+remaining PRs through staging again. Each check can miss changes after its
+last read, including a new PR sharing the head during the second gate read.
+The forge offers no atomic snapshot across those requests and the merge.
+Protect the target branch against out-of-band changes.
+
+If the forge reports a merge before its first parent is visible, shunt
+retries verification until the original merge timeout. It still checks
+for other PRs sharing the head. A different first parent or missing
+evidence at the deadline sends the rest back for a fresh test.
+Hosts using the public `mq.Stager` interface supply only the staging tip,
+so the first-parent check does not apply there.
+
+Embedded clients can implement `mq.CommitStatusWithTarget` to supply the
+staging URL with the latest status. When revoking a queue success with no
+target URL, shunt returns an error and keeps the release pending verification.
+Supply the status target or supersede the success on the forge to unblock
+recovery. A different staging URL identifies a foreign grant, which shunt
+leaves untouched during revocation. Admission skips a head with an outstanding
+queue success (even with a missing link on target-aware clients) until the forge merges it or the status is superseded.
+Other heads remain eligible, including when an unidentified grant arrives
+after staging but before shunt has tried to release the PR.
+
+Terminal outcomes are also written back to source PRs:
 
 - landed PRs get a durable outcome comment with the staging commit/run link;
 - bounced PRs get auto-merge cancelled, a source-head `failure` status for gate
@@ -159,44 +242,61 @@ back to source PRs:
 Forgejo's PR API does not expose a reliable "mergeable" flag (`mergeable: true`
 holds even for approval-blocked PRs), so shunt cannot reject a never-mergeable
 PR at admission via that field alone. Instead, shunt consults the base-branch
-protection rule directly from the `/branch_protections` list (one request: the
-list endpoint returns all rules in merge-gate priority order and ignores paging
-parameters), selecting the first rule whose `rule_name` matches the branch by
-Forgejo's rule matching (`EqualFold` for plain names; for `*`/`?` globs `/` is a
-separator so neither crosses it) and failing closed on a list or matching error
-rather than treating an error as an unprotected branch. Rules using glob
-character classes, alternation, escapes, or `'**'` super-globs are not supported
-by the fork and fail closed with an error. Forgejo's `/branches/{branch}/protection` path is
-parsed as a branch named `{branch}/protection` and 404s, so it is never used.
-Shunt reads the rule once per admission pass and checks the PR's review list
-and, when `enable_status_check` is set, its commit statuses on the PR head
-(latest by per-commit status index per context, paginated across the full
-status list). A PR barred by the rule — insufficient official approvals, a live
-official changes-requested review, an outstanding official review request, or
-a required status context missing or not `success` — is refused entry to the
-queue entirely (no staging, no CI run). Shunt excludes its own `status_context`
-status from required-status matching (even when a wildcard pattern also matches
-it) so shunt's own `pending` or `error` status never deadlocks admission. In
-status contexts `*` crosses `/` and `?` matches one rune, and every matching
-non-shunt status must be `success`. The rule is only consulted when it actually
-gates on something: a repo with no protection rule, or a rule without review or
-status requirements, admits PRs unchanged. Approval semantics mirror Forgejo's
-merge gate: approvals must be official, non-dismissed, and (when
-`ignore_stale_approvals` is set) non-stale.
+protection rule directly: `readyNumbers` reads the protection config once per
+admission pass and, when the rule requires approvals or blocks on reviews, the
+PR's review list. Insufficient approvals, live official changes requested or
+outstanding official review requests can block admission under these rules.
+The built-in client selects the first matching rule in the forge's ordered
+branch protection list. Plain branch names ignore case. In patterns, `*` and
+`?` match within one path segment and preserve case. Unsupported patterns
+(such as `**`, character classes, alternation or escapes) stop the lookup.
+Topic discovery checks the ordered list even when the exact rule needs no
+edits. It refuses to shadow or edit an effective shared rule. Single-repository
+mode leaves base protection to the operator. The built-in client requires
+HTTP 200 for API reads so a partial response (HTTP 206) cannot establish
+eligibility.
+Admission, retries and release wait if the list is unavailable (including
+HTTP 404), no rule matches, or the effective rule does not explicitly require
+the configured queue status. Each other required status must succeed on the
+current head. Status names are exact. A `*` is literal, not a wildcard. Embedded clients can supply checks through
+`mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
+implementations. If the combined lookup fails, admission waits.
+Shunt rechecks statuses and reviews before staging (including retries) and
+before releasing each PR to native auto-merge. A blocked PR stays scheduled
+and can re-enter on a later poll. If a check blocks release, shunt retests
+the remaining PRs without it. On retry, a missing PR (HTTP 404) is dropped
+only when the open PR list also omits it. A failed lookup otherwise keeps
+the candidate pending. Required status checks follow advertised pages and
+search beyond short pages for missing contexts. When restoring a timed-out
+merge fails, only the remaining PRs re-enter staging directly. The timed-out
+PR needs a newer schedule event after a failed restoration or a bounce.
+An open PR whose detail response omits the base branch keeps its candidate
+pending until the target can be verified.
 
-The same admission gate runs in three places so unmergeable PRs cannot slip in
-after admission: `readyNumbers` (new candidates), `resolve` (requeued and
-bisected candidates, including after a native-merge timeout), and the `land`
-preflight before each PR is released. A candidate `resolve` drops for a gate
-block is dropped from the batch regardless of whether its best-effort
-`merge-queue: pending` status annotation succeeds (a failed status POST never
-holds the queue head).
-If a PR loses its approval or turns a required check red while its batch is
-being tested, `land` does not release it into a doomed native merge and does not
-land later PRs from a staging tree that contained it: it sets `merge-queue` to
-`error` on the blocked PR and requeues the remaining PRs for a fresh staging
-run without it. A PR left with auto-merge scheduled can be picked up by a future
-`readyNumbers` pass once it satisfies the gate again.
+Approval semantics mirror Forgejo's merge gate: approvals must be
+official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
+
+If a success write returns an error, the running worker still checks for
+shared heads and schedule changes. An ambiguous write cannot prove a merge.
+When the schedule is withdrawn or the PR closes without merging, the worker
+retries failed revocation of its own success before dropping the batch.
+
+During release, shunt renews its lease between validation steps. After a
+partial timeout recovery, the active worker retries the interrupted step
+without granting success again. After restoring a consumed schedule it pins
+the first observed event, even if the first read failed. The forge does not
+identify the new event in the write response. If a timeout write fails, shunt only retries
+it against the original success record. Before cancelling after repeated
+timeouts, it checks that its block still applies. On restart an unresolved
+terminal status may require a fresh schedule.
+
+Before cancelling a rejected PR, shunt checks that the same schedule
+is still active, then checks for a release granted during the timeline
+read. The built-in client compares timeline event IDs. Embedded clients
+supply the transition time. If a timeout involves a shared head with
+no recorded release in this attempt, shunt leaves the status untouched
+until the head is unique. A forge can still change between the last read
+and the write.
 
 Separately, a PR whose scheduled native merge still does not complete within
 `nativeMergeTimeout` (5 minutes) accumulates a strike keyed by its head SHA.
@@ -245,7 +345,13 @@ consumer-side store interface, and the concrete bbolt implementation lives in
 the more specific `checkpoint/bolt` package. Restored active batches are
 conservatively re-queued for fresh staging instead of resuming an old staging
 branch/run, so shunt does not release additional PRs from a result that may now
-be stale. A PR released before the restart may still finish through the forge;
+be stale. On completion the built-in client retains protected or moved staging refs
+and logs a warning if it cannot read protection or the branch tip. On restore it retires a
+generated staging branch only if it is unprotected and its tip still matches
+the checkpoint. Restore failures leave the checkpoint available for retry.
+Reserve the staging namespace for shunt. The forge reads and deletes a branch
+in separate requests.
+A PR released before the restart may still finish through the forge;
 it was released only after a passing batch, and the remaining PRs are re-staged
 on the resulting base. The production command wires the default bbolt
 implementation when `SHUNT_STATE_PATH` is set. That store persists one snapshot

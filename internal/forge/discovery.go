@@ -2,9 +2,11 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 )
 
@@ -65,6 +67,32 @@ type BranchProtection struct {
 	DismissStaleApprovals         bool  `json:"dismiss_stale_approvals"`
 }
 
+func matchBranchRule(name, branch string) (bool, error) {
+	if name == "" || strings.ContainsAny(name, `\[]{}`) || strings.Contains(name, "**") {
+		return false, fmt.Errorf("unsupported branch protection rule %q", name)
+	}
+	// Discovery asks about the whole staging prefix, not a sample ref.
+	// A rule overlaps if it can match the prefix and the remaining pattern
+	// contains no slash. Literal branch names cannot contain '*'.
+	if prefix, staging := strings.CutSuffix(branch, "*"); staging {
+		if !strings.ContainsAny(name, "*?") {
+			return path.Match(strings.ToLower(branch), strings.ToLower(name))
+		}
+		last := strings.LastIndexByte(name, '/') + 1
+		for i := range name[last:] {
+			if match, err := path.Match(name[:last+i], prefix); match || err != nil {
+				return match, err
+			}
+		}
+		return path.Match(name, prefix)
+	}
+	if strings.ContainsAny(name, "*?") {
+		// Wildcards are case-sensitive and cannot cross a slash.
+		return path.Match(name, branch)
+	}
+	return strings.EqualFold(name, branch), nil
+}
+
 // Hook is the subset of a Forgejo/Gitea repository webhook we manage.
 type Hook struct {
 	ID     int64             `json:"id"`
@@ -94,8 +122,16 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 	branch := url.PathEscape(base)
 	getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
 	if getErr != nil {
-		if !strings.Contains(getErr.Error(), "http 404") {
+		if !errors.Is(getErr, ErrNotFound) {
 			return false, getErr
+		}
+		// A missing exact rule may still be covered by a shared rule.
+		rule, err := c.ProtectedBranch(ctx, owner, repo, base)
+		if err != nil {
+			return false, err
+		}
+		if rule.RuleName != "" {
+			return false, fmt.Errorf("refusing to shadow protection %q for %q", rule.RuleName, base)
 		}
 		body := map[string]any{
 			"rule_name":                  base,
@@ -111,6 +147,9 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 		}
 		return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/branch_protections", path), body, nil)
 	}
+	if bp.RuleName != "" && bp.RuleName != base {
+		return false, fmt.Errorf("refusing to edit protection %q for %q", bp.RuleName, base)
+	}
 	ctxs := append([]string(nil), bp.StatusCheckContexts...)
 	wl := withoutString(bp.PushWhitelistUsernames, botUser)
 	need := false
@@ -123,6 +162,25 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 	}
 	if !bp.EnableStatusCheck || !bp.EnablePush || !bp.EnablePushWhitelist {
 		need = true
+	}
+	// Legacy responses without a name can establish a no-op, never a write.
+	if need && bp.RuleName == "" {
+		return false, errors.New("missing branch protection rule name")
+	}
+	// Even a compliant exact rule can be shadowed by a shared push grant.
+	rule, err := c.ProtectedBranch(ctx, owner, repo, base)
+	if err != nil {
+		return false, err
+	}
+	if rule.RuleName != base {
+		return false, fmt.Errorf("exact protection for %q is not effective", base)
+	}
+	// Compare every field the patch replaces against the later list read.
+	if bp.EnableStatusCheck != rule.EnableStatusCheck || bp.EnablePush != rule.EnablePush ||
+		bp.EnablePushWhitelist != rule.EnablePushWhitelist ||
+		!sameStringSet(bp.StatusCheckContexts, rule.StatusCheckContexts) ||
+		!sameStringSet(bp.PushWhitelistUsernames, rule.PushWhitelistUsernames) {
+		return false, fmt.Errorf("branch protection changed during discovery for %q", base)
 	}
 	if !need {
 		return false, nil
@@ -141,15 +199,25 @@ func (c *Client) EnsureBranchProtection(ctx context.Context, owner, repo, base, 
 // staging branches for base.
 func (c *Client) EnsureStagingBranchProtection(ctx context.Context, owner, repo, base, botUser string) (changed bool, err error) {
 	rule := stagingBranchProtectionRule(base)
-	var bp BranchProtection
+	bp, err := c.ProtectedBranch(ctx, owner, repo, rule)
+	if err != nil {
+		return false, err
+	}
 	path := repoPath(owner, repo)
 	branch := url.PathEscape(rule)
-	getErr := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
-	if getErr != nil {
-		if !strings.Contains(getErr.Error(), "http 404") {
-			return false, getErr
+	if bp.RuleName == "" {
+		// Confirm absence by name before creating a rule.
+		err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/branch_protections/%s", path, branch), nil, &bp)
+		if err == nil {
+			return false, errors.New("inconsistent staging protection listing")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return false, err
 		}
 		return true, c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/branch_protections", path), stagingBranchProtectionBody(rule, botUser, true), nil)
+	}
+	if bp.RuleName != rule {
+		return false, fmt.Errorf("protection %q overlaps staging rule %q", bp.RuleName, rule)
 	}
 	if bp.EnablePush &&
 		bp.EnablePushWhitelist &&
