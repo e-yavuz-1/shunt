@@ -259,3 +259,21 @@ func TestLateGrantSurvivesRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestLateGrantDoesNotBlockOtherPRs(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", StatusCtx: "queue", MaxBatch: 1}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 1 || m.staged[0][0] != 1 {
+		t.Fatalf("first batch=%v err=%v", m.staged, err)
+	}
+	grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: "other-stage"}
+	m.latestStatus[1] = grant
+	for range 4 {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.latestStatus[1] != grant || m.latestStatus[2].Status != "success" {
+		t.Fatalf("expected only PR 2 to be released, got %v", m.statuses)
+	}
+}
