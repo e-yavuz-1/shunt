@@ -154,11 +154,16 @@ health endpoint returns 404). A 429 response starts a separate cooldown, which
 a successful health probe does not clear; its `Retry-After` value is honored
 when present.
 
-Topic discovery creates bot-only protection for `mq/<base>/staging*`.
-If another rule covers any part of this prefix first, discovery skips the
-repository. Place the bot-only rule before overlapping rules.
-Staging refs are immutable per attempt and retained for
-audit/debug links; do not point unrelated workflows or branches at that prefix.
+Topic discovery configures bot-only protection for `mq/<base>/staging*` when
+registering a queue or replacing it after a configuration change. If another
+rule covers any part of this prefix first, registration fails. An existing
+queue for the same repository and base keeps running. Refreshes with
+unchanged settings skip this check. Place the bot-only rule before
+overlapping rules.
+
+Use this prefix only for shunt. The built-in client retains protected or
+moved staging branches. It can remove an unprotected branch if the tip
+still matches the staging commit.
 
 Repos can override safe queue tunables with `.shunt.yml` in the repo root. In
 multi-repo mode, shunt reads it from the discovered default branch before
@@ -223,7 +228,7 @@ Logs are structured JSON on stdout, with stable fields such as `component`,
 Shunt reports `merge_timeout` once per release even if recovery takes several polls.
 Failed writes during release or recovery emit `merge_release_failed` or
 `merge_recovery_failed`. The `operation` field identifies the failed step
-(`release`, `block`, `schedule`, `pending`, or `revoke`). The
+(`claim`, `release`, `block`, `schedule`, `pending`, or `revoke`). The
 `queue_status_not_required` warning means the base branch rule needs
 to explicitly require the configured queue status. Runtime errors report
 the HTTP status, cancellation, deadline or error type without raw Git or

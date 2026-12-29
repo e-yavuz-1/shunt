@@ -15,7 +15,8 @@ type timeoutForge struct {
 }
 
 func (f *timeoutForge) AutomergeState(ctx context.Context, owner, repo string, n int) (forge.AutomergeState, error) {
-	if f.fault == "timeline" && f.latestStatus[n].Status == "error" {
+	if (f.fault == "timeline" && f.latestStatus[n].Status == "error") ||
+		(f.fault == "restored timeline" && f.restores == 1) {
 		f.fault = ""
 		return forge.AutomergeState{}, forge.ErrUnavailable
 	}
@@ -31,7 +32,7 @@ func (f *timeoutForge) ScheduleAutomerge(ctx context.Context, owner, repo string
 }
 
 func TestTimeoutResume(t *testing.T) {
-	for _, fault := range []string{"timeline", "listing", "pending"} {
+	for _, fault := range []string{"timeline", "restored timeline", "listing", "pending"} {
 		t.Run(fault, func(t *testing.T) {
 			f := &timeoutForge{mock: newMock(-1, 1)}
 			e := New(Config{Base: "main", StatusCtx: "merge-queue"}, f, f)
@@ -41,6 +42,11 @@ func TestTimeoutResume(t *testing.T) {
 				if err := e.Reconcile(t.Context()); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if fault == "restored timeline" {
+				// Consume the schedule so restoring it creates a new event.
+				f.failNativeMerge = 1
+				f.advanceNative()
 			}
 			now = now.Add(nativeMergeTimeout + time.Second)
 			f.fault = fault
@@ -52,10 +58,14 @@ func TestTimeoutResume(t *testing.T) {
 				t.Fatalf("expected interrupted timeout, got %v, %v", err, f.statuses)
 			}
 			f.listErr = nil
-			for range 2 {
-				if err := e.Reconcile(t.Context()); err != nil {
-					t.Fatal(err)
-				}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.latestStatus[1]; got.Status != "pending" || got.Description != queueRestoreDescription {
+				t.Fatalf("expected pending after restoration, got %+v, strikes %v", got, e.mergeStrikes)
+			}
+			if err := e.Reconcile(t.Context()); err != nil {
+				t.Fatal(err)
 			}
 			if len(f.staged) != 2 || f.restores != 1 || e.mergeStrikes["head-1"] != 1 || f.latestStatus[1].Status == "success" {
 				t.Fatalf("expected one recovery and fresh staging, got %v, %v, %v", f.staged, f.calls, e.mergeStrikes)

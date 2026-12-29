@@ -33,7 +33,7 @@ func (f finalRunLink) RunStatusWithTarget(context.Context, string, string, strin
 }
 
 func TestRecheckedRunLink(t *testing.T) {
-	cfg := Config{Owner: "o", Repo: "r", InstanceURL: "https://forge.example.org/git/", PublicURL: "https://public.example.org/code"}
+	cfg := Config{Owner: "o", Repo: "r", InstanceURL: "https://forge.example.org/git/", PublicURL: "https://public.example.org/code/"}
 	const fallback = "https://public.example.org/code/o/r/commit/tested"
 	for link, want := range map[string]string{
 		"https://forge.example.org/git/runs/2?job=a#step": "https://public.example.org/code/runs/2?job=a#step",
@@ -48,6 +48,34 @@ func TestRecheckedRunLink(t *testing.T) {
 		var got string
 		if _, err := e.recheckGate(t.Context(), &activeBatch{stagingSHA: "tested"}, &got); err != nil || got != want {
 			t.Errorf("recheck %q: got %q, %v", link, got, err)
+		}
+	}
+}
+
+func TestReleaseTargetWithTrailingSlash(t *testing.T) {
+	const base = "https://forge.example.org/git"
+	for _, tc := range []struct {
+		target string
+		owned  bool
+	}{
+		{base + "/o/r/commit/tested", true},
+		{base + "//o/r/commit/tested", true}, // Issued before trimming the configured slash.
+		{base + "//o/r/commit/other", false},
+		{base + "/o//r/commit/tested", false},
+	} {
+		m := newMock(-1, 1)
+		e := New(Config{Owner: "o", Repo: "r", InstanceURL: base + "/", StatusCtx: "queue"}, m, m)
+		if got := e.commitURL("tested"); got != base+"/o/r/commit/tested" {
+			t.Errorf("unexpected commit link %q", got)
+		}
+		if err := e.setQueueStatus(t.Context(), "head-1", "success", landingSuccessDescription, tc.target); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.revokeRelease(t.Context(), 1, "head-1", "tested"); err != nil {
+			t.Fatal(err)
+		}
+		if revoked := m.latestStatus[1].Status == "pending"; revoked != tc.owned {
+			t.Errorf("target %q: revoked = %t, want %t", tc.target, revoked, tc.owned)
 		}
 	}
 }
