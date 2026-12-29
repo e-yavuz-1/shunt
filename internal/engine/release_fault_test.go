@@ -239,3 +239,23 @@ func TestSharedHeadDuringAdmission(t *testing.T) {
 		t.Fatalf("staged=%v listings=%d err=%v", m.staged, m.listCalls, err)
 	}
 }
+
+func TestLateGrantSurvivesRejection(t *testing.T) {
+	for _, mode := range []string{"cancelled", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
+			drive(e, 1)
+			if mode == "cancelled" {
+				m.automerge[1], m.scheduleLive[1] = false, false
+			} else {
+				m.runStatus = "failure"
+			}
+			grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: "other-stage"}
+			m.latestStatus[1] = grant
+			if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1] != grant || m.bounced[1] || len(e.active) != 0 {
+				t.Fatalf("err=%v statuses=%v bounced=%v active=%d", err, m.statuses, m.bounced, len(e.active))
+			}
+		})
+	}
+}

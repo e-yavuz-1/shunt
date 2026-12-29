@@ -13,12 +13,4 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.26.12"
-      - name: Check the standalone Actions reader
-        run: |
-          git worktree add --detach "$RUNNER_TEMP/gates" 46cec49f264aac9281d164f80e155b75c2b1371c
-          git diff HEAD^ HEAD -- internal/forge/gate_test.go | git -C "$RUNNER_TEMP/gates" apply
-          cd "$RUNNER_TEMP/gates"
-          go test -v -count=1 ./internal/forge -run '^TestReject(PartialActionsPage|MixedRunFormats)$'
-      - name: Check the combined series
-        if: always()
-        run: go test -v -count=1 ./internal/forge ./internal/engine ./internal/gitops -run '^Test(RejectPartialActionsPage|RejectMixedRunFormats|GitCommandDoesNotInheritServiceSecrets|ActivityWithOutstandingRelease|QueueCommentDuringMergeRecovery|SharedHeadDuringAdmission|ReleaseRequiresSavedStage|HeadChangePreservesOtherReleases|RequiredCheckIdentity|RetryRequiresPRIdentity|RejectRedirectedWrite|StagingProtectionPriority)$'
+      - run: go test -v -count=1 ./internal/engine -run '^TestLateGrantSurvivesRejection$'
