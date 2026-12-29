@@ -62,6 +62,32 @@ func TestUnlinkedSuccessDuringGate(t *testing.T) {
 	}
 }
 
+func TestUnlinkedSuccessWithoutOwnership(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		m := newMock(-1, 1, 2)
+		m.protection = forge.BranchProtection{EnableStatusCheck: true, StatusCheckContexts: []string{"queue"}}
+		e := traceEngine(m, 4)
+		e.cfg.Policy.builtInForge = true
+		drive(t, e, 1)
+		grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription}
+		if restart {
+			// The checkpoint has the tested head but not the original schedule.
+			grant.CreatedAt = e.now().Add(time.Second)
+			m.automergeAt[1] = grant.CreatedAt.Add(2 * time.Second)
+			e = New(e.cfg, m, m)
+			e.cfg.Policy.builtInForge = true
+			e.now = func() time.Time { return grant.CreatedAt.Add(3 * time.Second) }
+		} else {
+			m.automerge[1], m.scheduleLive[1] = false, false
+		}
+		m.prStatuses["head-1"] = []forge.CommitStatus{grant}
+		drive(t, e, 6)
+		if m.latestStatus(1) != grant || !m.prs[2].Merged {
+			t.Errorf("restart=%t merged=%v writes=%v", restart, m.merged, m.statuses)
+		}
+	}
+}
+
 func TestHeadChangeWithUnidentifiedGrant(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", StatusCtx: "queue"}, treeForge{m}, m)

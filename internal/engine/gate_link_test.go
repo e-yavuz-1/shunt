@@ -144,6 +144,16 @@ func TestCommitLinkOwnership(t *testing.T) {
 	}
 }
 
+func TestRestoreLegacyCommitLink(t *testing.T) {
+	const base = "https://forge.example.org/git"
+	m := newMock(-1, 1)
+	e := New(Config{Owner: "o", Repo: "r", InstanceURL: base + "/"}, m, m)
+	a := &activeBatch{stagingSHA: "tip", debugURL: base + "//o/r/commit/tip"}
+	if got := e.restoreBatch(e.snapshotBatch(a), nil).debugURL; got != base+"/o/r/commit/tip" {
+		t.Fatalf("restored fallback link = %q", got)
+	}
+}
+
 func TestRunLinkValidation(t *testing.T) {
 	const base = "https://forge.example.org/git"
 	const external = "https://ci.example.org/runs/1"
