@@ -52,6 +52,7 @@ type activeBatch struct {
 	prs           []forge.PullRequest
 	stagingBranch string
 	stagingSHA    string
+	baseSHA       string
 	debugURL      string
 	baseGen       int
 	outcome       string
@@ -103,7 +104,7 @@ var (
 
 // Stager builds an integration ("staging") branch from a base + PR head refs.
 type Stager interface {
-	BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (sha string, conflictPR int, err error)
+	BuildStaging(ctx context.Context, base, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error)
 }
 
 type Engine struct {
@@ -212,6 +213,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 		e.observeQueue()
 		return err
 	}
+	ctx = e.currentWindow(ctx)
 	if err := e.reconcileContextErr(ctx); err != nil {
 		return err
 	}
@@ -219,6 +221,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	ctx = e.currentWindow(ctx)
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
+		ctx = e.currentWindow(ctx)
 		for len(e.active) < e.activeLimit() {
 			var started bool
 			started, err = e.startNext(ctx)
@@ -597,10 +600,10 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 
 	refs := make([]gitops.MergedRef, len(prs))
 	for i, p := range prs {
-		refs[i] = gitops.MergedRef{PR: p.Number, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
+		refs[i] = gitops.MergedRef{PR: p.Number, Head: p.Head.Sha, Ref: fmt.Sprintf("refs/pull/%d/head", p.Number)}
 	}
 	stagingBranch := e.stagingBranch()
-	sha, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
+	stage, conflictPR, err := e.st.BuildStaging(ctx, e.cfg.Base, stagingBranch, refs)
 	if err != nil {
 		if conflictPR > 0 {
 			if e.cfg.Metrics != nil {
@@ -608,6 +611,7 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 			}
 			return false, e.handleStagingConflict(ctx, prs, conflictPR)
 		}
+		e.enqueue(cand)
 		return false, err
 	}
 	phase := "waiting_gate"
@@ -615,10 +619,12 @@ func (e *Engine) startNext(ctx context.Context) (bool, error) {
 		phase = "bisecting"
 		delete(e.bisectOrigins, cand[0])
 	}
+	sha := stage.SHA
 	a := &activeBatch{
 		prs:           prs,
 		stagingBranch: stagingBranch,
 		stagingSHA:    sha,
+		baseSHA:       stage.Base,
 		baseGen:       e.baseGen,
 		phase:         phase,
 		phaseSince:    e.now(),
@@ -908,11 +914,13 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				e.logger.Warn("PR bounced: native merge repeatedly did not complete", "pr", staged.Number, "head", short(staged.Head.Sha))
 				e.requeueActiveRemainder("requeued after an earlier PR failed to merge", a.prs[1:])
 				e.cleanupBatch(ctx, a)
+				ctx = e.currentWindow(ctx)
 				e.bounce(ctx, staged.Number, staged.Head.Sha,
 					"the forge did not complete its scheduled merge after repeated attempts", "error", a.debugURL)
 				return true, merged, nil
 			}
 			e.cleanupBatch(ctx, a)
+			ctx = e.currentWindow(ctx)
 			if err := e.scheduleAutomerge(ctx, current); err != nil {
 				e.requeueActiveRemainder("requeued after merge restoration failed", a.prs[1:])
 				return false, merged, fmt.Errorf("restore auto-merge for PR #%d: %w", staged.Number, err)
@@ -1179,6 +1187,7 @@ func (e *Engine) skipLand(ctx context.Context, staged, current forge.PullRequest
 func (e *Engine) bisectOrBounce(ctx context.Context, a *activeBatch, status string) (bool, error) {
 	nums := numbersOf(a.prs)
 	e.cleanupBatch(ctx, a)
+	ctx = e.currentWindow(ctx)
 
 	if len(nums) == 1 {
 		bounced := e.bounce(ctx, nums[0], a.prs[0].Head.Sha, fmt.Sprintf("merge-queue gate **%s**", status), gateOutcomeStatus(status), a.debugURL)
@@ -1343,12 +1352,13 @@ func (e *Engine) removeActive(a *activeBatch) {
 	}
 }
 
-// cleanupBatch removes the batch from the active list and deletes its staging
-// branch. Called on every path that finishes with a batch (land, skip, bounce).
+// cleanupBatch retires the batch even when the forge protects its staging ref.
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
+	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
-	if err := e.fc.DeleteBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch); err != nil {
-		e.logger.Warn("failed to delete staging branch",
+	reader, _ := e.fc.(branchReader)
+	if err := e.deleteUnprotectedStaging(ctx, reader, a.stagingBranch, a.stagingSHA); err != nil {
+		e.logger.Warn("staging cleanup failed", "event", "branch_cleanup_failed",
 			"branch", a.stagingBranch, "error", err)
 	}
 }
