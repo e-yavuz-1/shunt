@@ -283,7 +283,7 @@ func (m *mock) advanceNative() {
 	}
 }
 
-func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (string, int, error) {
+func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []gitops.MergedRef) (gitops.Staging, int, error) {
 	var nums []int
 	for _, r := range refs {
 		nums = append(nums, r.PR)
@@ -292,11 +292,11 @@ func (m *mock) BuildStaging(_ context.Context, _, stagingBranch string, refs []g
 	m.stagingBranches = append(m.stagingBranches, stagingBranch)
 	baseMerged := m.conflictBasePR > 0 && m.prs[m.conflictBasePR].Merged
 	if idx := indexOfNum(nums, m.conflictPR); idx > 0 || (idx == 0 && (m.conflictFirst || baseMerged)) {
-		return "", m.conflictPR, fmt.Errorf("staging conflict")
+		return gitops.Staging{}, m.conflictPR, fmt.Errorf("staging conflict")
 	}
 	sha := fmt.Sprintf("stage-%v", nums)
 	m.batchOf[sha] = nums
-	return sha, 0, nil
+	return gitops.Staging{SHA: sha}, 0, nil
 }
 
 func drive(e *Engine, n int) {
@@ -1052,6 +1052,36 @@ func TestFreeSlotEvictionDeletesStagingBranch(t *testing.T) {
 	}
 	if got := len(e.active); got != 1 || numbersOf(e.active[0].prs)[0] != 3 {
 		t.Fatalf("active = %#v, want only batch 3 remaining", e.active)
+	}
+}
+
+type unreadableProtection struct{ *mock }
+
+func (unreadableProtection) ProtectedBranch(context.Context, string, string, string) (forge.BranchProtection, error) {
+	return forge.BranchProtection{}, forge.ErrUnavailable
+}
+
+func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
+	for _, mode := range []string{"protected", "unavailable", "unprotected"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main"}, m, m)
+			a := &activeBatch{stagingBranch: "mq/main/staging-1"}
+			e.active = []*activeBatch{a}
+			want := "[]"
+			switch mode {
+			case "protected":
+				m.protection.RuleName = "mq/main/staging*"
+			case "unavailable":
+				e.fc = unreadableProtection{m}
+			case "unprotected":
+				want = "[delete:" + a.stagingBranch + "]"
+			}
+			e.cleanupBatch(t.Context(), a)
+			if len(e.active) != 0 || fmt.Sprint(m.calls) != want {
+				t.Fatalf("active=%d calls=%v, want no active batches and %s", len(e.active), m.calls, want)
+			}
+		})
 	}
 }
 
@@ -2681,10 +2711,10 @@ type contextBlockingStager struct {
 	hasDeadline bool
 }
 
-func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (string, int, error) {
+func (s *contextBlockingStager) BuildStaging(ctx context.Context, _ string, _ string, _ []gitops.MergedRef) (gitops.Staging, int, error) {
 	s.deadline, s.hasDeadline = ctx.Deadline()
 	<-ctx.Done()
-	return "", 0, ctx.Err()
+	return gitops.Staging{}, 0, ctx.Err()
 }
 
 type deadlineSaveCheckpointStore struct{}

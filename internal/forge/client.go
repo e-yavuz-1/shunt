@@ -301,6 +301,22 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	return out, nil
 }
 
+func (c *Client) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	var b struct {
+		Commit struct {
+			ID string `json:"id"`
+		} `json:"commit"`
+	}
+	path := fmt.Sprintf("/repos/%s/branches/%s", repoPath(owner, repo), url.PathEscape(branch))
+	if err := c.do(ctx, http.MethodGet, path, nil, &b); err != nil {
+		return "", err
+	}
+	if b.Commit.ID == "" {
+		return "", errors.New("missing branch tip")
+	}
+	return b.Commit.ID, nil
+}
+
 // GetPR fetches a single pull request.
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest

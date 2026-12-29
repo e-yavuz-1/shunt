@@ -15,6 +15,8 @@ All notable changes to this project are documented here. The format is based on
 - A positive `mq.Config.LeaseTTL` now enables queue ownership checks when
   the checkpoint store implements `AcquireLease`. Hosts that manage their
   own lock should leave this field at zero.
+- The built-in client retains staging branches when a protection rule
+  matches or the forge cannot confirm that the branch is unprotected.
 
 ### Security
 

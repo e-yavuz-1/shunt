@@ -160,8 +160,9 @@ queue for the same repository and base keeps running. Refreshes with
 unchanged settings skip this check. Place the bot-only rule before
 overlapping rules.
 
-Staging refs are immutable per attempt and retained for
-audit/debug links; do not point unrelated workflows or branches at that prefix.
+Use this prefix only for shunt. The built-in client retains protected or
+moved staging branches. It can remove an unprotected branch if the tip
+still matches the staging commit.
 
 Repos can override safe queue tunables with `.shunt.yml` in the repo root. In
 multi-repo mode, shunt reads it from the discovered default branch before
