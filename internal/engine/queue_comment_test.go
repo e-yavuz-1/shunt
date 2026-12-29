@@ -52,6 +52,16 @@ func TestRecheckedRunLink(t *testing.T) {
 	}
 }
 
+func TestPublicRunLinkAtHostRoot(t *testing.T) {
+	const public = "https://forge.example.org"
+	e := New(Config{InstanceURL: public + "/git", PublicURL: public}, nil, nil)
+	for _, link := range []string{public + "/git/runs/2", public + "/runs/2"} {
+		if got := e.publicRunURL(link, "tested"); got != public+"/runs/2" {
+			t.Errorf("run link %q became %q", link, got)
+		}
+	}
+}
+
 func TestTerminalCommentLeavesQueueCache(t *testing.T) {
 	m := newMock(-1, 1)
 	e := New(Config{Base: "main", QueueComments: true}, m, m)
