@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        ref: [7c72c8feb6ddf868498a9ed69a11633e8f7b375f, afc63f4f6bacd14b39b93747cad28bec85387d42]
+        ref: [61a51f46d15608be3cb2bf643aedd7583aea4780, cf87c323525fe0bd0c40328071fdd3e80bca66cb, 1c7aa2a66a2485280dfad3cbb87c6883594d0038, 3b47f9dc1e4df7d298ba32eb4dfa3411e74d9628]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [suite]
+        profile: [suite, rate20, protected20, wide20]
     env:
       GOMAXPROCS: "2"
       PROFILE_SET: ${{ matrix.profile }}
@@ -48,12 +48,12 @@ jobs:
       - name: Build both queue engines with the same fixture
         run: |
           set -euo pipefail
-          before=a7237597e35accd2fe6dd1e624442d3b2bd985a9
+          before=7c72c8feb6ddf868498a9ed69a11633e8f7b375f
           baseline=$(git rev-parse "$before^{tree}")
-          tree=$(git merge-tree --write-tree 070f4790e2b5f51ed19a02881addd948f573b493 c394c4e4790d38d677dcad972c2a610cfb23d010)
-          test "$baseline" = 7758bcb9110cfb6cfab0bb36ef109831ae9f4bae
-          test "$tree" = "$(git rev-parse 7c72c8feb6ddf868498a9ed69a11633e8f7b375f^{tree})"
-          test "$tree" = 1d2a72c779bfa82c7b2b1f8bfad0a1870af55e0b
+          tree=$(git merge-tree --write-tree 070f4790e2b5f51ed19a02881addd948f573b493 8b252e57c2de48ad5e1bdcd50bfb4d81ccf42848)
+          test "$baseline" = 1d2a72c779bfa82c7b2b1f8bfad0a1870af55e0b
+          test "$tree" = "$(git rev-parse 1c7aa2a66a2485280dfad3cbb87c6883594d0038^{tree})"
+          test "$tree" = 314bd0a55c6519288d0d693b9ca37818f9b822e0
           git diff --stat "$baseline" "$tree"
           for rev in before after; do
             dst="$RUNNER_TEMP/$rev"
@@ -108,7 +108,7 @@ jobs:
           go-version: "1.26.12"
       - name: Compile queue fixture
         run: |
-          git worktree add --detach "$RUNNER_TEMP/after" 7c72c8feb6ddf868498a9ed69a11633e8f7b375f
+          git worktree add --detach "$RUNNER_TEMP/after" 1c7aa2a66a2485280dfad3cbb87c6883594d0038
           git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/after/internal/engine/load_linux_test.go"
           (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/after.test" ./internal/engine)
       - name: Verify lease expiry and takeover with two engines
