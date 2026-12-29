@@ -122,6 +122,10 @@ durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not
 coordinate replicas.
 
+The built-in client requests 100 open PRs per page. If the first request
+returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
+client lifetime. Each scan starts from page one.
+
 Each `Reconcile()` tick advances one step. Ticks are driven by relevant
 Forgejo/Gitea webhooks when available, with `SHUNT_POLL_INTERVAL` as the
 backstop so a missed webhook only delays progress:

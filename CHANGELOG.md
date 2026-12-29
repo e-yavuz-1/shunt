@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format is based on
   cannot verify that the queue status is explicitly required.
   Embedded clients can opt in through `mq.BranchProtectionWithChecks`.
 
+- A positive `mq.Config.LeaseTTL` now enables queue ownership checks when
+  the checkpoint store implements `AcquireLease`. Hosts that manage their
+  own lock should leave this field at zero.
 ### Security
 
 - Building shunt now requires Go 1.26.12 or later for standard library
