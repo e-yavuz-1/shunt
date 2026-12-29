@@ -165,6 +165,55 @@ func TestHealthProbeUsesRootURLAndVersionFallback(t *testing.T) {
 	}
 }
 
+func TestMissingProbeDoesNotConfirmDeletion(t *testing.T) {
+	resetProcessLimiter(t)
+	var versions, deletes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			deletes++
+		case r.URL.Path == "/api/v1/version":
+			versions++
+		case r.URL.Path != "/api/healthz":
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL, testResilienceConfig())
+	if err := c.DeleteBranch(t.Context(), "o", "r", "topic"); err != nil {
+		t.Fatalf("already deleted branch: %v", err)
+	}
+	expireCircuit(c)
+	if ok, err := c.CancelAutomerge(t.Context(), "o", "r", 7); ok || !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotFound) {
+		t.Errorf("CancelAutomerge = %v, %v, want false and unavailable", ok, err)
+	}
+	expireCircuit(c)
+	if err := c.DeleteBranch(t.Context(), "o", "r", "topic"); !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotFound) {
+		t.Errorf("DeleteBranch = %v, want unavailable", err)
+	}
+	if versions != 2 || deletes != 1 {
+		t.Fatalf("version probes/deletes = %d/%d, want 2/1", versions, deletes)
+	}
+}
+
+func TestProbeConflictDoesNotConfirmSchedule(t *testing.T) {
+	resetProcessLimiter(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/healthz" {
+			t.Errorf("unexpected request to %s", r.URL.Path)
+		}
+		http.Error(w, "already scheduled", http.StatusConflict)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL, testResilienceConfig())
+	expireCircuit(c)
+	got, err := c.ScheduleAutomerge(t.Context(), "o", "r", 7, "merge", "head")
+	if got.Eligible || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("ScheduleAutomerge = %+v, %v, want ineligible and unavailable", got, err)
+	}
+}
+
 func TestHealthProbeDoesNotFallbackAfterNon404(t *testing.T) {
 	resetProcessLimiter(t)
 	var versionRequests int

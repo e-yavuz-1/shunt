@@ -155,12 +155,20 @@ func TestTimeoutReleaseOwnership(t *testing.T) {
 }
 
 func TestRestartWithForeignRelease(t *testing.T) {
-	for _, target := range []string{"https://forge.example/commit/other", ""} {
-		t.Run(target, func(t *testing.T) {
+	for _, mode := range []string{"foreign", "missing", "late missing"} {
+		t.Run(mode, func(t *testing.T) {
 			f := &timeoutWriter{mock: newMock(-1, 1, 2)}
 			e := New(Config{Base: "main", StatusCtx: "queue", MaxBatch: 1}, f, f.mock)
 			old := forge.CommitStatus{Status: "success", Description: landingSuccessDescription, Context: "queue",
-				TargetURL: target, CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+				CreatedAt: time.Now().Add(-2 * nativeMergeTimeout)}
+			if mode == "foreign" {
+				old.TargetURL = "https://forge.example/commit/other"
+			}
+			if mode == "late missing" {
+				if err := e.Reconcile(t.Context()); err != nil || len(f.staged) != 1 || f.staged[0][0] != 1 {
+					t.Fatalf("expected PR 1 staged before the grant: %v %v", f.staged, err)
+				}
+			}
 			f.latestStatus[1] = old
 			for range 5 {
 				if err := e.Reconcile(t.Context()); err != nil {

@@ -106,6 +106,10 @@ durable checkpoint. Restored active batches are re-staged, as on process
 restart. bbolt and in-memory state are single-process options and do not
 coordinate replicas.
 
+The built-in client requests 100 open PRs per page. If the first request
+returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
+client lifetime. Each scan starts from page one.
+
 Each `Reconcile()` tick advances one step. Ticks are driven by relevant
 Forgejo/Gitea webhooks when available, with `SHUNT_POLL_INTERVAL` as the
 backstop so a missed webhook only delays progress:
@@ -155,14 +159,17 @@ of `1` preserves serial bisection. Every staging attempt uses a fresh immutable
 branch such as `mq/main/staging-<timestamp>-<sequence>`, so the gate workflow must
 keep matching `mq/**`.
 
+The built-in Git stager pins the fetched heads and records the starting
+commit. A failed fetch is retried without treating the PR as a merge conflict.
+The built-in stager clones only the base branch and limits staging to 15
+minutes or the caller's earlier deadline. A timeout is an infrastructure
+error, not a PR conflict.
+
 `land` releases only the first remaining PR. A commit status applies to every
 PR sharing that head, even across target branches. Shunt skips shared heads
 at admission and checks all open PRs again before publishing success.
-The built-in client requests 100 open PRs per page. If the first request
-returns HTTP 400 or 422, it retries at 50 and remembers that limit for the
-client lifetime. Each scan starts from page one. When a released head
-changes, one scan checks ownership of the old head. The new head is checked
-separately after any write.
+When a released head changes, one scan checks ownership of the old head.
+The new head is checked separately after any write.
 If another PR inherits a released head, the built-in client marks its own
 success pending on the next check. It matches the queue context, successful
 result, description and staging URL before writing. This also applies when
@@ -194,11 +201,8 @@ If the forge reports a merge before its first parent is visible, shunt
 retries verification until the original merge timeout. It still checks
 for other PRs sharing the head. A different first parent or missing
 evidence at the deadline sends the rest back for a fresh test.
-A failed fetch is retried without treating the PR as a merge conflict. Hosts
-using the public `mq.Stager` interface supply only the staging tip, so the
-first-parent check does not apply there. The built-in stager clones only
-the base branch and limits staging to 15 minutes or the caller's earlier
-deadline. A timeout is an infrastructure error, not a PR conflict.
+Hosts using the public `mq.Stager` interface supply only the staging tip,
+so the first-parent check does not apply there.
 
 Embedded clients can implement `mq.CommitStatusWithTarget` to supply the
 staging URL with the latest status. When revoking a queue success with no
@@ -207,7 +211,8 @@ Supply the status target or supersede the success on the forge to unblock
 recovery. A different staging URL identifies a foreign grant, which shunt
 leaves untouched during revocation. Admission skips a head with an outstanding
 queue success (even with a missing link on target-aware clients) until the forge merges it or the status is superseded.
-Other heads remain eligible.
+Other heads remain eligible, including when an unidentified grant arrives
+after staging but before shunt has tried to release the PR.
 
 Terminal outcomes are also written back to source PRs:
 
@@ -237,7 +242,7 @@ eligibility.
 Admission, retries and release wait if the list is unavailable (including
 HTTP 404), no rule matches, or the effective rule does not explicitly require
 the configured queue status. Each other required status must succeed on the
-current head. Status names are exact. Embedded clients can supply checks through
+current head. Status names are exact. A `*` is literal, not a wildcard. Embedded clients can supply checks through
 `mq.BranchProtectionWithChecks` without changing existing `mq.ForgeClient`
 implementations. If the combined lookup fails, admission waits.
 Shunt rechecks statuses and reviews before staging (including retries) and
@@ -262,7 +267,9 @@ retries failed revocation of its own success before dropping the batch.
 
 During release, shunt renews its lease between validation steps. After a
 partial timeout recovery, the active worker retries the interrupted step
-without granting success again. If a timeout write fails, shunt only retries
+without granting success again. After restoring a consumed schedule it pins
+the first observed event, even if the first read failed. The forge does not
+identify the new event in the write response. If a timeout write fails, shunt only retries
 it against the original success record. Before cancelling after repeated
 timeouts, it checks that its block still applies. On restart an unresolved
 terminal status may require a fresh schedule.

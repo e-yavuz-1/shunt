@@ -250,6 +250,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	ctx = e.currentWindow(ctx)
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
+		ctx = e.currentWindow(ctx)
 		for len(e.active) < e.activeLimit() {
 			var started bool
 			started, err = e.startNext(ctx)
@@ -555,6 +556,10 @@ func (e *Engine) getPR(ctx context.Context, n int) (forge.PullRequest, error) {
 	if err == nil && open && pr.Base.Ref == "" {
 		return forge.PullRequest{}, fmt.Errorf("cannot verify base branch for PR #%d", n)
 	}
+	if pr.MergeParentErr != nil {
+		e.logger.Warn("merge parent lookup failed", "event", "merge_check_failed", "operation", "merge_parent",
+			"pr", n, "head_sha", pr.Head.Sha, "error", logging.Error(pr.MergeParentErr))
+	}
 	return pr, err
 }
 
@@ -721,7 +726,7 @@ func (e *Engine) batchLogger(a *activeBatch) *slog.Logger {
 
 func (e *Engine) logMergeFailure(a *activeBatch, pr forge.PullRequest, operation string, err error) {
 	logger := e.batchLogger(a).With("pr", pr.Number, "head_sha", pr.Head.Sha, "operation", operation, "error", logging.Error(err))
-	if operation == "release" {
+	if operation == "claim" || operation == "release" {
 		logger.Error("native merge release failed", "event", "merge_release_failed")
 	} else {
 		logger.Error("native merge recovery failed", "event", "merge_recovery_failed")
@@ -978,8 +983,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				if err != nil {
 					return false, merged, err
 				}
-				if target == "" || target == e.commitURL(a.stagingSHA) {
+				if target == "" || e.matchesCommitURL(target, a.stagingSHA) {
 					if err := e.setQueueStatus(ctx, staged.Head.Sha, "error", "merge queue: PR changed before merge; re-queued", a.debugURL); err != nil {
+						e.logMergeFailure(a, staged, "revoke", err)
 						return false, merged, err
 					}
 				}
@@ -1020,6 +1026,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if !schedule.Scheduled {
 			return cancelled()
 		}
+		if r := a.recovery; r != nil && r.restored && !r.schedule.Scheduled {
+			// Pin the first successful read after restoration, even on a later tick.
+			r.schedule = schedule
+		}
 
 		ctx, err = e.renewWindow(ctx)
 		if err != nil {
@@ -1052,13 +1062,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("timeout block changed", a.prs)
 		}
 		if release {
-			if strings.TrimSpace(status.TargetURL) != "" && status.TargetURL != e.commitURL(a.stagingSHA) {
+			// A late grant we did not issue must not block unrelated heads.
+			missing := strings.TrimSpace(status.TargetURL) == ""
+			owned := e.matchesCommitURL(status.TargetURL, a.stagingSHA)
+			if !missing && !owned || missing && !outstanding && hasStatusTarget(e.fc) {
 				return requeue("another attempt released this head", a.prs[1:])
 			}
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
 				return false, merged, nil
 			}
-			if !e.timeoutTargetMatches(status.TargetURL, e.commitURL(a.stagingSHA)) {
+			if !owned && (status.TargetURL != "" || hasStatusTarget(e.fc)) {
 				return false, merged, errors.New("cannot verify timed-out release ownership")
 			}
 			current, err = e.getPR(ctx, staged.Number)
@@ -1144,6 +1157,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				// A consumed schedule gets a new event. Pin it for pending retries.
 				restored, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 				if err != nil {
+					recovery.schedule = forge.AutomergeState{}
 					return false, merged, err
 				}
 				if !restored.Scheduled {
@@ -1189,6 +1203,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			}
 			ctx = e.currentWindow(ctx)
 			if err := e.setQueueStatus(ctx, staged.Head.Sha, "pending", landingClaimDescription, e.commitURL(a.stagingSHA)); err != nil {
+				e.logMergeFailure(a, staged, "claim", err)
 				return false, merged, err
 			}
 		}
@@ -1478,7 +1493,7 @@ func (e *Engine) releaseTarget(ctx context.Context, head string) (string, error)
 
 func (e *Engine) revokeRelease(ctx context.Context, number int, head, staging string) error {
 	target, err := e.releaseTarget(ctx, head)
-	if err != nil || target == "" || target != e.commitURL(staging) {
+	if err != nil || target == "" || !e.matchesCommitURL(target, staging) {
 		return err
 	}
 	err = e.setQueueStatus(ctx, head, "pending", "merge queue: release superseded", target)
@@ -1827,20 +1842,9 @@ func (e *Engine) removeActive(a *activeBatch) {
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
-	if a.stagingBranch == e.cfg.Base {
-		return
-	}
-	rule, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch)
-	if err != nil {
-		e.logger.Warn("cannot verify staging protection", "event", "branch_cleanup_failed", "branch", a.stagingBranch)
-		return
-	}
-	if rule.RuleName != "" {
-		return
-	}
 	reader, _ := e.fc.(branchReader)
 	if err := e.deleteUnprotectedStaging(ctx, reader, a.stagingBranch, a.stagingSHA); err != nil {
-		e.batchLogger(a).Warn("failed to delete staging branch", "event", "branch_cleanup_failed",
+		e.batchLogger(a).Warn("staging cleanup failed", "event", "branch_cleanup_failed",
 			"branch", a.stagingBranch, "error", logging.Error(err))
 	}
 }
@@ -2233,11 +2237,24 @@ func (e *Engine) oldestQueueAge() time.Duration {
 }
 
 func (e *Engine) commitURL(sha string) string {
+	canonical, _ := e.commitURLs(sha)
+	return canonical
+}
+
+// Older releases kept the configured trailing slash. Accept only the two
+// exact links for this staging commit, without normalizing a forge response.
+func (e *Engine) matchesCommitURL(target, sha string) bool {
+	canonical, legacy := e.commitURLs(sha)
+	return target == canonical || target == legacy
+}
+
+func (e *Engine) commitURLs(sha string) (canonical, legacy string) {
 	base := e.cfg.PublicURL
 	if base == "" {
 		base = e.cfg.InstanceURL
 	}
-	return fmt.Sprintf("%s/%s/%s/commit/%s", base, e.cfg.Owner, e.cfg.Repo, sha)
+	path := fmt.Sprintf("/%s/%s/commit/%s", e.cfg.Owner, e.cfg.Repo, sha)
+	return strings.TrimRight(base, "/") + path, base + path
 }
 
 // Rewrite forge run links without changing links to external CI providers.
