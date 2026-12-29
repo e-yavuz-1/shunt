@@ -1992,7 +1992,7 @@ func (e *Engine) queueCommentStatuses(ctx context.Context) ([]queueCommentStatus
 		}
 		for i, pr := range a.prs {
 			prState := state
-			if i == 0 && (a.blockPending != nil || a.recovery != nil) {
+			if i == 0 && a.timeoutLogged {
 				prState = "recovering from merge timeout"
 			} else if pr.Number == a.releasedPR {
 				prState = "released to forge; waiting for merge"
@@ -2291,7 +2291,7 @@ func (e *Engine) publicRunURL(link, sha string) string {
 		return link
 	}
 	// The public base can add a path prefix on the same host.
-	if strings.HasPrefix(link, public+"/") && !strings.HasPrefix(instance, public+"/") {
+	if strings.HasPrefix(link, public+"/") && (!strings.HasPrefix(instance, public+"/") || !strings.HasPrefix(link, instance+"/")) {
 		return link
 	}
 	path, ok := strings.CutPrefix(run.RequestURI(), strings.TrimRight(base.EscapedPath(), "/")+"/")
