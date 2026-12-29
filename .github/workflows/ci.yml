@@ -261,3 +261,24 @@ jobs:
                   print("gate timing", run.get("head_sha") or run.get("commit_sha"),
                         run.get("started_at"), run.get("completed_at") or run.get("stopped_at"))
           PY
+
+  regression:
+    if: inputs.suite == 'regression'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - name: Check ownership while the Git read is blocked
+        env:
+          REV: ${{ inputs.revision }}
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = "$REV"
+          go test -count=1 -v ./internal/engine -run '^Test(NativeReadDuringOwnership|GitNativeMergeEvidence|VerifiedReleaseScan|SharedHeadAppearsBetweenReleases|TreeReleaseCrash)$' | tee "$RUNNER_TEMP/regressions"
+          grep -q '^--- PASS: TestNativeReadDuringOwnership ' "$RUNNER_TEMP/regressions"
