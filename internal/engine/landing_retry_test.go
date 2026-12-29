@@ -1,6 +1,10 @@
 package engine
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,5 +52,60 @@ func TestUnownedSuccessDoesNotStarveLaterPR(t *testing.T) {
 	drive(t, e, 4)
 	if !m.prs[1].Merged {
 		t.Fatal("replacement decision did not restore admission")
+	}
+}
+
+type deferredStatus struct{ *mock }
+
+func (f deferredStatus) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
+	if err := f.mock.SetCommitStatus(ctx, owner, repo, sha, name, state, desc, target); err != nil {
+		return fmt.Errorf("private-driver-output: %w", forge.ErrUnavailable)
+	}
+	return nil
+}
+
+func TestDeferredReleaseDiagnostic(t *testing.T) {
+	for _, mode := range []string{"release", "push", "retarget", "cancel", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			var logs strings.Builder
+			m := newMock(-1, 1)
+			e := New(Config{Base: "main", StatusCtx: "queue", Logger: slog.New(slog.NewTextHandler(&logs, nil))}, deferredStatus{m}, m)
+			drive(t, e, 1)
+			state, event, operation := "success", "merge_release_failed", "release"
+			if mode != "release" {
+				drive(t, e, 1)
+				state, event, operation = "error", "merge_recovery_failed", "revoke"
+				switch mode {
+				case "push":
+					m.prs[1].Head.Sha = "new"
+				case "retarget":
+					m.prs[1].Base.Ref = "other"
+				case "cancel":
+					m.automerge[1] = false
+				case "shared":
+					m.addPR(2)
+					m.prs[2].Head.Sha = "head-1"
+					e.cfg.Policy.builtInForge = true
+					state = "pending"
+				}
+			}
+			logs.Reset()
+			m.failStatusState, m.failStatusCount = state, 1
+			drive(t, e, 1)
+			if m.failStatusCount != 0 || len(e.active) != 1 {
+				t.Fatalf("expected a deferred write: %v", m.statuses)
+			}
+			var line string
+			for entry := range strings.SplitSeq(logs.String(), "\n") {
+				if strings.Contains(entry, "event="+event) {
+					line = entry
+				}
+			}
+			for _, field := range []string{"operation=" + operation, "pr=1", "head_sha=head-1", "staging_sha=" + e.active[0].stagingSHA, "error="} {
+				if !strings.Contains(line, field) || strings.Contains(logs.String(), "private-driver-output") {
+					t.Fatalf("expected safe diagnostic with %s, got %s", field, logs.String())
+				}
+			}
+		})
 	}
 }

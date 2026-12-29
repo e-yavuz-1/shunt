@@ -2,9 +2,15 @@ package engine
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/forge"
 )
@@ -66,5 +72,86 @@ func TestRebaseTipDoesNotProveDirectParent(t *testing.T) {
 		if tr.Kind == "landed" {
 			t.Fatal("credited an unverified rebase")
 		}
+	}
+}
+
+type mergeParentForge struct {
+	*mock
+	client *forge.Client
+}
+
+func (f mergeParentForge) GetPR(ctx context.Context, owner, repo string, n int) (forge.PullRequest, error) {
+	if n == 1 {
+		return f.client.GetPR(ctx, owner, repo, n)
+	}
+	return f.mock.GetPR(ctx, owner, repo, n)
+}
+
+func TestMergeParentReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   string
+	}{
+		{http.StatusForbidden, "denied", "http 403"},
+		{http.StatusNotFound, "missing", "merge_check_failed"},
+		{http.StatusOK, `{"sha":"merge-1","parents":[{"sha":"anchor-main"},{"sha":false}]}`, "*json.UnmarshalTypeError"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue"}, m, m)
+			drive(t, e, 2)
+			if !m.prs[1].Merged || len(e.active) != 1 || e.active[0].releasedPR != 1 {
+				t.Fatal("expected a released prefix")
+			}
+			a := e.active[0]
+			deadline := a.releasedAt.Add(nativeMergeTimeout)
+			m.addPR(3)
+			m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/repos/o/r/pulls/1":
+					json.NewEncoder(w).Encode(m.prs[1])
+				case "/api/v1/repos/o/r/git/commits/merge-1":
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			var logs bytes.Buffer
+			e.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			e.fc = mergeParentForge{m, forge.New(srv.URL, "")}
+			e.cfg.Policy.builtInForge = true
+			drive(t, e, 1)
+			if len(e.active) != 1 || e.active[0] != a || m.latestStatus(3).Status != "pending" || !strings.Contains(logs.String(), tc.want) {
+				t.Fatalf("lost release or missed withdrawal: %v, %s", m.statuses, logs.String())
+			}
+			e.now = func() time.Time { return deadline }
+			drive(t, e, 1)
+			if len(e.active) != 0 || len(m.nativePending) != 0 || len(e.pending) != 1 || len(e.pending[0]) != 1 || e.pending[0][0] != 2 {
+				t.Fatalf("expected only the suffix requeued at timeout: %v, %v", e.pending, m.statuses)
+			}
+		})
+	}
+}
+
+func TestMergeParentVisibleAfterRestart(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := traceEngine(m, 4)
+	drive(t, e, 2)
+	parent := m.prs[1].MergeParentSHA
+	m.prs[1].MergeParentSHA = ""
+	e = New(e.cfg, m, m)
+	drive(t, e, 1)
+	if len(e.active) != 1 || e.active[0].releasedPR != 1 || len(m.merged) != 1 {
+		t.Fatalf("lost unverified prefix: active=%d merged=%v", len(e.active), m.merged)
+	}
+	m.prs[1].MergeParentSHA = parent
+	drive(t, e, 2)
+	if len(m.staged) != 1 || len(m.merged) != 2 || m.merged[1] != 2 {
+		t.Fatalf("release after parent lookup: staged=%v merged=%v", m.staged, m.merged)
 	}
 }
