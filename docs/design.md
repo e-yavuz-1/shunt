@@ -190,8 +190,10 @@ last read, including a new PR sharing the head during the second gate read.
 The forge offers no atomic snapshot across those requests and the merge.
 Protect the target branch against out-of-band changes.
 
-An unexpected merge or missing parent evidence sends the rest
-back for a fresh test. This can happen with multi-commit rebases.
+If the forge reports a merge before its first parent is visible, shunt
+retries verification until the original merge timeout. It still checks
+for other PRs sharing the head. A different first parent or missing
+evidence at the deadline sends the rest back for a fresh test.
 A failed fetch is retried without treating the PR as a merge conflict. Hosts
 using the public `mq.Stager` interface supply only the staging tip, so the
 first-parent check does not apply there. The built-in stager clones only
@@ -265,8 +267,9 @@ it against the original success record. Before cancelling after repeated
 timeouts, it checks that its block still applies. On restart an unresolved
 terminal status may require a fresh schedule.
 
-Before retrying cancellation, shunt checks that the same schedule is still
-active. The built-in client compares timeline event IDs. Embedded clients
+Before cancelling a rejected PR, shunt checks that the same schedule
+is still active, then checks for a release granted during the timeline
+read. The built-in client compares timeline event IDs. Embedded clients
 supply the transition time. If a timeout involves a shared head with
 no recorded release in this attempt, shunt leaves the status untouched
 until the head is unique. A forge can still change between the last read
