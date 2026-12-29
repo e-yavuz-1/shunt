@@ -439,7 +439,7 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 			want = trees[1]
 		}
 	}
-	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), &pr, anchor, want); err != nil {
+	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), &pr, anchor, want, nativeCommit{}); err != nil {
 		return err
 	}
 	e.checkParent(pr, anchor)

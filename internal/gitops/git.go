@@ -238,8 +238,11 @@ func (s *Stager) auth(parent string) (gitAuth, error) {
 	}, nil
 }
 
+// CommitReadTimeout bounds a Git read, including any remaining wait for a prefetch.
+const CommitReadTimeout = 2 * time.Minute
+
 func (s *Stager) commitLog(ctx context.Context, sha string, n int, formatArg string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, CommitReadTimeout)
 	defer cancel()
 	if _, err := hex.DecodeString(sha); err != nil || len(sha) != 40 && len(sha) != 64 {
 		return nil, fmt.Errorf("invalid commit ID")

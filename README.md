@@ -768,13 +768,13 @@ Closing an unmerged PR, changing its target branch or withdrawing its
 schedule revokes Shunt's own success on an unshared head. A failed write
 keeps the release pending.
 
-Commit statuses apply across branches. With holds, `SHUNT_EXTERNAL_MERGER`
-or `SHUNT_REJECT_BOUNCED_HEADS` enabled, Shunt checks all open PRs in the
-repository for shared heads. It skips a shared commit until only one open
-PR uses it. The final batch check can also verify ownership for the first
-release. Each subsequent release needs a fresh scan, which can require
-extra pages on large repositories. While tests are running, a batch refresh
-can stop once all its PRs are found unless strict pagination is enabled.
+Commit statuses apply across branches. The built-in forge client checks
+all open PRs in the repository for shared heads. It skips a shared commit
+until only one open PR uses it. The final batch check can also verify
+ownership for the first release. Each subsequent release needs a fresh
+scan, which can require extra pages on large repositories. During testing,
+a batch refresh can stop once it finds all its PRs unless strict pagination
+is enabled.
 This shortcut never establishes exclusive ownership of a commit.
 For frequent polls, Shunt checks the PR heads, targets and open state
 each time, but spaces full eligibility checks for a running batch at least
@@ -786,6 +786,10 @@ When a 100-entry page fills and more PRs may exist, Shunt tries up to 500
 entries per page on the next ownership scan. Servers that reject the larger
 limit with HTTP 400 or 422 incur one extra request before Shunt falls back.
 A server cap still applies. Only the page size is remembered across scans.
+With tree verification enabled, Shunt reads the native commit from Git
+while checking whether another PR inherited the approval. If the commit
+is not yet visible, Shunt retries at the usual verification point. The
+next PR waits for both checks and gets its own fresh ownership scan.
 
 ## Upgrading with checkpoints
 

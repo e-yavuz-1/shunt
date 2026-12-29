@@ -44,6 +44,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Read the native merge commit while checking for inherited approvals.
+  Each subsequent release still checks all open PRs for shared heads.
 - Helm upgrades from topic discovery with both settings now require an
   explicit choice. Clear `config.repo` to keep discovery or `config.topic`
   to use a single repository. Offline rendering cannot inspect the old mode.

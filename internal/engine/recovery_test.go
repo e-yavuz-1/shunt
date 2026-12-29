@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,9 +171,11 @@ func TestNativeReadDuringOwnership(t *testing.T) {
 
 	// The scan waits for the Git read, which cannot finish until revocation.
 	f := waitingScan{m, make(chan struct{}), make(chan struct{})}
-	var started sync.Once
+	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started.Do(func() { close(f.fetch) })
+		if attempts.Add(1) == 1 {
+			close(f.fetch)
+		}
 		select {
 		case <-f.revoked:
 			http.NotFound(w, r)
@@ -193,9 +195,9 @@ func TestNativeReadDuringOwnership(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("native Git read and approval withdrawal serialized")
 	}
-	if ok || err == nil || !strings.Contains(e.treeHold, "cannot read the native merge with Git") ||
+	if attempts.Load() != 2 || ok || err == nil || !strings.Contains(e.treeHold, "cannot read the native merge with Git") ||
 		m.latestStatus(3).Status != "pending" || len(a.prs) != 2 || m.nativePending[2] != "" {
-		t.Fatalf("ok=%v err=%v hold=%q statuses=%v", ok, err, e.treeHold, m.statuses)
+		t.Fatalf("reads=%d ok=%v err=%v hold=%q statuses=%v", attempts.Load(), ok, err, e.treeHold, m.statuses)
 	}
 }
 
@@ -214,7 +216,7 @@ func TestGitNativeMergeEvidence(t *testing.T) {
 			m := newMock(-1, 1)
 			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
 			drive(t, e, 1)
-			e.cfg.Policy.VerifyMergeTrees = true
+			e.cfg.Policy.VerifyMergeTrees, e.cfg.Policy.RejectBouncedHeads = true, true
 			e.st = gitops.NewStager("file://"+dir, "", "", "", "")
 			a := e.active[0]
 			a.releasedPR, a.testedTrees = 1, map[int]string{1: tree}
