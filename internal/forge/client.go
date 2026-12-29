@@ -443,14 +443,15 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 	}
 	wanted := hint.numbers
 	limit := issuePageLimit
-	oldest := hint.oldest && len(wanted) > 0
-	if oldest {
-		limit = min(len(wanted), max(issuePageLimit, int(size)))
-		path += "&sort=oldest"
-	} else if guard && size == largePRPage {
+	if guard && size == largePRPage {
 		limit = largePRPage
 	} else if size >= 100 || guard && size == 0 {
 		limit = 100
+	}
+	oldest := hint.oldest && len(wanted) > 0
+	if oldest {
+		limit = min(limit, len(wanted))
+		path += "&sort=oldest"
 	}
 	var header http.Header
 	total := -1

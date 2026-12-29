@@ -1967,12 +1967,14 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 	small := len(prs) >= 4 && e.cfg.Policy.guardHeads() && e.lastOpen > 0 && e.lastOpen <= 100
 	if first != nil || small || len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
 		base := e.cfg.Base
+		var oldest bool
 		if first != nil {
 			ctx = forge.WithHeadCheck(ctx, 0, "")
 			base = ""
 		} else {
 			numbers := numbersOf(prs)
-			ctx = forge.WithBatchLookup(ctx, numbers, slices.Equal(numbers, e.openPrefix))
+			oldest = slices.Equal(numbers, e.openPrefix)
+			ctx = forge.WithBatchLookup(ctx, numbers, oldest)
 		}
 		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 		if err != nil {
@@ -1981,6 +1983,10 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 		if first != nil {
 			e.lastOpen = len(list)
 			first.checked = true
+		} else if oldest && (len(list) == 0 || list[0].Number != prs[0].Number) {
+			// The order changed or the forge ignored the sort. Do not retry
+			// the hint on every poll before the next admission.
+			e.openPrefix = nil
 		}
 		open = make(map[int]forge.PullRequest, len(list))
 		for _, pr := range list {
