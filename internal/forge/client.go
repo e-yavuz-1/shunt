@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -402,7 +404,22 @@ func hasNext(header http.Header) bool {
 
 const largePRPage = 500
 
+type prPageKey struct{}
+
+var prPages = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
 func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
+	// Each scan decodes its pages serially. Reuse only the read buffer,
+	// never the response or the ownership decision.
+	page := prPages.Get().(*bytes.Buffer)
+	defer func() {
+		if page.Cap() <= 4<<20 {
+			page.Reset()
+			clear(page.Bytes()[:page.Cap()])
+			prPages.Put(page)
+		}
+	}()
+	ctx = context.WithValue(ctx, prPageKey{}, page)
 	prs, err := readOpenPRs[T](ctx, c, owner, repo)
 	// Native landing can change the count between pages. Discard the entire
 	// scan and check ownership once more, never combining two snapshots.

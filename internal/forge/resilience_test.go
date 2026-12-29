@@ -555,6 +555,40 @@ func resetProcessLimiter(t *testing.T) {
 	})
 }
 
+func TestConcurrentOpenPRPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/o/denied/pulls" {
+			http.Error(w, "denied", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("X-Total-Count", "2")
+		n := r.URL.Query().Get("page")
+		fmt.Fprintf(w, `[{"number":%s,"head":{"sha":%q}}]`, n, r.URL.Path+n)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	_, err := c.ListOpenPRs(WithHeadCheck(t.Context(), 0, ""), "o", "denied", "")
+	var denied *httpStatusError
+	if !errors.As(err, &denied) {
+		t.Fatalf("expected a failed listing, got %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			repo := strconv.Itoa(i)
+			prefix := "/api/v1/repos/o/" + repo + "/pulls"
+			rows, err := c.ListOpenPRs(WithHeadCheck(t.Context(), 0, ""), "o", repo, "")
+			if err != nil || len(rows) != 2 || rows[0].Head.Sha != prefix+"1" || rows[1].Head.Sha != prefix+"2" {
+				t.Errorf("repo %s: rows=%v err=%v", repo, rows, err)
+			}
+		})
+	}
+	wg.Wait()
+	if string(denied.body) != "denied\n" {
+		t.Fatal("a later scan overwrote an earlier error")
+	}
+}
+
 func TestHeadScanDuringMerge(t *testing.T) {
 	t.Run("plain", func(t *testing.T) { testHeadScan(t, false) })
 	t.Run("labels", func(t *testing.T) { testHeadScan(t, true) })

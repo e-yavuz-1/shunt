@@ -3013,6 +3013,10 @@ func (e *Engine) revokeRelease(ctx context.Context, pr forge.PullRequest, stage 
 	if unique, err := e.uniqueHead(ctx, pr, detached); err != nil || !unique {
 		return false, err
 	}
+	return e.revokeOwnedRelease(ctx, pr, stage, since, detached)
+}
+
+func (e *Engine) revokeOwnedRelease(ctx context.Context, pr forge.PullRequest, stage string, since time.Time, detached bool) (bool, error) {
 	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx)
 	if err != nil || !ok {
 		return false, err
