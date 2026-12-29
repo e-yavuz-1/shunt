@@ -79,3 +79,25 @@ func TestQueueCommentIdentifiesReleasedPR(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueCommentDuringMergeRecovery(t *testing.T) {
+	for _, phase := range []string{"block", "pending"} {
+		t.Run(phase, func(t *testing.T) {
+			f := &timeoutWriter{mock: newMock(-1, 1), loseBlock: phase == "block"}
+			e := timedOutRelease(t, f)
+			e.cfg.QueueComments = true
+			if phase == "pending" {
+				f.failStatusState, f.failStatusCount = "pending", 1
+			}
+			if err := e.Reconcile(t.Context()); err == nil || f.latestStatus[1].Status != "error" {
+				t.Fatalf("expected interrupted recovery after blocking release: %v %v", err, f.statuses)
+			}
+			if got := e.queueComments[1]; !strings.Contains(got, "recovering from merge timeout") || strings.Contains(got, "released to forge") {
+				t.Errorf("misleading recovery status: %s", got)
+			}
+			if err := e.Reconcile(t.Context()); err != nil || !strings.Contains(e.queueComments[1], "retrying after forge merge recovery") {
+				t.Fatalf("expected requeue after recovery: %v %s", err, e.queueComments[1])
+			}
+		})
+	}
+}

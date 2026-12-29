@@ -100,3 +100,36 @@ func TestActivityAfterStagingConflict(t *testing.T) {
 	}
 	checkActivity(t, c, "unknown")
 }
+
+func TestActivityWithOutstandingRelease(t *testing.T) {
+	for _, comments := range []bool{false, true} {
+		c := metrics.New()
+		f := &timeoutWriter{mock: newMock(-1, 1)}
+		e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c, QueueComments: comments}, f, f.mock)
+		f.latestStatus[1] = forge.CommitStatus{Status: "success", Context: "queue", Description: landingSuccessDescription,
+			TargetURL: "https://forge.example/commit/old-stage"}
+		if err := e.Reconcile(t.Context()); err != nil || len(f.staged) != 0 || len(f.statuses) != 0 {
+			t.Fatalf("unexpected action on earlier release: %v %v %v", err, f.staged, f.statuses)
+		}
+		checkActivity(t, c, "unknown")
+		f.prs[1].Merged, f.prs[1].State = true, "closed"
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		checkActivity(t, c, "idle")
+	}
+}
+
+func TestActivityWithAmbiguousHead(t *testing.T) {
+	c := metrics.New()
+	m := newMock(-1, 1, 2)
+	m.prs[2].Base.Ref = "other"
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription,
+		TargetURL: "https://forge.example/commit/old-stage"}
+	e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 0 {
+		t.Fatalf("staged=%v err=%v", m.staged, err)
+	}
+	checkActivity(t, c, "unknown")
+}
