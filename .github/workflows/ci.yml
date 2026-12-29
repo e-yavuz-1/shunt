@@ -7,7 +7,7 @@ on:
         type: string
       suite:
         type: choice
-        options: [measure, regression, paired, single]
+        options: [measure, regression, paired, single, pages]
         default: measure
 
 permissions:
@@ -323,3 +323,47 @@ jobs:
             (cd "$tree" && "$RUNNER_TEMP/$tree" -test.run '^TestPairedLanding$' -test.v) | tee "$RUNNER_TEMP/sample"
             grep -q '^--- PASS: TestPairedLanding ' "$RUNNER_TEMP/sample"
           done
+
+  pages:
+    if: inputs.suite == 'pages'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 14f02c4f9c1ad6bbf8dd9a9ebb6146aef9439ad4
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - name: Compare ownership page costs and check restart behavior
+        env:
+          REV: ${{ inputs.revision }}
+        run: |
+          set -eo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$REV"
+          for tree in baseline candidate; do
+            git -C "$tree" rev-parse HEAD
+            cp internal/engine/testdata/pages_test.go "$tree/internal/forge/"
+            (cd "$tree" && go test -c -o "$RUNNER_TEMP/$tree" ./internal/forge)
+          done
+          for tree in baseline candidate candidate baseline candidate baseline baseline candidate; do
+            echo "sample $tree"
+            (cd "$tree" && "$RUNNER_TEMP/$tree" -test.run '^$' -test.bench '^BenchmarkOwnershipPages$' -test.benchtime=24x)
+          done
+          cd candidate
+          go test -count=1 ./internal/forge -run '^Test(HeadScanDuringMerge|LargeGreenQueuePages)$'
+          if ! git grep -q 'func TestDetachedReleaseScan(' HEAD -- internal/engine; then
+            cp ../internal/engine/testdata/detached_test.go internal/engine/
+          fi
+          go test -count=1 -v ./internal/engine -run '^Test(DetachedReleaseScan|NativeReadDuringOwnership|SharedHeadAppearsBetweenReleases|ReleaseScan|ReleaseFollowsTestedPR)$' | tee "$RUNNER_TEMP/checks"
+          grep -q '^--- PASS: TestDetachedReleaseScan ' "$RUNNER_TEMP/checks"
