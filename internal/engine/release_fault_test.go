@@ -77,6 +77,28 @@ func (m *mock) changeReleasedHead(head string) {
 	delete(m.latestStatus, 1)
 }
 
+func TestHeadChangeBeforeReleasePreservesLateGrant(t *testing.T) {
+	m := newMock(-1, 1, 3)
+	f := &timeoutWriter{mock: m}
+	e := New(Config{Base: "main", StatusCtx: "queue"}, f, m)
+	drive(e, 1)
+	grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription}
+	m.beforeGetPR = func(n int) {
+		if n == 1 && e.active[0].outcome == "success" {
+			m.beforeGetPR = nil
+			m.latestStatus[1] = grant
+			m.changeReleasedHead("new")
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[2] != grant || len(e.active) != 0 || len(m.nativePending) != 0 {
+		t.Fatalf("late release on the old head: %v %v", err, m.statuses)
+	}
+	drive(e, 1)
+	if len(e.active) != 1 || e.active[0].prs[0].Head.Sha != "new" || len(e.active[0].prs) != 2 {
+		t.Fatalf("expected both heads restaged: %v", m.staged)
+	}
+}
+
 func TestHeadChangePreservesOtherReleases(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
