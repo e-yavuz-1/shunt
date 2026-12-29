@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        ref: [1ef9406446be8dda2a059120104f35a610ef87f7, fe6e4b0a217bb04ce50489c6af8aba64f7156860, e14d0fdf57f97638a313ce22228c1faf228ddb9c, 73ec1f41c8938994b9aff7ae74c9a27e78d4fe09, 67dcb9def8fb3a61781126daeed11127a8aba4fd, b78076e5f70a3ffd643e8df7d5790d58425cf9f8]
+        ref: [08f8241bbe923acb1968a7af6e8c4773e0592d79, fa09bc1fcc4add6f72c9133cabf45013ef258074, 5260c628f1ac2d53bf48bd61bbe6a0310dad62a6, c8cb6e111b34cdd55ba1e54e76263772de46e64e]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -50,10 +50,10 @@ jobs:
           set -euo pipefail
           before=1c7aa2a66a2485280dfad3cbb87c6883594d0038
           baseline=$(git rev-parse "$before^{tree}")
-          tree=$(git merge-tree --write-tree 070f4790e2b5f51ed19a02881addd948f573b493 46c56508867b12815984e295f2e339ae2c4d48a0)
+          tree=$(git merge-tree --write-tree 070f4790e2b5f51ed19a02881addd948f573b493 4ffb3b3fa707aef07c07d2373a6b997b96b02348)
           test "$baseline" = 314bd0a55c6519288d0d693b9ca37818f9b822e0
-          test "$tree" = "$(git rev-parse 67dcb9def8fb3a61781126daeed11127a8aba4fd^{tree})"
-          test "$tree" = 32ae273d51fa154dda5fc43cd3018e5c7d72709c
+          test "$tree" = "$(git rev-parse fa09bc1fcc4add6f72c9133cabf45013ef258074^{tree})"
+          test "$tree" = 35351292f53137ab35d0cded3817074459e492f0
           git diff --stat "$baseline" "$tree"
           for rev in before after; do
             dst="$RUNNER_TEMP/$rev"
@@ -108,7 +108,7 @@ jobs:
           go-version: "1.26.12"
       - name: Compile queue fixture
         run: |
-          git worktree add --detach "$RUNNER_TEMP/after" 67dcb9def8fb3a61781126daeed11127a8aba4fd
+          git worktree add --detach "$RUNNER_TEMP/after" fa09bc1fcc4add6f72c9133cabf45013ef258074
           git show HEAD:queue_load.go.txt > "$RUNNER_TEMP/after/internal/engine/load_linux_test.go"
           (cd "$RUNNER_TEMP/after" && gofmt -w internal/engine/load_linux_test.go && go test -c -o "$RUNNER_TEMP/after.test" ./internal/engine)
       - name: Verify lease expiry and takeover with two engines
