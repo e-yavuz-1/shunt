@@ -7,7 +7,7 @@ on:
         type: string
       suite:
         type: choice
-        options: [measure, regression, paired, single, pages]
+        options: [measure, regression, paired, single, pages, pending]
         default: measure
 
 permissions:
@@ -15,11 +15,11 @@ permissions:
 
 jobs:
   landing:
-    if: inputs.suite == 'measure' || inputs.suite == 'single'
+    if: inputs.suite == 'measure' || inputs.suite == 'single' || inputs.suite == 'pending'
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.suite == 'single' && '[{"cap":500,"delay":1,"trees":"true"}]' || '[{"cap":50,"delay":1,"trees":"true"},{"cap":100,"delay":1,"trees":"true"},{"cap":50,"delay":0,"trees":"true"},{"cap":50,"delay":0,"trees":"false"}]') }}
+        include: ${{ fromJSON(inputs.suite == 'pending' && '[{"cap":20,"delay":0,"trees":"true"},{"cap":50,"delay":0,"trees":"true"},{"cap":100,"delay":0,"trees":"true"}]' || inputs.suite == 'single' && '[{"cap":500,"delay":1,"trees":"true"}]' || '[{"cap":50,"delay":1,"trees":"true"},{"cap":100,"delay":1,"trees":"true"},{"cap":50,"delay":0,"trees":"true"},{"cap":50,"delay":0,"trees":"false"}]') }}
     env:
       FORGE: forgejo
       SHUNT_BATCH_DEFAULT: 'false'
@@ -40,6 +40,12 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.revision }}
           path: candidate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: inputs.suite == 'pending'
+        with:
+          persist-credentials: false
+          ref: 8feb9f2e02d5018fd49424d9dcf6b65b07a3e61a
+          path: baseline
       - name: Check revision and prepare timing probes
         run: |
           cd candidate
@@ -222,7 +228,22 @@ jobs:
               for k, v in env_lines.items():
                   f.write(f"{k}={v}\n")
           PY
+      - name: Compare pending reads on the same repository
+        if: inputs.suite == 'pending'
+        run: |
+          set -eo pipefail
+          for tree in baseline candidate; do
+            git -C "$tree" rev-parse HEAD
+            cp internal/engine/testdata/pending_test.go "$tree/internal/forge/"
+            (cd "$tree" && go test -c -o "$RUNNER_TEMP/$tree" ./internal/forge)
+          done
+          for tree in baseline candidate candidate baseline; do
+            echo "sample $tree"
+            (cd "$tree" && SHUNT_FORGE_INTEGRATION=1 "$RUNNER_TEMP/$tree" -test.run '^TestPendingPages$' -test.v) | tee "$RUNNER_TEMP/refresh"
+            grep -q '^--- PASS: TestPendingPages ' "$RUNNER_TEMP/refresh"
+          done
       - name: Measure single native batch
+        if: inputs.suite != 'pending'
         run: |
           set -eo pipefail
           cd candidate
@@ -241,6 +262,7 @@ jobs:
             grep -q "^page [0-9]* [0-9]* $CAP 0 150$" "$RUNNER_TEMP/results"
           fi
       - name: Verify exactly one gate execution per batch
+        if: inputs.suite != 'pending'
         run: |
           expected=1
           if [[ "$SHUNT_BATCH_LOAD" == true ]]; then expected=1; fi
@@ -253,7 +275,7 @@ jobs:
             cat /tmp/shunt-gate-times
           '
       - name: Record provider timestamps after the load test
-        if: env.SHUNT_BATCH_LOAD == 'true'
+        if: env.SHUNT_BATCH_LOAD == 'true' && inputs.suite != 'pending'
         run: |
           python3 - <<'PY'
           import json, os, urllib.request
