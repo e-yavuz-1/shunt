@@ -18,6 +18,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -534,6 +535,10 @@ func (e *Engine) getPR(ctx context.Context, n int) (forge.PullRequest, error) {
 	if err == nil && open && pr.Base.Ref == "" {
 		return forge.PullRequest{}, fmt.Errorf("cannot verify base branch for PR #%d", n)
 	}
+	if pr.MergeParentErr != nil {
+		e.logger.Warn("merge parent lookup failed", "event", "merge_check_failed", "operation", "merge_parent",
+			"pr", n, "head_sha", pr.Head.Sha, "error", logging.Error(pr.MergeParentErr))
+	}
 	return pr, err
 }
 
@@ -990,6 +995,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if !schedule.Scheduled {
 			return cancelled()
 		}
+		if r := a.recovery; r != nil && r.restored && !r.schedule.Scheduled {
+			// Pin the first successful read after restoration, even on a later tick.
+			r.schedule = schedule
+		}
 
 		ctx, err = e.renewWindow(ctx)
 		if err != nil {
@@ -1022,7 +1031,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("timeout block changed", a.prs)
 		}
 		if release {
-			if strings.TrimSpace(status.TargetURL) != "" && status.TargetURL != e.commitURL(a.stagingSHA) {
+			// A late grant we did not issue must not block unrelated heads.
+			missing := strings.TrimSpace(status.TargetURL) == ""
+			if !missing && status.TargetURL != e.commitURL(a.stagingSHA) || missing && !outstanding && hasStatusTarget(e.fc) {
 				return requeue("another attempt released this head", a.prs[1:])
 			}
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
@@ -1107,6 +1118,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				// A consumed schedule gets a new event. Pin it for pending retries.
 				restored, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 				if err != nil {
+					recovery.schedule = forge.AutomergeState{}
 					return false, merged, err
 				}
 				if !restored.Scheduled {
