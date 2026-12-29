@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a0c44a227f1fe4ad7ef80b1418324ff835664720
+          ref: 396b1647605377e87578e4760847b3e72ce88731
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -30,10 +30,10 @@ jobs:
       - name: Compare the previous release with the candidate on the same runner
         run: |
           set -euo pipefail
-          base=e0634cd456bb9ac4993ba0f3466b14059c9dd2ce
+          base=cf0c28c1dcf052f2515b04c2619491ef12342bba
           git rev-parse HEAD
           git diff --exit-code "$base" HEAD -- internal/engine/{engine,scheduled_last,queue_bench}_test.go internal/manager/fleet_test.go internal/gitops/trace_test.go
-          git worktree add --detach "$RUNNER_TEMP/r11" "$base"
+          git worktree add --detach "$RUNNER_TEMP/r12" "$base"
           packages="engine manager gitops"
           bench='^Benchmark(GreenQueue|AdmissionHistory|IdleFleet|TraceStaging)$'
           if [[ "$REPEAT_STAGING" == true ]]; then
@@ -41,17 +41,17 @@ jobs:
             bench='^BenchmarkTraceStaging$/^members=(3|44)$'
           fi
           for pkg in $packages; do
-            for rev in r11 r12; do
+            for rev in r12 r13; do
               dir=$GITHUB_WORKSPACE
-              if [[ "$rev" == r11 ]]; then dir="$RUNNER_TEMP/r11"; fi
+              if [[ "$rev" == r12 ]]; then dir="$RUNNER_TEMP/r12"; fi
               (cd "$dir" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg-$rev")
             done
             iterations=200
             if [[ "$pkg" == gitops ]]; then iterations=1; fi
             if [[ "$REPEAT_STAGING" == true ]]; then iterations=6; fi
             for round in {1..10}; do
-              order="r11 r12"
-              if (( round % 2 == 0 )); then order="r12 r11"; fi
+              order="r12 r13"
+              if (( round % 2 == 0 )); then order="r13 r12"; fi
               for rev in $order; do
                 echo "round=$round tree=$rev pkg=$pkg"
                 /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg-$rev" \
@@ -66,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: a0c44a227f1fe4ad7ef80b1418324ff835664720
+          ref: 396b1647605377e87578e4760847b3e72ce88731
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
@@ -75,7 +75,11 @@ jobs:
         run: |
           git rev-parse HEAD
           gofmt -d cmd/shunt internal/engine internal/forge internal/gitops mq
-          go test -count=1 -v -run '^Test(ForgeBaseURLs|ActivityWithOutstandingRelease|QueueCommentDuringMergeRecovery|RetryRequiresPRIdentity|ConfirmMissingRetryAcrossBranches|RequiredCheckIdentity|RunLinkValidation|ReleaseRequiresSavedStage|LateGrant|HeadChangeWithUnidentifiedGrant|RejectMixedRunFormats|RejectPartialActionsPage|RejectRedirectedWrite|StagingProtectionPriority|GitCommandDoesNotInheritServiceSecrets|PublicEngineRespectsLease|GateLinkUsesVerdictPoll|ActivityBetweenBatches|CleanupBatchRetainsProtectedStagingBranch|LegacyTaskPageSize|GiteaGateEvidence|WithdrawnReleasePreservesOtherDecisions|ResolveSkipsEmptyOwnershipScan|HoldSharedHeadAdmission|HeldLeafQueueComment|GetPRNotFound|SingleRepoProtectionAtStartup|EnsureStagingBranchProtectionCreatesMissingRule|EnsureStagingBranchProtectionUpdatesExistingRule)$' ./cmd/shunt ./internal/engine ./internal/forge ./internal/gitops ./mq
+          go test -count=1 -v -run '^Test(ProbeConflictDoesNotConfirmSchedule|MissingProbeDoesNotConfirmDeletion|MergeParentReadFailure|MergeParentVisibleAfterRestart|GetPRNotFound|GetPRReportsMergeParent|CommitLinkOwnership|ReleaseTimestampPrecision|RunLinkValidation|DeferredReleaseDiagnostic|NativeMergeLogs|LateGrant|UnlinkedSuccessDuringGate|HeadChangeWithUnidentifiedGrant|DelayedDeliveryBeforeBaseRead|StaleLandingSuccessFromOlderVersionIsRecovered|CancellationRequeuesEntireBatch|UncertainReleaseDispatch|LostMergeResponse|LostResponseWithoutTreeVerification|TimeoutRestoreRetriesTimeline|NativeMergeTimeoutRequeuesBeforeRestoreStatusFailure|TimeoutRestorePreservesNewGrant|ReleaseFollowsTestedPR|CleanupBatchRetainsProtectedStagingBranch|CheckpointDoesNotDeleteBranchOutsideStagingNamespace|CheckpointRestartResumesRemainderAfterReleasedPRMerges|StagingProtectionPriority|ReclaimedStagingBranch|FinalizationVerifiesNativeMergeParent|ReleaseFaultSequence|ProbeRespectsRetryAfter|CancelledRecoveryProbeDoesNotExtendOutage|HealthProbeUsesRootURLAndVersionFallback|HealthProbeDoesNotFallbackAfterNon404|RateLimitCooldownSurvivesHealthProbe|RecoverStaleSuffix|RestartWithoutReleaseEvidence|WithdrawnReleasePreservesOtherDecisions|WithdrawnReleaseRetriesStatus)
+          # Run the idle fixture in a fresh process so it initializes its own request budget.
+          go test -count=1 -v -run '^TestIdleTopicReads$' ./internal/manager
+          go test -count=1 -v -run '^TestRefresh(AppliesRepoConfigOverrides|UsesDefaultsWhenRepoConfigMissing|EnsuresWebhookWhenConfigured)$' ./internal/manager
+ ./internal/engine ./internal/forge
           # Run the idle fixture in a fresh process so it initializes its own request budget.
           go test -count=1 -v -run '^TestIdleTopicReads$' ./internal/manager
           go test -count=1 -v -run '^TestRefresh(AppliesRepoConfigOverrides|UsesDefaultsWhenRepoConfigMissing|EnsuresWebhookWhenConfigured)$' ./internal/manager
