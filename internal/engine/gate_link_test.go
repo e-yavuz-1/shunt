@@ -105,3 +105,32 @@ func TestGateLinkUsesVerdictPoll(t *testing.T) {
 		})
 	}
 }
+
+func TestRunLinkValidation(t *testing.T) {
+	const base = "https://forge.example.org/git"
+	const external = "https://ci.example.org/runs/1"
+	m := newMock(-1, 1)
+	for _, public := range []string{"", base, "https://public.example.org"} {
+		e := New(Config{Owner: "o", Repo: "r", InstanceURL: base, PublicURL: public}, m, m)
+		a := &activeBatch{stagingSHA: "tip"}
+		root := public
+		if root == "" {
+			root = base
+		}
+		for link, want := range map[string]string{
+			"https://user@forge.example.org/runs/1": e.commitURL("tip"),
+			"file:///report":                        e.commitURL("tip"),
+			"//other.example.org/run":               e.commitURL("tip"),
+			base + "/o/r/actions/runs/1":            root + "/o/r/actions/runs/1",
+			external:                                external,
+		} {
+			m.runURLs["tip"] = link
+			got := e.debugURL(t.Context(), a, forge.RunTarget{}, "failure")
+			a.debugURL = link
+			restored := e.restoreBatch(e.snapshotBatch(a), nil)
+			if got != want || restored.debugURL != want {
+				t.Errorf("public %q, link %q: got %q, restored %q, want %q", public, link, got, restored.debugURL, want)
+			}
+		}
+	}
+}

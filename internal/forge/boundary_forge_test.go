@@ -421,3 +421,87 @@ func TestLegacyTaskPageSize(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectMixedRunFormats(t *testing.T) {
+	runs := runsResponse{WorkflowRuns: []workflowRun{
+		{ID: 1, Event: "push", CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci.yml", IndexInRepo: 1, Status: "failure"},
+		{ID: 2, Event: "push", HeadSHA: "tip", HeadBranch: "stage", Path: ".gitea/workflows/ci.yml", RunNumber: 2, Status: "completed", Conclusion: "success"},
+	}}
+	c := newRunStatusDualEndpointClient(t, runs, tasksResponse{})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
+		t.Fatalf("compared run numbers from different formats: %q, %v", got, err)
+	}
+}
+
+func TestRejectPartialActionsPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{
+				{ID: 1, CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 1, Status: "success"},
+			}})
+			return
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		fmt.Fprint(w, `{"workflow_runs":[]}`)
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
+		t.Fatalf("partial listing: %q, %v", got, err)
+	}
+}
+
+func TestRejectRedirectedWrite(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			t.Error("followed redirect from status endpoint")
+			return
+		}
+		http.Redirect(w, r, "/login", http.StatusFound)
+	}))
+	defer srv.Close()
+	if err := New(srv.URL, "token").SetCommitStatus(t.Context(), "o", "r", "tip", "queue", "success", "", ""); err == nil {
+		t.Fatal("accepted login page as a successful status write")
+	}
+}
+
+func TestStagingProtectionPriority(t *testing.T) {
+	own := BranchProtection{RuleName: "mq/main/staging*", EnablePush: true, EnablePushWhitelist: true, PushWhitelistUsernames: []string{"bot"}}
+	shared := BranchProtection{RuleName: "mq/*/staging*", EnablePush: true}
+	for _, tc := range []struct {
+		name  string
+		rules []BranchProtection
+		ok    bool
+	}{
+		{"shadowed", []BranchProtection{shared, own}, false},
+		{"missing", []BranchProtection{shared}, false},
+		{"incomplete list", []BranchProtection{}, false},
+		{"literal", []BranchProtection{{RuleName: "mq/main/staging-1-2"}, own}, false},
+		{"question mark", []BranchProtection{{RuleName: "mq/m?in/staging-?"}, own}, false},
+		{"nested literal", []BranchProtection{{RuleName: "mq/main/staging-1/other"}, own}, true},
+		{"different depth", []BranchProtection{{RuleName: "mq/main/staging*/other"}, own}, true},
+		{"partial overlap", []BranchProtection{{RuleName: "mq/main/staging-1*"}, own}, false},
+		{"unsupported", []BranchProtection{{RuleName: "mq/**"}, own}, false},
+		{"first", []BranchProtection{own, shared}, true},
+		{"unrelated", []BranchProtection{{RuleName: "mq/*/other*"}, own}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method != http.MethodGet:
+					t.Errorf("unexpected staging protection write: %s", r.Method)
+				case r.URL.Path == "/api/v1/repos/o/r/branch_protections":
+					_ = json.NewEncoder(w).Encode(tc.rules)
+				case tc.name == "missing":
+					http.NotFound(w, r)
+				default:
+					_ = json.NewEncoder(w).Encode(own)
+				}
+			}))
+			defer srv.Close()
+			changed, err := New(srv.URL, "token").EnsureStagingBranchProtection(t.Context(), "o", "r", "main", "bot")
+			if changed || (err == nil) != tc.ok {
+				t.Fatalf("changed=%t err=%v", changed, err)
+			}
+		})
+	}
+}

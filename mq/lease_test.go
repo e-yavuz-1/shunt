@@ -37,4 +37,8 @@ func TestPublicEngineRespectsLease(t *testing.T) {
 		}
 		previous = store.holder
 	}
+	cfg.LeaseTTL = 0
+	if err := New(cfg, nil, nil).Reconcile(t.Context()); err != nil || store.ttl != 45*time.Second {
+		t.Fatalf("default lease: ttl=%s err=%v", store.ttl, err)
+	}
 }

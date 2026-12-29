@@ -270,3 +270,13 @@ func TestCommitTrees(t *testing.T) {
 		t.Fatal("accepted a symbolic ref")
 	}
 }
+
+func TestGitCommandDoesNotInheritServiceSecrets(t *testing.T) {
+	for _, name := range []string{"SHUNT_TOKEN", "SHUNT_WEBHOOK_SECRET", "SHUNT_POSTGRES_DSN", "SHUNT_HOLD_EVENTS_SECRET", "SHUNT_OPERATOR_TOKEN", "SHUNT_EXPLAIN_TOKEN"} {
+		t.Setenv(name, "example")
+		cmd := gitCommand(t.Context(), t.TempDir(), gitAuth{}, "version")
+		if slices.Contains(cmd.Env, name+"=example") {
+			t.Errorf("git inherited %s", name)
+		}
+	}
+}
