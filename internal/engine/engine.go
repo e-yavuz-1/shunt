@@ -479,8 +479,12 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 
 func (e *Engine) getPR(ctx context.Context, n int) (forge.PullRequest, error) {
 	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
-	if err == nil && (pr.Number != n || pr.State == "open" && !pr.Merged && pr.Head.Sha == "") {
+	open := pr.State == "open" && !pr.Merged
+	if err == nil && (pr.Number != n || pr.State == "" || open && pr.Head.Sha == "") {
 		return forge.PullRequest{}, fmt.Errorf("cannot verify identity of PR #%d", n)
+	}
+	if err == nil && open && pr.Base.Ref == "" {
+		return forge.PullRequest{}, fmt.Errorf("cannot verify base branch for PR #%d", n)
 	}
 	return pr, err
 }
@@ -519,10 +523,7 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		if pr.State == "open" && !pr.Merged && pr.Base.Ref == "" {
-			return nil, fmt.Errorf("cannot verify base branch for PR #%d", n)
-		}
-		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base || pr.Head.Sha == "" {
+		if pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
 			e.observeQueueExit(n, "dropped")
 			continue
 		}
