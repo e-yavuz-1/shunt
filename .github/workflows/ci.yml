@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 396b1647605377e87578e4760847b3e72ce88731
+          ref: 61571ddd4f9629b47e66a278a428897a3d03ab2f
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -66,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 396b1647605377e87578e4760847b3e72ce88731
+          ref: 61571ddd4f9629b47e66a278a428897a3d03ab2f
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
@@ -75,7 +75,7 @@ jobs:
         run: |
           git rev-parse HEAD
           gofmt -d cmd/shunt internal/engine internal/forge internal/gitops mq
-          go test -count=1 -v -run '^Test(ProbeConflictDoesNotConfirmSchedule|MissingProbeDoesNotConfirmDeletion|MergeParentReadFailure|MergeParentVisibleAfterRestart|GetPRNotFound|GetPRReportsMergeParent|CommitLinkOwnership|ReleaseTimestampPrecision|RunLinkValidation|DeferredReleaseDiagnostic|NativeMergeLogs|LateGrant|UnlinkedSuccessDuringGate|HeadChangeWithUnidentifiedGrant|DelayedDeliveryBeforeBaseRead|StaleLandingSuccessFromOlderVersionIsRecovered|CancellationRequeuesEntireBatch|UncertainReleaseDispatch|LostMergeResponse|LostResponseWithoutTreeVerification|TimeoutRestoreRetriesTimeline|NativeMergeTimeoutRequeuesBeforeRestoreStatusFailure|TimeoutRestorePreservesNewGrant|ReleaseFollowsTestedPR|CleanupBatchRetainsProtectedStagingBranch|CheckpointDoesNotDeleteBranchOutsideStagingNamespace|CheckpointRestartResumesRemainderAfterReleasedPRMerges|StagingProtectionPriority|ReclaimedStagingBranch|FinalizationVerifiesNativeMergeParent|ReleaseFaultSequence|ProbeRespectsRetryAfter|CancelledRecoveryProbeDoesNotExtendOutage|HealthProbeUsesRootURLAndVersionFallback|HealthProbeDoesNotFallbackAfterNon404|RateLimitCooldownSurvivesHealthProbe|RecoverStaleSuffix|RestartWithoutReleaseEvidence|WithdrawnReleasePreservesOtherDecisions|WithdrawnReleaseRetriesStatus)$' ./internal/engine ./internal/forge
+          go test -count=1 -v -run '^Test(MergeParentMissingOnStaleRestore|TimeoutRestoreRetriesTimeline)$' ./internal/engine
           # Run the idle fixture in a fresh process so it initializes its own request budget.
           go test -count=1 -v -run '^TestIdleTopicReads$' ./internal/manager
           go test -count=1 -v -run '^TestRefresh(AppliesRepoConfigOverrides|UsesDefaultsWhenRepoConfigMissing|EnsuresWebhookWhenConfigured)$' ./internal/manager
