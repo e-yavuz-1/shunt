@@ -574,20 +574,28 @@ func (e *Engine) checkActive(ctx context.Context) (bool, error) {
 			if changed {
 				return false, nil
 			}
-			status, err := e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			reader, combined := e.fc.(interface {
+				RunStatusWithTarget(context.Context, string, string, string, string) (string, string, error)
+			})
+			var status, debugURL string
+			if combined {
+				status, debugURL, err = reader.RunStatusWithTarget(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			} else {
+				status, err = e.fc.RunStatus(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingSHA, a.stagingBranch)
+			}
 			if err != nil {
 				return false, err
 			}
 			switch status {
 			case "success", "failure", "cancelled", "error":
-				changed, err := e.requeueActiveIfHeadChanged(ctx, a)
-				if err != nil {
-					return false, err
+				if !combined {
+					if changed, err := e.requeueActiveIfHeadChanged(ctx, a); changed || err != nil {
+						return false, err
+					}
+					debugURL = e.debugURL(ctx, a)
+				} else if debugURL == "" {
+					debugURL = e.commitURL(a.stagingSHA)
 				}
-				if changed {
-					return false, nil
-				}
-				debugURL := e.debugURL(ctx, a)
 				changed, err = e.requeueActiveIfHeadChanged(ctx, a)
 				if err != nil {
 					return false, err

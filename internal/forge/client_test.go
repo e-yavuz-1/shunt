@@ -510,6 +510,85 @@ func TestRunStatusWaitsWhenRunEndpointHasNoMatchingRun(t *testing.T) {
 	}
 }
 
+func TestRunStatusUnfilteredPages(t *testing.T) {
+	for _, tc := range []struct {
+		pageCap, calls, reject int
+	}{
+		{100, 3, 0},
+		{50, 5, 0},
+		{20, 11, 0},
+		{50, 6, http.StatusBadRequest},
+		{50, 6, http.StatusUnprocessableEntity},
+	} {
+		t.Run(fmt.Sprintf("limit%d/reject%d", tc.pageCap, tc.reject), func(t *testing.T) {
+			var rows []workflowRun
+			for i := 1; i <= 201; i++ {
+				rows = append(rows, workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i, WorkflowID: "ci", Status: "success"})
+			}
+			rows[0].CommitSHA = "sha"
+			rows[200].CommitSHA, rows[200].Status = "sha", "failure"
+			total := len(rows)
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				q := r.URL.Query()
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				page, _ := strconv.Atoi(q.Get("page"))
+				if tc.reject != 0 && limit > tc.pageCap {
+					w.WriteHeader(tc.reject)
+					return
+				}
+				size := min(limit, tc.pageCap)
+				start := (page - 1) * size
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: &total, WorkflowRuns: rows[start:min(start+size, total)]})
+			}))
+			status, err := newTestClient(t, srv.URL, testResilienceConfig()).RunStatus(t.Context(), "o", "r", "sha", "stage")
+			srv.Close()
+			if err != nil || status != "failure" || calls != tc.calls {
+				t.Fatalf("status=%q err=%v calls=%d, want last-page failure in %d calls", status, err, calls, tc.calls)
+			}
+		})
+	}
+}
+
+func TestRunStatusCompatibility(t *testing.T) {
+	for _, tc := range []struct{ size, reject int }{
+		{10, 0}, {20, 0}, {50, 0}, {50, http.StatusBadRequest}, {50, http.StatusUnprocessableEntity},
+	} {
+		t.Run(fmt.Sprintf("size%d/rejectFilter%d", tc.size, tc.reject), func(t *testing.T) {
+			rows := make([]workflowRun, 201)
+			for i := range rows {
+				rows[i] = workflowRun{CommitSHA: "other", PrettyRef: "stage", IndexInRepo: i + 1, WorkflowID: "ci", Status: "success"}
+				if tc.size == 20 {
+					rows[i].CommitSHA = "sha"
+				}
+			}
+			rows[0].CommitSHA = "sha"
+			rows[200].CommitSHA, rows[200].Status = "sha", "failure"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if tc.reject != 0 && q.Has("head_sha") {
+					w.WriteHeader(tc.reject)
+					return
+				}
+				page, _ := strconv.Atoi(q.Get("page"))
+				start := min((page-1)*tc.size, len(rows))
+				batch := rows[start:min(start+tc.size, len(rows))]
+				total := len(rows)
+				if tc.reject == 0 {
+					total = len(batch) // The forge reports this page's size.
+				}
+				_ = json.NewEncoder(w).Encode(runsResponse{TotalCount: &total, WorkflowRuns: batch})
+			}))
+			defer srv.Close()
+			got, err := newTestClient(t, srv.URL, testResilienceConfig()).RunStatus(t.Context(), "o", "r", "sha", "stage")
+			if err != nil || got != "failure" {
+				t.Fatalf("gate = %q, %v, want last-page failure", got, err)
+			}
+		})
+	}
+}
+
 func TestRunStatusReadsPaginatedRuns(t *testing.T) {
 	firstPage := make([]workflowRun, runPageLimit)
 	for i := range firstPage {
@@ -610,6 +689,8 @@ func TestRunTargetURLFallsBackToTargetURL(t *testing.T) {
 
 func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 	t.Helper()
+	total := len(payload.WorkflowRuns)
+	payload.TotalCount = &total
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/repos/o/r/actions/runs" {
 			w.WriteHeader(http.StatusNotFound)
@@ -617,6 +698,9 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 		}
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if emptyActionPage(w, r) {
+			return
 		}
 		if err := json.NewEncoder(w).Encode(payload); err != nil {
 			t.Fatal(err)
@@ -628,13 +712,22 @@ func newRunStatusTestClient(t *testing.T, payload tasksResponse) *Client {
 
 func newRunStatusDualEndpointClient(t *testing.T, runs runsResponse, tasks tasksResponse) *Client {
 	t.Helper()
+	runCount, taskCount := len(runs.WorkflowRuns), len(tasks.WorkflowRuns)
+	runs.TotalCount, tasks.TotalCount = &runCount, &taskCount
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/repos/o/r/actions/runs":
-			if err := json.NewEncoder(w).Encode(runs); err != nil {
+			page := runs
+			if r.URL.Query().Get("page") != "1" {
+				page.WorkflowRuns = []workflowRun{}
+			}
+			if err := json.NewEncoder(w).Encode(page); err != nil {
 				t.Fatal(err)
 			}
 		case "/api/v1/repos/o/r/actions/tasks":
+			if emptyActionPage(w, r) {
+				return
+			}
 			if err := json.NewEncoder(w).Encode(tasks); err != nil {
 				t.Fatal(err)
 			}
@@ -661,7 +754,7 @@ func newRunStatusPagedDualEndpointClient(t *testing.T, runs []runsResponse, task
 			}
 			idx := pageNum - 1
 			if idx < 0 || idx >= len(runs) {
-				if err := json.NewEncoder(w).Encode(runsResponse{}); err != nil {
+				if err := json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{}}); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -691,15 +784,17 @@ func newRunStatusPagedTestClient(t *testing.T, pages ...tasksResponse) *Client {
 		if r.URL.Path != "/api/v1/repos/o/r/actions/tasks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		page := r.URL.Query().Get("page")
-		index := 0
-		if page == "2" {
-			index = 1
+		page, err := strconv.Atoi(r.URL.Query().Get("page"))
+		if err != nil || page < 1 || page > len(pages)+1 {
+			t.Errorf("unexpected page %d", page)
+			http.Error(w, "unexpected page", http.StatusBadRequest)
+			return
 		}
-		if index >= len(pages) {
-			t.Fatalf("unexpected page %s", page)
+		if page > len(pages) {
+			fmt.Fprint(w, `{"workflow_runs":[]}`)
+			return
 		}
-		if err := json.NewEncoder(w).Encode(pages[index]); err != nil {
+		if err := json.NewEncoder(w).Encode(pages[page-1]); err != nil {
 			t.Fatal(err)
 		}
 	}))
