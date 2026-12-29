@@ -7,7 +7,7 @@ on:
         type: string
       suite:
         type: choice
-        options: [measure, regression, paired]
+        options: [measure, regression, paired, single]
         default: measure
 
 permissions:
@@ -15,15 +15,11 @@ permissions:
 
 jobs:
   landing:
-    if: inputs.suite == 'measure'
+    if: inputs.suite == 'measure' || inputs.suite == 'single'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {cap: 50, delay: 1, trees: 'true'}
-          - {cap: 100, delay: 1, trees: 'true'}
-          - {cap: 50, delay: 0, trees: 'true'}
-          - {cap: 50, delay: 0, trees: 'false'}
+        include: ${{ fromJSON(inputs.suite == 'single' && '[{"cap":500,"delay":1,"trees":"true"}]' || '[{"cap":50,"delay":1,"trees":"true"},{"cap":100,"delay":1,"trees":"true"},{"cap":50,"delay":0,"trees":"true"},{"cap":50,"delay":0,"trees":"false"}]') }}
     env:
       FORGE: forgejo
       SHUNT_BATCH_DEFAULT: 'false'
@@ -236,7 +232,14 @@ jobs:
           grep -q '^--- PASS: TestNativeBatchIntegration ' "$RUNNER_TEMP/results"
           test "$(grep -c '^clock landed ' "$RUNNER_TEMP/results")" -eq 49
           test "$(grep -c '^clock released ' "$RUNNER_TEMP/results")" -eq 49
-          grep -q "^page [0-9]* [0-9]* $CAP 0 150$" "$RUNNER_TEMP/results"
+          if [[ "$CAP" == 500 ]]; then
+            grep -q '^page [0-9]* 500 150 0 150$' "$RUNNER_TEMP/results"
+            awk '/^clock green / { active=1 } /^clock landed / && ++done == 49 { active=0 }
+              active && /^page / { if ($3 != 500 || $4 != $6 || $5 != 0) exit 1; scans++ }
+              END { if (scans != 98) exit 1 }' "$RUNNER_TEMP/results"
+          else
+            grep -q "^page [0-9]* [0-9]* $CAP 0 150$" "$RUNNER_TEMP/results"
+          fi
       - name: Verify exactly one gate execution per batch
         run: |
           expected=1
