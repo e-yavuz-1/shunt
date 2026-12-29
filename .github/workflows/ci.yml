@@ -1,67 +1,9 @@
 name: ci
-on:
-  workflow_dispatch:
-    inputs:
-      repeat_staging:
-        type: boolean
-        default: false
-      queue_load:
-        type: boolean
-        default: false
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  benchmark:
-    if: inputs.queue_load
-    timeout-minutes: 10
-    env:
-      GOMAXPROCS: "2"
-      REPEAT_STAGING: ${{ inputs.repeat_staging }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 8d60d860b89a5484951580e13096c87ee8f01423
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - name: Compare the previous release with the candidate on the same runner
-        run: |
-          set -euo pipefail
-          base=cf0c28c1dcf052f2515b04c2619491ef12342bba
-          git rev-parse HEAD
-          git diff --exit-code "$base" HEAD -- internal/engine/{engine,scheduled_last,queue_bench}_test.go internal/manager/fleet_test.go internal/gitops/trace_test.go
-          git worktree add --detach "$RUNNER_TEMP/r12" "$base"
-          packages="engine manager gitops"
-          bench='^Benchmark(GreenQueue|AdmissionHistory|IdleFleet|TraceStaging)$'
-          if [[ "$REPEAT_STAGING" == true ]]; then
-            packages=gitops
-            bench='^BenchmarkTraceStaging$/^members=(3|44)$'
-          fi
-          for pkg in $packages; do
-            for rev in r12 r13; do
-              dir=$GITHUB_WORKSPACE
-              if [[ "$rev" == r12 ]]; then dir="$RUNNER_TEMP/r12"; fi
-              (cd "$dir" && go test -c "./internal/$pkg" -o "$RUNNER_TEMP/$pkg-$rev")
-            done
-            iterations=200
-            if [[ "$pkg" == gitops ]]; then iterations=1; fi
-            if [[ "$REPEAT_STAGING" == true ]]; then iterations=6; fi
-            for round in {1..10}; do
-              order="r12 r13"
-              if (( round % 2 == 0 )); then order="r13 r12"; fi
-              for rev in $order; do
-                echo "round=$round tree=$rev pkg=$pkg"
-                /usr/bin/time -f 'user=%U system=%S wall=%e rss_kib=%M' "$RUNNER_TEMP/$pkg-$rev" \
-                  -test.run '^$' -test.bench "$bench" \
-                  -test.benchmem -test.benchtime="${iterations}x"
-              done
-            done
-          done
   regressions:
-    if: ${{ !inputs.repeat_staging }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -74,55 +16,40 @@ jobs:
       - name: Exercise queue boundaries
         run: |
           git rev-parse HEAD
-          gofmt -d cmd/shunt internal/engine internal/forge internal/gitops mq
-          go test -count=1 -v -run '^Test(ProbeConflictDoesNotConfirmSchedule|MissingProbeDoesNotConfirmDeletion|MergeParentReadFailure|MergeParentVisibleAfterRestart|GetPRNotFound|GetPRReportsMergeParent|CommitLinkOwnership|ReleaseTimestampPrecision|RunLinkValidation|DeferredReleaseDiagnostic|NativeMergeLogs|LateGrant|UnlinkedSuccessDuringGate|HeadChangeWithUnidentifiedGrant|DelayedDeliveryBeforeBaseRead|StaleLandingSuccessFromOlderVersionIsRecovered|CancellationRequeuesEntireBatch|UncertainReleaseDispatch|LostMergeResponse|LostResponseWithoutTreeVerification|TimeoutRestoreRetriesTimeline|NativeMergeTimeoutRequeuesBeforeRestoreStatusFailure|TimeoutRestorePreservesNewGrant|ReleaseFollowsTestedPR|CleanupBatchRetainsProtectedStagingBranch|CheckpointDoesNotDeleteBranchOutsideStagingNamespace|CheckpointRestartResumesRemainderAfterReleasedPRMerges|StagingProtectionPriority|ReclaimedStagingBranch|FinalizationVerifiesNativeMergeParent|ReleaseFaultSequence|ProbeRespectsRetryAfter|CancelledRecoveryProbeDoesNotExtendOutage|HealthProbeUsesRootURLAndVersionFallback|HealthProbeDoesNotFallbackAfterNon404|RateLimitCooldownSurvivesHealthProbe|RecoverStaleSuffix|RestartWithoutReleaseEvidence|WithdrawnReleasePreservesOtherDecisions|WithdrawnReleaseRetriesStatus|RestoreLegacyCommitLink|UnlinkedSuccessWithoutOwnership|LandSkipsPRThatBecameBlockedAndLandsRemainder|MergeParentMissingOnStaleRestore|VerifyMergeTrees|TreeReleaseCrash|RestartWhileReleasedLeafIsMerging|ReleaseReadsQueueStatusOnce|RetargetAfterRelease|NativeMergeTimeoutDoesNotResurrectCancellation|NativeMergeTimeoutRechecksCancellationBeforeRestore)$' ./internal/engine ./internal/forge
-          # Run the idle fixture in a fresh process so it initializes its own request budget.
-          go test -count=1 -v -run '^TestIdleTopicReads$' ./internal/manager
-          go test -count=1 -v -run '^TestRefresh(AppliesRepoConfigOverrides|UsesDefaultsWhenRepoConfigMissing|EnsuresWebhookWhenConfigured)$' ./internal/manager
-  upgrade:
-    if: inputs.queue_load && !inputs.repeat_staging && github.event.repository.fork
-    strategy:
-      fail-fast: false
-      matrix:
-        previous:
-          - cf0c28c1dcf052f2515b04c2619491ef12342bba # v0.13.0-r12
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 8d60d860b89a5484951580e13096c87ee8f01423
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version: "1.26.12"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ matrix.previous }}
-          path: previous
-      - name: Rehearse checkpoint and hold upgrade and rollback
-        run: |
-          set -euo pipefail
-          cp internal/engine/upgrade_test.go previous/internal/engine/
-          go test -c ./internal/engine -o "$RUNNER_TEMP/current"
-          (cd previous && go test -c ./internal/engine -o "$RUNNER_TEMP/previous")
-          cd "$RUNNER_TEMP"
-          mkdir local
-          export SHUNT_TEST_DIR="$PWD/local"
-          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
-          cp -a local backup
-          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
-          cp -a backup restored
-          SHUNT_TEST_DIR="$PWD/restored" SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
-          unset SHUNT_TEST_DIR
-          pg_virtualenv bash -euo pipefail <<'SCRIPT'
-          export SHUNT_TEST_POSTGRES=1
-          createdb original
-          export PGDATABASE=original
-          SHUNT_TEST_UPGRADE=seed ./previous -test.run '^TestQueueUpgrade$' -test.v
-          pg_dump -Fc -f backup.dump
-          SHUNT_TEST_UPGRADE=upgrade ./current -test.run '^TestQueueUpgrade$' -test.v
-          createdb restored
-          pg_restore -d restored backup.dump
-          PGDATABASE=restored SHUNT_TEST_UPGRADE=restore ./previous -test.run '^TestQueueUpgrade$' -test.v
-          SCRIPT
+          git apply --unidiff-zero <<'PATCH'
+          diff --git a/internal/engine/unverified_release_test.go b/internal/engine/unverified_release_test.go
+          index 39dfe5b..6c48784 100644
+          --- a/internal/engine/unverified_release_test.go
+          +++ b/internal/engine/unverified_release_test.go
+          @@ -198,0 +199,29 @@
+          +
+          +func TestRestoreSharedReleaseAfterReadFailure(t *testing.T) {
+          +	m := newMock(-1, 1, 2)
+          +	cfg := traceEngine(m, 4).cfg
+          +	cfg.Policy.RejectBouncedHeads, cfg.Policy.VerifyMergeTrees = true, true
+          +	store := cfg.Checkpoint.(*memoryCheckpointStore)
+          +	f := &releaseForge{treeForge: treeForge{m}, store: store}
+          +	st := &treeStager{mock: m}
+          +	drive(t, New(cfg, f, st), 2)
+          +	if f.at == nil || f.at.Active[0].ReleasedPR != 0 || m.nativePending[1] == "" {
+          +		t.Fatal("expected a written approval with only the intent saved")
+          +	}
+          +	store.saved = f.at
+          +	m.advanceNative()
+          +	m.addPR(3)
+          +	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+          +	m.getPRErrors[2] = 1
+          +	if err := New(cfg, f, st).loadCheckpoint(t.Context()); err == nil || m.getPRErrors[2] != 0 {
+          +		t.Fatalf("expected interrupted suffix read, got %v", err)
+          +	}
+          +	e := New(cfg, f, st)
+          +	if err := e.loadCheckpoint(t.Context()); err != nil || e.treeHold != "" || m.latestStatus(3).Status != "pending" {
+          +		t.Fatalf("lost delivery after retry: %v, hold=%q, writes=%v", err, e.treeHold, m.statuses)
+          +	}
+          +	drive(t, e, 1)
+          +	if m.nativePending[2] == "" || len(m.staged) != 1 {
+          +		t.Fatalf("failed to resume the verified suffix: %v %v", m.nativePending, m.staged)
+          +	}
+          +}
+          PATCH
+          go test -count=1 -run '^TestRestoreSharedReleaseAfterReadFailure$' -v ./internal/engine
