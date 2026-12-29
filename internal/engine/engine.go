@@ -18,6 +18,7 @@ import (
 
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/internal/logging"
 	"github.com/rbtr/shunt/internal/metrics"
 )
 
@@ -245,6 +246,7 @@ func (e *Engine) Reconcile(ctx context.Context) error {
 	ctx = e.currentWindow(ctx)
 	if err == nil && !resolved {
 		e.freeSlotForEarlierPending(ctx)
+		ctx = e.currentWindow(ctx)
 		for len(e.active) < e.activeLimit() {
 			var started bool
 			started, err = e.startNext(ctx)
@@ -533,6 +535,10 @@ func (e *Engine) getPR(ctx context.Context, n int) (forge.PullRequest, error) {
 	}
 	if err == nil && open && pr.Base.Ref == "" {
 		return forge.PullRequest{}, fmt.Errorf("cannot verify base branch for PR #%d", n)
+	}
+	if pr.MergeParentErr != nil {
+		e.logger.Warn("merge parent lookup failed", "event", "merge_check_failed", "operation", "merge_parent",
+			"pr", n, "head_sha", pr.Head.Sha, "error", logging.Error(pr.MergeParentErr))
 	}
 	return pr, err
 }
@@ -982,6 +988,10 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		if !schedule.Scheduled {
 			return cancelled()
 		}
+		if r := a.recovery; r != nil && r.restored && !r.schedule.Scheduled {
+			// Pin the first successful read after restoration, even on a later tick.
+			r.schedule = schedule
+		}
 
 		ctx, err = e.renewWindow(ctx)
 		if err != nil {
@@ -1014,7 +1024,9 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("timeout block changed", a.prs)
 		}
 		if release {
-			if strings.TrimSpace(status.TargetURL) != "" && status.TargetURL != e.commitURL(a.stagingSHA) {
+			// A late grant we did not issue must not block unrelated heads.
+			missing := strings.TrimSpace(status.TargetURL) == ""
+			if !missing && status.TargetURL != e.commitURL(a.stagingSHA) || missing && !outstanding && hasStatusTarget(e.fc) {
 				return requeue("another attempt released this head", a.prs[1:])
 			}
 			if !e.nativeMergeTimedOut(a, status.CreatedAt) {
@@ -1099,6 +1111,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 				// A consumed schedule gets a new event. Pin it for pending retries.
 				restored, err := e.fc.AutomergeState(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 				if err != nil {
+					recovery.schedule = forge.AutomergeState{}
 					return false, merged, err
 				}
 				if !restored.Scheduled {
@@ -1772,20 +1785,9 @@ func (e *Engine) removeActive(a *activeBatch) {
 func (e *Engine) cleanupBatch(ctx context.Context, a *activeBatch) {
 	ctx = e.currentWindow(ctx)
 	e.removeActive(a)
-	if a.stagingBranch == e.cfg.Base {
-		return
-	}
-	rule, err := e.fc.ProtectedBranch(ctx, e.cfg.Owner, e.cfg.Repo, a.stagingBranch)
-	if err != nil {
-		e.logger.Warn("cannot verify staging protection", "event", "branch_cleanup_failed", "branch", a.stagingBranch)
-		return
-	}
-	if rule.RuleName != "" {
-		return
-	}
 	reader, _ := e.fc.(branchReader)
 	if err := e.deleteUnprotectedStaging(ctx, reader, a.stagingBranch, a.stagingSHA); err != nil {
-		e.logger.Warn("failed to delete staging branch",
+		e.logger.Warn("staging cleanup failed", "event", "branch_cleanup_failed",
 			"branch", a.stagingBranch, "error", err)
 	}
 }

@@ -3,6 +3,11 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -291,6 +296,75 @@ func TestLateGrantDoesNotBlockOtherPRs(t *testing.T) {
 	}
 	if m.latestStatus[1] != grant || m.latestStatus[2].Status != "success" {
 		t.Fatalf("expected only PR 2 to be released, got %v", m.statuses)
+	}
+}
+
+type mergeParentForge struct {
+	movedBase
+	client *forge.Client
+}
+
+func (f mergeParentForge) GetPR(ctx context.Context, owner, repo string, n int) (forge.PullRequest, error) {
+	if n == 1 {
+		return f.client.GetPR(ctx, owner, repo, n)
+	}
+	return f.mock.GetPR(ctx, owner, repo, n)
+}
+
+func TestMergeParentReadFailure(t *testing.T) {
+	var logs strings.Builder
+	m := newMock(-1, 1, 2)
+	e := New(Config{Owner: "o", Repo: "r", Base: "main", StatusCtx: "queue",
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil))}, m, m)
+	drive(e, 2)
+	if !m.prs[1].Merged || len(e.active) != 1 || e.active[0].releasedPR != 1 {
+		t.Fatal("expected a released prefix")
+	}
+	a := e.active[0]
+	a.baseSHA = "base"
+	deadline := a.releasedAt.Add(nativeMergeTimeout)
+	m.addPR(3)
+	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+	m.latestStatus[3] = m.latestStatus[1]
+
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   string
+	}{
+		{http.StatusForbidden, "denied", "http 403"},
+		{http.StatusOK, `{"sha":"advanced","parents":[{"sha":"base"},{"sha":false}]}`, "*json.UnmarshalTypeError"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/repos/o/r/pulls/1":
+				fmt.Fprint(w, `{"number":1,"state":"closed","merged":true,"merge_commit_sha":"advanced","head":{"sha":"head-1"},"base":{"ref":"main"}}`)
+			case "/api/v1/repos/o/r/git/commits/advanced":
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		e.fc = mergeParentForge{movedBase{m}, forge.New(srv.URL, "")}
+		logs.Reset()
+		err := e.Reconcile(t.Context())
+		srv.Close()
+		if err != nil || len(m.nativePending) != 0 || m.latestStatus[3].Status != "pending" {
+			t.Fatalf("shared release during %s: %v, %v", tc.want, m.statuses, err)
+		}
+		if !strings.Contains(logs.String(), tc.want) {
+			t.Fatalf("missing %s diagnostic: %s", tc.want, logs.String())
+		}
+		if tc.status == http.StatusForbidden {
+			if len(e.active) != 1 || e.active[0] != a {
+				t.Fatal("lost batch before the deadline")
+			}
+			e.now = func() time.Time { return deadline }
+		}
+	}
+	if len(e.active) != 0 || len(e.pending) != 1 || len(e.pending[0]) != 1 || e.pending[0][0] != 2 {
+		t.Fatalf("expected only the unverified suffix to be requeued, got %v", e.pending)
 	}
 }
 

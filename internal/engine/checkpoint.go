@@ -98,13 +98,21 @@ type branchReader interface {
 func (e *Engine) retireStaging(ctx context.Context, reader branchReader, batch checkpoint.ActiveBatchSnapshot, last int) error {
 	branch := batch.StagingBranch
 	suffix, ok := strings.CutPrefix(branch, e.cfg.StagingBranch+"-")
-	if !ok || e.cfg.StagingBranch == "" || branch == e.cfg.Base || batch.StagingSHA == "" {
+	if !ok || e.cfg.StagingBranch == "" || batch.StagingSHA == "" {
 		return nil
 	}
 	var stamp int64
 	var seq int
 	if _, err := fmt.Sscanf(suffix, "%d-%d", &stamp, &seq); err != nil || stamp <= 0 || seq <= 0 || seq > last ||
 		suffix != fmt.Sprintf("%d-%d", stamp, seq) {
+		return nil
+	}
+	return e.deleteUnprotectedStaging(ctx, reader, branch, batch.StagingSHA)
+}
+
+// Completion and restart must agree on which staging branches are safe to retire.
+func (e *Engine) deleteUnprotectedStaging(ctx context.Context, reader branchReader, branch, sha string) error {
+	if branch == e.cfg.Base {
 		return nil
 	}
 	ctx, err := e.renewWindow(ctx)
@@ -115,10 +123,6 @@ func (e *Engine) retireStaging(ctx context.Context, reader branchReader, batch c
 	if err != nil || rule.RuleName != "" {
 		return err
 	}
-	return e.deleteUnprotectedStaging(ctx, reader, branch, batch.StagingSHA)
-}
-
-func (e *Engine) deleteUnprotectedStaging(ctx context.Context, reader branchReader, branch, sha string) error {
 	if reader != nil {
 		tip, err := reader.BranchHead(ctx, e.cfg.Owner, e.cfg.Repo, branch)
 		if errors.Is(err, forge.ErrNotFound) {
@@ -128,7 +132,7 @@ func (e *Engine) deleteUnprotectedStaging(ctx context.Context, reader branchRead
 			return err
 		}
 	}
-	ctx, err := e.renewWindow(ctx)
+	ctx, err = e.renewWindow(ctx)
 	if err != nil {
 		return err
 	}

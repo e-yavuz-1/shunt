@@ -60,6 +60,7 @@ func TestRefreshQuietlySkipsUnavailableForge(t *testing.T) {
 
 func TestRefreshAppliesRepoConfigOverrides(t *testing.T) {
 	var rawRef, protectedBranch, protectedContext string
+	var ruleLists int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.EscapedPath() == "/api/v1/repos/o/r/branch_protections/mq%2Ftrunk%2Fstaging%2A" {
 			writeSatisfiedStagingProtection(t, w, r)
@@ -84,6 +85,7 @@ batch_target: 3
 bisect_fanout: 2
 `))
 		case "/api/v1/repos/o/r/branch_protections":
+			ruleLists++
 			writeBaseRules(t, w, r, "trunk", "shunt")
 		case "/api/v1/repos/o/r/branch_protections/trunk":
 			if r.Method != http.MethodGet {
@@ -139,11 +141,15 @@ bisect_fanout: 2
 		t.Fatalf("engine config = %+v", got.cfg)
 	}
 	firstEngine := got.engine
+	firstRuleLists := ruleLists
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatalf("second Refresh: %v", err)
 	}
 	if m.engines["o/r@trunk"].engine != firstEngine {
 		t.Fatal("refresh recreated unchanged engine")
+	}
+	if firstRuleLists == 0 || ruleLists != firstRuleLists {
+		t.Fatalf("protection list requests before/after unchanged refresh = %d/%d", firstRuleLists, ruleLists)
 	}
 }
 
