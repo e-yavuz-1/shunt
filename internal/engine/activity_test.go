@@ -119,3 +119,17 @@ func TestActivityWithOutstandingRelease(t *testing.T) {
 		checkActivity(t, c, "idle")
 	}
 }
+
+func TestActivityWithAmbiguousHead(t *testing.T) {
+	c := metrics.New()
+	m := newMock(-1, 1, 2)
+	m.prs[2].Base.Ref = "other"
+	m.prs[2].Head.Sha = m.prs[1].Head.Sha
+	m.latestStatus[1] = forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription,
+		TargetURL: "https://forge.example/commit/old-stage"}
+	e := New(Config{Base: "main", StatusCtx: "queue", Metrics: c}, m, m)
+	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 0 {
+		t.Fatalf("staged=%v err=%v", m.staged, err)
+	}
+	checkActivity(t, c, "unknown")
+}
