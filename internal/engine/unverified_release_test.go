@@ -155,3 +155,44 @@ func TestMergeParentVisibleAfterRestart(t *testing.T) {
 		t.Fatalf("release after parent lookup: staged=%v merged=%v", m.staged, m.merged)
 	}
 }
+
+func TestMergeParentMissingOnStaleRestore(t *testing.T) {
+	for _, mode := range []string{"released", "status only", "verify trees", "foreign"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			cfg := traceEngine(m, 4).cfg
+			cfg.Policy.RejectBouncedHeads = true
+			cfg.Policy.VerifyMergeTrees = mode == "verify trees"
+			store := cfg.Checkpoint.(*memoryCheckpointStore)
+			f := &releaseForge{treeForge: treeForge{m}, store: store}
+			st := &treeStager{mock: m}
+			drive(t, New(cfg, f, st), 2)
+			if f.at == nil || f.at.Active[0].ReleasedPR != 0 || store.saved.Active[0].ReleasedPR != 1 {
+				t.Fatal("missing release checkpoints")
+			}
+			if mode == "status only" {
+				store.saved = f.at
+			}
+			m.advanceNative()
+			m.prs[1].MergeParentSHA = ""
+			m.prs[2].Head.Sha = "changed"
+			m.addPR(3)
+			m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+			want := "pending"
+			if mode == "foreign" {
+				m.prStatuses[m.prs[1].Head.Sha][0].TargetURL += "/other"
+				want = "success"
+			}
+			e := New(cfg, f, st)
+			if err := e.loadCheckpoint(t.Context()); err != nil || len(e.active) != 0 || m.latestStatus(3).Status != want ||
+				(e.treeHold != "") != cfg.Policy.VerifyMergeTrees {
+				t.Fatalf("stale release: %v, status=%v, hold=%q", err, m.latestStatus(3), e.treeHold)
+			}
+			for _, tr := range e.Transitions() {
+				if tr.Kind == "landed" {
+					t.Fatal("credited a merge without parent evidence")
+				}
+			}
+		})
+	}
+}
