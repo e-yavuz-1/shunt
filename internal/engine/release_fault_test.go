@@ -61,6 +61,60 @@ func TestNewHeadSharedDuringWithdrawal(t *testing.T) {
 	}
 }
 
+func TestHeadChangePreservesOtherReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pr     int
+		target string
+	}{
+		{"old foreign", 2, "other-stage"},
+		{"old unidentified", 2, ""},
+		{"new foreign", 1, "other-stage"},
+		{"new unidentified", 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMock(-1, 1)
+			e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
+			for range 2 {
+				if err := e.Reconcile(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			grant := m.latestStatus[1]
+			if grant.Status != "success" || grant.TargetURL == "" {
+				t.Fatal("expected an identified release")
+			}
+			// The mock indexes statuses by PR. Keep a closed PR on the old
+			// SHA so its status remains readable without an open owner.
+			m.addPR(2)
+			m.prs[2].State, m.prs[2].Head.Sha = "closed", m.prs[1].Head.Sha
+			m.latestStatus[2] = grant
+			m.prs[1].Head.Sha = "new"
+			delete(m.latestStatus, 1)
+			grant.ID++
+			grant.TargetURL = tc.target
+			m.latestStatus[tc.pr] = grant
+
+			err := e.Reconcile(t.Context())
+			if m.latestStatus[tc.pr] != grant {
+				t.Fatalf("overwrote release: %v", m.statuses)
+			}
+			if tc.pr == 2 && tc.target == "" {
+				if err == nil || len(e.active) != 1 {
+					t.Fatal("lost track of unidentified release on tested head")
+				}
+				return
+			}
+			if err != nil || len(e.active) != 0 || len(e.pending) != 1 {
+				t.Fatalf("did not requeue changed PR: err=%v pending=%v", err, e.pending)
+			}
+			if tc.pr == 1 && m.latestStatus[2].Status != "error" {
+				t.Fatal("did not withdraw original release")
+			}
+		})
+	}
+}
+
 func TestReleaseChangedDuringFinalScan(t *testing.T) {
 	for _, change := range []string{"withdrawn", "replaced", "rerun"} {
 		t.Run(change, func(t *testing.T) {
@@ -170,5 +224,18 @@ func TestCancelledReleaseRetriesRevocation(t *testing.T) {
 	f.failRevoke = false
 	if err := e.Reconcile(t.Context()); err != nil || f.latestStatus[1].Status == "success" || len(e.active) != 0 {
 		t.Fatalf("revocation retry: %v active=%d statuses=%v", err, len(e.active), f.statuses)
+	}
+}
+
+func TestSharedHeadDuringAdmission(t *testing.T) {
+	m := newMock(-1, 1, 2)
+	e := New(Config{Base: "main", MaxBatch: 2}, m, m)
+	m.beforeGetPR = func(n int) {
+		if n == 2 {
+			m.prs[2].Head.Sha = m.prs[1].Head.Sha
+		}
+	}
+	if err := e.Reconcile(t.Context()); err != nil || len(m.staged) != 0 || m.listCalls != 1 {
+		t.Fatalf("staged=%v listings=%d err=%v", m.staged, m.listCalls, err)
 	}
 }

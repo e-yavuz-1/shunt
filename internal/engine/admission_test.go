@@ -141,3 +141,42 @@ func TestAdmissionReadsTimelineOnceThenRechecksBeforeStaging(t *testing.T) {
 		t.Fatalf("started=%v reads=%d err=%v", started, reads, err)
 	}
 }
+
+func TestRetryRequiresPRIdentity(t *testing.T) {
+	for _, field := range []string{"number", "head"} {
+		t.Run(field, func(t *testing.T) {
+			m := newMock(-1, 1, 2)
+			pr := *m.prs[1]
+			if field == "number" {
+				m.prs[1].Number = 9
+			} else {
+				m.prs[1].Head.Sha = ""
+			}
+			e := New(Config{Base: "main"}, m, m)
+			e.enqueue([]int{1, 2})
+			if _, err := e.startNext(t.Context()); err == nil || len(m.staged) != 0 || fmt.Sprint(e.pending) != "[[1 2]]" {
+				t.Fatalf("pending=%v staged=%v err=%v", e.pending, m.staged, err)
+			}
+			m.prs[1] = &pr
+			if _, err := e.startNext(t.Context()); err != nil || fmt.Sprint(m.staged) != "[[1 2]]" {
+				t.Fatalf("retry staged=%v err=%v", m.staged, err)
+			}
+		})
+	}
+}
+
+type wrongContext struct{ *mock }
+
+func (wrongContext) LatestCommitStatus(context.Context, string, string, string, string) (forge.CommitStatus, bool, error) {
+	return forge.CommitStatus{Context: "lint", Status: "success"}, true, nil
+}
+
+func TestRequiredCheckIdentity(t *testing.T) {
+	m := newMock(-1, 1)
+	m.protection.EnableStatusCheck = true
+	m.protection.StatusCheckContexts = []string{"ci"}
+	e := New(Config{Base: "main", StatusCtx: "queue"}, wrongContext{m}, m)
+	if ready, err := e.readyNumbers(t.Context()); err != nil || len(ready) != 0 {
+		t.Fatalf("wrong context: ready=%v err=%v", ready, err)
+	}
+}
