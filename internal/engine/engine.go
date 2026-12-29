@@ -444,7 +444,7 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 			if err != nil {
 				return false, "", err
 			}
-			if !ok || status.Status != "success" {
+			if !ok || status.Status != "success" || status.Context != "" && status.Context != context {
 				return true, fmt.Sprintf("required status check %q is not successful", context), nil
 			}
 		}
@@ -477,6 +477,14 @@ func (g admissionGate) blocks(ctx context.Context, fc ForgeAPI, owner, repo stri
 	return false, "", nil
 }
 
+func (e *Engine) getPR(ctx context.Context, n int) (forge.PullRequest, error) {
+	pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
+	if err == nil && (pr.Number != n || pr.State == "open" && !pr.Merged && pr.Head.Sha == "") {
+		return forge.PullRequest{}, fmt.Errorf("cannot verify identity of PR #%d", n)
+	}
+	return pr, err
+}
+
 // resolve rechecks the current heads, including retries that bypass readyNumbers.
 func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, error) {
 	gate, err := e.admissionGate(ctx)
@@ -490,11 +498,11 @@ func (e *Engine) resolve(ctx context.Context, nums []int) ([]forge.PullRequest, 
 		if err != nil {
 			return nil, err
 		}
-		pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, n)
+		pr, err := e.getPR(ctx, n)
 		if errors.Is(err, forge.ErrNotFound) {
 			// Confirm missing PRs with at most one listing per candidate.
 			if open == nil {
-				prs, err := e.openPRs(ctx, e.cfg.Base)
+				prs, err := e.openPRs(ctx, "")
 				if err != nil {
 					return nil, err
 				}
@@ -747,7 +755,7 @@ func (e *Engine) activeHeadChanged(ctx context.Context, a *activeBatch) (bool, e
 		if err != nil {
 			return false, err
 		}
-		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		current, err := e.getPR(ctx, staged.Number)
 		if err != nil {
 			return false, err
 		}
@@ -775,7 +783,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return false, merged, err
 		}
 		staged := a.prs[0]
-		current, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		current, err := e.getPR(ctx, staged.Number)
 		if err != nil {
 			return false, merged, err
 		}
@@ -844,7 +852,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			if !e.nativeMergeTimedOut(a, staged.Number, status.CreatedAt) {
 				return false, merged, nil
 			}
-			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			current, err = e.getPR(ctx, staged.Number)
 			if err != nil {
 				return false, merged, err
 			}
@@ -955,7 +963,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		); err != nil {
 			return false, merged, err
 		}
-		current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+		current, err = e.getPR(ctx, staged.Number)
 		if err != nil {
 			return false, merged, err
 		}
@@ -1013,7 +1021,7 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 		// mergeable state — it is not likely to succeed.
 		deadline := e.now().Add(nativeMergeGrace)
 		for {
-			current, err = e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
+			current, err = e.getPR(ctx, staged.Number)
 			if err != nil {
 				e.logger.Warn("post-merge check failed", "pr", staged.Number, "error", err)
 				return false, merged, nil
@@ -1211,14 +1219,16 @@ func gateOutcomeStatus(status string) string {
 }
 
 func (e *Engine) bounce(ctx context.Context, num int, expectedHeadSHA, reason, statusState, debugURL string) bool {
-	if pr, err := e.fc.GetPR(ctx, e.cfg.Owner, e.cfg.Repo, num); err == nil && pr.State == "open" && !pr.Merged {
-		if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
-			e.enqueueWithState("requeued after PR head changed", []int{num})
-			e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
-			return false
-		}
-		e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
+	pr, err := e.getPR(ctx, num)
+	if err != nil || pr.State != "open" || pr.Merged || pr.Base.Ref != e.cfg.Base {
+		return false
 	}
+	if expectedHeadSHA != "" && pr.Head.Sha != expectedHeadSHA {
+		e.enqueueWithState("requeued after PR head changed", []int{num})
+		e.logger.Info("PR requeued instead of bounced after head changed", "pr", num, "oldHead", short(expectedHeadSHA), "newHead", short(pr.Head.Sha))
+		return false
+	}
+	e.notifyPR(ctx, num, pr.Head.Sha, statusState, "Bounced from merge queue", "shunt rejected this PR from the merge queue: "+reason+".", debugURL, true, true)
 	if e.cfg.Metrics != nil {
 		e.cfg.Metrics.IncBounce(e.metricLabels())
 	}

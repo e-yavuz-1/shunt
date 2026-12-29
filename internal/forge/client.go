@@ -116,9 +116,13 @@ func newClient(instanceURL, token string, cfg Config) *Client {
 		apiBase:      instanceBase + "/api/v1",
 		instanceBase: instanceBase,
 		token:        token,
-		http:         &http.Client{Timeout: 30 * time.Second},
-		cfg:          cfg,
-		limiter:      sharedLimiter(cfg),
+		http: &http.Client{
+			Timeout: 30 * time.Second,
+			// A redirected write can turn into a successful GET.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		cfg:     cfg,
+		limiter: sharedLimiter(cfg),
 		outage: outageCircuit{
 			backoff: cfg.OutageInitial,
 		},

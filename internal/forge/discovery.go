@@ -76,7 +76,7 @@ func matchBranchRule(name, branch string) (bool, error) {
 	// contains no slash. Literal branch names cannot contain '*'.
 	if prefix, staging := strings.CutSuffix(branch, "*"); staging {
 		if !strings.ContainsAny(name, "*?") {
-			return strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)), nil
+			return path.Match(strings.ToLower(branch), strings.ToLower(name))
 		}
 		last := strings.LastIndexByte(name, '/') + 1
 		for i := range name[last:] {

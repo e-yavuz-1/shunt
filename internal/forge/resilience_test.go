@@ -289,3 +289,17 @@ func resetProcessLimiter(t *testing.T) {
 		processLimiterMu.Unlock()
 	})
 }
+
+func TestRejectRedirectedWrite(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			t.Error("followed redirect from status endpoint")
+			return
+		}
+		http.Redirect(w, r, "/login", http.StatusFound)
+	}))
+	defer srv.Close()
+	if err := New(srv.URL, "token").SetCommitStatus(t.Context(), "o", "r", "tip", "queue", "success", "", ""); err == nil {
+		t.Fatal("accepted login page as a successful status write")
+	}
+}
