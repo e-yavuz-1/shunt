@@ -406,3 +406,16 @@ func TestOpenCheckpointStoreRejectsMultipleBackends(t *testing.T) {
 		t.Fatal("open checkpoint store should reject multiple backends")
 	}
 }
+
+func TestForgeBaseURLs(t *testing.T) {
+	for _, base := range []string{"https://forge.example.org/git/", "http://localhost:3000"} {
+		if !validForgeBase(base) {
+			t.Errorf("rejected valid base %q", base)
+		}
+	}
+	for _, base := range []string{"https://user@forge.example.org", "https://forge.example.org/?key=value", "https://forge.example.org/#path", "https://forge.example.org/git#", "//forge.example.org"} {
+		if validForgeBase(base) {
+			t.Error("accepted unsafe forge base")
+		}
+	}
+}

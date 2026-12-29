@@ -353,6 +353,8 @@ scope name:
   changes are made by the forge's scheduled auto-merge worker after the queue
   status passes.
 
+Use HTTP(S) base URLs without credentials, queries or fragments for
+`SHUNT_INSTANCE` and `SHUNT_PUBLIC_URL`. Use the final API host directly.
 Keep tokens in your runtime secret store, never in the repository. The examples
 use placeholders only; real tokens should be supplied through environment
 variables, Docker secrets, Kubernetes Secrets, or an equivalent secret manager.

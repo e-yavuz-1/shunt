@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Security
 
+- Use a direct HTTP(S) forge base URL without credentials, query or fragment.
+  Shunt rejects redirected API requests and unsafe run links in PR comments.
 - Building shunt now requires Go 1.26.12 or later for standard library
   security fixes. Rebuild existing binaries to pick up the fixes.
 - Updated `golang.org/x/text` to v0.41.0 to address
