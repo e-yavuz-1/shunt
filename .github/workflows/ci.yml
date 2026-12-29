@@ -19,7 +19,5 @@ jobs:
           gofmt -d cmd/shunt internal/engine internal/forge internal/gitops mq
           go test -count=1 -v -run '^Test(ForgeBaseURLs|ActivityWithOutstandingRelease|QueueCommentDuringMergeRecovery|RetryRequiresPRIdentity|ConfirmMissingRetryAcrossBranches|RequiredCheckIdentity|RunLinkValidation|ReleaseRequiresSavedStage|LateGrant|HeadChangeWithUnidentifiedGrant|RejectMixedRunFormats|RejectPartialActionsPage|RejectRedirectedWrite|StagingProtectionPriority|GitCommandDoesNotInheritServiceSecrets|PublicEngineRespectsLease|GateLinkUsesVerdictPoll|ActivityBetweenBatches|CleanupBatchRetainsProtectedStagingBranch|LegacyTaskPageSize|GiteaGateEvidence|WithdrawnReleasePreservesOtherDecisions|ResolveSkipsEmptyOwnershipScan|HoldSharedHeadAdmission|HeldLeafQueueComment|GetPRNotFound|SingleRepoProtectionAtStartup|EnsureStagingBranchProtectionCreatesMissingRule|EnsureStagingBranchProtectionUpdatesExistingRule)$' ./cmd/shunt ./internal/engine ./internal/forge ./internal/gitops ./mq
           # Run the idle fixture in a fresh process so it initializes its own request budget.
-          go test -count=1 -v -run '^TestIdleTopicReads
- ./internal/manager
-          go test -count=1 -v -run '^TestRefresh(AppliesRepoConfigOverrides|UsesDefaultsWhenRepoConfigMissing|EnsuresWebhookWhenConfigured)
- ./internal/manager
+          go test -count=1 -v -run '^TestIdleTopicReads$' ./internal/manager
+          go test -count=1 -v -run '^TestRefresh(AppliesRepoConfigOverrides|UsesDefaultsWhenRepoConfigMissing|EnsuresWebhookWhenConfigured)$' ./internal/manager
