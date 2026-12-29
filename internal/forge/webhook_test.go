@@ -183,6 +183,7 @@ func TestStagingProtectionPriority(t *testing.T) {
 		{"incomplete list", []BranchProtection{}, false},
 		{"literal", []BranchProtection{{RuleName: "mq/main/staging-1-2"}, own}, false},
 		{"question mark", []BranchProtection{{RuleName: "mq/m?in/staging-?"}, own}, false},
+		{"nested literal", []BranchProtection{{RuleName: "mq/main/staging-1/other"}, own}, true},
 		{"different depth", []BranchProtection{{RuleName: "mq/main/staging*/other"}, own}, true},
 		{"partial overlap", []BranchProtection{{RuleName: "mq/main/staging-1*"}, own}, false},
 		{"unsupported", []BranchProtection{{RuleName: "mq/**"}, own}, false},

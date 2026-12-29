@@ -329,3 +329,31 @@ func TestLegacyTaskPageSize(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectMixedRunFormats(t *testing.T) {
+	runs := runsResponse{WorkflowRuns: []workflowRun{
+		{ID: 1, Event: "push", CommitSHA: "tip", PrettyRef: "stage", WorkflowID: "ci.yml", IndexInRepo: 1, Status: "failure"},
+		{ID: 2, Event: "push", HeadSHA: "tip", HeadBranch: "stage", Path: ".gitea/workflows/ci.yml", RunNumber: 2, Status: "completed", Conclusion: "success"},
+	}}
+	c := newRunStatusDualEndpointClient(t, runs, tasksResponse{})
+	if got, err := c.RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
+		t.Fatalf("compared run numbers from different formats: %q, %v", got, err)
+	}
+}
+
+func TestRejectPartialActionsPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "1" {
+			json.NewEncoder(w).Encode(runsResponse{WorkflowRuns: []workflowRun{
+				{ID: 1, CommitSHA: "tip", PrettyRef: "stage", IndexInRepo: 1, Status: "success"},
+			}})
+			return
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		fmt.Fprint(w, `{"workflow_runs":[]}`)
+	}))
+	defer srv.Close()
+	if got, err := New(srv.URL, "token").RunStatus(t.Context(), "o", "r", "tip", "stage"); err == nil || got != "" {
+		t.Fatalf("partial listing: %q, %v", got, err)
+	}
+}
