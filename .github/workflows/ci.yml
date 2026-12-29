@@ -7,7 +7,7 @@ on:
         type: string
       suite:
         type: choice
-        options: [measure, regression]
+        options: [measure, regression, paired]
         default: measure
 
 permissions:
@@ -282,3 +282,41 @@ jobs:
           test "$(git rev-parse HEAD)" = "$REV"
           go test -count=1 -v ./internal/engine -run '^Test(NativeReadDuringOwnership|GitNativeMergeEvidence|VerifiedReleaseScan|SharedHeadAppearsBetweenReleases|TreeReleaseCrash)$' | tee "$RUNNER_TEMP/regressions"
           grep -q '^--- PASS: TestNativeReadDuringOwnership ' "$RUNNER_TEMP/regressions"
+
+  paired:
+    if: inputs.suite == 'paired'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1fbad989a3082896f1258a922edf5ade86da5f25
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.26.12"
+      - name: Compare native reads on one runner
+        env:
+          REV: ${{ inputs.revision }}
+        run: |
+          set -eo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$REV"
+          for tree in baseline candidate; do
+            git -C "$tree" rev-parse HEAD
+            cp internal/engine/testdata/paired_test.go "$tree/internal/engine/"
+            (cd "$tree" && go test -c -o "$RUNNER_TEMP/$tree" ./internal/engine)
+          done
+          for tree in baseline candidate candidate baseline candidate baseline baseline candidate; do
+            echo "sample $tree"
+            (cd "$tree" && "$RUNNER_TEMP/$tree" -test.run '^TestPairedLanding$' -test.v) | tee "$RUNNER_TEMP/sample"
+            grep -q '^--- PASS: TestPairedLanding ' "$RUNNER_TEMP/sample"
+          done
