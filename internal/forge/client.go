@@ -142,6 +142,11 @@ type PullRequest struct {
 	Base struct {
 		Ref string `json:"ref"`
 	} `json:"base"`
+
+	MergeCommitSHA string         `json:"merge_commit_sha"`
+	MergeParentSHA string         `json:"-"`
+	MergeParentErr error          `json:"-"`
+	Schedule       AutomergeState `json:"-"`
 }
 
 type IssueComment struct {
@@ -184,6 +189,7 @@ type CommitStatus struct {
 	Status      string    `json:"status"`
 	Description string    `json:"description"`
 	Context     string    `json:"context"`
+	TargetURL   string    `json:"target_url"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
@@ -273,6 +279,7 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 	return out, nil
 }
 
+// BranchHead reads the live base just before native release.
 func (c *Client) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
 	var b struct {
 		Commit struct {
@@ -293,7 +300,32 @@ func (c *Client) BranchHead(ctx context.Context, owner, repo, branch string) (st
 func (c *Client) GetPR(ctx context.Context, owner, repo string, index int) (PullRequest, error) {
 	var pr PullRequest
 	err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(owner, repo), index), nil, &pr)
-	return pr, err
+	if err != nil || !pr.Merged || pr.MergeCommitSHA == "" {
+		return pr, err
+	}
+	var commit struct {
+		SHA     string `json:"sha"`
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+	}
+	path := fmt.Sprintf("/repos/%s/git/commits/%s?stat=false&files=false&verification=false", repoPath(owner, repo), url.PathEscape(pr.MergeCommitSHA))
+	// Keep the PR visible for shared-head checks without trusting a partial
+	// commit response. Lease, cancellation and outage errors still propagate.
+	if err := c.do(ctx, http.MethodGet, path, nil, &commit); errors.Is(err, ErrNotFound) {
+		return pr, nil
+	} else if err != nil {
+		switch err.(type) {
+		case *httpStatusError, *json.SyntaxError, *json.UnmarshalTypeError:
+			pr.MergeParentErr = err
+			return pr, nil
+		}
+		return pr, err
+	}
+	if commit.SHA == pr.MergeCommitSHA && len(commit.Parents) > 0 {
+		pr.MergeParentSHA = commit.Parents[0].SHA
+	}
+	return pr, nil
 }
 
 func (c *Client) ReadFile(ctx context.Context, owner, repo, ref, path string) ([]byte, error) {

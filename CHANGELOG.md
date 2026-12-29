@@ -17,6 +17,11 @@ All notable changes to this project are documented here. The format is based on
   own lock should leave this field at zero.
 - The built-in client retains staging branches when a protection rule
   matches or the forge cannot confirm that the branch is unprotected.
+- On restart, shunt checks the saved staging branch before cleanup and
+  requeues the batch for fresh tests. A closed or retargeted PR loses the
+  release granted to its previous head by that staging attempt.
+- With persistence enabled, a failed checkpoint write must be retried
+  successfully before the new staging attempt can release a PR.
 
 ### Security
 

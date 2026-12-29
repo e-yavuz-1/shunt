@@ -165,10 +165,56 @@ The built-in stager clones only the base branch and limits staging to 15
 minutes or the caller's earlier deadline. A timeout is an infrastructure
 error, not a PR conflict.
 
-`land` releases only the first remaining PR. Once the forge reports it merged,
-shunt advances to the next PR. A later PR never receives a successful queue
-status while an earlier one is unresolved. Terminal outcomes are also written
-back to source PRs:
+`land` releases only the first remaining PR. A commit status applies to every
+PR sharing that head, even across target branches. Shunt skips shared heads
+at admission and checks all open PRs again before publishing success.
+When a released head changes, one scan checks ownership of the old head.
+The new head is checked separately after any write.
+If another PR inherits a released head, the built-in client marks its own
+success pending on the next check. It matches the queue context, successful
+result, description and staging URL before writing. This also applies when
+loading a saved active batch. Restore renews the lease between saved heads
+and withdraws grants it owns for unmerged PRs before discarding the old
+staging identity. It preserves the schedule so a fresh test can proceed.
+If the forge loses a timeout response, shunt checks the recorded block
+before retrying recovery. After each shared-head scan during timeout
+recovery, shunt checks that the release or its block still belongs to
+this attempt before writing. A forge that merges before the next check
+cannot be stopped by polling. Use distinct heads for independent releases.
+The built-in client checks every branch. Embedded `mq.ForgeClient` hosts
+continue to list PRs for the configured base only.
+
+A merge advances the batch only when Shunt released that PR in this attempt
+and the forge reports the tested head and target branch. The built-in Git
+stager also pins the fetched heads and records the starting commit. Each
+native merge must have that commit (or the preceding native merge) as its
+first parent. Shunt reads the staging result immediately before and after
+one final scan of open PRs for shared heads. It then refreshes the PR and
+schedule. The built-in client reads the base tip before granting success.
+A pending rerun waits. A superseded success or changed base sends the
+remaining PRs through staging again. Each check can miss changes after its
+last read, including a new PR sharing the head during the second gate read.
+The forge offers no atomic snapshot across those requests and the merge.
+Protect the target branch against out-of-band changes.
+
+If the forge reports a merge before its first parent is visible, shunt
+retries verification until the original merge timeout. It still checks
+for other PRs sharing the head. A different first parent or missing
+evidence at the deadline sends the rest back for a fresh test.
+Hosts using the public `mq.Stager` interface supply only the staging tip,
+so the first-parent check does not apply there.
+
+Embedded clients can implement `mq.CommitStatusWithTarget` to supply the
+staging URL with the latest status. When revoking a queue success with no
+target URL, shunt returns an error and keeps the release pending verification.
+Supply the status target or supersede the success on the forge to unblock
+recovery. A different staging URL identifies a foreign grant, which shunt
+leaves untouched during revocation. Admission skips a head with an outstanding
+queue success (even with a missing link on target-aware clients) until the forge merges it or the status is superseded.
+Other heads remain eligible, including when an unidentified grant arrives
+after staging but before shunt has tried to release the PR.
+
+Terminal outcomes are also written back to source PRs:
 
 - landed PRs get a durable outcome comment with the staging commit/run link;
 - bounced PRs get auto-merge cancelled, a source-head `failure` status for gate
@@ -213,6 +259,28 @@ pending until the target can be verified.
 
 Approval semantics mirror Forgejo's merge gate: approvals must be
 official, non-dismissed, and (when `ignore_stale_approvals` is set) non-stale.
+
+If a success write returns an error, the running worker still checks for
+shared heads and schedule changes. An ambiguous write cannot prove a merge.
+When the schedule is withdrawn or the PR closes without merging, the worker
+retries failed revocation of its own success before dropping the batch.
+
+During release, shunt renews its lease between validation steps. After a
+partial timeout recovery, the active worker retries the interrupted step
+without granting success again. After restoring a consumed schedule it pins
+the first observed event, even if the first read failed. The forge does not
+identify the new event in the write response. If a timeout write fails, shunt only retries
+it against the original success record. Before cancelling after repeated
+timeouts, it checks that its block still applies. On restart an unresolved
+terminal status may require a fresh schedule.
+
+Before cancelling a rejected PR, shunt checks that the same schedule
+is still active, then checks for a release granted during the timeline
+read. The built-in client compares timeline event IDs. Embedded clients
+supply the transition time. If a timeout involves a shared head with
+no recorded release in this attempt, shunt leaves the status untouched
+until the head is unique. A forge can still change between the last read
+and the write.
 
 Separately, a PR whose scheduled native merge still does not complete within
 `nativeMergeTimeout` (5 minutes) accumulates a strike keyed by its head SHA.

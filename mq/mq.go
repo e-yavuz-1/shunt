@@ -108,6 +108,13 @@ type BranchProtectionWithChecks interface {
 	ProtectedBranchWithChecks(ctx context.Context, owner, repo, branch string) (BranchProtection, []string, error)
 }
 
+// CommitStatusWithTarget lets embedded clients identify the staging attempt
+// that owns a success without changing existing CommitStatus literals.
+// Return the target URL from the same status record, never a second lookup.
+type CommitStatusWithTarget interface {
+	LatestCommitStatusWithTarget(ctx context.Context, owner, repo, sha, statusContext string) (CommitStatus, string, bool, error)
+}
+
 // CommitStatus mirrors the Forgejo API shape for commit statuses.
 type CommitStatus struct {
 	ID          int64     `json:"id"`
@@ -332,12 +339,26 @@ func (a *adapter) AutomergeState(ctx context.Context, owner, repo string, index 
 	}, nil
 }
 
+func (a *adapter) HasStatusTarget() bool {
+	_, ok := a.fc.(CommitStatusWithTarget)
+	return ok
+}
+
 func (a *adapter) LatestCommitStatus(ctx context.Context, owner, repo, sha, statusContext string) (forge.CommitStatus, bool, error) {
-	cs, found, err := a.fc.LatestCommitStatus(ctx, owner, repo, sha, statusContext)
+	var cs CommitStatus
+	var target string
+	var found bool
+	var err error
+	if fc, ok := a.fc.(CommitStatusWithTarget); ok {
+		cs, target, found, err = fc.LatestCommitStatusWithTarget(ctx, owner, repo, sha, statusContext)
+	} else {
+		cs, found, err = a.fc.LatestCommitStatus(ctx, owner, repo, sha, statusContext)
+	}
 	if err != nil {
 		return forge.CommitStatus{}, false, err
 	}
 	return forge.CommitStatus{
+		TargetURL:   target,
 		ID:          cs.ID,
 		Status:      cs.Status,
 		Description: cs.Description,
