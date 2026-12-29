@@ -933,16 +933,16 @@ func (e *Engine) land(ctx context.Context, a *activeBatch) (resolved bool, merge
 			return requeue("an earlier PR failed to merge", a.prs[1:])
 		}
 		if current.Head.Sha != staged.Head.Sha {
-			// The release check already looked for owners of the old head.
+			// Only a release we attempted can need withdrawal on the old head.
 			// skipLand checks the new head separately after any status write.
-			if releasePRs == nil {
+			if outstanding && releasePRs == nil {
 				releasePRs, err = e.openPRs(ctx, "")
 				ctx = e.currentWindow(ctx)
 				if err != nil {
 					return false, merged, err
 				}
 			}
-			if !slices.ContainsFunc(releasePRs, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
+			if outstanding && !slices.ContainsFunc(releasePRs, func(p forge.PullRequest) bool { return p.Head.Sha == staged.Head.Sha }) {
 				target, err := e.releaseTarget(ctx, staged.Head.Sha)
 				if err != nil {
 					return false, merged, err
