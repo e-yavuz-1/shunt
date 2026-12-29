@@ -59,7 +59,7 @@ func TestGitCommandAllowsAskpassWhenAmbientConfigDisablesPrompts(t *testing.T) {
 }
 
 func TestGitCommandDoesNotInheritServiceSecrets(t *testing.T) {
-	for _, name := range []string{"SHUNT_TOKEN", "SHUNT_WEBHOOK_SECRET", "SHUNT_POSTGRES_DSN"} {
+	for _, name := range []string{"SHUNT_TOKEN", "SHUNT_WEBHOOK_SECRET", "SHUNT_POSTGRES_DSN", "SHUNT_INSTANCE"} {
 		t.Setenv(name, "example")
 		cmd := gitCommand(t.Context(), t.TempDir(), gitAuth{}, "version")
 		for _, entry := range cmd.Env {

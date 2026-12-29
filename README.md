@@ -104,7 +104,7 @@ is discovered and managed automatically. For a single repo, set
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SHUNT_INSTANCE` | — (required) | Forge base URL, e.g. `https://forge.example.com` |
+| `SHUNT_INSTANCE` | — (required) | Canonical forge base URL, e.g. `https://forge.example.com`. API redirects are rejected. |
 | `SHUNT_TOKEN` | — (required) | Bot API token; see [Security posture](#security-posture) |
 | `SHUNT_TOPIC` | — | Manage every repo with this topic (multi-repo mode) |
 | `SHUNT_REPO` | — | `owner/repo` for single-repo mode (use this *or* `SHUNT_TOPIC`) |
@@ -254,7 +254,8 @@ The core JSON shape is stable: `active_batches` and `pending_batches` remain
 and native merge waits. Only a successful, current observation without work
 reports `idle`. Between batches before the next admission scan, during
 reconciliation, on a failed pass or lost ownership,
-and after the lease deadline it is `unknown`. Treat a missing queue or
+and after the lease deadline it is `unknown`. An ambiguous head or a release
+from an earlier attempt also prevents an idle report. Treat a missing queue or
 field as unknown. Read the current owner. A snapshot cannot reserve a slot
 or prevent concurrent work.
 
@@ -273,7 +274,8 @@ Additional fields include:
 Set `SHUNT_QUEUE_COMMENTS=true` to add a small PR-visible status surface. While a
 batch waits for the optional linger window, shunt posts a queued acknowledgement;
 otherwise it shows the active testing state directly. Only the PR released to
-the forge shows as waiting for merge. Later PRs wait for the earlier entry.
+the forge shows as waiting for merge. A timed-out entry reports recovery
+while shunt restores its schedule. Later PRs wait for the earlier entry.
 
 Shunt keeps one sticky status comment per queued PR, identified by a stable
 hidden marker, and edits that comment
@@ -351,6 +353,8 @@ scope name:
   changes are made by the forge's scheduled auto-merge worker after the queue
   status passes.
 
+Use HTTP(S) base URLs without credentials, queries or fragments for
+`SHUNT_INSTANCE` and `SHUNT_PUBLIC_URL`. Use the final API host directly.
 Keep tokens in your runtime secret store, never in the repository. The examples
 use placeholders only; real tokens should be supplied through environment
 variables, Docker secrets, Kubernetes Secrets, or an equivalent secret manager.

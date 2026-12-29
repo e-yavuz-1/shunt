@@ -14,13 +14,14 @@ package mq
 
 import (
 	"context"
-	"github.com/rbtr/shunt/mq/checkpoint"
+	"crypto/rand"
 	"log/slog"
 	"time"
 
 	"github.com/rbtr/shunt/internal/engine"
 	"github.com/rbtr/shunt/internal/forge"
 	"github.com/rbtr/shunt/internal/gitops"
+	"github.com/rbtr/shunt/mq/checkpoint"
 )
 
 // Config holds the configuration for a single merge queue instance.
@@ -30,7 +31,7 @@ import (
 //	StatusCtx:     "merge-queue"
 //	MergeStyle:    "merge"
 //	StagingBranch: "mq/{base}/staging"
-//	LeaseTTL:      45s
+//	LeaseTTL:      0
 //	BisectFanout:  1
 //	Logger:        slog.Default()
 type Config struct {
@@ -48,9 +49,11 @@ type Config struct {
 	BisectFanout  int           // max concurrent bisection staging runs (0 = 1)
 	QueueComments bool          // post sticky queue-status comments on PRs
 	BotUser       string        // bot username for comments and status updates
-	LeaseTTL      time.Duration // lease TTL for distributed locking (0 = 45s)
-	Checkpoint    checkpoint.Store
-	Logger        *slog.Logger // engine logger (defaults to slog.Default)
+	// A positive LeaseTTL enables locking on stores with AcquireLease.
+	// Otherwise the host must ensure a single active engine per queue.
+	LeaseTTL   time.Duration
+	Checkpoint checkpoint.Store
+	Logger     *slog.Logger // engine logger (defaults to slog.Default)
 }
 
 // Engine wraps shunt's merge queue engine with a simplified public API.
@@ -173,8 +176,9 @@ func New(cfg *Config, fc ForgeClient, st Stager) *Engine {
 	if eCfg.StagingBranch == "" {
 		eCfg.StagingBranch = "mq/" + eCfg.Base + "/staging"
 	}
-	if eCfg.LeaseTTL == 0 {
-		eCfg.LeaseTTL = 45 * time.Second
+	// Zero retains host-managed ownership for existing embedders.
+	if lease, ok := cfg.Checkpoint.(engine.QueueLease); ok && cfg.LeaseTTL > 0 {
+		eCfg.Lease, eCfg.LeaseTTL, eCfg.LeaseHolderID = lease, cfg.LeaseTTL, rand.Text()
 	}
 	if eCfg.BisectFanout == 0 {
 		eCfg.BisectFanout = 1
@@ -196,7 +200,7 @@ func mqLogger(cfg *Config) *slog.Logger {
 //
 // Safe to call on a fixed interval (e.g., every 10-30 seconds). The engine
 // handles:
-//   - Lease acquisition (distributed locking)
+//   - Lease acquisition when configured
 //   - Checkpoint loading/saving
 //   - PR discovery and batch construction
 //   - Staging branch creation and CI monitoring

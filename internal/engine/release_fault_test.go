@@ -61,6 +61,16 @@ func TestNewHeadSharedDuringWithdrawal(t *testing.T) {
 	}
 }
 
+func (m *mock) changeReleasedHead(head string) {
+	// The mock indexes statuses by PR. Keep a closed PR on the old
+	// SHA so its status remains readable without an open owner.
+	m.addPR(2)
+	m.prs[2].State, m.prs[2].Head.Sha = "closed", m.prs[1].Head.Sha
+	m.latestStatus[2] = m.latestStatus[1]
+	m.prs[1].Head.Sha = head
+	delete(m.latestStatus, 1)
+}
+
 func TestHeadChangePreservesOtherReleases(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -84,13 +94,7 @@ func TestHeadChangePreservesOtherReleases(t *testing.T) {
 			if grant.Status != "success" || grant.TargetURL == "" {
 				t.Fatal("expected an identified release")
 			}
-			// The mock indexes statuses by PR. Keep a closed PR on the old
-			// SHA so its status remains readable without an open owner.
-			m.addPR(2)
-			m.prs[2].State, m.prs[2].Head.Sha = "closed", m.prs[1].Head.Sha
-			m.latestStatus[2] = grant
-			m.prs[1].Head.Sha = "new"
-			delete(m.latestStatus, 1)
+			m.changeReleasedHead("new")
 			grant.ID++
 			grant.TargetURL = tc.target
 			m.latestStatus[tc.pr] = grant
@@ -241,7 +245,7 @@ func TestSharedHeadDuringAdmission(t *testing.T) {
 }
 
 func TestLateGrantSurvivesRejection(t *testing.T) {
-	for _, mode := range []string{"cancelled", "failed"} {
+	for _, mode := range []string{"cancelled", "failed", "during schedule read", "without target"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMock(-1, 1)
 			e := New(Config{Base: "main", StatusCtx: "queue"}, m, m)
@@ -252,8 +256,19 @@ func TestLateGrantSurvivesRejection(t *testing.T) {
 				m.runStatus = "failure"
 			}
 			grant := forge.CommitStatus{Context: "queue", Status: "success", Description: landingSuccessDescription, TargetURL: "other-stage"}
-			m.latestStatus[1] = grant
-			if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1] != grant || m.bounced[1] || len(e.active) != 0 {
+			if mode == "without target" {
+				e.fc = &timeoutWriter{mock: m}
+				grant.TargetURL = ""
+			}
+			if mode == "during schedule read" {
+				m.beforeAutomergeState = func(int) {
+					m.beforeAutomergeState = nil
+					m.latestStatus[1] = grant
+				}
+			} else {
+				m.latestStatus[1] = grant
+			}
+			if err := e.Reconcile(t.Context()); err != nil || m.latestStatus[1] != grant || m.bounced[1] || len(e.active) != 0 || m.scheduleLive[1] != (mode != "cancelled") {
 				t.Fatalf("err=%v statuses=%v bounced=%v active=%d", err, m.statuses, m.bounced, len(e.active))
 			}
 		})

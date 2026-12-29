@@ -29,9 +29,16 @@ All notable changes to this project are documented here. The format is based on
 - On restart, shunt checks the saved staging branch before cleanup and
   requeues the batch for fresh tests. A closed or retargeted PR loses the
   release granted to its previous head by that staging attempt.
+- With persistence enabled, a failed checkpoint write must be retried
+  successfully before the new staging attempt can release a PR.
+- A positive `mq.Config.LeaseTTL` now enables queue ownership checks when
+  the checkpoint store implements `AcquireLease`. Hosts that manage their
+  own lock should leave this field at zero.
 
 ### Security
 
+- Use a direct HTTP(S) forge base URL without credentials, query or fragment.
+  Shunt rejects redirected API requests and unsafe run links in PR comments.
 - Building shunt now requires Go 1.26.12 or later for standard library
   security fixes. Rebuild existing binaries to pick up the fixes.
 - Updated `golang.org/x/text` to v0.41.0 to address
