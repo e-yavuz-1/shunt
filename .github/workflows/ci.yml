@@ -356,7 +356,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 14f02c4f9c1ad6bbf8dd9a9ebb6146aef9439ad4
+          ref: 233dcbb349b17d62290433139c9190589ad7b993
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -381,6 +381,8 @@ jobs:
           for tree in baseline candidate candidate baseline candidate baseline baseline candidate; do
             echo "sample $tree"
             (cd "$tree" && "$RUNNER_TEMP/$tree" -test.run '^$' -test.bench '^BenchmarkOwnershipPages$' -test.benchtime=24x)
+            (cd "$tree" && "$RUNNER_TEMP/$tree" -test.run '^TestLandingPageCounts$' -test.v) | tee "$RUNNER_TEMP/counts"
+            grep -q '^--- PASS: TestLandingPageCounts ' "$RUNNER_TEMP/counts"
           done
           cd candidate
           go test -count=1 ./internal/forge -run '^Test(HeadScanDuringMerge|LargeGreenQueuePages)$'
