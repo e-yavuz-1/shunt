@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -213,6 +214,34 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 		if fmt.Sprint(m.staged) != "[[3]]" {
 			t.Fatalf("base=%s staged=%v", base, m.staged)
 		}
+	}
+}
+
+func TestRejectedSortSurvivesFailedFallback(t *testing.T) {
+	m := newMock(-1, 1, 2, 3, 4)
+	prs := []forge.PullRequest{*m.prs[1], *m.prs[2], *m.prs[3], *m.prs[4]}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if r.URL.Query().Get("sort") == "oldest" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		if n == 2 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(prs)
+	}))
+	defer srv.Close()
+	e, _, _ := holdEngine(t, 0, m)
+	e.fc = releasePages{m, forge.New(srv.URL, "")}
+	e.lastOpen, e.openPrefix = len(prs), numbersOf(prs)
+	if _, err := e.batchReader(t.Context(), prs, nil); err == nil || !strings.HasSuffix(err.Error(), "http 403") || calls.Load() != 2 {
+		t.Fatalf("failed fallback: requests=%d err=%v", calls.Load(), err)
+	}
+	if _, err := e.batchReader(t.Context(), prs, nil); err != nil || calls.Load() != 3 {
+		t.Fatalf("refresh after rejected sort: requests=%d err=%v", calls.Load(), err)
 	}
 }
 
