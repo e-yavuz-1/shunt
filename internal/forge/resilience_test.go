@@ -643,6 +643,59 @@ func testHeadScan(t *testing.T, labels bool) {
 	}
 }
 
+func TestHeadCheckFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Total-Count", "1")
+		fmt.Fprint(w, `[{"number":2,"state":"open","merged":true,"title":"title","body":"details","head":{"sha":"tip"},"base":{"ref":"main"}}]`)
+	}))
+	defer srv.Close()
+	client := New(srv.URL, "")
+	for _, sha := range []string{"tip", ""} {
+		rows, err := client.ListOpenPRs(WithHeadCheck(t.Context(), 2, sha), "o", "r", "main")
+		if err != nil || len(rows) != 1 || rows[0].Number != 2 || rows[0].Head.Sha != "tip" || rows[0].State != "open" || rows[0].Base.Ref != "main" || !rows[0].Merged {
+			t.Fatalf("ownership check: %v, %v", rows, err)
+		}
+		if sha != "" && (rows[0].Body != "" || rows[0].Title != "") {
+			t.Fatal("ownership scan retained unrelated PR text")
+		}
+		if sha == "" && (rows[0].Body != "details" || rows[0].Title != "title") {
+			t.Fatal("admission lost PR text")
+		}
+	}
+}
+
+func TestHeadCheckPageIsolation(t *testing.T) {
+	for _, size := range []int{50, 100} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			first := make([]PullRequest, size)
+			for i := range first {
+				first[i].Number, first[i].Head.Sha = i+1, strconv.Itoa(i+1)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Total-Count", strconv.Itoa(size+1))
+				if r.URL.Query().Get("page") == "1" {
+					_ = json.NewEncoder(w).Encode(first)
+					return
+				}
+				if r.URL.Path == "/api/v1/repos/o/missing/pulls" {
+					fmt.Fprintf(w, `[{"number":%d}]`, size+1)
+					return
+				}
+				fmt.Fprintf(w, `[{"number":%d,"head":{"sha":"2"}}]`, size+1)
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "")
+			ctx := WithHeadCheck(t.Context(), 2, "2")
+			if _, err := c.ListOpenPRs(ctx, "o", "missing", ""); err == nil || err.Error() != "missing pull request head" {
+				t.Fatalf("last row without a head: %v", err)
+			}
+			if _, err := c.ListOpenPRs(ctx, "o", "shared", ""); !errors.Is(err, ErrSharedHead) {
+				t.Fatalf("shared head on last page: %v", err)
+			}
+		})
+	}
+}
+
 func TestLargeGreenQueuePages(t *testing.T) {
 	for _, tc := range []struct {
 		cap    int
@@ -652,6 +705,8 @@ func TestLargeGreenQueuePages(t *testing.T) {
 	}{
 		{300, true, 0, 167}, // Three initial pages, then 164 fresh reads.
 		{300, false, 0, 332},
+		{300, true, 422, 167},
+		{250, true, 400, 167},
 		{100, true, 0, 385},
 		{100, true, 422, 386},
 		{50, false, 0, 825},
@@ -663,6 +718,7 @@ func TestLargeGreenQueuePages(t *testing.T) {
 				items[i].Number, items[i].Head.Sha = i+1, strconv.Itoa(i+1)
 			}
 			var pages, merged atomic.Int32
+			var extra atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				pages.Add(1)
 				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
@@ -673,6 +729,11 @@ func TestLargeGreenQueuePages(t *testing.T) {
 				}
 				size := min(tc.cap, limit)
 				open := items[merged.Load():]
+				if extra.Load() {
+					other := items[0]
+					other.Number, other.Base.Ref = 251, "other"
+					open = append(open, other)
+				}
 				if len(open) == 100 {
 					// A new owner can appear without an extra PR.
 					open = append([]PullRequest(nil), open...)
@@ -705,6 +766,18 @@ func TestLargeGreenQueuePages(t *testing.T) {
 			ctx := WithHeadCheck(t.Context(), 151, items[150].Head.Sha)
 			if _, err := c.ListOpenPRs(ctx, "o", "r", ""); !errors.Is(err, ErrSharedHead) {
 				t.Fatalf("missed shared head after merge: %v", err)
+			}
+			merged.Store(0)
+			extra.Store(true)
+			ctx = WithHeadCheck(t.Context(), 1, items[0].Head.Sha)
+			for i := range 3 {
+				pages.Store(0)
+				if _, err := c.ListOpenPRs(ctx, "o", "r", ""); !errors.Is(err, ErrSharedHead) {
+					t.Fatalf("missed a new owner beyond the previous total: %v", err)
+				}
+				if tc.cap == 250 && pages.Load() != [3]int32{2, 3, 2}[i] {
+					t.Fatalf("scan %d: expected one rejected probe and reuse of 250, got %d requests", i, pages.Load())
+				}
 			}
 		})
 	}

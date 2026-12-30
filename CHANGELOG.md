@@ -44,6 +44,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Size the next shared-head scan from the open PR count and skip decoding
+  PR descriptions when checking ownership. Stop retrying rejected ordering
+  requests while refreshing the same batch.
+- Reuse cleared PR storage across pages of the same scan on servers that
+  limit page size. Every ownership check still reads all required pages.
 - Read the native merge commit while checking for inherited approvals.
   Each subsequent release still checks all open PRs for shared heads.
 - Reuse cleared buffers for open PR pages and avoid scanning twice when

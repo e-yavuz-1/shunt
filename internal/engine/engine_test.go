@@ -2280,6 +2280,46 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	}
 }
 
+func TestNativePollWaitsAfterRead(t *testing.T) {
+	grace, poll := nativeMergeGrace, nativeMergePoll
+	defer func() { nativeMergeGrace, nativeMergePoll = grace, poll }()
+	nativeMergeGrace, nativeMergePoll = 30*time.Second, time.Second
+
+	for _, delay := range []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMock(-1, 1, 2)
+				e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage",
+					Policy: Policy{RejectBouncedHeads: true}}, m, m)
+				var first time.Time
+				var polls int
+				m.beforeGetPR = func(n int) {
+					if m.nativePending[n] == "" {
+						return
+					}
+					polls++
+					if polls%2 == 1 {
+						first = time.Now()
+						if !first.Equal(e.active[0].releasedAt) || m.listCalls != 2*n {
+							t.Fatalf("PR %d: first poll at %v after %d scans", n, first, m.listCalls)
+						}
+						time.Sleep(delay)
+						return
+					}
+					if got := time.Since(first); got != delay+time.Second {
+						t.Errorf("PR %d: second poll after %v", n, got)
+					}
+					m.advanceNative()
+				}
+				drive(t, e, 2)
+				if polls != 4 || fmt.Sprint(m.merged) != "[1 2]" || m.listCalls != 5 {
+					t.Fatalf("polls=%d merged=%v scans=%d", polls, m.merged, m.listCalls)
+				}
+			})
+		})
+	}
+}
+
 func TestNativeLandingWaitsWithinGraceForForgeMerge(t *testing.T) {
 	m := newMock(-1, 1, 2)
 	// The forge completes each released PR's merge only on the second

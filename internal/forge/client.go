@@ -111,6 +111,7 @@ type Client struct {
 	catalog      atomic.Pointer[labelCatalog]
 	prPageSize   atomic.Int32
 	largePRProbe atomic.Bool
+	growthFrom   atomic.Int32
 }
 
 func New(instanceURL, token string) *Client {
@@ -338,8 +339,34 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) ([]by
 	return data, nil
 }
 
+// A targeted ownership scan needs no titles, bodies or timestamps.
+type headOwner struct {
+	Number int    `json:"number"`
+	State  string `json:"state"`
+	Merged bool   `json:"merged"`
+	Head   struct {
+		Sha string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
+}
+
+func (p headOwner) head() (int, string) { return p.Number, p.Head.Sha }
+
 // ListOpenPRs returns open PRs, optionally filtered to those targeting base.
 func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
+	if check, ok := ctx.Value(headCheck{}).(headCheck); ok && check.sha != "" {
+		owners, err := openPRs[headOwner](ctx, c, owner, repo)
+		if err != nil || len(owners) == 0 || base != "" && owners[0].Base.Ref != base {
+			return nil, err
+		}
+		// A second match or a different owner already returned ErrSharedHead.
+		p := owners[0]
+		pr := PullRequest{Number: p.Number, State: p.State, Merged: p.Merged, Base: p.Base}
+		pr.Head.Sha = p.Head.Sha
+		return []PullRequest{pr}, nil
+	}
 	prs, err := openPRs[PullRequest](ctx, c, owner, repo)
 	if err != nil || base == "" {
 		return prs, err
@@ -356,14 +383,21 @@ func (c *Client) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]P
 type batchLookup struct{}
 
 type batchHint struct {
-	numbers []int
-	oldest  bool
+	numbers  []int
+	oldest   bool
+	rejected atomic.Bool
 }
 
 // WithBatchLookup limits a read-only refresh to known PR numbers.
 // A head ownership check always takes precedence over this hint.
 func WithBatchLookup(ctx context.Context, numbers []int, oldest bool) context.Context {
-	return context.WithValue(ctx, batchLookup{}, batchHint{numbers, oldest})
+	return context.WithValue(ctx, batchLookup{}, &batchHint{numbers: numbers, oldest: oldest})
+}
+
+// BatchSortRejected reports a rejected ordering hint for this refresh only.
+func BatchSortRejected(ctx context.Context) bool {
+	h, ok := ctx.Value(batchLookup{}).(*batchHint)
+	return ok && h.rejected.Load()
 }
 
 type headCheck struct {
@@ -372,7 +406,7 @@ type headCheck struct {
 }
 
 // WithHeadCheck requires a complete listing even on forges that cap pages.
-// A nonempty SHA retains only that head and allows early rejection, never early approval.
+// A nonempty SHA requests only ownership fields and permits early rejection, never early approval.
 func WithHeadCheck(ctx context.Context, number int, sha string) context.Context {
 	return context.WithValue(ctx, headCheck{}, headCheck{number, sha})
 }
@@ -434,17 +468,19 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 	target, guard := ctx.Value(headCheck{}).(headCheck)
 	// Remember only the supported page size. Each check still reads fresh PRs.
 	size := c.prPageSize.Load()
-	var hint batchHint
+	hint := &batchHint{}
 	if !guard && !c.cfg.StrictPagination {
-		hint, _ = ctx.Value(batchLookup{}).(batchHint)
+		if batch, ok := ctx.Value(batchLookup{}).(*batchHint); ok {
+			hint = batch
+		}
 		if size < 100 && len(hint.numbers) == 0 {
 			return listPages[T](ctx, c, path)
 		}
 	}
 	wanted := hint.numbers
 	limit := issuePageLimit
-	if guard && size == largePRPage {
-		limit = largePRPage
+	if guard && size > 100 {
+		limit = int(size)
 	} else if size >= 100 || guard && size == 0 {
 		limit = 100
 	}
@@ -455,27 +491,34 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 	}
 	var header http.Header
 	total := -1
-	next := pagesWithHeaders[[]T](ctx, c, path, limit, &header)
-	var prs []T
+	next := pageDecoder(ctx, c, path, limit, &header)
+	var prs, batch []T
 	var continuation bool
-	seen := make(map[int]bool)
+	var seen map[int]bool
 	for {
-		batch, err := next()
+		// Retained PRs are copied below. Clear every field before decoding
+		// so a missing head cannot inherit the previous page's SHA.
+		clear(batch)
+		batch = batch[:0]
+		err := next(&batch)
 		var status *httpStatusError
 		if len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
 			if oldest {
+				hint.rejected.Store(true)
 				return readOpenPRs[T](WithBatchLookup(ctx, hint.numbers, false), c, owner, repo)
 			}
 			if limit == issuePageLimit {
 				return nil, err
 			}
-			if limit == largePRPage {
+			if prior := int(c.growthFrom.Load()); limit == largePRPage && prior > 100 {
+				limit = prior
+			} else if limit > 100 {
 				limit = 100
 			} else {
 				limit = issuePageLimit
 			}
 			c.prPageSize.Store(int32(limit))
-			next = pagesWithHeaders[[]T](ctx, c, path, limit, &header)
+			next = pageDecoder(ctx, c, path, limit, &header)
 			continue
 		}
 		if err != nil {
@@ -506,15 +549,27 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 			}
 			return prs, nil
 		}
-		// Change size only between scans. A rejection or silent cap
-		// on the first page puts subsequent scans back on the known size.
-		if guard && limit == 100 && len(seen) == 0 && len(batch) == 100 && total != 100 &&
-			c.largePRProbe.CompareAndSwap(false, true) {
-			c.prPageSize.Store(largePRPage)
+		// Some servers reject 500 but can serve the whole list in one page.
+		// Use the count only to size the next scan. If the list grows, try
+		// the maximum once and remember the last working size for fallback.
+		if guard && len(seen) == 0 && len(batch) == limit && total != limit {
+			switch {
+			case limit == 100 && c.largePRProbe.CompareAndSwap(false, true):
+				size := largePRPage
+				if total > limit {
+					size = min(total, largePRPage)
+				}
+				c.prPageSize.Store(int32(size))
+			case limit > 100 && limit < largePRPage && c.growthFrom.CompareAndSwap(0, int32(limit)):
+				c.prPageSize.Store(largePRPage)
+			}
 		}
-		if limit == largePRPage && (len(seen) == 0 && len(batch) <= 100 && total > len(batch) ||
+		if limit > 100 && (len(seen) == 0 && len(batch) <= 100 && total > len(batch) ||
 			len(seen) > 0 && len(seen) <= 100) {
 			c.prPageSize.Store(100)
+		}
+		if seen == nil {
+			seen = make(map[int]bool, min(largePRPage, max(len(batch), total)))
 		}
 		continuation = hasNext(header)
 		for _, pr := range batch {
@@ -1401,33 +1456,40 @@ func pages[T any](ctx context.Context, c *Client, path string, limit int) func()
 }
 
 func pagesWithHeaders[T any](ctx context.Context, c *Client, path string, limit int, headers *http.Header) func() (T, error) {
+	next := pageDecoder(ctx, c, path, limit, headers)
+	return func() (T, error) {
+		var batch T
+		err := next(&batch)
+		return batch, err
+	}
+}
+
+func pageDecoder(ctx context.Context, c *Client, path string, limit int, headers *http.Header) func(any) error {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
 	seen := make(map[[sha256.Size]byte]bool)
 	page := 0
-	return func() (T, error) {
-		var batch T
+	return func(dst any) error {
 		page++
 		u := fmt.Sprintf("%s%slimit=%d&page=%d", path, sep, limit, page)
 		data, status, err := c.requestHeaders(ctx, http.MethodGet, u, nil, headers)
 		if status == http.StatusNotFound {
-			return batch, fmt.Errorf("%w: %w", ErrNotFound, err)
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
 		}
 		if err != nil {
-			return batch, err
+			return err
 		}
-		if c.cfg.StrictPagination && strings.TrimSpace(string(data)) == "null" {
-			return batch, errors.New("null collection page")
+		if c.cfg.StrictPagination && bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+			return errors.New("null collection page")
 		}
 		key := sha256.Sum256(data)
 		if seen[key] {
-			return batch, fmt.Errorf("repeated page for %s", path)
+			return fmt.Errorf("repeated page for %s", path)
 		}
 		seen[key] = true
-		err = json.Unmarshal(data, &batch)
-		return batch, err
+		return json.Unmarshal(data, dst)
 	}
 }
 
