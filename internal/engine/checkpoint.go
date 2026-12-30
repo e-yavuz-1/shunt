@@ -439,7 +439,7 @@ func (e *Engine) recoverTreeRelease(ctx context.Context, b *checkpoint.ActiveBat
 			want = trees[1]
 		}
 	}
-	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), &pr, anchor, want); err != nil {
+	if err := e.verifyNativeTree(ctx, e.restoreBatch(*b, []forge.PullRequest{pr}), &pr, anchor, want, nativeCommit{}); err != nil {
 		return err
 	}
 	e.checkParent(pr, anchor)
@@ -569,17 +569,25 @@ func (e *Engine) applySnapshot(ctx context.Context, snapshot checkpoint.QueueSna
 		if err != nil {
 			return err
 		}
-		staged := pr
-		staged.Head.Sha = first.HeadSHA
-		if _, err := e.withdrawShared(ctx, staged, b.StagingSHA); err != nil {
-			return err
-		}
 		if pr.Head.Sha != first.HeadSHA || pr.Base.Ref != e.cfg.Base || !pr.Merged && pr.State == "closed" {
+			// One fresh scan determines how to revoke the old head's grant.
 			pr.Head.Sha = first.HeadSHA
-			if _, err := e.revokeRelease(ctx, pr, b.StagingSHA, b.PhaseSince, true); err != nil {
+			unique, err := e.uniqueHead(ctx, pr, true)
+			if err != nil {
+				return err
+			}
+			if unique {
+				_, err = e.revokeOwnedRelease(ctx, pr, b.StagingSHA, b.PhaseSince, true)
+			} else if e.cfg.Policy.guardHeads() {
+				err = e.withdrawGrant(ctx, pr, b.StagingSHA)
+			}
+			if err != nil {
 				return err
 			}
 		} else {
+			if _, err := e.withdrawShared(ctx, pr, b.StagingSHA); err != nil {
+				return err
+			}
 			state, err := e.schedule(ctx, first.Number)
 			if err != nil {
 				return err

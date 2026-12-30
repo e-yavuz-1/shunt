@@ -251,7 +251,16 @@ func (c *Client) send(ctx context.Context, method, endpoint string, payload []by
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	data, readErr := io.ReadAll(resp.Body)
+	var data []byte
+	var readErr error
+	// Error responses may outlive the scan through httpStatusError.
+	if page, ok := ctx.Value(prPageKey{}).(*bytes.Buffer); ok && resp.StatusCode == http.StatusOK {
+		page.Reset()
+		_, readErr = page.ReadFrom(resp.Body)
+		data = page.Bytes()
+	} else {
+		data, readErr = io.ReadAll(resp.Body)
+	}
 	closeErr := resp.Body.Close()
 	if readErr != nil {
 		return nil, 0, resp.Header, readErr

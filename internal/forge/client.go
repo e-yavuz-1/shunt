@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -402,7 +404,22 @@ func hasNext(header http.Header) bool {
 
 const largePRPage = 500
 
+type prPageKey struct{}
+
+var prPages = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
 func openPRs[T interface{ head() (int, string) }](ctx context.Context, c *Client, owner, repo string) ([]T, error) {
+	// Each scan decodes its pages serially. Reuse only the read buffer,
+	// never the response or the ownership decision.
+	page := prPages.Get().(*bytes.Buffer)
+	defer func() {
+		if page.Cap() <= 4<<20 {
+			page.Reset()
+			clear(page.Bytes()[:page.Cap()])
+			prPages.Put(page)
+		}
+	}()
+	ctx = context.WithValue(ctx, prPageKey{}, page)
 	prs, err := readOpenPRs[T](ctx, c, owner, repo)
 	// Native landing can change the count between pages. Discard the entire
 	// scan and check ownership once more, never combining two snapshots.
@@ -426,14 +443,15 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 	}
 	wanted := hint.numbers
 	limit := issuePageLimit
-	narrow := hint.oldest && len(wanted) > 0 && len(wanted) < issuePageLimit
-	if narrow {
-		limit = len(wanted)
-		path += "&sort=oldest"
-	} else if guard && size == largePRPage {
+	if guard && size == largePRPage {
 		limit = largePRPage
 	} else if size >= 100 || guard && size == 0 {
 		limit = 100
+	}
+	oldest := hint.oldest && len(wanted) > 0
+	if oldest {
+		limit = min(limit, len(wanted))
+		path += "&sort=oldest"
 	}
 	var header http.Header
 	total := -1
@@ -445,7 +463,7 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 		batch, err := next()
 		var status *httpStatusError
 		if len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
-			if narrow {
+			if oldest {
 				return readOpenPRs[T](WithBatchLookup(ctx, hint.numbers, false), c, owner, repo)
 			}
 			if limit == issuePageLimit {
@@ -524,9 +542,9 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 				return prs, nil
 			}
 		}
-		// A provider may ignore the sort, or an older PR may have reopened.
-		// Restart with normal pages rather than walking the repo in tiny steps.
-		if narrow {
+		// Continue through a silent cap while every row matches the prefix.
+		// If sorting was ignored or an older PR reopened, avoid tiny pages.
+		if oldest && limit < issuePageLimit && len(seen)+len(wanted) > limit {
 			return readOpenPRs[T](WithBatchLookup(ctx, hint.numbers, false), c, owner, repo)
 		}
 		if !c.cfg.StrictPagination && len(seen) == total && !continuation {

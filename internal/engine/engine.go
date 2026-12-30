@@ -1967,12 +1967,14 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 	small := len(prs) >= 4 && e.cfg.Policy.guardHeads() && e.lastOpen > 0 && e.lastOpen <= 100
 	if first != nil || small || len(prs) >= 8 && e.lastOpen <= 10*len(prs) {
 		base := e.cfg.Base
+		var oldest bool
 		if first != nil {
 			ctx = forge.WithHeadCheck(ctx, 0, "")
 			base = ""
 		} else {
 			numbers := numbersOf(prs)
-			ctx = forge.WithBatchLookup(ctx, numbers, slices.Equal(numbers, e.openPrefix))
+			oldest = slices.Equal(numbers, e.openPrefix)
+			ctx = forge.WithBatchLookup(ctx, numbers, oldest)
 		}
 		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
 		if err != nil {
@@ -1981,6 +1983,10 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 		if first != nil {
 			e.lastOpen = len(list)
 			first.checked = true
+		} else if oldest && (len(list) == 0 || list[0].Number != prs[0].Number) {
+			// The order changed or the forge ignored the sort. Do not retry
+			// the hint on every poll before the next admission.
+			e.openPrefix = nil
 		}
 		open = make(map[int]forge.PullRequest, len(list))
 		for _, pr := range list {
@@ -2727,17 +2733,35 @@ func (e *Engine) checkParent(pr forge.PullRequest, expected string) {
 	}
 }
 
-func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current *forge.PullRequest, expected, want string) error {
-	var tree string
+type nativeCommit struct {
+	parent, tree string
+	deadline     time.Time
+}
+
+func (e *Engine) verifyNativeTree(ctx context.Context, a *activeBatch, current *forge.PullRequest, expected, want string, got nativeCommit) error {
+	parent, tree := got.parent, got.tree
 	if st, ok := e.st.(*gitops.Stager); ok {
-		parent, id, err := st.NativeCommit(ctx, current.MergeCommitSHA)
-		if err != nil {
-			return e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge with Git")
+		if tree == "" {
+			// A native commit may not have been visible at the start of the scan.
+			read := ctx
+			if !got.deadline.IsZero() {
+				var cancel context.CancelFunc
+				read, cancel = context.WithDeadline(ctx, got.deadline)
+				defer cancel()
+			}
+			var err error
+			parent, tree, err = st.NativeCommit(read, current.MergeCommitSHA)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				return e.holdTrees(a, "merge_tree_unavailable", "cannot read the native merge with Git")
+			}
 		}
 		if current.MergeParentSHA != "" && current.MergeParentSHA != parent {
 			return e.holdTrees(a, "merge_tree_unavailable", "forge and Git disagree on the native merge first parent")
 		}
-		current.MergeParentSHA, tree = parent, id
+		current.MergeParentSHA = parent
 	}
 	if current.MergeParentSHA == "" {
 		return e.holdTrees(a, "merge_tree_unavailable", "native merge first parent is missing")
@@ -2777,16 +2801,42 @@ func (e *Engine) confirmMerge(ctx context.Context, rootID string, a *activeBatch
 	if err != nil {
 		return false, err
 	}
+	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
+	var got nativeCommit
 	if released {
-		if _, err := e.withdrawShared(ctx, staged, a.stagingSHA); err != nil {
+		// Git reads an immutable commit. Never wait for it before withdrawing
+		// an inherited approval or reuse a scan for the next PR.
+		st, git := e.st.(*gitops.Stager)
+		if git && sameHead && e.cfg.Policy.VerifyMergeTrees && e.cfg.Policy.guardHeads() {
+			read, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var fetch sync.WaitGroup
+			fetch.Go(func() {
+				if parent, tree, err := st.NativeCommit(read, current.MergeCommitSHA); err == nil {
+					got.parent, got.tree = parent, tree
+				}
+			})
+			_, err = e.withdrawShared(ctx, staged, a.stagingSHA)
+			if err != nil {
+				cancel()
+			}
+			// An early miss and its retry share the normal post-scan budget.
+			got.deadline = time.Now().Add(gitops.CommitReadTimeout)
+			fetch.Wait()
+			if err == nil {
+				err = ctx.Err()
+			}
+		} else {
+			_, err = e.withdrawShared(ctx, staged, a.stagingSHA)
+		}
+		if err != nil {
 			return false, err
 		}
 	}
-	sameHead := current.Head.Sha == staged.Head.Sha && current.Base.Ref == e.cfg.Base
 	verified := released && sameHead
 	expected := e.rootAnchor[rootID]
 	if verified && e.cfg.Policy.VerifyMergeTrees {
-		if err := e.verifyNativeTree(ctx, a, &current, expected, a.testedTrees[staged.Number]); err != nil {
+		if err := e.verifyNativeTree(ctx, a, &current, expected, a.testedTrees[staged.Number], got); err != nil {
 			return false, err
 		}
 	}
@@ -2969,6 +3019,10 @@ func (e *Engine) revokeRelease(ctx context.Context, pr forge.PullRequest, stage 
 	if unique, err := e.uniqueHead(ctx, pr, detached); err != nil || !unique {
 		return false, err
 	}
+	return e.revokeOwnedRelease(ctx, pr, stage, since, detached)
+}
+
+func (e *Engine) revokeOwnedRelease(ctx context.Context, pr forge.PullRequest, stage string, since time.Time, detached bool) (bool, error) {
 	status, ok, err := e.fc.LatestCommitStatus(ctx, e.cfg.Owner, e.cfg.Repo, pr.Head.Sha, e.cfg.StatusCtx)
 	if err != nil || !ok {
 		return false, err

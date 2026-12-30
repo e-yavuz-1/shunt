@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rbtr/shunt/internal/checkpoint"
 	"github.com/rbtr/shunt/internal/forge"
@@ -133,6 +137,70 @@ func TestDeferredVerifiedRelease(t *testing.T) {
 	}
 }
 
+type waitingScan struct {
+	*mock
+	fetch   chan struct{}
+	revoked chan struct{}
+}
+
+func (f waitingScan) ListOpenPRs(ctx context.Context, owner, repo, base string) ([]forge.PullRequest, error) {
+	select {
+	case <-f.fetch:
+		return f.mock.ListOpenPRs(ctx, owner, repo, base)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (f waitingScan) SetCommitStatus(ctx context.Context, owner, repo, sha, name, state, desc, target string) error {
+	err := f.mock.SetCommitStatus(ctx, owner, repo, sha, name, state, desc, target)
+	close(f.revoked)
+	return err
+}
+
+func TestNativeReadDuringOwnership(t *testing.T) {
+	configureBurnInGitEnv(t)
+	m := newMock(-1, 1, 2)
+	e := traceEngine(m, 2)
+	drive(t, e, 2)
+	m.addPR(3)
+	m.prs[3].Base.Ref, m.prs[3].Head.Sha = "other", m.prs[1].Head.Sha
+	if !m.prs[1].Merged || m.latestStatus(3).Status != "success" {
+		t.Fatal("expected an inherited approval")
+	}
+
+	// The scan waits for the Git read, which cannot finish until revocation.
+	f := waitingScan{m, make(chan struct{}), make(chan struct{})}
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			close(f.fetch)
+		}
+		select {
+		case <-f.revoked:
+			http.NotFound(w, r)
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	e.fc, e.st = f, gitops.NewStager(srv.URL, "", "", "", "")
+	e.cfg.Policy.RejectBouncedHeads, e.cfg.Policy.VerifyMergeTrees = true, true
+	a := e.active[0]
+	a.testedTrees = map[int]string{1: strings.Repeat("b", 40)}
+	current := *m.prs[1]
+	current.MergeCommitSHA = strings.Repeat("a", 40)
+	ok, err := e.confirmMerge(ctx, a.runID, a, current)
+	if ctx.Err() != nil {
+		t.Fatal("native Git read and approval withdrawal serialized")
+	}
+	if attempts.Load() != 2 || ok || err == nil || !strings.Contains(e.treeHold, "cannot read the native merge with Git") ||
+		m.latestStatus(3).Status != "pending" || len(a.prs) != 2 || m.nativePending[2] != "" {
+		t.Fatalf("reads=%d ok=%v err=%v hold=%q statuses=%v", attempts.Load(), ok, err, e.treeHold, m.statuses)
+	}
+}
+
 func TestGitNativeMergeEvidence(t *testing.T) {
 	configureBurnInGitEnv(t)
 	dir := initBurnInRepo(t)
@@ -148,7 +216,7 @@ func TestGitNativeMergeEvidence(t *testing.T) {
 			m := newMock(-1, 1)
 			e := New(Config{Base: "main", StatusCtx: "queue", StagingBranch: "stage"}, m, m)
 			drive(t, e, 1)
-			e.cfg.Policy.VerifyMergeTrees = true
+			e.cfg.Policy.VerifyMergeTrees, e.cfg.Policy.RejectBouncedHeads = true, true
 			e.st = gitops.NewStager("file://"+dir, "", "", "", "")
 			a := e.active[0]
 			a.releasedPR, a.testedTrees = 1, map[int]string{1: tree}

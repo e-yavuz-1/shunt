@@ -217,8 +217,23 @@ func TestHoldSharedHeadAdmission(t *testing.T) {
 }
 
 func TestPendingBatchListCost(t *testing.T) {
-	for _, mode := range []string{"front", "sparse", "ignored sort", "rejected sort", "strict"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		mode                   string
+		width, cap, rows, gets int
+	}{
+		{"front", 4, 100, 4, 1},
+		{"sparse", 4, 100, 72, 1},
+		{"ignored sort", 4, 100, 76, 2},
+		{"rejected sort", 4, 100, 72, 2},
+		{"ignored sort", 50, 100, 72, 2},
+		{"rejected sort", 50, 100, 72, 2},
+		{"strict", 4, 100, 72, 2},
+		{"silent cap", 49, 20, 60, 3},
+		{"full page", 50, 50, 50, 1},
+		{"above boundary", 51, 100, 51, 1},
+	} {
+		mode := tc.mode
+		t.Run(fmt.Sprintf("%s/%d", mode, tc.width), func(t *testing.T) {
 			m := newMock(-1)
 			for n := 1; n <= 72; n++ {
 				m.addPR(n)
@@ -226,10 +241,12 @@ func TestPendingBatchListCost(t *testing.T) {
 			if mode == "sparse" {
 				m.scheduleLive[2], m.automerge[2] = false, false
 			}
-			var rows atomic.Int32
+			var rows, gets atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gets.Add(1)
 				q := r.URL.Query()
 				limit, _ := strconv.Atoi(q.Get("limit"))
+				limit = min(tc.cap, limit)
 				page, _ := strconv.Atoi(q.Get("page"))
 				if q.Get("sort") != "" && mode == "rejected sort" {
 					w.WriteHeader(http.StatusUnprocessableEntity)
@@ -255,16 +272,24 @@ func TestPendingBatchListCost(t *testing.T) {
 				t.Fatal(err)
 			}
 			e, _, _ := holdEngine(t, 0, m)
-			e.fc, e.cfg.MaxBatch = releasePages{m, client}, 4
+			e.fc, e.cfg.MaxBatch = releasePages{m, client}, tc.width
 			drive(t, e, 1)
 			m.runStatus = "running"
 			rows.Store(0)
+			gets.Store(0)
 			drive(t, e, 1)
-			if len(e.active) != 1 || rows.Load() > 76 || mode == "front" && rows.Load() != 4 || mode != "front" && rows.Load() < 72 {
-				t.Fatalf("active=%d refreshed rows=%d", len(e.active), rows.Load())
+			if len(e.active) != 1 || len(e.active[0].prs) != tc.width || int(rows.Load()) != tc.rows || int(gets.Load()) != tc.gets {
+				t.Fatalf("active=%d refreshed rows=%d requests=%d", len(e.active), rows.Load(), gets.Load())
+			}
+			if mode == "ignored sort" || mode == "rejected sort" {
+				gets.Store(0)
+				drive(t, e, 1)
+				if gets.Load() != 1 {
+					t.Fatalf("retried unsupported sort: %d requests", gets.Load())
+				}
 			}
 			// A new owner outside the refresh window must still prevent release.
-			m.prs[20].Head.Sha, m.prs[20].Base.Ref = m.prs[1].Head.Sha, "other"
+			m.prs[72].Head.Sha, m.prs[72].Base.Ref = m.prs[1].Head.Sha, "other"
 			m.runStatus = "success"
 			drive(t, e, 1)
 			if m.nativePending[1] != "" || m.latestStatus(1).Status == "success" {
