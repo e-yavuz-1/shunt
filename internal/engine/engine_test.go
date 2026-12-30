@@ -2280,7 +2280,7 @@ func TestCleanupBatchRetainsProtectedStagingBranch(t *testing.T) {
 	}
 }
 
-func TestNativePollIncludesReadTime(t *testing.T) {
+func TestNativePollWaitsAfterRead(t *testing.T) {
 	grace, poll := nativeMergeGrace, nativeMergePoll
 	defer func() { nativeMergeGrace, nativeMergePoll = grace, poll }()
 	nativeMergeGrace, nativeMergePoll = 30*time.Second, time.Second
@@ -2306,7 +2306,7 @@ func TestNativePollIncludesReadTime(t *testing.T) {
 						time.Sleep(delay)
 						return
 					}
-					if got := time.Since(first); got != max(delay, time.Second) {
+					if got := time.Since(first); got != delay+time.Second {
 						t.Errorf("PR %d: second poll after %v", n, got)
 					}
 					m.advanceNative()

@@ -2689,8 +2689,6 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 		}
 		deadline := e.now().Add(nativeMergeGrace)
 		for {
-			// Count rate limiting and the read itself toward the poll interval.
-			started := time.Now()
 			current, err = get(ctx, e.cfg.Owner, e.cfg.Repo, staged.Number)
 			current, err = e.checkPR(staged.Number, current, err)
 			if err != nil {
@@ -2710,14 +2708,14 @@ func (e *Engine) land(ctx context.Context, rootID string, a *activeBatch, checks
 				// next tick's preflight will requeue it.
 				return false, merged, nil
 			}
-			if ctx.Err() != nil || !e.now().Before(deadline) {
+			if !e.now().Before(deadline) {
 				// Reasonable effort exhausted; next tick picks it up.
 				return false, merged, nil
 			}
 			select {
 			case <-ctx.Done():
 				return false, merged, nil
-			case <-time.After(nativeMergePoll - time.Since(started)):
+			case <-time.After(nativeMergePoll):
 			}
 		}
 	}
