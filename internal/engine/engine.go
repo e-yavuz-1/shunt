@@ -1977,16 +1977,16 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 			ctx = forge.WithBatchLookup(ctx, numbers, oldest)
 		}
 		list, err := e.fc.ListOpenPRs(ctx, e.cfg.Owner, e.cfg.Repo, base)
+		// Remember an explicit rejection even if the unsorted retry failed.
+		if oldest && (forge.BatchSortRejected(ctx) || err == nil && (len(list) == 0 || list[0].Number != prs[0].Number)) {
+			e.openPrefix = nil
+		}
 		if err != nil {
 			return nil, err
 		}
 		if first != nil {
 			e.lastOpen = len(list)
 			first.checked = true
-		} else if oldest && (forge.BatchSortRejected(ctx) || len(list) == 0 || list[0].Number != prs[0].Number) {
-			// The order changed or the forge ignored or rejected the sort. Do not retry
-			// the hint on every poll before the next admission.
-			e.openPrefix = nil
 		}
 		open = make(map[int]forge.PullRequest, len(list))
 		for _, pr := range list {
