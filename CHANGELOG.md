@@ -44,6 +44,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- Count time spent waiting for the API and reading the PR toward the native
+  merge polling interval. The first check still starts immediately.
 - Size the next shared-head scan from the open PR count and skip decoding
   PR descriptions when checking ownership. Stop retrying rejected ordering
   requests while refreshing the same batch.
