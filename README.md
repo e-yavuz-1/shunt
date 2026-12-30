@@ -774,18 +774,23 @@ until only one open PR uses it. The final batch check can also verify
 ownership for the first release. Each subsequent release needs a fresh
 scan, which can require extra pages on large repositories. During testing,
 Shunt can request the oldest PRs first if they make up the running batch.
-A refresh can stop once it finds all its PRs unless strict pagination
-is enabled. This shortcut never establishes exclusive ownership of a commit.
+If the server rejects that order, Shunt uses ordinary pages until the
+next admission check. A refresh can stop once it finds all its PRs unless
+strict pagination is enabled. This shortcut never establishes exclusive
+ownership of a commit.
 For frequent polls, Shunt checks the PR heads, targets and open state
 each time, but spaces full eligibility checks for a running batch at least
 five seconds apart. A cancellation or review change can take until the
 next full check to appear. Shunt completes any deferred check before
 acting on a gate result. Release checks and their freshness are unchanged.
 
-When a 100-entry page fills and more PRs may exist, Shunt tries up to 500
-entries per page on the next ownership scan. Servers that reject the larger
-limit with HTTP 400 or 422 incur one extra request before Shunt falls back.
-A server cap still applies. Only the page size is remembered across scans.
+When a 100-entry page fills and more PRs may exist, Shunt uses the
+reported total, up to 500, to size the next ownership scan. With no total
+it tries 500. If the list grows beyond that initial estimate, Shunt can
+raise the limit to 500. A first-page HTTP 400 or 422 triggers a retry
+at a smaller size.
+Every scan starts on page one and checks the current list, including new
+PRs beyond the previous total. Only the page size is remembered.
 With tree verification enabled, Shunt reads the native commit from Git
 while checking whether another PR inherited the approval. If the commit
 is not yet visible, Shunt retries at the usual verification point. The

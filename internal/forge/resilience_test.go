@@ -738,8 +738,14 @@ func TestLargeGreenQueuePages(t *testing.T) {
 			merged.Store(0)
 			extra.Store(true)
 			ctx = WithHeadCheck(t.Context(), 1, items[0].Head.Sha)
-			if _, err := c.ListOpenPRs(ctx, "o", "r", ""); !errors.Is(err, ErrSharedHead) {
-				t.Fatalf("missed a new owner beyond the previous total: %v", err)
+			for i := range 3 {
+				pages.Store(0)
+				if _, err := c.ListOpenPRs(ctx, "o", "r", ""); !errors.Is(err, ErrSharedHead) {
+					t.Fatalf("missed a new owner beyond the previous total: %v", err)
+				}
+				if tc.cap == 250 && pages.Load() != [3]int32{2, 3, 2}[i] {
+					t.Fatalf("scan %d: expected one rejected probe and reuse of 250, got %d requests", i, pages.Load())
+				}
 			}
 		})
 	}

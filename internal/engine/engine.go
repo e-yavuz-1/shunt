@@ -1983,8 +1983,8 @@ func (e *Engine) batchReader(ctx context.Context, prs []forge.PullRequest, first
 		if first != nil {
 			e.lastOpen = len(list)
 			first.checked = true
-		} else if oldest && (len(list) == 0 || list[0].Number != prs[0].Number) {
-			// The order changed or the forge ignored the sort. Do not retry
+		} else if oldest && (forge.BatchSortRejected(ctx) || len(list) == 0 || list[0].Number != prs[0].Number) {
+			// The order changed or the forge ignored or rejected the sort. Do not retry
 			// the hint on every poll before the next admission.
 			e.openPrefix = nil
 		}
