@@ -227,6 +227,8 @@ func TestPendingBatchListCost(t *testing.T) {
 		{"rejected sort", 4, 100, 72, 2},
 		{"ignored sort", 50, 100, 72, 2},
 		{"rejected sort", 50, 100, 72, 2},
+		{"default oldest", 4, 100, 72, 2},
+		{"default oldest", 50, 100, 72, 2},
 		{"strict", 4, 100, 72, 2},
 		{"silent cap", 49, 20, 60, 3},
 		{"full page", 50, 50, 50, 1},
@@ -248,6 +250,10 @@ func TestPendingBatchListCost(t *testing.T) {
 				limit, _ := strconv.Atoi(q.Get("limit"))
 				limit = min(tc.cap, limit)
 				page, _ := strconv.Atoi(q.Get("page"))
+				if q.Get("sort") != "" && mode == "default oldest" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
 				if q.Get("sort") != "" && mode == "rejected sort" {
 					w.WriteHeader(http.StatusUnprocessableEntity)
 					return
@@ -255,7 +261,7 @@ func TestPendingBatchListCost(t *testing.T) {
 				items := []forge.PullRequest{}
 				for i := (page - 1) * limit; i < min(page*limit, 72); i++ {
 					n := 72 - i
-					if q.Get("sort") == "oldest" && mode != "ignored sort" {
+					if mode == "default oldest" || q.Get("sort") == "oldest" && mode != "ignored sort" {
 						n = i + 1
 					}
 					items = append(items, *m.prs[n])
@@ -281,7 +287,7 @@ func TestPendingBatchListCost(t *testing.T) {
 			if len(e.active) != 1 || len(e.active[0].prs) != tc.width || int(rows.Load()) != tc.rows || int(gets.Load()) != tc.gets {
 				t.Fatalf("active=%d refreshed rows=%d requests=%d", len(e.active), rows.Load(), gets.Load())
 			}
-			if mode == "ignored sort" || mode == "rejected sort" {
+			if mode == "ignored sort" || mode == "rejected sort" || mode == "default oldest" {
 				gets.Store(0)
 				drive(t, e, 1)
 				if gets.Load() != 1 {
