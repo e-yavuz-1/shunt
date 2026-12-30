@@ -491,12 +491,16 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 	}
 	var header http.Header
 	total := -1
-	next := pagesWithHeaders[[]T](ctx, c, path, limit, &header)
-	var prs []T
+	next := pageDecoder(ctx, c, path, limit, &header)
+	var prs, batch []T
 	var continuation bool
-	seen := make(map[int]bool)
+	var seen map[int]bool
 	for {
-		batch, err := next()
+		// Retained PRs are copied below. Clear every field before decoding
+		// so a missing head cannot inherit the previous page's SHA.
+		clear(batch)
+		batch = batch[:0]
+		err := next(&batch)
 		var status *httpStatusError
 		if len(seen) == 0 && errors.As(err, &status) && (status.status == 400 || status.status == 422) {
 			if oldest {
@@ -514,7 +518,7 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 				limit = issuePageLimit
 			}
 			c.prPageSize.Store(int32(limit))
-			next = pagesWithHeaders[[]T](ctx, c, path, limit, &header)
+			next = pageDecoder(ctx, c, path, limit, &header)
 			continue
 		}
 		if err != nil {
@@ -563,6 +567,9 @@ func readOpenPRs[T interface{ head() (int, string) }](ctx context.Context, c *Cl
 		if limit > 100 && (len(seen) == 0 && len(batch) <= 100 && total > len(batch) ||
 			len(seen) > 0 && len(seen) <= 100) {
 			c.prPageSize.Store(100)
+		}
+		if seen == nil {
+			seen = make(map[int]bool, min(largePRPage, max(len(batch), total)))
 		}
 		continuation = hasNext(header)
 		for _, pr := range batch {
@@ -1449,33 +1456,40 @@ func pages[T any](ctx context.Context, c *Client, path string, limit int) func()
 }
 
 func pagesWithHeaders[T any](ctx context.Context, c *Client, path string, limit int, headers *http.Header) func() (T, error) {
+	next := pageDecoder(ctx, c, path, limit, headers)
+	return func() (T, error) {
+		var batch T
+		err := next(&batch)
+		return batch, err
+	}
+}
+
+func pageDecoder(ctx context.Context, c *Client, path string, limit int, headers *http.Header) func(any) error {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
 	seen := make(map[[sha256.Size]byte]bool)
 	page := 0
-	return func() (T, error) {
-		var batch T
+	return func(dst any) error {
 		page++
 		u := fmt.Sprintf("%s%slimit=%d&page=%d", path, sep, limit, page)
 		data, status, err := c.requestHeaders(ctx, http.MethodGet, u, nil, headers)
 		if status == http.StatusNotFound {
-			return batch, fmt.Errorf("%w: %w", ErrNotFound, err)
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
 		}
 		if err != nil {
-			return batch, err
+			return err
 		}
-		if c.cfg.StrictPagination && strings.TrimSpace(string(data)) == "null" {
-			return batch, errors.New("null collection page")
+		if c.cfg.StrictPagination && bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+			return errors.New("null collection page")
 		}
 		key := sha256.Sum256(data)
 		if seen[key] {
-			return batch, fmt.Errorf("repeated page for %s", path)
+			return fmt.Errorf("repeated page for %s", path)
 		}
 		seen[key] = true
-		err = json.Unmarshal(data, &batch)
-		return batch, err
+		return json.Unmarshal(data, dst)
 	}
 }
 
